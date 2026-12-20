@@ -7,7 +7,7 @@ use crate::neural::{
     store::{self, Reference},
     Result,
 };
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -45,12 +45,18 @@ impl ResumePlan {
         // Participation IDs are scoped to the activity. Include identities
         // with a missing head rather than reporting them as nonparticipants.
         let prefix = format!("{work}/");
-        let mut ids = db.prepare(
-            "SELECT id FROM versions WHERE kind='participation' AND instr(id,?1)=1
-            UNION SELECT id FROM heads WHERE kind='participation' AND instr(id,?1)=1 ORDER BY id",
-        )?;
-        for id in ids.query_map([&prefix], |r| r.get::<_, String>(0))? {
-            let id = id?;
+        let upper = format!("{work}0");
+        let part_ids: Vec<String> = {
+            let mut ids = db.prepare_cached(
+                "SELECT id FROM versions WHERE kind='participation' AND id>=?1 AND id<?2
+                UNION SELECT id FROM heads WHERE kind='participation' AND id>=?1 AND id<?2 ORDER BY id",
+            )?;
+            let collected = ids
+                .query_map(params![&prefix, &upper], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collected
+        };
+        for id in part_ids {
             let record = store::required(db, "participation", &id)?;
             current_edition(db, &record.reference)?;
             let part: Participation = serde_json::from_value(record.body)?;
@@ -87,9 +93,12 @@ impl ResumePlan {
 }
 
 fn current_edition(db: &Connection, r: &Reference) -> Result<()> {
-    let latest: (i64, String) = db.query_row(
+    let mut stmt = db.prepare_cached(
         "SELECT revision,digest FROM versions WHERE kind=?1 AND id=?2 ORDER BY revision DESC LIMIT 1",
-        (&r.kind, &r.id), |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let latest: (i64, String) = stmt.query_row(
+        (&r.kind, &r.id),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if r.revision < 1 || latest.0 != r.revision || latest.1 != r.digest {
         return Err(failure(format!(

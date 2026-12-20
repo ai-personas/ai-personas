@@ -182,6 +182,11 @@ impl Default for Panel {
 }
 
 impl Panel {
+    #[allow(dead_code)]
+    pub(super) fn is_storage_mode(&self) -> bool {
+        self.storage
+    }
+
     fn record_file_stamp(&mut self, root: &Path, file_stamp: FileStamp) {
         if self.known_file_stamps.len() >= MAX_CACHED_REPORTS
             && !self.known_file_stamps.contains_key(root)

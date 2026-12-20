@@ -13,7 +13,7 @@ mod compare;
 mod deliveries;
 mod view;
 
-const PAGE: usize = 7;
+const PAGE: usize = 25;
 const INLINE_PREVIEW_MAX_BYTES: u64 = 24 * 1024 * 1024;
 const INLINE_PREVIEW_PROFILE: RenderProfile = RenderProfile::InlineBounded {
     max_bytes: INLINE_PREVIEW_MAX_BYTES,
@@ -659,13 +659,30 @@ fn read_history_page(
             let prior = (rev > 1)
                 .then(|| resolver.versions.get(&(rev - 1)).and_then(Option::as_ref))
                 .flatten();
+            let is_empty_meta = |v: Option<&Value>| -> bool {
+                match v {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(s)) => s.trim().is_empty(),
+                    Some(Value::Array(a)) => a.is_empty(),
+                    Some(Value::Object(m)) => m.is_empty(),
+                    _ => false,
+                }
+            };
             let changed_fields: Vec<&'static str> = prior
                 .filter(|p| p.body.is_object() && file.body.is_object())
                 .map(|p| {
                     PUBLIC_FIELDS
                         .iter()
                         .copied()
-                        .filter(|key| p.body.get(*key) != file.body.get(*key))
+                        .filter(|key| {
+                            let a = p.body.get(*key);
+                            let b = file.body.get(*key);
+                            if is_empty_meta(a) && is_empty_meta(b) {
+                                false
+                            } else {
+                                a != b
+                            }
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1356,6 +1373,14 @@ impl History {
         ctx.request_repaint();
     }
 
+    pub(super) fn is_open(&self) -> bool {
+        self.visible
+    }
+
+    pub(super) fn find_is_open(&self) -> bool {
+        self.visible && self.preview_shell.find_open
+    }
+
     fn observe(&mut self, ctx: &egui::Context, root: &Path, assets: &[Value], generation: u64) {
         if self.page.poll() {
             if let Some(Ok(page)) = &self.page.result {
@@ -1421,8 +1446,8 @@ impl History {
         let has_prev = pair.is_some();
         let change = row.map(|r| s(&r["changes"], "content").to_owned());
 
-        // Preview-First default for rich documents, registry-matched Primary/Visual/Structured
-        // renderers, initial/non-changed visual media, and Rev-1 binary media.
+        // Default to Diff (`DetailTab::Changes`) whenever a revision has a predecessor
+        // and changed content; keep Preview default only on Rev 1 or unchanged/binary revisions.
         if !self.tab_user_chosen
             && !self.selected.is_empty()
             && self.default_tab_applied_for != self.selected
@@ -1430,10 +1455,10 @@ impl History {
         {
             self.default_tab_applied_for = self.selected.clone();
             let media_opt = row_media.as_deref();
-            let has_visual_image_diff = has_prev
-                && change.as_deref() == Some("changed")
-                && is_visual_media_path(&row_path);
-            let preview_first = if has_visual_image_diff {
+            let has_changed_diff = has_prev && change.as_deref() == Some("changed");
+            let preview_first = if has_changed_diff && !is_binary_media(&row_path, media_opt) {
+                false
+            } else if has_changed_diff && is_visual_media_path(&row_path) {
                 false
             } else {
                 is_preview_first_path(&row_path)
@@ -1596,16 +1621,12 @@ impl App {
         let inner_w = (sheet_w - 2.0_f32 * f32::from(margin)).max(180.0_f32);
         let inner_h = (sheet_h - 2.0_f32 * f32::from(margin)).max(180.0_f32);
 
-        let scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
-        ctx.set_sublayer(
-            egui::LayerId::new(egui::Order::Foreground, scrim_id),
-            egui::LayerId::new(egui::Order::Foreground, id),
-        );
+        let scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Middle);
         let p = theme::Palette::new(self.layout.dark);
         let dark = self.layout.dark;
         let mut closed = false;
 
-        egui::Area::new(id)
+        let modal_area = egui::Area::new(id)
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .movable(false)
@@ -1634,13 +1655,19 @@ impl App {
                     p,
                     dark,
                 );
+                frame_resp.rect
             });
+        let modal_rect = modal_area.inner.union(modal_area.response.rect);
 
         let operator_desk_open = ctx.memory(|m| {
             let desk_layer =
                 egui::LayerId::new(egui::Order::Foreground, egui::Id::new("operator-desk"));
             m.areas().visible_layer_ids().contains(&desk_layer)
         });
+        let scrim_dismiss = scrim.clicked()
+            && ctx
+                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+                .is_none_or(|pos| !modal_rect.contains(pos));
         // Escape check runs after ViewerShell so its Find bar consumes Escape first.
         if !closed
             && !popup_open_before
@@ -1650,7 +1677,7 @@ impl App {
             && !self.command_bench.open
             && !operator_desk_open
             && ctx.memory(|m| m.top_modal_layer().is_none())
-            && (scrim.clicked()
+            && (scrim_dismiss
                 || (!ctx.wants_keyboard_input()
                     && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
         {

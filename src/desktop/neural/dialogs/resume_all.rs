@@ -315,7 +315,7 @@ impl Form {
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     if show_selector {
-                        let combo_w = (ui.available_width() - 6.0_f32).clamp(160.0_f32, 360.0_f32);
+                        let combo_w = (ui.available_width() - 6.0_f32).clamp(100.0_f32, 360.0_f32);
                         let selected_label = if current_is_open {
                             document::excerpt(&self.short_title, 44)
                         } else {
@@ -323,6 +323,7 @@ impl Form {
                         };
                         egui::ComboBox::from_id_salt("resume-all-work")
                             .width(combo_w)
+                            .truncate()
                             .selected_text(selected_label)
                             .show_ui(ui, |ui| {
                                 let pal = theme::palette(ui);
@@ -517,7 +518,8 @@ impl Form {
                 let reason_full = member.reason.clone();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0_f32;
-                    ui.checkbox(&mut member.selected, "");
+                    ui.checkbox(&mut member.selected, "")
+                        .on_hover_text(format!("Include {label} in this decision request"));
                     let (rect, _) = ui.allocate_exact_size(
                         egui::Vec2::splat(24.0_f32),
                         egui::Sense::hover(),
@@ -603,13 +605,24 @@ impl Form {
         ui.add_space(10.0_f32);
         design::divider_h(ui);
         ui.add_space(8.0_f32);
-        let dir_label = form_label(ui, "Direction or reason for waking personas (required)");
+        let dir_label = form_label(ui, "Reason for requesting another decision (required)");
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Each selected persona decides freely what follows. This request does not send a message or change the brief.",
+                )
+                .size(theme::SMALL_TEXT)
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0_f32);
         let shortcut_submit = consume_submit_shortcut(ui, app, can_submit);
         let reason_resp = ui
             .add(
                 egui::TextEdit::multiline(&mut self.reason)
                     .hint_text(
-                        "Explain what changed or what direction you want the waking personas to consider…",
+                        "Explain what changed or what you'd like the selected personas to consider…",
                     )
                     .desired_rows(3)
                     .desired_width(f32::INFINITY),
@@ -622,7 +635,7 @@ impl Form {
         if !has_reason {
             ui.add_space(2.0_f32);
             ui.label(
-                RichText::new("Enter a direction or reason before waking selected personas.")
+                RichText::new("Enter a reason before requesting decisions from selected personas.")
                     .size(11.5_f32)
                     .color(p.muted),
             );

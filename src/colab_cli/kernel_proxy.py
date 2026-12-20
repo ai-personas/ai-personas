@@ -20,6 +20,7 @@ import base64
 import codecs
 import concurrent.futures
 import collections
+import copy
 import datetime
 import errno
 import hashlib
@@ -1276,13 +1277,252 @@ def _chunk_string_exact(s: str) -> List[str]:
     return out
 
 
+_RF_INV_SENTINEL = "__AP_INV__"
+_RF_TS_SENTINEL_BASE = 9007199254740000
+_RF_MAX_TS_BOUNDS = 64
+_RF_TS_BOUND_KEYS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
+_RF_INV_SAFE_KEYS = frozenset({"const", "type", "description", "title", "$comment"})
+
+
+def _rf_value_contains_str(value: Any, needle: str) -> bool:
+    if isinstance(value, str):
+        return len(value) >= len(needle) and needle in value
+    if isinstance(value, list):
+        return any(_rf_value_contains_str(item, needle) for item in value)
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if (isinstance(k, str) and len(k) >= len(needle) and needle in k) or _rf_value_contains_str(v, needle):
+                return True
+    return False
+
+
+def _rf_value_contains_ts_sentinel(value: Any) -> bool:
+    lo_int = _RF_TS_SENTINEL_BASE
+    hi_int = _RF_TS_SENTINEL_BASE + _RF_MAX_TS_BOUNDS
+    lo_flt = float(lo_int) - 1.0
+    hi_flt = float(hi_int) + 1.0
+    stack: List[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        if type(cur) is int:
+            if lo_int <= cur < hi_int:
+                return True
+        elif isinstance(cur, float):
+            if lo_flt <= cur <= hi_flt:
+                return True
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+    return False
+
+
+def _rf_extract_obj_invocation_const(obj: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+    if "properties" not in obj:
+        return True, None
+    props = obj["properties"]
+    if not isinstance(props, dict):
+        return False, None
+    if "invocation" not in props:
+        return True, None
+    inv_obj = props["invocation"]
+    if not isinstance(inv_obj, dict):
+        return False, None
+    const_val = inv_obj.get("const")
+    if not isinstance(const_val, str):
+        return False, None
+    for k, v in inv_obj.items():
+        if k == "const":
+            continue
+        if k not in _RF_INV_SAFE_KEYS or not isinstance(v, str):
+            return False, None
+    return True, const_val
+
+
+def _rf_extract_normalizable_invocation(rf: Dict[str, Any], schema: Dict[str, Any]) -> Optional[str]:
+    ok, found = _rf_extract_obj_invocation_const(schema)
+    if not ok:
+        return None
+    for branch_key in ("oneOf", "anyOf"):
+        if branch_key in schema:
+            branches = schema[branch_key]
+            if not isinstance(branches, list):
+                return None
+            for branch in branches:
+                if not isinstance(branch, dict):
+                    return None
+                b_ok, b_inv = _rf_extract_obj_invocation_const(branch)
+                if not b_ok:
+                    return None
+                if b_inv is not None:
+                    if found is not None and found != b_inv:
+                        return None
+                    found = b_inv
+    if found is None:
+        return None
+    if _rf_value_contains_str(rf, _RF_INV_SENTINEL):
+        return None
+    return found
+
+
+def _rf_patch_obj_invocation_const(obj: Dict[str, Any], replacement: str) -> None:
+    props = obj.get("properties")
+    if isinstance(props, dict):
+        inv = props.get("invocation")
+        if isinstance(inv, dict) and "const" in inv:
+            inv["const"] = replacement
+
+
+def _rf_patch_schema_invocation_const(schema: Dict[str, Any], replacement: str) -> None:
+    _rf_patch_obj_invocation_const(schema, replacement)
+    for branch_key in ("oneOf", "anyOf"):
+        branches = schema.get(branch_key)
+        if isinstance(branches, list):
+            for branch in branches:
+                if isinstance(branch, dict):
+                    _rf_patch_obj_invocation_const(branch, replacement)
+
+
+def _rf_is_unix_timestamp_prop(key: str) -> bool:
+    return key.endswith("_unix") or ("timestamp" in key)
+
+
+def _rf_prop_has_int_ts_bound(node: Any) -> bool:
+    if not isinstance(node, dict):
+        return False
+    for k in _RF_TS_BOUND_KEYS:
+        if type(node.get(k)) is int:
+            return True
+    for bk in ("oneOf", "anyOf", "allOf"):
+        branches = node.get(bk)
+        if isinstance(branches, list):
+            for b in branches:
+                if _rf_prop_has_int_ts_bound(b):
+                    return True
+    return False
+
+
+def _rf_schema_has_normalizable_ts_bounds(node: Any) -> bool:
+    if not isinstance(node, dict):
+        return False
+    props = node.get("properties")
+    if isinstance(props, dict):
+        for prop_name, prop_schema in props.items():
+            if isinstance(prop_name, str) and _rf_is_unix_timestamp_prop(prop_name):
+                if _rf_prop_has_int_ts_bound(prop_schema):
+                    return True
+            if _rf_schema_has_normalizable_ts_bounds(prop_schema):
+                return True
+    for key in ("$defs", "definitions", "patternProperties", "dependentSchemas"):
+        fields = node.get(key)
+        if isinstance(fields, dict):
+            for child in fields.values():
+                if _rf_schema_has_normalizable_ts_bounds(child):
+                    return True
+    for key in ("oneOf", "anyOf", "allOf", "prefixItems"):
+        branches = node.get(key)
+        if isinstance(branches, list):
+            for branch in branches:
+                if _rf_schema_has_normalizable_ts_bounds(branch):
+                    return True
+    items = node.get("items")
+    if isinstance(items, list):
+        for elem in items:
+            if _rf_schema_has_normalizable_ts_bounds(elem):
+                return True
+    elif isinstance(items, dict):
+        if _rf_schema_has_normalizable_ts_bounds(items):
+            return True
+    for key in ("additionalProperties", "unevaluatedProperties", "additionalItems", "contains", "not"):
+        child = node.get(key)
+        if isinstance(child, dict) and _rf_schema_has_normalizable_ts_bounds(child):
+            return True
+    return False
+
+
+def _rf_replace_ts_bounds_in_prop(node: Any, saved: List[int]) -> None:
+    if not isinstance(node, dict):
+        return
+    for key in _RF_TS_BOUND_KEYS:
+        if len(saved) >= _RF_MAX_TS_BOUNDS:
+            return
+        if key in node and type(node[key]) is int:
+            sentinel = _RF_TS_SENTINEL_BASE + len(saved)
+            saved.append(node[key])
+            node[key] = sentinel
+    for bk in ("oneOf", "anyOf", "allOf"):
+        if len(saved) >= _RF_MAX_TS_BOUNDS:
+            return
+        branches = node.get(bk)
+        if isinstance(branches, list):
+            for branch in branches:
+                _rf_replace_ts_bounds_in_prop(branch, saved)
+
+
+def _rf_replace_schema_ts_bounds(node: Any, saved: List[int]) -> None:
+    if len(saved) >= _RF_MAX_TS_BOUNDS or not isinstance(node, dict):
+        return
+    props = node.get("properties")
+    if isinstance(props, dict):
+        for prop_name, prop_schema in props.items():
+            if isinstance(prop_name, str) and _rf_is_unix_timestamp_prop(prop_name):
+                _rf_replace_ts_bounds_in_prop(prop_schema, saved)
+            _rf_replace_schema_ts_bounds(prop_schema, saved)
+    for key in ("$defs", "definitions", "patternProperties", "dependentSchemas"):
+        fields = node.get(key)
+        if isinstance(fields, dict):
+            for child in fields.values():
+                _rf_replace_schema_ts_bounds(child, saved)
+    for key in ("oneOf", "anyOf", "allOf", "prefixItems"):
+        branches = node.get(key)
+        if isinstance(branches, list):
+            for branch in branches:
+                _rf_replace_schema_ts_bounds(branch, saved)
+    items = node.get("items")
+    if isinstance(items, list):
+        for elem in items:
+            _rf_replace_schema_ts_bounds(elem, saved)
+    elif isinstance(items, dict):
+        _rf_replace_schema_ts_bounds(items, saved)
+    for key in ("additionalProperties", "unevaluatedProperties", "additionalItems", "contains", "not"):
+        child = node.get(key)
+        if isinstance(child, dict):
+            _rf_replace_schema_ts_bounds(child, saved)
+
+
+def _normalize_rf_for_cache(rf: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[str], List[int]]:
+    js = rf.get("json_schema")
+    if not isinstance(js, dict):
+        return rf, None, []
+    schema = js.get("schema")
+    if not isinstance(schema, dict):
+        return rf, None, []
+    rf_inv = _rf_extract_normalizable_invocation(rf, schema)
+    can_normalize_ts = (
+        _rf_schema_has_normalizable_ts_bounds(schema)
+        and not _rf_value_contains_ts_sentinel(rf)
+    )
+    if rf_inv is None and not can_normalize_ts:
+        return rf, None, []
+    rf_copy = copy.deepcopy(rf)
+    sc_copy = rf_copy["json_schema"]["schema"]
+    if rf_inv is not None:
+        _rf_patch_schema_invocation_const(sc_copy, _RF_INV_SENTINEL)
+    ts_bounds: List[int] = []
+    if can_normalize_ts:
+        _rf_replace_schema_ts_bounds(sc_copy, ts_bounds)
+    if rf_inv is None and not ts_bounds:
+        return rf, None, []
+    return rf_copy, rf_inv, ts_bounds
+
+
 _REMOTE_MUX_DAEMON_BOOT_SRC = r"""
 def _ap_boot_mux(driver_gen=None):
     import base64, builtins, collections, http.client, json, os, socket, struct, sys, threading, time, uuid, zlib
     existing = getattr(builtins, '_AP_MUX', None)
     if (
         existing is not None
-        and getattr(existing, 'VERSION', 0) == 5
+        and getattr(existing, 'VERSION', 0) == 6
         and not getattr(existing, '_closed', True)
         and driver_gen is not None
         and getattr(existing, 'driver_gen', None) == driver_gen
@@ -1312,7 +1552,7 @@ def _ap_boot_mux(driver_gen=None):
             pass
 
     class _ApRemoteMuxV2:
-        VERSION = 5
+        VERSION = 6
         MAX_CACHE_BYTES = 32 * 1024 * 1024
         URGENT_BATCH_BYTES = 16384
         MAX_FRAME_RAW_BYTES = 2 * 1024 * 1024
@@ -1323,6 +1563,7 @@ def _ap_boot_mux(driver_gen=None):
             self.boot_id = uuid.uuid4().hex[:12]
             self.driver_gen = driver_gen
             self._closed = False
+            self._stdout = sys.stdout
             self._out_lock = threading.Lock()
             self._q_lock = threading.Lock()
             self._cache_lock = threading.Lock()
@@ -1344,6 +1585,8 @@ def _ap_boot_mux(driver_gen=None):
             self._stop_evt = threading.Event()
             self._req_zdec = zlib.decompressobj()
             self._req_seq = 0
+            self._req_chunks = []
+            self._req_chunk_seq = 0
             self._pool = __import__('concurrent.futures').futures.ThreadPoolExecutor(
                 max_workers=32, thread_name_prefix='ap-mux'
             )
@@ -1436,12 +1679,12 @@ def _ap_boot_mux(driver_gen=None):
                 if len(frame_parts) <= 1:
                     return
                 raw = b''.join(frame_parts)
-                comp = zlib.compress(raw, 1)
-                b85 = base64.b85encode(comp).decode('ascii')
+                payload = raw if len(raw) < 512 else zlib.compress(raw, 1)
+                b85 = base64.b85encode(payload).decode('ascii')
                 line = '\n__AP_MUX2__:' + b85 + '\n'
                 with self._out_lock:
-                    sys.stdout.write(line)
-                    sys.stdout.flush()
+                    self._stdout.write(line)
+                    self._stdout.flush()
 
             parts = [b'\x01']
             frame_bytes = 1
@@ -1539,18 +1782,32 @@ def _ap_boot_mux(driver_gen=None):
                     else:
                         self._rf_cache.move_to_end(rk)
                         rf_tpl = entry[0]
-                        if 'inv' in rf:
-                            rf_copy = dict(rf_tpl)
-                            js = dict(rf_copy.get('json_schema') or {})
-                            sc = dict(js.get('schema') or {})
-                            pr = dict(sc.get('properties') or {})
-                            pr['invocation'] = {'const': rf['inv']}
-                            sc['properties'] = pr
-                            js['schema'] = sc
-                            rf_copy['json_schema'] = js
-                            doc['response_format'] = rf_copy
-                        else:
+                        if 'inv' not in rf and 'ts' not in rf:
                             doc['response_format'] = rf_tpl
+                        else:
+                            inv_val = rf.get('inv')
+                            ts_vals = rf.get('ts')
+                            ts_base = 9007199254740000
+                            ts_hi = ts_base + (len(ts_vals) if isinstance(ts_vals, list) else 0)
+
+                            def _restore_rf(node, in_inv=False):
+                                if isinstance(node, dict):
+                                    out = {}
+                                    for k, v in node.items():
+                                        if in_inv and k == 'const' and inv_val is not None and v == '__AP_INV__':
+                                            out[k] = inv_val
+                                        elif k == 'invocation' and isinstance(v, dict) and inv_val is not None and v.get('const') == '__AP_INV__':
+                                            out[k] = _restore_rf(v, in_inv=True)
+                                        else:
+                                            out[k] = _restore_rf(v, False)
+                                    return out
+                                if isinstance(node, list):
+                                    return [_restore_rf(x, False) for x in node]
+                                if ts_vals and type(node) is int and ts_base <= node < ts_hi:
+                                    return ts_vals[node - ts_base]
+                                return node
+
+                            doc['response_format'] = _restore_rf(rf_tpl)
 
                 def _fix_val(val):
                     if isinstance(val, dict):
@@ -1668,7 +1925,24 @@ def _ap_boot_mux(driver_gen=None):
             except Exception:
                 pass
 
-        def sz(self, seq, packed_b85):
+        def szc(self, seq, part_b85):
+            if seq != self._req_chunk_seq:
+                self._req_chunks = []
+                self._req_chunk_seq = seq
+            self._req_chunks.append(part_b85)
+
+        def sz(self, seq, packed_b85, chunked=False):
+            if chunked:
+                if seq != self._req_chunk_seq:
+                    self._req_chunks = []
+                    raise ValueError(f'chunked mux seq mismatch {seq} != {self._req_chunk_seq}')
+                self._req_chunks.append(packed_b85)
+                packed_b85 = ''.join(self._req_chunks)
+                self._req_chunks = []
+                self._req_chunk_seq = 0
+            else:
+                self._req_chunks = []
+                self._req_chunk_seq = 0
             if seq == 1:
                 self._req_zdec = zlib.decompressobj()
                 self._req_seq = 0
@@ -1967,6 +2241,8 @@ class _SlotMuxDriver:
     MAX_KNOWN_KEYS = 8192
     MAX_BG_MSG_IDS = 256
     MAX_BG_RECENT_ERRORS = 64
+    MAX_BATCH_RAW_BYTES = 1_500_000   # Cap coalesced batch size at ~1.5 MiB uncompressed
+    MAX_WS_CHUNK_CHARS = 768 * 1024   # Cap each execute_request WS frame at ~768 KiB Base85
     _BIN_HDR_UNPACK = struct.Struct("!BHI").unpack_from
 
     def __init__(
@@ -2099,7 +2375,7 @@ class _SlotMuxDriver:
         while not self._closed:
             got_any = False
             try:
-                msg = self.ws.get_iopub_msg(timeout=0.02)
+                msg = self.ws.get_iopub_msg(timeout=0.25)
                 got_any = True
                 self._on_iopub_msg(msg)
                 for _ in range(64):
@@ -2324,7 +2600,10 @@ class _SlotMuxDriver:
                 continue
             b85_payload = line[len(MUX_FRAME_PREFIX) :]
             try:
-                raw_bytes = zlib.decompress(base64.b85decode(b85_payload))
+                decoded = base64.b85decode(b85_payload)
+                # Tiny uncompressed frames (< 512 bytes) start with mux version
+                # byte 0x01; zlib-compressed frames start with CMF (low nibble 8).
+                raw_bytes = decoded if decoded[:1] == b"\x01" else zlib.decompress(decoded)
             except Exception as exc:
                 _log(f"Mux frame decode failed: {exc}")
                 self._fail_all(f"Mux frame decode error: {exc}")
@@ -2370,35 +2649,19 @@ class _SlotMuxDriver:
                 with self._cache_lock:
                     rf = doc.get("response_format")
                     if isinstance(rf, dict):
-                        rf_inv: Optional[str] = None
-                        inv_dict: Optional[Dict[str, Any]] = None
-                        js = rf.get("json_schema")
-                        if isinstance(js, dict):
-                            sc = js.get("schema")
-                            if isinstance(sc, dict):
-                                pr = sc.get("properties")
-                                if isinstance(pr, dict):
-                                    cand = pr.get("invocation")
-                                    if (
-                                        isinstance(cand, dict)
-                                        and len(cand) == 1
-                                        and isinstance(cand.get("const"), str)
-                                    ):
-                                        rf_inv = cand["const"]
-                                        inv_dict = cand
-                                        inv_dict["const"] = "__AP_INV__"
-                        rf_canon = json.dumps(rf, separators=(",", ":"), ensure_ascii=False)
-                        if inv_dict is not None and rf_inv is not None:
-                            inv_dict["const"] = rf_inv
+                        rf_norm, rf_inv, rf_ts = _normalize_rf_for_cache(rf)
+                        rf_canon = json.dumps(rf_norm, separators=(",", ":"), ensure_ascii=False)
                         rf_digest_hex = hashlib.blake2b(
                             rf_canon.encode("utf-8"), digest_size=12
                         ).hexdigest()
                         rf_key = f"rf:{rf_digest_hex[:16]}"
                         candidate_blobs[rf_key] = rf_canon
+                        rf_ref: Dict[str, Any] = {"$ap_rf": rf_key}
                         if rf_inv is not None:
-                            doc["response_format"] = {"$ap_rf": rf_key, "inv": rf_inv}
-                        else:
-                            doc["response_format"] = {"$ap_rf": rf_key}
+                            rf_ref["inv"] = rf_inv
+                        if rf_ts:
+                            rf_ref["ts"] = rf_ts
+                        doc["response_format"] = rf_ref
 
                     def _dedup_val(val: Any) -> Any:
                         if isinstance(val, str):
@@ -2486,12 +2749,47 @@ class _SlotMuxDriver:
                 if should_coalesce:
                     time.sleep(0.0015)
                 first_iter = False
+                def _est_str_bytes(s: str) -> int:
+                    return len(s) if s.isascii() else len(s.encode("utf-8"))
+
+                def _est_json_bytes(obj: Any) -> int:
+                    if isinstance(obj, str):
+                        return _est_str_bytes(obj) + 2
+                    if isinstance(obj, dict):
+                        total = 2
+                        for k, v in obj.items():
+                            total += _est_str_bytes(k) + 4 + _est_json_bytes(v)
+                        return total
+                    if isinstance(obj, list):
+                        total = 2
+                        for item in obj:
+                            total += _est_json_bytes(item) + 1
+                        return total
+                    return 8
+
+                def _est_item_bytes(r_obj: Dict[str, Any], r_blobs: Dict[str, Any]) -> int:
+                    est = 1024 + len(str(r_obj.get("body_b85") or ""))
+                    doc = r_obj.get("doc")
+                    if doc is not None:
+                        est += _est_json_bytes(doc)
+                    if r_blobs:
+                        for v in r_blobs.values():
+                            est += _est_str_bytes(v) if isinstance(v, str) else 4096
+                    return est
+
                 with self._batch_lock:
                     if not self._batch_queue:
                         self._batch_sending = False
                         break
-                    batch = self._batch_queue
-                    self._batch_queue = []
+                    batch = []
+                    est_total = 0
+                    while self._batch_queue:
+                        nxt = self._batch_queue[0]
+                        nxt_sz = _est_item_bytes(nxt[0], nxt[1])
+                        if batch and (est_total + nxt_sz) > self.MAX_BATCH_RAW_BYTES:
+                            break
+                        batch.append(self._batch_queue.pop(0))
+                        est_total += nxt_sz
 
                 send_exc: Optional[BaseException] = None
                 ws_desynced = False
@@ -2523,26 +2821,47 @@ class _SlotMuxDriver:
                             ).encode("utf-8")
                             self._tx_seq += 1
                             if self._tx_seq == 1:
-                                self._tx_zcomp = zlib.compressobj(6)
+                                self._tx_zcomp = zlib.compressobj(1)
                             zbytes = self._tx_zcomp.compress(raw_env) + self._tx_zcomp.flush(
                                 zlib.Z_SYNC_FLUSH
                             )
                             ws_desynced = True
                             packed = base64.b85encode(zbytes).decode("ascii")
-                            code = f"__import__('builtins')._AP_MUX.sz({self._tx_seq},{packed!r})"
-                            try:
-                                self.ws.execute(
-                                    code,
-                                    silent=True,
-                                    store_history=False,
-                                    allow_stdin=False,
-                                    stop_on_error=False,
-                                )
-                            except TypeError:
+
+                            def _exec_ws(code_str: str) -> None:
                                 try:
-                                    self.ws.execute(code, silent=True, store_history=False)
+                                    self.ws.execute(
+                                        code_str,
+                                        silent=True,
+                                        store_history=False,
+                                        allow_stdin=False,
+                                        stop_on_error=False,
+                                    )
                                 except TypeError:
-                                    self.ws.execute(code)
+                                    try:
+                                        self.ws.execute(
+                                            code_str, silent=True, store_history=False
+                                        )
+                                    except TypeError:
+                                        self.ws.execute(code_str)
+
+                            chunk_lim = self.MAX_WS_CHUNK_CHARS
+                            if len(packed) <= chunk_lim:
+                                _exec_ws(
+                                    f"__import__('builtins')._AP_MUX.sz({self._tx_seq},{packed!r})"
+                                )
+                            else:
+                                for off in range(0, len(packed), chunk_lim):
+                                    piece = packed[off : off + chunk_lim]
+                                    is_last = (off + chunk_lim) >= len(packed)
+                                    if is_last:
+                                        _exec_ws(
+                                            f"__import__('builtins')._AP_MUX.sz({self._tx_seq},{piece!r},True)"
+                                        )
+                                    else:
+                                        _exec_ws(
+                                            f"__import__('builtins')._AP_MUX.szc({self._tx_seq},{piece!r})"
+                                        )
                             ws_desynced = False
                         except BaseException:
                             if newly_remembered:
@@ -2663,7 +2982,7 @@ class _SlotMuxDriver:
                         self._cancel_remote(req_id)
                         return meta_received, "Colab kernel multiplexed stream timed out"
                     try:
-                        kind, payload = handle.events.get(timeout=min(0.25, rem))
+                        kind, payload = handle.events.get(timeout=min(5.0, rem))
                     except queue.Empty:
                         if self._closed:
                             return meta_received, self._broken_reason or "Colab kernel proxy shutting down"
@@ -2671,6 +2990,8 @@ class _SlotMuxDriver:
                             last_disc_check = time.monotonic()
                             if is_disconnected():
                                 raise _ClientDisconnected("Client disconnected")
+                        if on_heartbeat is not None:
+                            on_heartbeat()
                         continue
 
                     if kind == "d":
@@ -4563,6 +4884,8 @@ class _ColabKernelPool:
                             # Drain any remaining bytes after process exit.
                             pass
                         else:
+                            if on_heartbeat is not None:
+                                on_heartbeat()
                             continue
                 raw_chunk = proc.stdout.read(4096)
                 if not raw_chunk:
@@ -5196,8 +5519,6 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         bytes_written = [0]
         last_tail_bytes = [b""]
         last_write_monotonic = [time.monotonic()]
-        keepalive_stop = threading.Event()
-        keepalive_thread: List[Optional[threading.Thread]] = [None]
         models_resp_status = [0]
         models_resp_ctype = ["application/json"]
         models_was_cache_hit = [False]
@@ -5230,7 +5551,6 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                     not response_started[0]
                     or not use_chunked[0]
                     or not is_sse[0]
-                    or keepalive_stop.is_set()
                 ):
                     return
                 if not _is_sse_boundary_locked():
@@ -5333,12 +5653,6 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             except Exception:
                 return client_broken[0]
 
-        def _sse_keepalive_worker() -> None:
-            while not keepalive_stop.wait(5.0):
-                if client_broken[0]:
-                    return
-                _maybe_send_sse_keepalive(HEARTBEAT_INTERVAL_SECS)
-
         def on_meta(meta: Dict[str, Any]) -> None:
             with write_lock:
                 if client_broken[0]:
@@ -5398,10 +5712,6 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                         and 200 <= status < 300
                         and "text/event-stream" in detected_ctype.lower()
                     )
-                    if is_sse[0] and keepalive_thread[0] is None:
-                        t = threading.Thread(target=_sse_keepalive_worker, daemon=True)
-                        keepalive_thread[0] = t
-                        t.start()
                 except Exception as exc:
                     client_broken[0] = True
                     raise _ClientDisconnected(
@@ -5439,7 +5749,10 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                     ) from exc
 
         def on_heartbeat() -> None:
-            _maybe_send_sse_keepalive(min_idle_secs=10.0, raise_on_broken=True)
+            _maybe_send_sse_keepalive(
+                min_idle_secs=max(1.0, HEARTBEAT_INTERVAL_SECS - 1.0),
+                raise_on_broken=True,
+            )
 
         safe_path = self.path.split("?", 1)[0]
 
@@ -5472,10 +5785,6 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         finally:
             if is_inference_path:
                 self.server.pool.record_inference_activity()
-            keepalive_stop.set()
-            kt = keepalive_thread[0]
-            if kt is not None and kt.is_alive():
-                kt.join(timeout=1.0)
 
         if (
             is_models_get
@@ -5604,10 +5913,55 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             self.server._prefetch_active[key] = time.monotonic()
 
         child_code = (
-            "import fcntl, hashlib, os, re, sys, urllib.parse, urllib.request\n"
+            "import fcntl, hashlib, os, re, shutil, sys, urllib.parse, urllib.request\n"
             "BASE_DIR = '/tmp/ai-personas-colab'\n"
-            "MODELS_DIR = os.path.join(BASE_DIR, 'models')\n"
-            "os.makedirs(BASE_DIR, exist_ok=True)\n"
+            "os.makedirs(BASE_DIR, mode=0o700, exist_ok=True)\n"
+            "def _is_tmpfs_path(path):\n"
+            "    try:\n"
+            "        real = os.path.realpath(path)\n"
+            "        best_mount = ''\n"
+            "        best_fstype = ''\n"
+            "        with open('/proc/mounts', 'r', encoding='utf-8', errors='replace') as fh:\n"
+            "            for ln in fh:\n"
+            "                parts = ln.split()\n"
+            "                if len(parts) < 3:\n"
+            "                    continue\n"
+            "                mnt = parts[1].replace('\\\\040', ' ')\n"
+            "                fstype = parts[2].lower()\n"
+            "                if real == mnt or real.startswith(mnt.rstrip('/') + '/'):\n"
+            "                    if len(mnt) >= len(best_mount):\n"
+            "                        best_mount = mnt\n"
+            "                        best_fstype = fstype\n"
+            "        return best_fstype in ('tmpfs', 'ramfs')\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "def _resolve_storage_root():\n"
+            "    content_dir = '/content'\n"
+            "    if os.path.isdir(content_dir) and os.access(content_dir, os.W_OK):\n"
+            "        try:\n"
+            "            tmp_is_tmpfs = _is_tmpfs_path('/tmp')\n"
+            "            tmp_free = shutil.disk_usage('/tmp').free\n"
+            "            content_free = shutil.disk_usage(content_dir).free\n"
+            "            if tmp_is_tmpfs or (content_free - tmp_free) > (4 * 1024 * 1024 * 1024):\n"
+            "                cand = os.path.join(content_dir, '.ai-personas-colab')\n"
+            "                os.makedirs(cand, mode=0o700, exist_ok=True)\n"
+            "                try:\n"
+            "                    os.chmod(cand, 0o700)\n"
+            "                except OSError:\n"
+            "                    pass\n"
+            "                return cand\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "    return BASE_DIR\n"
+            "STORAGE_ROOT = _resolve_storage_root()\n"
+            "MODELS_DIR = os.path.join(STORAGE_ROOT, 'models')\n"
+            "HF_HOME_DIR = os.path.join(STORAGE_ROOT, 'hf')\n"
+            "HF_HUB_CACHE_DIR = os.path.join(HF_HOME_DIR, 'hub')\n"
+            "for _d in (MODELS_DIR, HF_HOME_DIR, HF_HUB_CACHE_DIR):\n"
+            "    os.makedirs(_d, mode=0o700, exist_ok=True)\n"
+            "os.environ['HF_HOME'] = HF_HOME_DIR\n"
+            "os.environ['HF_HUB_CACHE'] = HF_HUB_CACHE_DIR\n"
+            "os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'\n"
             "repo = sys.argv[1]\n"
             "fname = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None\n"
             "key_hash = hashlib.sha256((repo + chr(0) + (fname or '')).encode('utf-8')).hexdigest()\n"
@@ -5633,7 +5987,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             "    os.environ.setdefault('HF_XET_HIGH_PERFORMANCE', '1')\n"
             "    tok = os.environ.get('HF_TOKEN') or os.environ.get('HUGGING_FACE_HUB_TOKEN') or None\n"
             "    if not tok:\n"
-            "        for _cand in (os.path.join(BASE_DIR, 'hf.token'), os.path.expanduser('~/.cache/huggingface/token')):\n"
+            "        for _cand in (os.path.join(BASE_DIR, 'hf.token'), os.path.join(STORAGE_ROOT, 'hf.token'), os.path.expanduser('~/.cache/huggingface/token')):\n"
             "            try:\n"
             "                if os.path.isfile(_cand) and not os.path.islink(_cand):\n"
             "                    with open(_cand, 'r', encoding='utf-8') as _tf:\n"
@@ -5717,8 +6071,9 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             f"        subprocess.Popen([sys.executable, '-c', {child_code!r}, {hf_repo!r}, {hf_file or ''!r}], env=_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
             "    except Exception:\n"
             "        pass\n"
-            f"    print('\\n' + {META_PREFIX!r} + json.dumps({{'status': 202, 'headers': [['Content-Type', 'application/json']]}}), flush=True)\n"
-            f"    print('\\n' + {END_MARKER!r}, flush=True)\n"
+            "    if getattr(__import__('builtins'), '_AP_MUX', None) is None:\n"
+            f"        print('\\n' + {META_PREFIX!r} + json.dumps({{'status': 202, 'headers': [['Content-Type', 'application/json']]}}), flush=True)\n"
+            f"        print('\\n' + {END_MARKER!r}, flush=True)\n"
             "try:\n"
             "    _ap_run_prefetch()\n"
             "except Exception:\n"

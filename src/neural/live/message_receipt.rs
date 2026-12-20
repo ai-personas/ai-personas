@@ -308,24 +308,46 @@ fn supplied<'a>(
 fn read_elsewhere(db: &Connection, update: &Event) -> Result<(Option<Value>, usize)> {
     let handle = update.reference();
     let wanted = BTreeSet::from([handle.as_str()]);
-    let sql = format!(
-        "SELECT i.id,i.updated FROM invocations i JOIN objects s ON s.digest=i.snapshot
-         WHERE i.actor=?1 AND i.work<>?2 AND i.state='accepted' AND i.created>=?3
-         AND instr(s.bytes,CAST(?4 AS BLOB))>0 AND (
-           EXISTS(SELECT 1 FROM json_each({}) r
-                  WHERE json_extract(r.value,'$.record.reference')=?4)
-           OR EXISTS(SELECT 1 FROM json_each({}) e
-                  WHERE json_extract(e.value,'$.supplied_result.record.reference')=?4))
-         ORDER BY i.created,i.rowid",
-        tray::SQL_SNAP_SELECTED_RESOURCES_JSON,
-        tray::SQL_SNAP_NEW_EVENTS_JSON,
-    );
+    let is_broadcast = update.target == "*";
+    let sql = if is_broadcast {
+        format!(
+            "SELECT i.id,i.updated,i.actor FROM invocations i JOIN objects s ON s.digest=i.snapshot
+             WHERE i.work<>?1 AND i.state='accepted' AND i.created>=?2
+             AND EXISTS(SELECT 1 FROM heads h WHERE h.kind='participation' AND h.id=?1||'/'||i.actor)
+             AND instr(s.bytes,CAST(?3 AS BLOB))>0 AND (
+               EXISTS(SELECT 1 FROM json_each({}) r
+                      WHERE json_extract(r.value,'$.record.reference')=?3)
+               OR EXISTS(SELECT 1 FROM json_each({}) e
+                      WHERE json_extract(e.value,'$.supplied_result.record.reference')=?3))
+             ORDER BY i.created,i.rowid",
+            tray::SQL_SNAP_SELECTED_RESOURCES_JSON,
+            tray::SQL_SNAP_NEW_EVENTS_JSON,
+        )
+    } else {
+        format!(
+            "SELECT i.id,i.updated,i.actor FROM invocations i JOIN objects s ON s.digest=i.snapshot
+             WHERE i.actor=?1 AND i.work<>?2 AND i.state='accepted' AND i.created>=?3
+             AND instr(s.bytes,CAST(?4 AS BLOB))>0 AND (
+               EXISTS(SELECT 1 FROM json_each({}) r
+                      WHERE json_extract(r.value,'$.record.reference')=?4)
+               OR EXISTS(SELECT 1 FROM json_each({}) e
+                      WHERE json_extract(e.value,'$.supplied_result.record.reference')=?4))
+             ORDER BY i.created,i.rowid",
+            tray::SQL_SNAP_SELECTED_RESOURCES_JSON,
+            tray::SQL_SNAP_NEW_EVENTS_JSON,
+        )
+    };
     let mut q = db.prepare_cached(&sql)?;
-    let mut rows = q.query(params![update.target, update.work, update.created, handle])?;
+    let mut rows = if is_broadcast {
+        q.query(params![update.work, update.created, handle])?
+    } else {
+        q.query(params![update.target, update.work, update.created, handle])?
+    };
     let mut unverified = 0;
     while let Some(row) = rows.next()? {
         let call: String = row.get(0)?;
-        let Ok(accepted) = provider_evidence::accepted(db, &update.target, &call, true) else {
+        let row_actor: String = row.get(2)?;
+        let Ok(accepted) = provider_evidence::accepted(db, &row_actor, &call, true) else {
             unverified += 1;
             continue;
         };
@@ -425,26 +447,52 @@ fn receipt(db: &Connection, event: i64) -> Result<Value> {
     let mut needles = addresses.clone();
     let image_references = pages.image_references();
     needles.extend(image_references.iter().map(String::as_str));
-    let calls_sql = format!(
-        "SELECT i.id,i.updated,i.rowid FROM invocations i JOIN objects s ON s.digest=i.snapshot
-        WHERE i.work=?1 AND i.actor=?2 AND i.state='accepted' AND i.created>=?3
-        AND json_type(CAST(s.bytes AS TEXT),'$.model')='text' AND (
-            instr(s.bytes,CAST(?4 AS BLOB))>0 OR EXISTS(SELECT 1 FROM json_each({}) e
-                WHERE json_extract(e.value,'$.event')=?5 AND json_extract(e.value,'$.kind')=?6)
-            OR EXISTS(SELECT 1 FROM json_each(?7) f WHERE instr(s.bytes,CAST(f.value AS BLOB))>0))
-        ORDER BY i.created,i.rowid",
-        tray::SQL_SNAP_NEW_EVENTS_JSON,
-    );
+    let is_broadcast = update.target == "*";
+    let calls_sql = if is_broadcast {
+        format!(
+            "SELECT i.id,i.updated,i.rowid,i.actor FROM invocations i JOIN objects s ON s.digest=i.snapshot
+            WHERE i.work=?1 AND i.state='accepted' AND i.created>=?2
+            AND json_type(CAST(s.bytes AS TEXT),'$.model')='text' AND (
+                instr(s.bytes,CAST(?3 AS BLOB))>0 OR EXISTS(SELECT 1 FROM json_each({}) e
+                    WHERE json_extract(e.value,'$.event')=?4 AND json_extract(e.value,'$.kind')=?5)
+                OR EXISTS(SELECT 1 FROM json_each(?6) f WHERE instr(s.bytes,CAST(f.value AS BLOB))>0))
+            ORDER BY i.created,i.rowid",
+            tray::SQL_SNAP_NEW_EVENTS_JSON,
+        )
+    } else {
+        format!(
+            "SELECT i.id,i.updated,i.rowid,i.actor FROM invocations i JOIN objects s ON s.digest=i.snapshot
+            WHERE i.work=?1 AND i.actor=?2 AND i.state='accepted' AND i.created>=?3
+            AND json_type(CAST(s.bytes AS TEXT),'$.model')='text' AND (
+                instr(s.bytes,CAST(?4 AS BLOB))>0 OR EXISTS(SELECT 1 FROM json_each({}) e
+                    WHERE json_extract(e.value,'$.event')=?5 AND json_extract(e.value,'$.kind')=?6)
+                OR EXISTS(SELECT 1 FROM json_each(?7) f WHERE instr(s.bytes,CAST(f.value AS BLOB))>0))
+            ORDER BY i.created,i.rowid",
+            tray::SQL_SNAP_NEW_EVENTS_JSON,
+        )
+    };
+    let needles_json = serde_json::to_string(&needles)?;
     let mut calls = db.prepare(&calls_sql)?;
-    let mut rows = calls.query(params![
-        update.work,
-        update.target,
-        update.created,
-        handle,
-        event,
-        update.kind,
-        serde_json::to_string(&needles)?
-    ])?;
+    let mut rows = if is_broadcast {
+        calls.query(params![
+            update.work,
+            update.created,
+            handle,
+            event,
+            update.kind,
+            needles_json
+        ])?
+    } else {
+        calls.query(params![
+            update.work,
+            update.target,
+            update.created,
+            handle,
+            event,
+            update.kind,
+            needles_json
+        ])?
+    };
     let mut asking = (update.kind == "user_message" && request.is_some()).then(|| outside::Asking::trace(db, &update));
     let mut received = Value::Null;
     let mut mounts = command_inputs::Mounts::default();
@@ -453,7 +501,8 @@ fn receipt(db: &Connection, event: i64) -> Result<Value> {
     let mut unverified = 0;
     while let Some(row) = rows.next()? {
         let call: String = row.get(0)?;
-        let Ok(accepted) = provider_evidence::accepted(db, &update.target, &call, true) else {
+        let row_actor: String = row.get(3)?;
+        let Ok(accepted) = provider_evidence::accepted(db, &row_actor, &call, true) else {
             unverified += 1;
             continue;
         };

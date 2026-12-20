@@ -4,6 +4,7 @@ use super::super::{
     hardware::{format_remote_accelerator, format_remote_memory, RemoteAcceleratorKind},
     pricing::{BillingMode, ColabLiveSnapshot},
     store::{CallRecord, MetricBucket},
+    TrackerController,
 };
 use crate::desktop::{design, theme};
 use eframe::egui::{
@@ -67,6 +68,22 @@ pub fn fmt_usd_short(usd: f64) -> String {
         format!("{sign}${abs:.3}")
     } else {
         "$0".to_owned()
+    }
+}
+
+/// Format a positive USD delta cleanly (`$0.031` for `>= $0.01`, `$0.0063` below, `$12.50` at `>= $10`).
+pub(super) fn fmt_usd_compact_delta(usd: f64) -> String {
+    let abs = usd.abs();
+    if abs >= 1000.0 {
+        format!("${abs:.0}")
+    } else if abs >= 10.0 {
+        format!("${abs:.2}")
+    } else if abs >= 0.01 {
+        format!("${abs:.3}")
+    } else if abs >= 0.0001 {
+        format!("${abs:.4}")
+    } else {
+        "<$0.0001".to_owned()
     }
 }
 
@@ -174,14 +191,19 @@ pub(super) fn fmt_tokens_with_unknown(total_tokens: u64, unreported_token_calls:
     }
 }
 
-/// Format hypothetical commercial market value honestly when token usage is unreported/unknown.
+/// Format hypothetical commercial market value honestly when token usage is unreported/unknown
+/// or zero (never emitting fake `~$0.00` for idle/0-token rows).
 pub(super) fn fmt_market_equiv_usd(
     market_usd: f64,
     total_tokens: u64,
     unreported_token_calls: u64,
 ) -> String {
     if unreported_token_calls == 0 {
-        format!("~{}", fmt_usd(market_usd))
+        if total_tokens == 0 && market_usd <= 1e-9 {
+            "—".to_owned()
+        } else {
+            format!("~{}", fmt_usd(market_usd))
+        }
     } else if total_tokens > 0 && market_usd > 1e-9 {
         format!("~{} + {} unknown", fmt_usd(market_usd), unreported_token_calls)
     } else {
@@ -197,7 +219,11 @@ pub(super) fn fmt_market_equiv_usd_short(
     unreported_token_calls: u64,
 ) -> String {
     if unreported_token_calls == 0 {
-        format!("~{}", fmt_usd_short(market_usd))
+        if total_tokens == 0 && market_usd <= 1e-9 {
+            "—".to_owned()
+        } else {
+            format!("~{}", fmt_usd_short(market_usd))
+        }
     } else if total_tokens > 0 && market_usd > 1e-9 {
         format!(
             "~{} + {} unknown",
@@ -540,6 +566,32 @@ pub(super) fn colab_live_status_badge(
     }
 }
 
+/// Honest fallback badge when `ctrl.colab_live` is `None` (never stuck on "Retrieving live…").
+pub(super) fn colab_unprobed_status_badge(
+    ctrl: &TrackerController,
+    p: theme::Palette,
+) -> (&'static str, Color32, &'static str) {
+    if ctrl.is_colab_probe_in_flight() && ctrl.colab_probe_elapsed_secs() < 8 {
+        (
+            "Checking Colab CLI…",
+            p.muted,
+            "Probing `colab whoami` and `colab usage` in the background.",
+        )
+    } else if !ctrl.is_colab_runtime_running() {
+        (
+            "Runtime stopped · Plan: Auto",
+            p.muted,
+            "Google Colab runtime is stopped and no plan tier is selected. Click Refresh to probe live CU balance or pick your tier in Economics → Cloud & Credits.",
+        )
+    } else {
+        (
+            "Plan: Auto (CLI unavailable)",
+            p.amber,
+            "Google Colab CLI did not return a live plan or balance. Click Refresh to retry.",
+        )
+    }
+}
+
 pub(super) fn cache_color(ratio: f64, p: theme::Palette) -> Color32 {
     if ratio >= 0.50 {
         p.green
@@ -552,49 +604,9 @@ pub(super) fn cache_color(ratio: f64, p: theme::Palette) -> Color32 {
     }
 }
 
-fn linear_to_srgb_u8(linear: f32) -> u8 {
-    crate::desktop::fmt::linear_to_srgb_u8(linear)
-}
-
-fn oklch_to_srgb(l: f32, c: f32, hue_deg: f32) -> Color32 {
-    let h = hue_deg.to_radians();
-    let a = c * h.cos();
-    let b = c * h.sin();
-
-    let l_ = l + 0.396_337_78_f32 * a + 0.215_803_76_f32 * b;
-    let m_ = l - 0.105_561_35_f32 * a - 0.063_854_17_f32 * b;
-    let s_ = l - 0.089_484_18_f32 * a - 1.291_485_5_f32 * b;
-
-    let l3 = l_ * l_ * l_;
-    let m3 = m_ * m_ * m_;
-    let s3 = s_ * s_ * s_;
-
-    let r_lin = 4.076_741_7_f32 * l3 - 3.307_711_6_f32 * m3 + 0.230_969_94_f32 * s3;
-    let g_lin = -1.268_438_0_f32 * l3 + 2.609_757_4_f32 * m3 - 0.341_319_40_f32 * s3;
-    let b_lin = -0.004_196_086_f32 * l3 - 0.703_418_60_f32 * m3 + 1.707_614_7_f32 * s3;
-
-    Color32::from_rgb(
-        linear_to_srgb_u8(r_lin),
-        linear_to_srgb_u8(g_lin),
-        linear_to_srgb_u8(b_lin),
-    )
-}
-
-/// Analytical OKLCH optical-glass hue engine matching `neural::persona_color`
-/// (`L = 0.76, C = 0.115`, 302° jewel arc skipping `[88°..146°]`).
+/// Delegate cleanly to the shared Studio OKLCH persona color engine (`neural::persona_color`).
 pub(super) fn persona_hue(id: &str) -> Color32 {
-    let mut hash = id.bytes().fold(0x811c_9dc5_u32, |h, byte| {
-        (h ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-    });
-    hash ^= hash >> 16;
-    hash = hash.wrapping_mul(0x85eb_ca6b);
-    hash ^= hash >> 13;
-    hash = hash.wrapping_mul(0xc2b2_ae35);
-    hash ^= hash >> 16;
-
-    let t = ((hash >> 8) as f32) / 16_777_216.0_f32;
-    let hue_deg = (146.0_f32 + t * 302.0_f32) % 360.0_f32;
-    oklch_to_srgb(0.76_f32, 0.115_f32, hue_deg)
+    crate::desktop::neural::persona_color(id)
 }
 
 pub(super) fn persona_key<'a>(actor: &'a str, label: &'a str) -> &'a str {
@@ -661,6 +673,30 @@ pub(super) fn badge(ui: &mut Ui, text: &str, tone: Color32, p: theme::Palette) -
         .response
 }
 
+/// Compact interactive semantic chip for Observatory drill-downs (`+ N unmeasured ↗`, `76 retries`, `7 failed`).
+pub(super) fn clickable_semantic_chip(
+    ui: &mut Ui,
+    text: &str,
+    tone: Color32,
+    hover_text: &str,
+    p: theme::Palette,
+) -> bool {
+    let fill = p
+        .panel
+        .lerp_to_gamma(tone, if p.dark { 0.20 } else { 0.12 });
+    let ink = p.ink_on(tone, fill);
+    ui.add(
+        egui::Button::new(design::mono_bold(text, 10.5_f32).color(ink))
+            .fill(fill)
+            .stroke(Stroke::new(0.8_f32, tone.gamma_multiply(0.50)))
+            .corner_radius(CornerRadius::same(7))
+            .min_size(vec2(0.0, 18.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .on_hover_text(hover_text)
+    .clicked()
+}
+
 pub(super) fn section_card(p: theme::Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.panel)
@@ -671,8 +707,8 @@ pub(super) fn section_card(p: theme::Palette) -> egui::Frame {
 }
 
 /// Equalized inner height for the 3 Observatory hero cards:
-/// `145px` inner + `22px` (`11px × 2`) vertical instrument-card margin = `167px` outer height.
-pub(super) const HERO_CARD_INNER_MIN_H: f32 = 145.0;
+/// `152px` inner + `22px` (`11px × 2`) vertical instrument-card margin = `174px` outer height.
+pub(super) const HERO_CARD_INNER_MIN_H: f32 = 152.0;
 
 pub(super) fn show_section_card<R>(
     ui: &mut Ui,

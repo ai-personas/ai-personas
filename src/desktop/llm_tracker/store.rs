@@ -2146,6 +2146,8 @@ pub struct FlowNode {
     pub quota_blocked: bool,
     pub workspace_dir: Option<PathBuf>,
     pub work_id: Option<String>,
+    pub actor_key: Option<String>,
+    pub actor_label: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -2466,6 +2468,7 @@ pub struct TrackerRollup {
     pub accounts: Vec<AccountRow>,
     pub daily: Vec<DayBucket>,
     pub flow: FlowGraph,
+    pub flow_by_persona: FlowGraph,
     pub providers: Vec<ProviderRow>,
     pub models: Vec<ModelRow>,
     pub tasks: Vec<TaskRow>,
@@ -2815,6 +2818,8 @@ struct FlowLinkAcc {
 type FlowAcctModelMap = BTreeMap<(String, (String, String)), FlowLinkAcc>;
 type FlowModelPurposeMap = BTreeMap<((String, String), (PathBuf, String)), FlowLinkAcc>;
 type FlowTripleSet = BTreeSet<(String, (String, String), (PathBuf, String))>;
+type FlowModelPersonaMap = BTreeMap<((String, String), (String, String)), FlowLinkAcc>;
+type FlowPersonaTripleSet = BTreeSet<(String, (String, String), (String, String))>;
 type QuotaTrailEntry<'a> = (u64, u64, BTreeSet<String>, Option<(&'a CallRecord, String)>);
 type QuotaTrailMap<'a> = BTreeMap<(String, bool), QuotaTrailEntry<'a>>;
 
@@ -2857,6 +2862,7 @@ struct DimensionAggregates {
     personas: Vec<PersonaRow>,
     workspaces: Vec<WorkspaceRow>,
     flow: FlowGraph,
+    flow_by_persona: FlowGraph,
     quota_alerts: Vec<QuotaAlert>,
     enriched_calls: Vec<EnrichedCall>,
 }
@@ -3227,12 +3233,60 @@ fn filter_precomputed_by_day<'a>(
     }
 }
 
+/// Maximum age for a trailing unresolved HTTP 429 / Colab 502 error to still be
+/// treated as an active lockout/cooldown rather than a historical incident.
+const RATE_LIMIT_ACTIVE_WINDOW_SECS: u64 = 30 * 60;
+const COLAB_DISCONNECT_ACTIVE_WINDOW_SECS: u64 = 30 * 60;
+const QUOTA_EXHAUSTED_ACTIVE_WINDOW_SECS: u64 = 24 * 3600;
+
+fn is_quota_failure_recent(
+    c: &CallRecord,
+    now: u64,
+    colab_live: Option<&ColabLiveSnapshot>,
+) -> bool {
+    let last_ts = c.updated_unix.max(c.created_unix);
+    if last_ts == 0 || now == 0 {
+        return false;
+    }
+    let age = now.saturating_sub(last_ts);
+    let is_dc = c.is_colab_disconnect && c.http_status != Some(429);
+    if is_dc {
+        return age <= COLAB_DISCONNECT_ACTIVE_WINDOW_SECS;
+    }
+    if c.is_daily_free_limit {
+        // Daily UTC free caps reset at 00:00 UTC.
+        return utc_ymd(last_ts) == utc_ymd(now);
+    }
+    if c.is_quota_error {
+        let is_colab = provider_kind_for_call(c) == Some("google_colab");
+        if is_colab
+            && colab_live.is_some_and(|s| {
+                s.connected
+                    && s.balance_compute_units
+                        .is_some_and(|b| b.is_finite() && b > 0.5)
+            })
+        {
+            return false;
+        }
+        return age <= QUOTA_EXHAUSTED_ACTIVE_WINDOW_SECS;
+    }
+    let retry_window = c
+        .rate_limit
+        .as_ref()
+        .and_then(|rl| rl.retry_after.as_deref())
+        .and_then(|s| s.trim().trim_end_matches('s').parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(24 * 3600);
+    age <= RATE_LIMIT_ACTIVE_WINDOW_SECS.max(retry_window)
+}
+
 fn accumulate_account_row(
     account_map: &mut BTreeMap<String, AcctAcc>,
     pc: &PrecomputedCall<'_>,
     acct_display: &str,
     safe_key_lbl: Option<&str>,
     c_end: u64,
+    quota_recent: bool,
 ) {
     let c = pc.call.as_ref();
     let billing = pc.billing;
@@ -3293,7 +3347,7 @@ fn accumulate_account_row(
         acct_entry.row.billing_mode = billing;
         if matches!(c.state.as_str(), "provider_failed" | "failed") {
             acct_entry.row.quota_blocked_now =
-                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect;
+                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect && quota_recent;
             acct_entry.row.last_error = c.error_message.clone();
         } else if matches!(
             c.state.as_str(),
@@ -3325,10 +3379,13 @@ fn accumulate_flow_links(
     flow_acct_model: &mut FlowAcctModelMap,
     flow_model_purpose: &mut FlowModelPurposeMap,
     flow_triples: &mut FlowTripleSet,
+    flow_model_persona: &mut FlowModelPersonaMap,
+    flow_persona_triples: &mut FlowPersonaTripleSet,
     c: &CallRecord,
 ) {
     let mkey = (c.model.clone(), c.provider_label.clone());
     let tkey = (c.workspace_dir.clone(), c.work_id.clone());
+    let pkey = (c.workspace_name.clone(), c.actor.clone());
     let is_failed = matches!(c.state.as_str(), "provider_failed" | "failed");
 
     let am = flow_acct_model
@@ -3361,13 +3418,30 @@ fn accumulate_flow_links(
         mp.failed_calls = mp.failed_calls.saturating_add(1);
     }
 
-    flow_triples.insert((c.account_key.clone(), mkey, tkey));
+    let mper = flow_model_persona
+        .entry((mkey.clone(), pkey.clone()))
+        .or_default();
+    mper.tokens = mper.tokens.saturating_add(c.total_tokens);
+    mper.input_tokens = mper.input_tokens.saturating_add(c.input_tokens);
+    if c.cache_reported {
+        mper.cache_reported_input_tokens =
+            mper.cache_reported_input_tokens.saturating_add(c.input_tokens);
+    }
+    mper.cached_tokens = mper.cached_tokens.saturating_add(c.cached_input_tokens);
+    mper.calls = mper.calls.saturating_add(1);
+    if is_failed {
+        mper.failed_calls = mper.failed_calls.saturating_add(1);
+    }
+
+    flow_triples.insert((c.account_key.clone(), mkey.clone(), tkey));
+    flow_persona_triples.insert((c.account_key.clone(), mkey, pkey));
 }
 
 fn accumulate_provider_row(
     provider_map: &mut BTreeMap<String, ProviderRow>,
     pc: &PrecomputedCall<'_>,
     c_end: u64,
+    quota_recent: bool,
 ) {
     let c = pc.call.as_ref();
     let billing = pc.billing;
@@ -3393,7 +3467,7 @@ fn accumulate_provider_row(
         if matches!(c.state.as_str(), "provider_failed" | "failed") {
             prow.last_error = c.error_message.clone();
             prow.quota_blocked_now =
-                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect;
+                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect && quota_recent;
         } else if matches!(
             c.state.as_str(),
             "accepted" | "completed" | "probe_complete" | "rejected"
@@ -3437,6 +3511,7 @@ fn accumulate_task_row(
     pc: &PrecomputedCall<'_>,
     acct_display: &str,
     c_end: u64,
+    quota_recent: bool,
 ) {
     let c = pc.call.as_ref();
     let tkey = (c.workspace_dir.clone(), c.work_id.clone());
@@ -3464,7 +3539,7 @@ fn accumulate_task_row(
         trow.last_call_unix = c_end;
         if matches!(c.state.as_str(), "provider_failed" | "failed") {
             trow.quota_blocked_now =
-                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect;
+                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect && quota_recent;
         } else if matches!(c.state.as_str(), "accepted" | "completed" | "probe_complete") {
             trow.quota_blocked_now = false;
         }
@@ -3514,6 +3589,7 @@ fn accumulate_workspace_row(
     pc: &PrecomputedCall<'_>,
     acct_display: &str,
     c_end: u64,
+    quota_recent: bool,
 ) {
     let c = pc.call.as_ref();
     ws_acct_sets
@@ -3545,7 +3621,7 @@ fn accumulate_workspace_row(
         wrow.last_call_unix = c_end;
         if matches!(c.state.as_str(), "provider_failed" | "failed") {
             wrow.quota_blocked_now =
-                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect;
+                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect && quota_recent;
         } else if matches!(c.state.as_str(), "accepted" | "completed" | "probe_complete") {
             wrow.quota_blocked_now = false;
         }
@@ -3719,14 +3795,20 @@ fn finalize_account_rows(
 }
 
 /// Build quota & Colab disconnect alerts (grouped per account and alert kind so
-/// Colab 502 disconnects are never conflated with true HTTP 429 / quota lockouts).
-fn build_quota_alerts(trail_state: QuotaTrailMap<'_>) -> Vec<QuotaAlert> {
+/// Colab 502 disconnects are never conflated with true HTTP 429 / quota lockouts,
+/// and stale historical 429s never permanently alarm as `active_now`).
+fn build_quota_alerts(
+    trail_state: QuotaTrailMap<'_>,
+    now: u64,
+    colab_live: Option<&ColabLiveSnapshot>,
+) -> Vec<QuotaAlert> {
     let mut quota_alerts: Vec<QuotaAlert> = Vec::new();
     for ((_acct, is_dc_trail), (consec, total_hits, models_hit, maybe_call)) in trail_state {
         if let Some((c, acct_display)) = maybe_call {
             let is_colab = provider_kind_for_call(c) == Some("google_colab");
             let is_colab_disconnect =
                 is_dc_trail || (c.is_colab_disconnect && c.http_status != Some(429));
+            let active_now = consec > 0 && is_quota_failure_recent(c, now, colab_live);
             let msg = c.error_message.clone().unwrap_or_else(|| {
                 if c.is_daily_free_limit {
                     "Daily free-model request quota reached (HTTP 429)".to_owned()
@@ -3756,7 +3838,7 @@ fn build_quota_alerts(trail_state: QuotaTrailMap<'_>) -> Vec<QuotaAlert> {
                 is_daily_free_limit: !is_colab_disconnect && c.is_daily_free_limit,
                 is_quota_exhausted: !is_colab_disconnect && c.is_quota_error,
                 is_colab_disconnect,
-                active_now: consec > 0,
+                active_now,
                 total_hits: total_hits.max(consec).max(1),
                 message: msg,
                 last_seen_unix: c.updated_unix.max(c.created_unix),
@@ -3793,6 +3875,8 @@ fn aggregate_accounts_and_dimensions(
     let mut flow_acct_model: FlowAcctModelMap = BTreeMap::new();
     let mut flow_model_purpose: FlowModelPurposeMap = BTreeMap::new();
     let mut flow_triples: FlowTripleSet = BTreeSet::new();
+    let mut flow_model_persona: FlowModelPersonaMap = BTreeMap::new();
+    let mut flow_persona_triples: FlowPersonaTripleSet = BTreeSet::new();
     let mut trail_state: QuotaTrailMap<'_> = BTreeMap::new();
     let mut enriched_calls: Vec<EnrichedCall> = Vec::with_capacity(matched.len());
 
@@ -3826,20 +3910,25 @@ fn aggregate_accounts_and_dimensions(
             .or_default()
             .accumulate(c, pc.cost_observation, pc.breakdown);
 
+        let quota_recent = is_quota_failure_recent(c, ctx.now, ctx.colab_live);
+
         accumulate_account_row(
             &mut account_map,
             pc,
             acct_display,
             safe_key_lbl.as_deref(),
             c_end,
+            quota_recent,
         );
         accumulate_flow_links(
             &mut flow_acct_model,
             &mut flow_model_purpose,
             &mut flow_triples,
+            &mut flow_model_persona,
+            &mut flow_persona_triples,
             c,
         );
-        accumulate_provider_row(&mut provider_map, pc, c_end);
+        accumulate_provider_row(&mut provider_map, pc, c_end, quota_recent);
         accumulate_model_row(&mut model_map, pc, resolved, c_end);
         accumulate_task_row(
             &mut task_map,
@@ -3848,6 +3937,7 @@ fn aggregate_accounts_and_dimensions(
             pc,
             acct_display,
             c_end,
+            quota_recent,
         );
         accumulate_persona_row(&mut persona_map, pc, acct_display, c_end);
         accumulate_workspace_row(
@@ -3857,6 +3947,7 @@ fn aggregate_accounts_and_dimensions(
             pc,
             acct_display,
             c_end,
+            quota_recent,
         );
         update_quota_trail(&mut trail_state, c, acct_display);
 
@@ -3916,7 +4007,7 @@ fn aggregate_accounts_and_dimensions(
     let mut workspaces: Vec<_> = ws_map.into_values().collect();
     workspaces.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
 
-    // Build 3-column FlowGraph (Account -> Model -> Purpose)
+    // Build 3-column FlowGraphs (Account -> Model -> Purpose and Account -> Model -> Persona)
     let flow = build_flow_graph(
         &accounts,
         &models,
@@ -3925,7 +4016,15 @@ fn aggregate_accounts_and_dimensions(
         &flow_model_purpose,
         &flow_triples,
     );
-    let quota_alerts = build_quota_alerts(trail_state);
+    let flow_by_persona = build_persona_flow_graph(
+        &flow,
+        &accounts,
+        &models,
+        &personas,
+        &flow_model_persona,
+        &flow_persona_triples,
+    );
+    let quota_alerts = build_quota_alerts(trail_state, ctx.now, ctx.colab_live);
 
     DimensionAggregates {
         total,
@@ -3937,6 +4036,7 @@ fn aggregate_accounts_and_dimensions(
         personas,
         workspaces,
         flow,
+        flow_by_persona,
         quota_alerts,
         enriched_calls,
     }
@@ -4171,6 +4271,7 @@ fn finalize_rollup_totals(
         accounts: dims.accounts,
         daily,
         flow: dims.flow,
+        flow_by_persona: dims.flow_by_persona,
         providers: dims.providers,
         models: dims.models,
         tasks: dims.tasks,
@@ -5318,6 +5419,8 @@ fn build_flow_graph(
                 quota_blocked: a.quota_blocked_now,
                 workspace_dir: None,
                 work_id: None,
+                actor_key: None,
+                actor_label: None,
             }
         })
         .collect();
@@ -5362,6 +5465,8 @@ fn build_flow_graph(
                 quota_blocked: false,
                 workspace_dir: None,
                 work_id: None,
+                actor_key: None,
+                actor_label: None,
             }
         })
         .collect();
@@ -5421,6 +5526,8 @@ fn build_flow_graph(
                 quota_blocked: t.quota_blocked_now,
                 workspace_dir: Some(t.workspace_dir.clone()),
                 work_id: Some(t.work_id.clone()),
+                actor_key: None,
+                actor_label: None,
             }
         })
         .collect();
@@ -5473,6 +5580,102 @@ fn build_flow_graph(
         models: flow_models,
         purposes: flow_purposes,
         acct_to_model,
+        model_to_purpose,
+        triples,
+    }
+}
+
+fn build_persona_flow_graph(
+    base: &FlowGraph,
+    accounts: &[AccountRow],
+    models: &[ModelRow],
+    personas: &[PersonaRow],
+    model_persona: &FlowModelPersonaMap,
+    persona_triples: &FlowPersonaTripleSet,
+) -> FlowGraph {
+    let acct_idx: HashMap<&str, usize> = accounts
+        .iter()
+        .take(6)
+        .enumerate()
+        .map(|(i, a)| (a.account_key.as_str(), i))
+        .collect();
+    let acct_quota_blocked: BTreeSet<&str> = accounts
+        .iter()
+        .filter(|a| a.quota_blocked_now)
+        .map(|a| a.account_key.as_str())
+        .collect();
+    let model_idx: HashMap<(String, String), usize> = models
+        .iter()
+        .take(6)
+        .enumerate()
+        .map(|(i, m)| ((m.model.clone(), m.provider_label.clone()), i))
+        .collect();
+
+    let mut per_idx: HashMap<(String, String), usize> = HashMap::new();
+    let flow_personas: Vec<FlowNode> = personas
+        .iter()
+        .take(6)
+        .enumerate()
+        .map(|(i, per)| {
+            per_idx.insert((per.workspace_name.clone(), per.actor.clone()), i);
+            let blocked_now = acct_quota_blocked.contains(per.account_key.as_str())
+                && (per.metrics.rate_limited_429 > 0 || per.metrics.quota_hits > 0);
+            FlowNode {
+                id: format!("{}::{}", per.workspace_name, per.actor),
+                title: per.actor_label.clone(),
+                subtitle: per.workspace_name.clone(),
+                billing_mode: None,
+                tokens: per.metrics.total_tokens,
+                input_tokens: per.metrics.input_tokens,
+                cache_reported_input_tokens: per.metrics.cache_reported_input_tokens,
+                cached_tokens: per.metrics.cached_input_tokens,
+                market_usd: per.metrics.market_equiv_usd,
+                actual_usd: per.metrics.actual_billed_usd,
+                unreported_cost_calls: per.metrics.unreported_cost_calls,
+                unreported_token_calls: per.metrics.unreported_token_calls,
+                calls: per.metrics.calls,
+                span_label: fmt_span(per.first_unix, per.last_unix),
+                quota_blocked: blocked_now,
+                workspace_dir: None,
+                work_id: None,
+                actor_key: Some(per.actor.clone()),
+                actor_label: Some(per.actor_label.clone()),
+            }
+        })
+        .collect();
+
+    let mut model_to_purpose = Vec::new();
+    for ((mkey, pkey), acc) in model_persona {
+        if let (Some(&fi), Some(&ti)) = (model_idx.get(mkey), per_idx.get(pkey)) {
+            model_to_purpose.push(FlowLink {
+                from_idx: fi,
+                to_idx: ti,
+                tokens: acc.tokens,
+                input_tokens: acc.input_tokens,
+                cache_reported_input_tokens: acc.cache_reported_input_tokens,
+                cached_tokens: acc.cached_tokens,
+                calls: acc.calls,
+                failed_calls: acc.failed_calls,
+            });
+        }
+    }
+
+    let mut triples = Vec::new();
+    for (ak, mkey, pkey) in persona_triples {
+        if let (Some(&ai), Some(&mi), Some(&pi)) = (
+            acct_idx.get(ak.as_str()),
+            model_idx.get(mkey),
+            per_idx.get(pkey),
+        ) {
+            triples.push((ai, mi, pi));
+        }
+    }
+
+    FlowGraph {
+        accounts: base.accounts.clone(),
+        models: base.models.clone(),
+        purposes: flow_personas,
+        acct_to_model: base.acct_to_model.clone(),
         model_to_purpose,
         triples,
     }

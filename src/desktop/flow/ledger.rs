@@ -88,6 +88,7 @@ pub struct FlowWorker {
     out_rx: Mutex<mpsc::Receiver<WorkerOutput>>,
     handle: Mutex<Option<JoinHandle<()>>>,
     shutdown: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     interrupt_handle: Arc<Mutex<Option<InterruptHandle>>>,
 }
 
@@ -96,8 +97,10 @@ impl FlowWorker {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (out_tx, out_rx) = mpsc::channel::<WorkerOutput>();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
         let interrupt_handle = Arc::new(Mutex::new(None));
         let worker_shutdown = Arc::clone(&shutdown);
+        let worker_alive = Arc::clone(&alive);
         let worker_interrupt = Arc::clone(&interrupt_handle);
 
         let spawned = thread::Builder::new()
@@ -109,6 +112,7 @@ impl FlowWorker {
                     cmd_rx,
                     out_tx,
                     worker_shutdown,
+                    worker_alive,
                     worker_interrupt,
                 )
             });
@@ -118,7 +122,10 @@ impl FlowWorker {
                 let _ = cmd_tx.send(WorkerCommand::Nudge);
                 (Some(cmd_tx), Some(handle))
             }
-            Err(_) => (None, None),
+            Err(_) => {
+                alive.store(false, Ordering::Release);
+                (None, None)
+            }
         };
 
         Self {
@@ -126,8 +133,15 @@ impl FlowWorker {
             out_rx: Mutex::new(out_rx),
             handle: Mutex::new(handle_opt),
             shutdown,
+            alive,
             interrupt_handle,
         }
+    }
+
+    /// Returns `true` while the background worker thread is running and ready to serve requests.
+    #[allow(dead_code)]
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.shutdown.load(Ordering::Acquire)
     }
 
     /// Signals the worker to check `PRAGMA data_version` and incrementally ingest any
@@ -144,14 +158,18 @@ impl FlowWorker {
 
     /// Enqueues a lazy on-demand detail fetch (full streams, full turn response, or
     /// full peer exchange text) prioritized ahead of background refreshes.
-    pub fn request_detail(&self, key: FlowDetailKey) {
+    /// Returns `true` if the request was accepted by a live worker channel.
+    pub fn request_detail(&self, key: FlowDetailKey) -> bool {
+        if !self.alive.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
         let guard = self
             .cmd_tx
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(WorkerCommand::RequestDetail(key));
-        }
+        guard
+            .as_ref()
+            .is_some_and(|tx| tx.send(WorkerCommand::RequestDetail(key)).is_ok())
     }
 
     /// Loads up to `limit` older commands, turns, and exchanges prior to the currently
@@ -241,8 +259,17 @@ fn worker_loop(
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     out_tx: mpsc::Sender<WorkerOutput>,
     shutdown_flag: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     interrupt_slot: Arc<Mutex<Option<InterruptHandle>>>,
 ) {
+    struct AliveGuard(Arc<AtomicBool>);
+    impl Drop for AliveGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _alive_guard = AliveGuard(alive);
+
     let mut engine = FlowEngine::new(root, Arc::clone(&shutdown_flag), interrupt_slot);
 
     while !shutdown_flag.load(Ordering::Acquire) {
@@ -1978,6 +2005,7 @@ struct FlowEngine {
     max_version_rowid: i64,
     max_event_seq: i64,
     max_accepted_updated: i64,
+    max_accepted_at_max_count: i64,
 
     min_cmd_rowid: Option<i64>,
     min_event_seq: Option<i64>,
@@ -2034,6 +2062,7 @@ impl FlowEngine {
             max_version_rowid: 0,
             max_event_seq: 0,
             max_accepted_updated: 0,
+            max_accepted_at_max_count: 0,
             min_cmd_rowid: None,
             min_event_seq: None,
             min_turn_updated: None,
@@ -2159,12 +2188,21 @@ impl FlowEngine {
                 "SELECT COALESCE(MAX(updated), 0) FROM invocations WHERE state = 'accepted'",
             )?
             .query_row([], |r| r.get(0))?;
+        let cur_acc_at_max: i64 = if cur_max_acc_upd > 0 {
+            conn.prepare_cached(
+                "SELECT COUNT(*) FROM invocations WHERE state = 'accepted' AND updated = ?1",
+            )?
+            .query_row(params![cur_max_acc_upd], |r| r.get(0))?
+        } else {
+            0
+        };
 
         let changed = if !self.initialized {
             self.load_initial(conn)?;
             self.max_version_rowid = cur_max_ver;
             self.max_event_seq = cur_max_evt;
             self.max_accepted_updated = cur_max_acc_upd;
+            self.max_accepted_at_max_count = cur_acc_at_max;
             self.initialized = true;
             true
         } else {
@@ -2180,8 +2218,11 @@ impl FlowEngine {
             {
                 any_changed = true;
             }
-            if cur_max_acc_upd >= self.max_accepted_updated
-                && cur_max_acc_upd > 0
+            let turns_advanced = cur_max_acc_upd > self.max_accepted_updated
+                || (cur_max_acc_upd > 0
+                    && cur_max_acc_upd == self.max_accepted_updated
+                    && cur_acc_at_max != self.max_accepted_at_max_count);
+            if turns_advanced
                 && self.load_turns_incremental(conn, self.max_accepted_updated)?
             {
                 any_changed = true;
@@ -2192,7 +2233,12 @@ impl FlowEngine {
 
             self.max_version_rowid = self.max_version_rowid.max(cur_max_ver);
             self.max_event_seq = self.max_event_seq.max(cur_max_evt);
-            self.max_accepted_updated = self.max_accepted_updated.max(cur_max_acc_upd);
+            if cur_max_acc_upd > self.max_accepted_updated {
+                self.max_accepted_updated = cur_max_acc_upd;
+                self.max_accepted_at_max_count = cur_acc_at_max;
+            } else if cur_max_acc_upd == self.max_accepted_updated {
+                self.max_accepted_at_max_count = cur_acc_at_max;
+            }
 
             any_changed
         };
@@ -4558,7 +4604,6 @@ impl FlowEngine {
             HashMap::new();
 
         let mut total_commands = 0usize;
-        let mut total_passing = 0usize;
 
         for mut item in sortable {
             let idx = relays.len();
@@ -4588,9 +4633,6 @@ impl FlowEngine {
 
             if item.relay.kind == FlowRelayKind::Command {
                 total_commands += 1;
-            }
-            if !item.relay.is_self_loop {
-                total_passing += 1;
             }
 
             if let Some(seq) = item.relay.seq {
@@ -4964,7 +5006,6 @@ impl FlowEngine {
             hottest_peer_handoff,
             hottest_peer_handoff_by_work,
             total_commands,
-            total_passing,
             relay_index_by_seq: Arc::new(relay_index_by_seq),
         })
     }

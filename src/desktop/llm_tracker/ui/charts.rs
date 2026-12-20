@@ -15,7 +15,7 @@ use super::super::{
         fmt_span, FlowGraph, FlowLink, FlowNode, LatencyHistogram, MetricBucket, PersonaRow,
         TrackerRollup, TrackerScope,
     },
-    CallFilter, TrackerController, TrackerTab,
+    CallFilter, SankeyMode, TrackerController, TrackerTab,
 };
 use crate::desktop::{design, theme};
 use eframe::egui::{
@@ -192,12 +192,12 @@ pub(super) fn paint_cache_arc_dial_instrument(
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            // Optical Vernier 240° Cache-Hit Gauge (21-tick vernier scale + luminous pearl needle)
-            let dial_sz = 90.0_f32;
+            // Optical Vernier 240° Cache-Hit Gauge (25-mark watchmaker vernier: 5 major + 20 minor ticks)
+            let dial_sz = 94.0_f32;
             let (rect, resp) = ui.allocate_exact_size(vec2(dial_sz, dial_sz), Sense::hover());
             let center = pos2(rect.center().x, rect.center().y + 3.0);
-            let outer_r = 42.0_f32;
-            let radius = 32.0_f32;
+            let outer_r = 44.0_f32;
+            let radius = 31.0_f32;
             let start_deg = 150.0_f32; // bottom-left
             let sweep_deg = 240.0_f32; // clockwise to bottom-right
 
@@ -206,22 +206,22 @@ pub(super) fn paint_cache_arc_dial_instrument(
             ui.painter()
                 .circle_stroke(center, outer_r, Stroke::new(0.85_f32, p.hairline));
 
-            // 21-tick calibrated vernier scale around outer rim (0%, 25%, 50%, 75%, 100% major ticks)
-            let major_col = p.ink_on(p.muted, p.plinth).gamma_multiply(0.82);
+            // 25-mark watchmaker vernier: 5 major ticks (0%, 25%, 50%, 75%, 100%) + 20 minor ticks
+            let major_col = p.ink_on(p.muted, p.plinth).gamma_multiply(0.88);
             let minor_col = p
                 .plinth
-                .lerp_to_gamma(p.muted, if p.dark { 0.36 } else { 0.44 });
-            for tick in 0..=20 {
-                let frac = tick as f32 / 20.0_f32;
+                .lerp_to_gamma(p.muted, if p.dark { 0.38 } else { 0.46 });
+            for tick in 0..=24 {
+                let frac = tick as f32 / 24.0_f32;
                 let deg = start_deg + sweep_deg * frac;
                 let rad = deg.to_radians();
-                let is_major = tick % 5 == 0;
-                let r_in = if is_major { radius + 3.2 } else { radius + 4.8 };
-                let r_out = outer_r - 1.5;
+                let is_major = tick % 6 == 0;
+                let r_in = if is_major { radius + 4.4 } else { radius + 7.2 };
+                let r_out = if is_major { outer_r - 1.2 } else { outer_r - 2.0 };
                 let lit_tick = ratio_opt.is_some() && frac <= (ratio as f32) + 0.005;
                 let col = if lit_tick {
                     p.ink_on(tone, p.plinth)
-                        .gamma_multiply(if is_major { 0.92 } else { 0.65 })
+                        .gamma_multiply(if is_major { 0.95 } else { 0.68 })
                 } else if is_major {
                     major_col
                 } else {
@@ -232,7 +232,7 @@ pub(super) fn paint_cache_arc_dial_instrument(
                         pos2(center.x + r_in * rad.cos(), center.y + r_in * rad.sin()),
                         pos2(center.x + r_out * rad.cos(), center.y + r_out * rad.sin()),
                     ],
-                    Stroke::new(if is_major { 1.25_f32 } else { 0.8_f32 }, col),
+                    Stroke::new(if is_major { 1.55_f32 } else { 0.85_f32 }, col),
                 );
             }
 
@@ -336,117 +336,146 @@ pub(super) fn paint_cache_arc_dial_instrument(
             ui.add_space(10.0);
             ui.vertical(|ui| {
                 ui.add_space(2.0);
-                ui.label(
-                    design::semibold(
-                        format!("{} reused", compact_tokens(t.cached_input_tokens)),
-                        16.0_f32,
-                    )
-                    .color(p.text),
-                );
+                let reused_headline =
+                    format!("{} prompt tok reused", compact_tokens(t.cached_input_tokens));
+                ui.add(
+                    egui::Label::new(design::semibold(&reused_headline, 15.0_f32).color(p.text))
+                        .truncate(),
+                )
+                .on_hover_text(format!(
+                    "{} cached prompt tokens reused out of {} cache-reported prompt tokens",
+                    fmt_int(t.cached_input_tokens),
+                    fmt_int(t.cache_reported_input_tokens),
+                ));
+
+                // Qualify hypothetical commercial cache value explicitly with `~`
                 let net = t.net_cache_savings_usd;
-                let net_tone = if net > 0.0001 {
+                let net_tone = if net > 1e-6 {
                     p.green
-                } else if net < -0.0001 {
+                } else if net < -1e-6 {
                     p.amber
                 } else {
                     p.muted
                 };
-                let net_prefix = if net > 0.0001 { "+" } else { "" };
-                ui.label(
-                    RichText::new(format!("{net_prefix}{} net cache effect", fmt_usd(net)))
-                        .monospace()
-                        .size(11.0)
-                        .color(p.ink_on(net_tone, p.panel)),
-                );
+                let cache_val_str = if net > 1e-6 {
+                    format!("~{} est. API cache value", fmt_usd(net))
+                } else if net < -1e-6 {
+                    format!("~{} est. API cache surcharge", fmt_usd(net))
+                } else {
+                    "No est. API cache delta".to_owned()
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&cache_val_str)
+                            .monospace()
+                            .size(11.0)
+                            .color(p.ink_on(net_tone, p.panel)),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&cache_val_str);
 
-                // Cache economics bar:
-                // - When cache write surcharge > 0: Gross Read Savings (green) vs Write Surcharge (amber)
-                // - When surcharge == 0: True Cache Savings Share (net_cache_savings / uncached_equiv_usd)
-                let gross = t.gross_cache_read_savings_usd.max(0.0);
-                let surcharge = t.cache_write_surcharge_usd.max(0.0);
-                let has_surcharge = surcharge > 1e-9;
-                let total_econ = gross + surcharge;
-                ui.add_space(4.0);
+                // Token-proportion reuse bar matching the vernier dial %
+                // (Cached prompt [green] / Cache write [amber] / Fresh prompt [teal])
+                let prompt_denom = if t.cache_reported_input_tokens > 0 {
+                    t.cache_reported_input_tokens
+                } else {
+                    t.input_tokens
+                };
+                let cached_tok = t.cached_input_tokens.min(prompt_denom);
+                let write_tok = t
+                    .cache_write_tokens
+                    .min(prompt_denom.saturating_sub(cached_tok));
+                let fresh_tok = prompt_denom.saturating_sub(cached_tok.saturating_add(write_tok));
+
+                ui.add_space(5.0);
                 let ew = ui.available_width().max(72.0);
                 let (erect, eresp) = ui.allocate_exact_size(vec2(ew, 8.0), Sense::hover());
                 ui.painter()
                     .rect_filled(erect, CornerRadius::same(4), p.plinth);
-                if has_surcharge && total_econ > 1e-9 {
-                    let g_frac = (gross / total_econ).clamp(0.0, 1.0) as f32;
-                    let g_w = erect.width() * g_frac;
-                    if g_w >= 1.5 {
+                if prompt_denom > 0 {
+                    let mut x = erect.left();
+                    let c_w = (erect.width()
+                        * (cached_tok as f64 / prompt_denom as f64) as f32)
+                        .min(erect.width());
+                    if c_w >= 1.5 {
                         ui.painter().rect_filled(
-                            Rect::from_min_size(erect.min, vec2(g_w, erect.height())),
+                            Rect::from_min_size(pos2(x, erect.top()), vec2(c_w, erect.height())),
                             CornerRadius::same(3),
                             p.green,
                         );
+                        x = (x + c_w + 1.0).min(erect.right());
                     }
-                    let s_w = erect.width() - g_w;
-                    if s_w >= 1.5 {
+                    let w_w = (erect.width()
+                        * (write_tok as f64 / prompt_denom as f64) as f32)
+                        .min((erect.right() - x).max(0.0));
+                    if w_w >= 1.5 {
                         ui.painter().rect_filled(
-                            Rect::from_min_max(
-                                pos2(erect.left() + g_w, erect.top()),
-                                erect.max,
-                            ),
-                            CornerRadius::same(3),
+                            Rect::from_min_size(pos2(x, erect.top()), vec2(w_w, erect.height())),
+                            CornerRadius::same(2),
                             p.amber,
                         );
+                        x = (x + w_w + 1.0).min(erect.right());
                     }
-                } else if net > 1e-9 && t.uncached_equiv_usd > 1e-9 {
-                    let share = (net / t.uncached_equiv_usd).clamp(0.0, 1.0) as f32;
-                    let fill_w = (erect.width() * share).max(2.0).min(erect.width());
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(erect.min, vec2(fill_w, erect.height())),
-                        CornerRadius::same(3),
-                        p.green,
-                    );
+                    let f_w = (erect.right() - x).max(0.0);
+                    if fresh_tok > 0 && f_w >= 1.5 {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(pos2(x, erect.top()), vec2(f_w, erect.height())),
+                            CornerRadius::same(3),
+                            p.teal.gamma_multiply(if p.dark { 0.45 } else { 0.35 }),
+                        );
+                    }
                 }
                 eresp.on_hover_ui(|ui| {
-                    if has_surcharge {
+                    if prompt_denom > 0 {
+                        let pct = (cached_tok as f64 / prompt_denom as f64) * 100.0;
                         ui.label(format!(
-                            "Gross read savings: +{}\nCache write surcharge: -{}\nNet efficiency: {}{}",
-                            fmt_usd(gross),
-                            fmt_usd(surcharge),
-                            net_prefix,
-                            fmt_usd(net),
-                        ));
-                    } else if net > 1e-9 && t.uncached_equiv_usd > 1e-9 {
-                        let pct = (net / t.uncached_equiv_usd).clamp(0.0, 1.0) * 100.0;
-                        ui.label(format!(
-                            "Cache savings share: {pct:.1}% of uncached API cost\nSaved {} of {} uncached market cost (net market ~{})",
+                            "Prompt token reuse: {pct:.1}%\nCached: {} · Fresh: {}{}\nEst. API cache value: ~{} (uncached ~{} → net ~{})",
+                            fmt_int(cached_tok),
+                            fmt_int(fresh_tok),
+                            if write_tok > 0 {
+                                format!(" · Write: {}", fmt_int(write_tok))
+                            } else {
+                                String::new()
+                            },
                             fmt_usd(net),
                             fmt_usd(t.uncached_equiv_usd),
                             fmt_usd(t.market_equiv_usd),
                         ));
                     } else {
-                        ui.label("No cache cost savings recorded in this scope.");
+                        ui.label("No prompt token breakdown recorded in this scope.");
                     }
                 });
-                ui.add_space(3.0);
-                if has_surcharge && total_econ > 1e-6 {
+
+                ui.add_space(4.0);
+                let gross = t.gross_cache_read_savings_usd.max(0.0);
+                let surcharge = t.cache_write_surcharge_usd.max(0.0);
+                let has_surcharge = surcharge > 1e-9;
+                if has_surcharge && (gross + surcharge) > 1e-6 {
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!(
-                                "Read +{} · Write -{}",
+                                "Est. read +~{} · write -~{}",
                                 fmt_usd_short(gross),
                                 fmt_usd_short(surcharge),
                             ))
                             .monospace()
-                            .size(11.0)
+                            .size(10.5)
                             .color(p.muted),
                         )
                         .truncate(),
                     );
-                } else if net > 1e-6 && t.uncached_equiv_usd > 1e-6 {
+                } else if prompt_denom > 0 {
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!(
-                                "Saved {} of {} uncached",
-                                fmt_usd_short(net),
-                                fmt_usd_short(t.uncached_equiv_usd),
+                                "{} cached / {} prompt · {} fresh",
+                                compact_tokens(cached_tok),
+                                compact_tokens(prompt_denom),
+                                compact_tokens(fresh_tok),
                             ))
                             .monospace()
-                            .size(11.0)
+                            .size(10.5)
                             .color(p.muted),
                         )
                         .truncate(),
@@ -500,10 +529,17 @@ fn paint_arc(
 pub(super) fn show_sankey_flow_ribbon_card(
     ui: &mut Ui,
     ctrl: &mut TrackerController,
-    flow: &FlowGraph,
+    flow_by_purpose: &FlowGraph,
+    flow_by_persona: &FlowGraph,
     p: theme::Palette,
 ) {
     show_instrument_card(ui, p, Some(p.accent), |ui| {
+        let by_persona = ctrl.sankey_mode == SankeyMode::ByPersona;
+        let flow = if by_persona {
+            flow_by_persona
+        } else {
+            flow_by_purpose
+        };
         let valid_triples: BTreeSet<(usize, usize, usize)> = flow
             .triples
             .iter()
@@ -522,11 +558,20 @@ pub(super) fn show_sankey_flow_ribbon_card(
         ui.horizontal_wrapped(|ui| {
             ui.label(design::semibold("Attribution Flow", 15.0_f32).color(p.text));
             ui.label(
-                RichText::new("Account → Model → Purpose")
-                    .size(11.5)
-                    .color(p.muted),
+                RichText::new(if by_persona {
+                    "Account → Model → Persona"
+                } else {
+                    "Account → Model → Purpose"
+                })
+                .size(11.5)
+                .color(p.muted),
             );
             if active_paths > 0 {
+                let col3_lbl = if by_persona {
+                    plural(flow.purposes.len() as u64, "persona", "personas")
+                } else {
+                    plural(flow.purposes.len() as u64, "purpose", "purposes")
+                };
                 badge(
                     ui,
                     &format!(
@@ -537,24 +582,72 @@ pub(super) fn show_sankey_flow_ribbon_card(
                     p,
                 )
                 .on_hover_text(format!(
-                    "{} {} → {} {} → {} {}\n{} end-to-end {} ({} ribbon {})",
+                    "{} {} → {} {} → {} {col3_lbl}\n{} end-to-end {} ({} ribbon {})",
                     flow.accounts.len(),
                     plural(flow.accounts.len() as u64, "account", "accounts"),
                     flow.models.len(),
                     plural(flow.models.len() as u64, "model", "models"),
                     flow.purposes.len(),
-                    plural(flow.purposes.len() as u64, "purpose", "purposes"),
                     active_paths,
                     plural(active_paths as u64, "path", "paths"),
                     edge_count,
                     plural(edge_count as u64, "edge", "edges"),
                 ));
             }
+            egui::Frame::new()
+                .fill(if p.dark { p.plinth } else { p.header })
+                .stroke(Stroke::new(0.85_f32, p.hairline))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for (mode, lbl) in [
+                            (SankeyMode::ByPurpose, "By Purpose"),
+                            (SankeyMode::ByPersona, "By Persona"),
+                        ] {
+                            let active = ctrl.sankey_mode == mode;
+                            let fill = if active {
+                                p.wash(p.accent)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let stroke = if active {
+                                Stroke::new(0.85_f32, p.border_for(p.accent))
+                            } else {
+                                Stroke::NONE
+                            };
+                            let ink = if active {
+                                p.ink_on(p.accent, fill)
+                            } else {
+                                p.muted
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(design::medium(lbl, 11.0_f32).color(ink))
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(vec2(0.0, 19.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                                && !active
+                            {
+                                ctrl.sankey_mode = mode;
+                            }
+                        }
+                    });
+                });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new("Hover any node to trace path · Click Account or Purpose to filter")
-                        .size(11.0)
-                        .color(p.muted),
+                    RichText::new(if by_persona {
+                        "Hover any node to trace path · Click Account or Persona to filter"
+                    } else {
+                        "Hover any node to trace path · Click Account or Purpose to filter"
+                    })
+                    .size(11.0)
+                    .color(p.muted),
                 );
             });
         });
@@ -588,6 +681,7 @@ pub(super) fn show_sankey_flow_ribbon_card(
         let mut hovered_link: Option<(bool, usize)> = None;
         let mut clicked_account: Option<String> = None;
         let mut clicked_task: Option<(PathBuf, String)> = None;
+        let mut clicked_persona: Option<String> = None;
 
         egui::ScrollArea::horizontal()
             .id_salt("llm-tracker-sankey-scroll")
@@ -610,7 +704,14 @@ pub(super) fn show_sankey_flow_ribbon_card(
                 for (x, title) in [
                     (x_acct, "ACCOUNTS & BILLING"),
                     (x_mod, "MODELS"),
-                    (x_purp, "PURPOSES / TASKS (WHEN USED)"),
+                    (
+                        x_purp,
+                        if by_persona {
+                            "PERSONAS (WHEN ACTIVE)"
+                        } else {
+                            "PURPOSES / TASKS (WHEN USED)"
+                        },
+                    ),
                 ] {
                     ui.painter().text(
                         pos2(x + 4.0, hdr_y),
@@ -899,6 +1000,18 @@ pub(super) fn show_sankey_flow_ribbon_card(
                                 dark: p.dark,
                             },
                         );
+                        if l.failed_calls > 0 {
+                            let dy = (thicks[i] * 0.5 + 3.0_f32).min(11.0_f32);
+                            let fail_pts: Vec<Pos2> =
+                                pts.iter().map(|pt| pos2(pt.x, pt.y + dy)).collect();
+                            paint_failed_dashed_link(
+                                ui.painter(),
+                                &fail_pts,
+                                l.failed_calls,
+                                lit,
+                                p,
+                            );
+                        }
                     }
                 };
                 paint_links(
@@ -1035,6 +1148,8 @@ pub(super) fn show_sankey_flow_ribbon_card(
                     let lit = !any_hover || lit_purps[i];
                     let tone = if node.quota_blocked {
                         p.coral
+                    } else if by_persona {
+                        persona_hue(node.actor_key.as_deref().unwrap_or(&node.title))
                     } else {
                         p.accent
                     };
@@ -1052,7 +1167,13 @@ pub(super) fn show_sankey_flow_ribbon_card(
                         p,
                     );
                     if resp.clicked() {
-                        if let (Some(ws), Some(wid)) = (&node.workspace_dir, &node.work_id) {
+                        if by_persona {
+                            clicked_persona = Some(
+                                node.actor_label
+                                    .clone()
+                                    .unwrap_or_else(|| node.title.clone()),
+                            );
+                        } else if let (Some(ws), Some(wid)) = (&node.workspace_dir, &node.work_id) {
                             clicked_task = Some((ws.clone(), wid.clone()));
                         }
                     }
@@ -1085,8 +1206,8 @@ pub(super) fn show_sankey_flow_ribbon_card(
             if node.unreported_cost_calls == 0 && node.actual_usd <= 1e-9 {
                 match node.billing_mode {
                     Some(BillingMode::ColabCompute) => "Colab CU".to_owned(),
-                    Some(BillingMode::LocalSelfHosted) => "Local ($0 API)".to_owned(),
-                    Some(BillingMode::FreeApi) => "$0 Free".to_owned(),
+                    Some(BillingMode::LocalSelfHosted) => "Local (power only)".to_owned(),
+                    Some(BillingMode::FreeApi) => "Free tier".to_owned(),
                     Some(BillingMode::SubscriptionOAuth) => "OAuth plan".to_owned(),
                     _ => fmt_billed_usd(node.actual_usd, node.unreported_cost_calls),
                 }
@@ -1124,17 +1245,31 @@ pub(super) fn show_sankey_flow_ribbon_card(
             )
         } else if let Some(pi) = hovered_purp {
             let t = &flow.purposes[pi];
-            format!(
-                "PURPOSE: \"{}\" ({})  ·  When: {}  ·  {} {}  ·  {} tok{}  ·  Market {}  ·  Click to open task scope",
-                clip_str(&t.title, 48),
-                t.subtitle,
-                t.span_label,
-                fmt_int(t.calls),
-                plural(t.calls, "call", "calls"),
-                fmt_tokens_with_unknown(t.tokens, t.unreported_token_calls),
-                fmt_cache_share(t),
-                fmt_market_equiv_usd(t.market_usd, t.tokens, t.unreported_token_calls),
-            )
+            if by_persona {
+                format!(
+                    "PERSONA: {} ({})  ·  Active: {}  ·  {} {}  ·  {} tok{}  ·  Est. API equiv. {}  ·  Click to filter Calls",
+                    clip_str(&t.title, 48),
+                    t.subtitle,
+                    t.span_label,
+                    fmt_int(t.calls),
+                    plural(t.calls, "call", "calls"),
+                    fmt_tokens_with_unknown(t.tokens, t.unreported_token_calls),
+                    fmt_cache_share(t),
+                    fmt_market_equiv_usd(t.market_usd, t.tokens, t.unreported_token_calls),
+                )
+            } else {
+                format!(
+                    "PURPOSE: \"{}\" ({})  ·  When: {}  ·  {} {}  ·  {} tok{}  ·  Est. API equiv. {}  ·  Click to open task scope",
+                    clip_str(&t.title, 48),
+                    t.subtitle,
+                    t.span_label,
+                    fmt_int(t.calls),
+                    plural(t.calls, "call", "calls"),
+                    fmt_tokens_with_unknown(t.tokens, t.unreported_token_calls),
+                    fmt_cache_share(t),
+                    fmt_market_equiv_usd(t.market_usd, t.tokens, t.unreported_token_calls),
+                )
+            }
         } else if let Some((is_am, li)) = hovered_link {
             let (from_t, to_t, l) = if is_am {
                 let l = &flow.acct_to_model[li];
@@ -1182,14 +1317,18 @@ pub(super) fn show_sankey_flow_ribbon_card(
             let acct_n = flow.accounts.len();
             let mod_n = flow.models.len();
             let purp_n = flow.purposes.len();
+            let col3_lbl = if by_persona {
+                plural(purp_n as u64, "persona", "personas")
+            } else {
+                plural(purp_n as u64, "purpose", "purposes")
+            };
             format!(
-                "Ribbon width = tokens · Green inner core = prompt cache reuse · Dashed coral = failed · {} {} → {} {} → {} {} ({} {})",
+                "Ribbon width = tokens · Green inner core = prompt cache reuse · Dashed coral = failed · {} {} → {} {} → {} {col3_lbl} ({} {})",
                 acct_n,
                 plural(acct_n as u64, "account", "accounts"),
                 mod_n,
                 plural(mod_n as u64, "model", "models"),
                 purp_n,
-                plural(purp_n as u64, "purpose", "purposes"),
                 active_paths,
                 plural(active_paths as u64, "active path", "active paths"),
             )
@@ -1215,6 +1354,12 @@ pub(super) fn show_sankey_flow_ribbon_card(
                 work_id: wid,
             };
             ctrl.recompute();
+        }
+        if let Some(label) = clicked_persona {
+            ctrl.call_search = label;
+            ctrl.call_filter = CallFilter::All;
+            ctrl.tab = TrackerTab::Calls;
+            ui.ctx().request_repaint();
         }
     });
 }
@@ -1648,18 +1793,104 @@ pub(super) fn show_persona_constellation_card(
             p.ink_on(p.amber, p.plinth),
         );
 
-        // Compute Y scale (nice 2-step USD/call) & radius scale (total tokens)
-        let mut max_cost_per_call = 0.0_f64;
-        let mut max_tokens = 1_u64;
-        for per in personas {
-            let calls = per.metrics.calls.max(1) as f64;
-            let cpc = per.metrics.market_equiv_usd / calls;
-            if cpc.is_finite() && cpc > max_cost_per_call {
-                max_cost_per_call = cpc;
+        // Recompute settled Constellation layout ONLY when rollup generation or inner size changes.
+        // Stored as offsets relative to `inner.min` so scrolling, hovering, and idle frames skip
+        // the 28-iteration spring overlap-separation pass completely.
+        let size_bits = [inner.width().to_bits(), inner.height().to_bits()];
+        if ctrl.constellation_cache.rollup_seq != ctrl.rollup_seq
+            || ctrl.constellation_cache.persona_count != personas.len()
+            || ctrl.constellation_cache.size_bits != size_bits
+        {
+            let mut max_cost_per_call = 0.0_f64;
+            let mut max_tokens = 1_u64;
+            for per in personas {
+                let calls = per.metrics.calls.max(1) as f64;
+                let cpc = per.metrics.market_equiv_usd / calls;
+                if cpc.is_finite() && cpc > max_cost_per_call {
+                    max_cost_per_call = cpc;
+                }
+                max_tokens = max_tokens.max(per.metrics.total_tokens);
             }
-            max_tokens = max_tokens.max(per.metrics.total_tokens);
+            let y_max = nice_two_step_max(max_cost_per_call);
+            let w = inner.width();
+            let h = inner.height();
+
+            let shown = personas.len().min(24);
+            let mut settled: Vec<(usize, egui::Vec2, egui::Vec2, f32, Color32, Option<f64>, f64)> =
+                personas
+                    .iter()
+                    .take(shown)
+                    .enumerate()
+                    .map(|(idx, per)| {
+                        let cache_opt = per.metrics.cache_hit_ratio();
+                        let x_frac = cache_opt.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                        let calls = per.metrics.calls.max(1) as f64;
+                        let cpc = (per.metrics.market_equiv_usd / calls).max(0.0);
+                        let y_frac = (cpc / y_max).clamp(0.0, 1.0) as f32;
+                        let r = (8.0
+                            + ((per.metrics.total_tokens as f64 / max_tokens as f64).sqrt() as f32)
+                                * 9.0)
+                            .clamp(8.0, 17.0);
+                        let cx = (w * x_frac).clamp(r, (w - r).max(r));
+                        let cy = (h * (1.0 - y_frac)).clamp(r, (h - r).max(r));
+                        let off = vec2(cx, cy);
+                        let col = persona_hue(persona_key(&per.actor, &per.actor_label));
+                        (idx, off, off, r, col, cache_opt, cpc)
+                    })
+                    .collect();
+
+            for iter in 0..28usize {
+                let mut moved = false;
+                for a in 0..settled.len() {
+                    for b in (a + 1)..settled.len() {
+                        let pa = settled[a].1;
+                        let pb = settled[b].1;
+                        let ra = settled[a].3;
+                        let rb = settled[b].3;
+                        let min_dist = ra + rb + 3.0_f32;
+                        let mut delta = pb - pa;
+                        let mut dist = delta.length();
+                        if dist < min_dist {
+                            if dist < 1e-3 {
+                                // Bias spread gently to the right & vertically when pinned against the left 0% axis.
+                                let pinned_left = pa.x <= ra + 2.0_f32;
+                                let angle = if pinned_left {
+                                    let step = ((a + b + iter) % 5) as f32;
+                                    -1.1_f32 + step * 0.55_f32
+                                } else {
+                                    ((a * 7 + b * 13 + iter) as f32) * 2.399_963_2_f32
+                                };
+                                delta = vec2(angle.cos(), angle.sin());
+                                dist = 1.0_f32;
+                            }
+                            let push = (min_dist - dist) * 0.52_f32;
+                            let dir = delta / dist;
+                            let next_a = pa - dir * push;
+                            let next_b = pb + dir * push;
+                            settled[a].1 = vec2(
+                                next_a.x.clamp(ra, (w - ra).max(ra)),
+                                next_a.y.clamp(ra, (h - ra).max(ra)),
+                            );
+                            settled[b].1 = vec2(
+                                next_b.x.clamp(rb, (w - rb).max(rb)),
+                                next_b.y.clamp(rb, (h - rb).max(rb)),
+                            );
+                            moved = true;
+                        }
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+
+            ctrl.constellation_cache.rollup_seq = ctrl.rollup_seq;
+            ctrl.constellation_cache.persona_count = personas.len();
+            ctrl.constellation_cache.size_bits = size_bits;
+            ctrl.constellation_cache.y_max = y_max;
+            ctrl.constellation_cache.nodes = settled;
         }
-        let y_max = nice_two_step_max(max_cost_per_call);
+        let y_max = ctrl.constellation_cache.y_max;
 
         // Gridlines & axis ticks
         let grid_col = p.hairline.gamma_multiply(0.8);
@@ -1727,82 +1958,24 @@ pub(super) fn show_persona_constellation_card(
 
         let mut clicked_persona: Option<String> = None;
         let pointer = ui.ctx().pointer_hover_pos();
-        let mut hovered_idx: Option<usize> = None;
+        let nodes = &ctrl.constellation_cache.nodes;
 
-        // Precompute node geometry (cap at 24 heaviest personas for visual clarity)
-        let shown = personas.len().min(24);
-        let mut nodes: Vec<(usize, Pos2, f32, Color32, Option<f64>, f64)> = personas
-            .iter()
-            .take(shown)
-            .enumerate()
-            .map(|(idx, per)| {
-                let cache_opt = per.metrics.cache_hit_ratio();
-                let x_frac = cache_opt.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-                let calls = per.metrics.calls.max(1) as f64;
-                let cpc = (per.metrics.market_equiv_usd / calls).max(0.0);
-                let y_frac = (cpc / y_max).clamp(0.0, 1.0) as f32;
-                let r = (8.0
-                    + ((per.metrics.total_tokens as f64 / max_tokens as f64).sqrt() as f32) * 9.0)
-                    .clamp(8.0, 17.0);
-                let cx = (inner.left() + inner.width() * x_frac)
-                    .clamp(inner.left() + r, inner.right() - r);
-                let cy = (inner.bottom() - inner.height() * y_frac)
-                    .clamp(inner.top() + r, inner.bottom() - r);
-                let col = persona_hue(persona_key(&per.actor, &per.actor_label));
-                (idx, pos2(cx, cy), r, col, cache_opt, cpc)
-            })
-            .collect();
-
-        // Deterministic overlap-separation pass so personas at identical/near `(x, y)` stay distinct & clickable.
-        let orig_positions: Vec<Pos2> = nodes.iter().map(|n| n.1).collect();
-        for iter in 0..28usize {
-            let mut moved = false;
-            for a in 0..nodes.len() {
-                for b in (a + 1)..nodes.len() {
-                    let pa = nodes[a].1;
-                    let pb = nodes[b].1;
-                    let ra = nodes[a].2;
-                    let rb = nodes[b].2;
-                    let min_dist = ra + rb + 3.0_f32;
-                    let mut delta = pb - pa;
-                    let mut dist = delta.length();
-                    if dist < min_dist {
-                        if dist < 1e-3 {
-                            // Bias spread gently to the right & vertically when pinned against the left 0% axis.
-                            let pinned_left = pa.x <= inner.left() + ra + 2.0_f32;
-                            let angle = if pinned_left {
-                                let step = ((a + b + iter) % 5) as f32;
-                                -1.1_f32 + step * 0.55_f32
-                            } else {
-                                ((a * 7 + b * 13 + iter) as f32) * 2.399_963_2_f32
-                            };
-                            delta = vec2(angle.cos(), angle.sin());
-                            dist = 1.0_f32;
-                        }
-                        let push = (min_dist - dist) * 0.52_f32;
-                        let dir = delta / dist;
-                        let next_a = pa - dir * push;
-                        let next_b = pb + dir * push;
-                        nodes[a].1 = pos2(
-                            next_a.x.clamp(inner.left() + ra, inner.right() - ra),
-                            next_a.y.clamp(inner.top() + ra, inner.bottom() - ra),
-                        );
-                        nodes[b].1 = pos2(
-                            next_b.x.clamp(inner.left() + rb, inner.right() - rb),
-                            next_b.y.clamp(inner.top() + rb, inner.bottom() - rb),
-                        );
-                        moved = true;
-                    }
+        let hovered_idx = pointer.and_then(|pos| {
+            let mut best: Option<(usize, f32)> = None;
+            for &(idx, settled_off, _, r, _, _, _) in nodes {
+                let c = inner.min + settled_off;
+                let d = c.distance(pos);
+                if d <= r + 4.0 && best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((idx, d));
                 }
             }
-            if !moved {
-                break;
-            }
-        }
+            best.map(|(i, _)| i)
+        });
 
         // Paint subtle origin tethers for nudged sigils so exact plotted coordinates stay transparent.
-        for (i, &(idx, c, r, col, _, _)) in nodes.iter().enumerate() {
-            let orig = orig_positions[i];
+        for &(idx, settled_off, orig_off, r, col, _, _) in nodes {
+            let c = inner.min + settled_off;
+            let orig = inner.min + orig_off;
             if c.distance(orig) > 6.0_f32 {
                 let is_hov = hovered_idx == Some(idx);
                 let tether_col = p
@@ -1816,24 +1989,14 @@ pub(super) fn show_persona_constellation_card(
             }
         }
 
-        if let Some(pos) = pointer {
-            let mut best: Option<(usize, f32)> = None;
-            for &(idx, c, r, _, _, _) in &nodes {
-                let d = c.distance(pos);
-                if d <= r + 4.0 && best.is_none_or(|(_, bd)| d < bd) {
-                    best = Some((idx, d));
-                }
-            }
-            hovered_idx = best.map(|(i, _)| i);
-        }
-
         // Paint non-hovered persona sigil crystals first, then hovered node on top
         let draw_order = nodes
             .iter()
             .filter(|n| hovered_idx != Some(n.0))
             .chain(nodes.iter().filter(|n| hovered_idx == Some(n.0)));
 
-        for &(idx, c, r, col, cache_opt, cpc) in draw_order {
+        for &(idx, settled_off, _, r, col, cache_opt, cpc) in draw_order {
+            let c = inner.min + settled_off;
             let per = &personas[idx];
             let is_hov = hovered_idx == Some(idx);
             let ink = p.ink_on(col, p.plinth);
@@ -1947,7 +2110,8 @@ pub(super) fn show_persona_constellation_card(
         };
 
         let mut placed_rects: Vec<Rect> = Vec::new();
-        for &(idx, c, r, col, _, _) in &nodes {
+        for &(idx, settled_off, _, r, col, _, _) in nodes {
+            let c = inner.min + settled_off;
             let is_hov = hovered_idx == Some(idx);
             if !(is_hov || (hovered_idx.is_none() && idx < 4)) {
                 continue;
@@ -1999,8 +2163,8 @@ pub(super) fn show_persona_constellation_card(
                     let own_hit = usize::from(dist_to_rect(c, cand) < r + 1.0);
                     let other_hits = nodes
                         .iter()
-                        .filter(|&&(o_idx, oc, or, _, _, _)| {
-                            o_idx != idx && dist_to_rect(oc, cand) < or + 1.0
+                        .filter(|&&(o_idx, o_off, _, or, _, _, _)| {
+                            o_idx != idx && dist_to_rect(inner.min + o_off, cand) < or + 1.0
                         })
                         .count();
                     let score = (label_hits, own_hit, other_hits, ring, dir_idx);

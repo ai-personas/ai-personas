@@ -178,6 +178,7 @@ impl App {
 
         egui::CollapsingHeader::new(header_label)
             .id_salt(("file-edition-deliveries", reference))
+            .default_open(true)
             .show(ui, |ui| {
                 is_open = true;
                 let Some(res) = result else {

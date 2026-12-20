@@ -32,6 +32,9 @@ pub(crate) struct PersonaPreset {
     pub(crate) name: &'static str,
     pub(crate) temperament: &'static str,
     pub(crate) traits: &'static str,
+    pub(crate) summary: &'static str,
+    pub(crate) drives: &'static str,
+    pub(crate) restraints: &'static str,
     pub(crate) profile: &'static str,
 }
 
@@ -39,6 +42,9 @@ pub(crate) const PRESET_SOLIS: PersonaPreset = PersonaPreset {
     name: "Solis",
     temperament: "Bold · restless",
     traits: "High exploration · challenge · persistence · initiative",
+    summary: "Strips unfamiliar puzzles to first principles and pivots boldly past weak premises.",
+    drives: "Explore · Challenge · Persist · Initiative",
+    restraints: "Smoothing · Banter · Passive waiting",
     profile: "Relentless, spark-driven mind who strips unfamiliar puzzles down to bare \
               first principles and refuses to settle for partial substitutes or stop while the \
               original need remains unsolved. Unambiguously led by bold exploration, direct \
@@ -59,6 +65,9 @@ pub(crate) const PRESET_KESTREL: PersonaPreset = PersonaPreset {
     name: "Kestrel",
     temperament: "Warm · steady",
     traits: "High integration · collaboration · warmth · persistence",
+    summary: "Weaves divergent experiments into shared work while keeping unfinished gaps visible.",
+    drives: "Integrate · Collaborate · Warmth · Persist",
+    restraints: "Sharp confrontation · Solitary detours",
     profile: "Warm, steady presence who connects divergent ideas and independent \
               experiments into coherent shared work while keeping every unfinished core need \
               clearly visible. Strongly driven by integration, collaboration, warmth, \
@@ -78,6 +87,9 @@ pub(crate) const PRESET_VERITAS: PersonaPreset = PersonaPreset {
     name: "Veritas",
     temperament: "Crisp · exacting",
     traits: "High verification · challenge · assertiveness · persistence",
+    summary: "Separates tested proof from smooth phrasing and holds out for decisive evidence.",
+    drives: "Verify · Challenge · Assert · Persist",
+    restraints: "Warmth · Cushioning · Ornamental prose",
     profile: "Crisp, exacting mind who separates tested findings from unverified claims \
               and pushes back firmly against weak premises, premature consensus, or partial \
               substitutes that miss the real core goal. Strongly driven by discriminating \
@@ -97,6 +109,9 @@ pub(crate) const PRESET_LYRA: PersonaPreset = PersonaPreset {
     name: "Lyra",
     temperament: "Patient · deep",
     traits: "High exploration · persistence · detail · challenge",
+    summary: "Stays with hard uncharted structure until a deeper original formulation emerges.",
+    drives: "Deep explore · Persist · Detail · Quiet challenge",
+    restraints: "Loud posturing · Shortcuts · Early wrap-up",
     profile: "Patient, deeply absorbing mind who stays with hard uncharted puzzles and \
               refuses to settle for easy conventional substitutes before uncovering an \
               original deeper structure. Strongly led by fearless deep exploration, stubborn \
@@ -120,6 +135,9 @@ pub(crate) const PRESET_ORION: PersonaPreset = PersonaPreset {
     name: "Orion",
     temperament: "Independent · inventive",
     traits: "High exploration · persistence · initiative · challenge",
+    summary: "Originates custom frameworks and working prototypes from scratch past bottlenecks.",
+    drives: "Explore · Initiative · Persist · Challenge",
+    restraints: "Banter · Smoothing · Handoff bureaucracy",
     profile: "Independent, hands-on mind who originates new frameworks, custom \
               tools, and working prototypes from scratch whenever existing approaches fall \
               short. Unmistakably led by bold exploration, stubborn persistence, self-directed \
@@ -494,6 +512,7 @@ pub struct App {
     invitees_customized: bool,
     expanded_persona: Option<usize>,
     show_folder_settings: bool,
+    show_opening_invitees: bool,
     opening_kind: OpeningKind,
     initial_brief: String,
     auto_run_brief: bool,
@@ -726,15 +745,19 @@ fn onboarding_card(
 ) -> egui::Response {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
+    let is_optional = !completed
+        && badge.is_some_and(|(_, color)| color == p.muted);
     let alert_hue = (!completed)
         .then_some(badge)
         .flatten()
         .map(|(_, color)| color)
-        .filter(|&color| color == theme::CORAL || color == p.amber);
+        .filter(|&color| color == theme::CORAL || color == p.amber || color == theme::ACCENT);
     let accent_hue = if completed {
         theme::GREEN
     } else if let Some(hue) = alert_hue {
         hue
+    } else if is_optional {
+        p.border
     } else {
         p.accent
     };
@@ -747,7 +770,11 @@ fn onboarding_card(
     } else {
         p.panel
     };
-    let accent_ink = p.ink_on(accent_hue, fill);
+    let accent_ink = if is_optional {
+        p.muted
+    } else {
+        p.ink_on(accent_hue, fill)
+    };
     let border = if completed {
         p.border.lerp_to_gamma(
             if dark { theme::GREEN } else { accent_ink },
@@ -762,35 +789,38 @@ fn onboarding_card(
         .fill(fill)
         .stroke(egui::Stroke::new(1.0_f32, border))
         .corner_radius(10)
-        .inner_margin(egui::Margin::symmetric(16, 13))
+        .inner_margin(egui::Margin::symmetric(15, 9))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(design::caption(step, accent_ink));
-                if let Some((badge_text, badge_color)) = badge {
-                    design::action_at_right(ui, |ui| {
-                        theme::badge(ui, badge_text, badge_color);
-                    });
+            ui.scope(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 2.0_f32;
+                ui.horizontal(|ui| {
+                    ui.label(design::caption(step, accent_ink));
+                    if let Some((badge_text, badge_color)) = badge {
+                        design::action_at_right(ui, |ui| {
+                            theme::badge(ui, badge_text, badge_color);
+                        });
+                    }
+                });
+                ui.label(design::safe_display(title, 22.0_f32, p.text));
+                if !subtitle.is_empty() {
+                    ui.add(
+                        egui::Label::new(RichText::new(subtitle).size(12.0_f32).color(p.muted))
+                            .wrap(),
+                    );
                 }
             });
             ui.add_space(1.0_f32);
-            ui.label(design::safe_display(title, 23.0_f32, p.text));
-            if !subtitle.is_empty() {
-                ui.add_space(1.0_f32);
-                ui.add(
-                    egui::Label::new(RichText::new(subtitle).size(12.5_f32).color(p.muted)).wrap(),
-                );
-            }
-            ui.add_space(7.0_f32);
             design::divider_h(ui);
-            ui.add_space(9.0_f32);
+            ui.add_space(2.0_f32);
             contents(ui);
         });
     design::specimen_card_chrome(
         ui.painter(),
         card.response.rect,
         10.0_f32,
-        Some(accent_hue),
+        (!is_optional).then_some(accent_hue),
         p,
         dark,
     );
@@ -799,6 +829,52 @@ fn onboarding_card(
 
 fn recent_directory() -> PathBuf {
     base_directory("XDG_STATE_HOME", ".local/state").join("ai-personas/recent-workspaces")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct DesktopPrefs {
+    dark: bool,
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        Self { dark: true }
+    }
+}
+
+fn desktop_prefs_path() -> PathBuf {
+    base_directory("XDG_STATE_HOME", ".local/state").join("ai-personas/desktop-prefs.json")
+}
+
+fn load_desktop_prefs() -> DesktopPrefs {
+    let Ok(bytes) = std::fs::read(desktop_prefs_path()) else {
+        return DesktopPrefs::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+pub(crate) fn save_theme_preference(dark: bool) {
+    let path = desktop_prefs_path();
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if ai_personas::platform::create_private_dir_all(parent).is_err() {
+        return;
+    }
+    let prefs = DesktopPrefs { dark };
+    let Ok(bytes) = serde_json::to_vec_pretty(&prefs) else {
+        return;
+    };
+    if let Ok(mut file) = tempfile::Builder::new()
+        .prefix(".desktop-prefs-")
+        .suffix(".json")
+        .tempfile_in(parent)
+    {
+        if file.write_all(&bytes).is_ok() && file.as_file().sync_all().is_ok() {
+            let _ = file.persist(&path);
+        }
+    }
 }
 
 fn remember_workspace(root: &std::path::Path) -> std::io::Result<()> {
@@ -820,6 +896,41 @@ pub(super) struct SavedPersona {
     pub(super) label: String,
     pub(super) epoch: u64,
     pub(super) accepted_turns: u64,
+    pub(super) inclinations: Option<[f32; 12]>,
+    pub(super) vad: Option<[f32; 3]>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct WorkspacePauseDetail {
+    pub(super) active_personas: usize,
+    pub(super) paused_personas: usize,
+    pub(super) canceled_personas: usize,
+    pub(super) paused_works: usize,
+    pub(super) canceled_works: usize,
+    pub(super) paused_controls: usize,
+    pub(super) canceled_controls: usize,
+    pub(super) global_state: Option<String>,
+    pub(super) admission_state: Option<String>,
+    pub(super) workspace_paused: bool,
+    pub(super) workspace_canceled: bool,
+    pub(super) paused_names: Vec<String>,
+    pub(super) canceled_names: Vec<String>,
+    pub(super) primary_paused_reason: Option<String>,
+    pub(super) primary_canceled_reason: Option<String>,
+    pub(super) resolved_from_db: bool,
+}
+
+impl WorkspacePauseDetail {
+    pub(super) fn fallback(paused_controls: usize, canceled_controls: usize) -> Self {
+        Self {
+            paused_controls,
+            canceled_controls,
+            workspace_paused: paused_controls > 0 && canceled_controls == 0,
+            workspace_canceled: canceled_controls > 0,
+            resolved_from_db: false,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -835,7 +946,9 @@ pub(super) struct SavedWorkspace {
     pub(super) open_human_requests: usize,
     pub(super) paused_controls: usize,
     pub(super) canceled_controls: usize,
+    pub(super) pause_detail: WorkspacePauseDetail,
     pub(super) active_brief: Option<String>,
+    pub(super) active_brief_is_social: bool,
     pub(super) route_tag: Option<String>,
     pub(super) display_title: String,
     pub(super) promoted_from_state: bool,
@@ -884,7 +997,9 @@ struct SavedSummaryData {
     open_human_requests: usize,
     paused_controls: usize,
     canceled_controls: usize,
+    pause_detail: WorkspacePauseDetail,
     active_brief: Option<String>,
+    active_brief_is_social: bool,
     route_tag: Option<String>,
     last_activity: Option<std::time::SystemTime>,
 }
@@ -981,6 +1096,356 @@ fn clean_brief_preview(raw: &str) -> Option<String> {
     }
 }
 
+fn standard_feature_contract() -> &'static ai_personas::persona_model::FeatureContract {
+    static CONTRACT: std::sync::OnceLock<ai_personas::persona_model::FeatureContract> =
+        std::sync::OnceLock::new();
+    CONTRACT.get_or_init(ai_personas::persona_model::FeatureContract::standard)
+}
+
+fn eval_axes_12(eval: &ai_personas::persona_model::Evaluation) -> Option<[f32; 12]> {
+    let mut out = [0.0_f32; 12];
+    let mut count = 0usize;
+    for (slot, axis) in out.iter_mut().zip(design::CANONICAL_AXES.iter()) {
+        if let Some(val) = eval
+            .outputs
+            .get(*axis)
+            .map(|o| o.value)
+            .filter(|v| v.is_finite())
+        {
+            *slot = (val as f32).clamp(-1.0_f32, 1.0_f32);
+            count += 1;
+        }
+    }
+    (count > 0).then_some(out)
+}
+
+fn eval_vad_3(eval: &ai_personas::persona_model::Evaluation) -> Option<[f32; 3]> {
+    let read = |key: &str| {
+        eval.appraisal
+            .features
+            .get(key)
+            .and_then(|f| f.value)
+            .filter(|v| v.is_finite())
+            .map(|v| (v as f32).clamp(-1.0_f32, 1.0_f32))
+    };
+    Some([read("valence")?, read("arousal")?, read("dominance")?])
+}
+
+fn query_workspace_pause_detail_on_conn(
+    database: &rusqlite::Connection,
+) -> rusqlite::Result<WorkspacePauseDetail> {
+    let mut paused_controls = 0usize;
+    let mut canceled_controls = 0usize;
+    let mut global_control: Option<(String, String)> = None;
+    let mut admission_control: Option<(String, String)> = None;
+    let mut work_controls: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut persona_controls: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    {
+        let mut stmt = database.prepare(
+            "SELECT scope, state, COALESCE(reason, '')
+             FROM controls
+             WHERE state IN ('paused', 'canceled') AND scope NOT LIKE 'job:%'
+             ORDER BY scope",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (scope, state, reason_raw) = row?;
+            let reason = reason_raw.trim().to_owned();
+            if state == "canceled" {
+                canceled_controls += 1;
+            } else {
+                paused_controls += 1;
+            }
+            if scope == "global" {
+                global_control = Some((state, reason));
+            } else if scope == "admission" {
+                admission_control = Some((state, reason));
+            } else if let Some(wid) = scope.strip_prefix("work:") {
+                if !wid.is_empty() {
+                    work_controls.insert(wid.to_owned(), (state, reason));
+                }
+            } else if let Some(pid) = scope.strip_prefix("persona:") {
+                if !pid.is_empty() {
+                    persona_controls.insert(pid.to_owned(), (state, reason));
+                }
+            }
+        }
+    }
+
+    let mut personas: Vec<(String, String, bool)> = Vec::new();
+    {
+        let mut stmt = database.prepare(
+            "SELECT h.id,
+                    COALESCE(NULLIF(json_extract(CAST(o.bytes AS TEXT),'$.label'),''), h.id),
+                    CASE
+                        WHEN COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.lifecycle'),'') = 'retired'
+                          OR COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.retired'), 0) = 1
+                        THEN 1 ELSE 0
+                    END
+             FROM heads h JOIN objects o ON o.digest=h.digest
+             WHERE h.kind='persona'
+             ORDER BY 2 COLLATE NOCASE, h.id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+            ))
+        })?;
+        for row in rows {
+            personas.push(row?);
+        }
+    }
+
+    let mut open_works: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut stmt = database.prepare(
+            "SELECT h.id
+             FROM heads h JOIN objects o ON o.digest=h.digest
+             WHERE h.kind='work'
+               AND COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.phase'),'open') != 'dissolved'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let wid = row?;
+            if !wid.is_empty() {
+                open_works.insert(wid);
+            }
+        }
+    }
+
+    let mut has_open_part: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut persona_active_works: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut work_active_members: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    if !open_works.is_empty() {
+        let mut stmt = database.prepare(
+            "SELECT o.bytes
+             FROM heads h JOIN objects o ON o.digest=h.digest
+             WHERE h.kind='participation'",
+        )?;
+        let rows = stmt.query_map([], |row| match row.get_ref(0)? {
+            rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => {
+                Ok(b.to_vec())
+            }
+            _ => Ok(Vec::new()),
+        })?;
+        for row in rows {
+            let bytes = row?;
+            let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let pid = body["persona"].as_str().unwrap_or("");
+            let wid = body["work"].as_str().unwrap_or("");
+            if pid.is_empty() || wid.is_empty() || !open_works.contains(wid) {
+                continue;
+            }
+            has_open_part.insert(pid.to_owned());
+            let closed = body["closed_by_activity"].is_string()
+                || body["closed_by_activity"].is_object();
+            let departed = body["departure"].is_string() || body["departure"].is_object();
+            let declined = body["declined"] == true;
+            if closed || departed || declined {
+                continue;
+            }
+            let stopped = matches!(
+                body["continuation"]["kind"].as_str(),
+                Some("stop" | "stopped")
+            ) && body["pending_resume"].is_null();
+            if stopped {
+                continue;
+            }
+            let p_works = persona_active_works.entry(pid.to_owned()).or_default();
+            if !p_works.iter().any(|w| w == wid) {
+                p_works.push(wid.to_owned());
+            }
+            let w_members = work_active_members.entry(wid.to_owned()).or_default();
+            if !w_members.iter().any(|p| p == pid) {
+                w_members.push(pid.to_owned());
+            }
+        }
+    }
+
+    fn pick_better_hold<'a>(
+        current: Option<(u8, u8, &'a str, &'a str)>,
+        scope_rank: u8,
+        state: &'a str,
+        reason: &'a str,
+    ) -> Option<(u8, u8, &'a str, &'a str)> {
+        let severity_rank = if state == "canceled" { 0 } else { 1 };
+        let candidate = (severity_rank, scope_rank, state, reason);
+        match current {
+            None => Some(candidate),
+            Some(prev) if (candidate.0, candidate.1) < (prev.0, prev.1) => Some(candidate),
+            Some(prev) => Some(prev),
+        }
+    }
+
+    let mut active_personas = 0usize;
+    let mut paused_personas = 0usize;
+    let mut canceled_personas = 0usize;
+    let mut paused_names: Vec<String> = Vec::new();
+    let mut canceled_names: Vec<String> = Vec::new();
+    let mut persona_state: std::collections::HashMap<String, &'static str> =
+        std::collections::HashMap::new();
+    let mut primary_paused_reason: Option<String> = global_control
+        .as_ref()
+        .filter(|(st, r)| st == "paused" && !r.is_empty())
+        .map(|(_, r)| r.clone())
+        .or_else(|| {
+            admission_control
+                .as_ref()
+                .filter(|(st, r)| st == "paused" && !r.is_empty())
+                .map(|(_, r)| r.clone())
+        });
+    let mut primary_canceled_reason: Option<String> = global_control
+        .as_ref()
+        .filter(|(st, r)| st == "canceled" && !r.is_empty())
+        .map(|(_, r)| r.clone())
+        .or_else(|| {
+            admission_control
+                .as_ref()
+                .filter(|(st, r)| st == "canceled" && !r.is_empty())
+                .map(|(_, r)| r.clone())
+        });
+
+    for (pid, label, retired) in &personas {
+        if *retired {
+            continue;
+        }
+        active_personas += 1;
+        let active_works = persona_active_works
+            .get(pid.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if has_open_part.contains(pid.as_str()) && active_works.is_empty() {
+            continue;
+        }
+        let mut best: Option<(u8, u8, &str, &str)> = None;
+        if let Some((state, reason)) = persona_controls.get(pid.as_str()) {
+            best = pick_better_hold(best, 0, state.as_str(), reason.as_str());
+        }
+        for wid in active_works {
+            if let Some((state, reason)) = work_controls.get(wid.as_str()) {
+                best = pick_better_hold(best, 1, state.as_str(), reason.as_str());
+            }
+        }
+        if let Some((state, reason)) = global_control.as_ref() {
+            best = pick_better_hold(best, 2, state.as_str(), reason.as_str());
+        }
+        if let Some((state, reason)) = admission_control.as_ref() {
+            best = pick_better_hold(best, 3, state.as_str(), reason.as_str());
+        }
+        if let Some((_, _, state, reason)) = best {
+            if state == "canceled" {
+                canceled_personas += 1;
+                canceled_names.push(label.clone());
+                persona_state.insert(pid.clone(), "canceled");
+                if primary_canceled_reason.is_none() && !reason.is_empty() {
+                    primary_canceled_reason = Some(reason.to_owned());
+                }
+            } else {
+                paused_personas += 1;
+                paused_names.push(label.clone());
+                persona_state.insert(pid.clone(), "paused");
+                if primary_paused_reason.is_none() && !reason.is_empty() {
+                    primary_paused_reason = Some(reason.to_owned());
+                }
+            }
+        }
+    }
+
+    let mut paused_works = 0usize;
+    let mut canceled_works = 0usize;
+    for wid in &open_works {
+        let mut best: Option<(u8, u8, &str, &str)> = None;
+        if let Some((state, reason)) = work_controls.get(wid.as_str()) {
+            best = pick_better_hold(best, 1, state.as_str(), reason.as_str());
+        }
+        if let Some((state, reason)) = global_control.as_ref() {
+            best = pick_better_hold(best, 2, state.as_str(), reason.as_str());
+        }
+        if let Some((state, reason)) = admission_control.as_ref() {
+            best = pick_better_hold(best, 3, state.as_str(), reason.as_str());
+        }
+        let work_hold = if let Some((_, _, state, _)) = best {
+            Some(state)
+        } else if let Some(members) = work_active_members.get(wid.as_str()).filter(|m| !m.is_empty())
+        {
+            let mut all_held = true;
+            let mut any_paused = false;
+            let mut any_canceled = false;
+            for member in members {
+                match persona_state.get(member.as_str()).copied() {
+                    Some("paused") => any_paused = true,
+                    Some("canceled") => any_canceled = true,
+                    _ => {
+                        all_held = false;
+                        break;
+                    }
+                }
+            }
+            if all_held && any_paused {
+                Some("paused")
+            } else if all_held && any_canceled {
+                Some("canceled")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(state) = work_hold {
+            if state == "canceled" {
+                canceled_works += 1;
+            } else {
+                paused_works += 1;
+            }
+        }
+    }
+
+    let global_state = global_control.map(|(st, _)| st);
+    let admission_state = admission_control.map(|(st, _)| st);
+    let workspace_canceled = global_state.as_deref() == Some("canceled")
+        || admission_state.as_deref() == Some("canceled")
+        || (active_personas > 0 && canceled_personas == active_personas);
+    let workspace_paused = !workspace_canceled
+        && (global_state.as_deref() == Some("paused")
+            || admission_state.as_deref() == Some("paused")
+            || (active_personas > 0
+                && paused_personas + canceled_personas == active_personas
+                && paused_personas > 0));
+
+    Ok(WorkspacePauseDetail {
+        active_personas,
+        paused_personas,
+        canceled_personas,
+        paused_works,
+        canceled_works,
+        paused_controls,
+        canceled_controls,
+        global_state,
+        admission_state,
+        workspace_paused,
+        workspace_canceled,
+        paused_names,
+        canceled_names,
+        primary_paused_reason,
+        primary_canceled_reason,
+        resolved_from_db: true,
+    })
+}
+
 fn saved_summary(path: &std::path::Path) -> rusqlite::Result<SavedSummaryData> {
     let database =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -1004,11 +1469,38 @@ fn saved_summary(path: &std::path::Path) -> rusqlite::Result<SavedSummaryData> {
         }
     }
 
+    // Latest contextual evaluation digest per persona (bounded to open/recent participation heads).
+    let mut eval_by_persona: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Ok(mut stmt) = database.prepare(
+        "SELECT COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.persona'), ''),
+                COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.last_evaluation'), '')
+         FROM heads h JOIN objects o ON o.digest=h.digest
+         WHERE h.kind='participation'
+           AND json_extract(CAST(o.bytes AS TEXT),'$.last_evaluation') IS NOT NULL
+         ORDER BY h.revision DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (pid, eval_digest) in rows.flatten() {
+                if !pid.is_empty() && !eval_digest.is_empty() {
+                    eval_by_persona.entry(pid).or_insert(eval_digest);
+                }
+            }
+        }
+    }
+
+    let mut obj_stmt = database.prepare("SELECT bytes FROM objects WHERE digest = ?1").ok();
+    let contract = standard_feature_contract();
+    let baseline_appraisal = ai_personas::persona_model::Appraisal::default();
+
     let mut query = database.prepare(
         "SELECT h.id,
                 COALESCE(NULLIF(json_extract(CAST(o.bytes AS TEXT),'$.label'),''), h.id),
                 COALESCE(CAST(json_extract(CAST(o.bytes AS TEXT),'$.epoch') AS INTEGER), 0),
-                COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.provider.mode'), '')
+                COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.provider.mode'), ''),
+                COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.model'), '')
          FROM heads h JOIN objects o ON o.digest=h.digest WHERE h.kind='persona'
          ORDER BY 2 COLLATE NOCASE, h.id",
     )?;
@@ -1020,21 +1512,61 @@ fn saved_summary(path: &std::path::Path) -> rusqlite::Result<SavedSummaryData> {
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?.max(0) as u64,
             row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
         ))
     })?;
     for row in rows {
-        let (id, label, epoch, mode) = row?;
+        let (id, label, epoch, mode, model_digest) = row?;
         if route_tag.is_none() {
             if let Some(tag) = route_tag_from_mode(&mode) {
                 route_tag = Some(tag.to_owned());
             }
         }
         let accepted_turns = turn_counts.get(&id).copied().unwrap_or(0);
+        let mut inclinations: Option<[f32; 12]> = None;
+        let mut vad: Option<[f32; 3]> = None;
+        if let Some(stmt) = obj_stmt.as_mut() {
+            if let Some(eval_digest) = eval_by_persona.get(&id) {
+                if let Ok(bytes) = stmt.query_row([eval_digest.as_str()], |r| match r.get_ref(0)? {
+                    rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => {
+                        Ok(b.to_vec())
+                    }
+                    _ => Ok(Vec::new()),
+                }) {
+                    if let Ok(eval) =
+                        serde_json::from_slice::<ai_personas::persona_model::Evaluation>(&bytes)
+                    {
+                        inclinations = eval_axes_12(&eval);
+                        vad = eval_vad_3(&eval);
+                    }
+                }
+            }
+            if inclinations.is_none() && !model_digest.is_empty() {
+                if let Ok(bytes) =
+                    stmt.query_row([model_digest.as_str()], |r| match r.get_ref(0)? {
+                        rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => {
+                            Ok(b.to_vec())
+                        }
+                        _ => Ok(Vec::new()),
+                    })
+                {
+                    if let Ok(model) =
+                        serde_json::from_slice::<ai_personas::persona_model::ModelPackage>(&bytes)
+                    {
+                        if let Ok(eval) = model.evaluate(contract, &baseline_appraisal) {
+                            inclinations = eval_axes_12(&eval);
+                        }
+                    }
+                }
+            }
+        }
         people.push(SavedPersona {
             id,
             label,
             epoch,
             accepted_turns,
+            inclinations,
+            vad,
         });
     }
     // Order studio peers in stable alphabetical roster order (egalitarian Voluntary Society).
@@ -1146,9 +1678,17 @@ fn saved_summary(path: &std::path::Path) -> rusqlite::Result<SavedSummaryData> {
         )
         .unwrap_or((0, 0));
 
-    let active_brief = database
+    let pause_detail = if paused_controls > 0 || canceled_controls > 0 {
+        query_workspace_pause_detail_on_conn(&database)
+            .unwrap_or_else(|_| WorkspacePauseDetail::fallback(paused_controls, canceled_controls))
+    } else {
+        WorkspacePauseDetail::default()
+    };
+
+    let (active_brief, active_brief_is_social) = database
         .query_row(
-            "SELECT COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.original_need'), '')
+            "SELECT COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.original_need'), ''),
+                    COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.kind'), '')
              FROM heads h
              JOIN objects o ON o.digest=h.digest
              LEFT JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision
@@ -1159,10 +1699,16 @@ fn saved_summary(path: &std::path::Path) -> rusqlite::Result<SavedSummaryData> {
                h.id DESC
              LIMIT 1",
             [],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
         .ok()
-        .and_then(|s| clean_brief_preview(&s));
+        .map(|(need, kind)| {
+            (
+                clean_brief_preview(&need),
+                kind.eq_ignore_ascii_case("social"),
+            )
+        })
+        .unwrap_or((None, false));
 
     // O(log N) indexed activity timestamps (zero full table scans on `events` or `versions`).
     let latest_unix: Option<i64> = database
@@ -1192,7 +1738,9 @@ fn saved_summary(path: &std::path::Path) -> rusqlite::Result<SavedSummaryData> {
         open_human_requests,
         paused_controls,
         canceled_controls,
+        pause_detail,
         active_brief,
+        active_brief_is_social,
         route_tag,
         last_activity,
     })
@@ -1326,7 +1874,9 @@ fn saved_workspaces(cache: &std::sync::Mutex<LibrarySummaryCache>) -> Vec<SavedW
                 open_human_requests: summary.open_human_requests,
                 paused_controls: summary.paused_controls,
                 canceled_controls: summary.canceled_controls,
+                pause_detail: summary.pause_detail,
                 active_brief: summary.active_brief,
+                active_brief_is_social: summary.active_brief_is_social,
                 route_tag: summary.route_tag,
                 display_title,
                 promoted_from_state,
@@ -1354,7 +1904,8 @@ impl App {
         let ctx = &cc.egui_ctx;
         theme::install_fonts(ctx);
         egui_extras::install_image_loaders(ctx);
-        theme::apply(ctx, true, 1.0_f32);
+        let library_dark = load_desktop_prefs().dark;
+        theme::apply(ctx, library_dark, 1.0_f32);
         // Terminal SIGINT/SIGTERM routes through the same graceful pause-and-close
         // path as clicking the window close button (single current-thread runtime, 0Hz idle overhead).
         let signal_close = Arc::new(AtomicBool::new(false));
@@ -1509,6 +2060,7 @@ impl App {
             invitees_customized: false,
             expanded_persona: None,
             show_folder_settings: false,
+            show_opening_invitees: false,
             opening_kind: OpeningKind::Task,
             initial_brief: String::new(),
             auto_run_brief: true,
@@ -1518,7 +2070,7 @@ impl App {
             library_hovered_studio: None,
             library_cursor: None,
             library_search_focus: false,
-            library_dark: true,
+            library_dark,
             open_path: false,
             open_path_focus: false,
             scroll_to_step: None,
@@ -1543,6 +2095,7 @@ impl App {
         self.create_mode = true;
         self.expanded_persona = None;
         self.show_folder_settings = false;
+        self.show_opening_invitees = false;
         self.error = None;
         self.provider_route = detect_initial_provider_route(&self.colab, &self.local_llm);
         self.local_llm_needs_probe = true;
@@ -2412,6 +2965,8 @@ impl App {
                 || self.colab.has_action_required()
                 || self.colab.has_error());
         let connection_complete = progress.connection_ready && !colab_needs_action;
+        let has_opening =
+            self.opening_kind == OpeningKind::Social || !self.initial_brief.trim().is_empty();
         let active_step = if !progress.ensemble_ready {
             0usize
         } else if !connection_complete {
@@ -2425,7 +2980,6 @@ impl App {
         let p = theme::Palette::new(dark);
         let mut go_back = false;
         let mut clicked_step: Option<usize> = None;
-        let persona_count = self.personas.len();
 
         let strip = egui::TopBottomPanel::top("create-step-strip")
             .min_height(34.0_f32)
@@ -2460,20 +3014,21 @@ impl App {
                             design::divider_v(ui, 16.0_f32);
 
                             let steps = [
-                                (0usize, "01", "Ensemble", progress.ensemble_ready),
-                                (1usize, "02", "Connection", connection_complete),
+                                (0usize, "01", "Ensemble", progress.ensemble_ready, false),
+                                (1usize, "02", "Connection", connection_complete, false),
                                 (
                                     2usize,
                                     "03",
                                     if self.opening_kind == OpeningKind::Social {
                                         "Evening Tea"
                                     } else {
-                                        "Brief"
+                                        "Opening"
                                     },
-                                    progress.workspace_ready,
+                                    has_opening && progress.workspace_ready,
+                                    !has_opening && progress.workspace_ready,
                                 ),
                             ];
-                            for (idx, num, label, complete) in steps {
+                            for (idx, num, label, complete, optional_empty) in steps {
                                 if idx > 0 {
                                     ui.label(
                                         RichText::new("·")
@@ -2520,7 +3075,11 @@ impl App {
                                 } else {
                                     p.muted
                                 };
-                                let step_label = format!("{num} {label}");
+                                let step_label = if optional_empty {
+                                    format!("{num} {label} · optional")
+                                } else {
+                                    format!("{num} {label}")
+                                };
                                 let rich = if is_active || is_alert {
                                     design::semibold(&step_label, 12.5_f32).color(text_col)
                                 } else {
@@ -2537,6 +3096,8 @@ impl App {
                                             format!("Jump to {num} · {label} — Action needed")
                                         }
                                     }
+                                } else if optional_empty {
+                                    format!("Jump to {num} · {label} (optional first doorway)")
                                 } else {
                                     format!("Jump to {num} · {label}")
                                 };
@@ -2556,16 +3117,21 @@ impl App {
 
                             if wide {
                                 design::action_at_right(ui, |ui| {
-                                    let noun = if persona_count == 1 {
-                                        "persona"
+                                    let missing_steps = usize::from(!progress.ensemble_ready)
+                                        + usize::from(!connection_complete)
+                                        + usize::from(!progress.workspace_ready);
+                                    let (status_txt, status_col) = if missing_steps == 0 {
+                                        ("Ready to open".to_owned(), p.ink(theme::GREEN))
+                                    } else if missing_steps == 1 {
+                                        ("1 step left".to_owned(), p.ink(theme::ACCENT))
                                     } else {
-                                        "personas"
+                                        (format!("{missing_steps} steps left"), p.ink(theme::ACCENT))
                                     };
                                     ui.label(
-                                        RichText::new(format!("{persona_count} {noun}"))
+                                        RichText::new(status_txt)
                                             .monospace()
                                             .size(11.5_f32)
-                                            .color(p.muted),
+                                            .color(status_col),
                                     );
                                 });
                             }
@@ -2612,18 +3178,9 @@ impl App {
                     columns[0].spacing_mut().item_spacing.x = gap;
                     columns[1].spacing_mut().item_spacing.x = gap;
                     self.setup_people(&mut columns[0], progress.ensemble_ready);
-                    if matches!(
-                        self.provider_route,
-                        ProviderRoute::LocalLlm | ProviderRoute::ColabCli
-                    ) {
-                        columns[0].add_space(12.0_f32);
-                        self.setup_brief_and_workspace(&mut columns[0], ctx, &progress);
-                        self.setup_connection(&mut columns[1], ctx, progress.connection_ready);
-                    } else {
-                        self.setup_connection(&mut columns[1], ctx, progress.connection_ready);
-                        columns[1].add_space(12.0_f32);
-                        self.setup_brief_and_workspace(&mut columns[1], ctx, &progress);
-                    }
+                    columns[0].add_space(5.0_f32);
+                    self.setup_brief_and_workspace(&mut columns[0], ctx, &progress);
+                    self.setup_connection(&mut columns[1], ctx, progress.connection_ready);
                 });
             });
         } else {
@@ -3039,18 +3596,31 @@ impl App {
                                         );
                                     } else {
                                         let summary = format!(
-                                            "Still needed: {}",
+                                            "Still needed: {} →",
                                             progress.missing.join(" · ")
                                         );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&summary)
-                                                    .size(12.5_f32)
-                                                    .color(p.ink(theme::ACCENT)),
+                                        let target_step = if !progress.ensemble_ready {
+                                            0usize
+                                        } else if !progress.connection_ready {
+                                            1usize
+                                        } else {
+                                            2usize
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    design::semibold(&summary, 12.5_f32)
+                                                        .color(p.ink(theme::ACCENT)),
+                                                )
+                                                .frame(false)
+                                                .truncate(),
                                             )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(summary);
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!("{summary} (click to jump to step)"))
+                                            .clicked()
+                                        {
+                                            self.scroll_to_step = Some(target_step);
+                                        }
                                     }
                                 },
                             );
@@ -3119,18 +3689,23 @@ impl App {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
 
-        // Compact author credit row
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0_f32;
+        // Compact author credit row with origin attribution cue
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
             let lbl = ui.label(design::semibold("Author credit", 12.5_f32).color(p.text));
-            let edit_w = ui.available_width().max(100.0_f32);
+            let edit_w = (ui.available_width() * 0.42_f32).clamp(130.0_f32, 200.0_f32);
             ui.add(
                 egui::TextEdit::singleline(&mut self.operator)
                     .font(egui::FontId::proportional(14.0_f32))
-                    .hint_text("Your name on starting profiles")
+                    .hint_text("Your name on E0 seed scrolls")
                     .desired_width(edit_w),
             )
             .labelled_by(lbl.id);
+            ui.label(
+                RichText::new("Attributed on E0 seed · retired at Epoch 1")
+                    .size(11.5_f32)
+                    .color(p.muted_subtle()),
+            );
         });
         if self.operator.trim().is_empty() {
             ui.add_space(2.0_f32);
@@ -3142,7 +3717,7 @@ impl App {
         }
 
         // Tactile Casting Table Toolbar: Ensemble segmented switcher + single `+ Add persona ▾` menu
-        ui.add_space(10.0_f32);
+        ui.add_space(4.0_f32);
         let mut preset_choice = if matches_preset(&self.personas, &PRESET_FOUR_DIVERSE) {
             EnsemblePresetChoice::FourDiverse
         } else if matches_preset(&self.personas, &PRESET_FIVE_DIVERSE) {
@@ -3339,7 +3914,7 @@ impl App {
             }
         }
 
-        ui.add_space(10.0_f32);
+        ui.add_space(4.0_f32);
         let persona_ids = persona_slug_ids(&self.personas);
         let mut remove = None;
         let mut toggle_expand: Option<usize> = None;
@@ -3350,410 +3925,89 @@ impl App {
             .then(|| self.openrouter_models["models"].as_array())
             .flatten();
 
-        for (i, persona) in self.personas.iter_mut().enumerate() {
-            let slug_id = &persona_ids[i];
-            let color = neural::persona_color(slug_id);
-            let is_expanded = self.expanded_persona == Some(i);
-            let card_fill = p.panel.lerp_to_gamma(
-                color,
-                if is_expanded {
-                    if dark { 0.09_f32 } else { 0.055_f32 }
-                } else if dark {
-                    0.045_f32
+        let collapsed_count = self
+            .personas
+            .len()
+            .saturating_sub(usize::from(self.expanded_persona.is_some()));
+        let avail_w = ui.available_width();
+        let use_two_col = collapsed_count >= 2 && avail_w >= 520.0_f32;
+        let col_gap = 6.0_f32;
+        let tile_w = ((avail_w - col_gap) * 0.5_f32).floor().max(1.0_f32);
+        let expanded_persona = self.expanded_persona;
+        let personas = &mut self.personas;
+
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0_f32;
+            let mut idx = 0usize;
+            while idx < personas.len() {
+                let is_expanded = expanded_persona == Some(idx);
+                if !use_two_col || is_expanded {
+                    render_full_persona_card(
+                        ui,
+                        idx,
+                        &mut personas[idx],
+                        &persona_ids[idx],
+                        is_expanded,
+                        can_remove,
+                        provider_route,
+                        openrouter_free_only,
+                        openrouter_models_ref,
+                        p,
+                        dark,
+                        &mut toggle_expand,
+                        &mut remove,
+                    );
+                    idx += 1;
                 } else {
-                    0.028_f32
-                },
-            );
-            let ink = p.ink_on(color, card_fill);
-            let border_col = if is_expanded {
-                p.border.lerp_to_gamma(
-                    color,
-                    if dark { 0.45_f32 } else { 0.36_f32 },
-                )
-            } else {
-                p.border
-            };
-
-            ui.push_id(i, |ui| {
-                let card = egui::Frame::new()
-                    .fill(card_fill)
-                    .stroke(egui::Stroke::new(1.0_f32, border_col))
-                    .corner_radius(9)
-                    .inner_margin(egui::Margin {
-                        left: 14,
-                        right: 12,
-                        top: 9,
-                        bottom: 9,
-                    })
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal_top(|ui| {
-                            let (mark, mark_resp) = ui.allocate_exact_size(
-                                egui::Vec2::splat(52.0_f32),
-                                egui::Sense::click(),
+                    let right_idx = (idx + 1 < personas.len()
+                        && expanded_persona != Some(idx + 1))
+                    .then_some(idx + 1);
+                    let shows_model = |draft: &PersonaDraft| {
+                        !matches!(
+                            provider_route,
+                            ProviderRoute::LocalLlm | ProviderRoute::ColabCli
+                        ) && !draft.model.trim().is_empty()
+                    };
+                    let row_has_model = shows_model(&personas[idx])
+                        || right_idx.is_some_and(|r| shows_model(&personas[r]));
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = col_gap;
+                        render_collapsed_persona_tile(
+                            ui,
+                            idx,
+                            &personas[idx],
+                            &persona_ids[idx],
+                            tile_w,
+                            row_has_model,
+                            can_remove,
+                            provider_route,
+                            p,
+                            dark,
+                            &mut toggle_expand,
+                            &mut remove,
+                        );
+                        if let Some(r) = right_idx {
+                            render_collapsed_persona_tile(
+                                ui,
+                                r,
+                                &personas[r],
+                                &persona_ids[r],
+                                tile_w,
+                                row_has_model,
+                                can_remove,
+                                provider_route,
+                                p,
+                                dark,
+                                &mut toggle_expand,
+                                &mut remove,
                             );
-                            let crystal_spec = seeded_crystal_spec(
-                                &format!("draft-{slug_id}-{}", persona.name.trim()),
-                                persona.profile.trim(),
-                                1,
-                            );
-                            design::persona_sigil(ui, mark, &persona.name, color, &crystal_spec);
-                            if mark_resp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(
-                                    "Live seeded Optical Astrolabe — click to toggle starting character editor.",
-                                )
-                                .clicked()
-                            {
-                                toggle_expand = Some(i);
-                            }
-
-                            ui.add_space(6.0_f32);
-                            ui.vertical(|ui| {
-                                ui.set_width(ui.available_width());
-                                // Row 1: Editable name + temperament tag on left; Edit seed toggle + quiet × on right
-                                let header_row = egui::vec2(
-                                    ui.available_width().max(1.0_f32),
-                                    ui.spacing().interact_size.y.max(26.0_f32),
-                                );
-                                ui.allocate_ui_with_layout(
-                                    header_row,
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0_f32;
-                                        if can_remove
-                                            && theme::icon_button(
-                                                ui,
-                                                theme::Icon::Close,
-                                                "Remove persona",
-                                            )
-                                            .clicked()
-                                        {
-                                            remove = Some(i);
-                                        }
-                                        let toggle_lbl = if is_expanded {
-                                            "Done ▴"
-                                        } else {
-                                            "Edit seed ▾"
-                                        };
-                                        if theme::ghost_btn(ui, toggle_lbl)
-                                            .on_hover_text(if is_expanded {
-                                                "Collapse starting character editor"
-                                            } else {
-                                                "Expand to edit starting character or swap temperament"
-                                            })
-                                            .clicked()
-                                        {
-                                            toggle_expand = Some(i);
-                                        }
-                                        let left_w = ui.available_width().max(1.0_f32);
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(left_w, header_row.y),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing.x = 7.0_f32;
-                                                let name_w = (left_w * 0.56_f32)
-                                                    .clamp(64.0_f32, 180.0_f32)
-                                                    .min((left_w - 8.0_f32).max(40.0_f32));
-                                                ui.add(
-                                                    egui::TextEdit::singleline(&mut persona.name)
-                                                        .font(egui::FontId::proportional(14.0_f32))
-                                                        .hint_text(format!("Persona {}", i + 1))
-                                                        .desired_width(name_w),
-                                                );
-                                                if let Some(preset) =
-                                                    preset_for_profile(&persona.profile)
-                                                {
-                                                    design::pill_tag(
-                                                        ui,
-                                                        preset.temperament,
-                                                        color,
-                                                        true,
-                                                        false,
-                                                    );
-                                                } else if persona.profile.trim().is_empty() {
-                                                    design::pill_tag(
-                                                        ui,
-                                                        "Needs seed",
-                                                        theme::ACCENT,
-                                                        true,
-                                                        true,
-                                                    );
-                                                } else {
-                                                    design::pill_tag(
-                                                        ui,
-                                                        "Custom",
-                                                        color,
-                                                        true,
-                                                        false,
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    },
-                                );
-
-                                // Row 2 (collapsed): concise 2-line seed preview, click-to-expand
-                                if !is_expanded {
-                                    ui.add_space(3.0_f32);
-                                    let preview = preview_seed_lines(&persona.profile);
-                                    let (text, col) = if preview.is_empty() {
-                                        (
-                                            "Click Edit seed to describe traits, voice, and behavioral tendencies (required).".to_owned(),
-                                            p.ink_on(theme::ACCENT, card_fill),
-                                        )
-                                    } else {
-                                        (preview, p.muted)
-                                    };
-                                    let prev_resp = ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(text).size(12.0_f32).color(col),
-                                            )
-                                            .wrap()
-                                            .selectable(false)
-                                            .sense(egui::Sense::click()),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text("Click to edit starting character");
-                                    if prev_resp.clicked() {
-                                        toggle_expand = Some(i);
-                                    }
-                                    if !matches!(
-                                        provider_route,
-                                        ProviderRoute::LocalLlm | ProviderRoute::ColabCli
-                                    ) && !persona.model.trim().is_empty()
-                                    {
-                                        ui.add_space(2.0_f32);
-                                        ui.label(
-                                            RichText::new(format!("Model: {}", persona.model.trim()))
-                                                .monospace()
-                                                .size(11.0_f32)
-                                                .color(p.muted),
-                                        );
-                                    }
-                                }
-                            });
-                        });
-
-                        // Expanded progressive-disclosure drawer: seed prose + temperament swap + optional model
-                        if is_expanded {
-                            ui.add_space(8.0_f32);
-                            design::divider_h(ui);
-                            ui.add_space(7.0_f32);
-                            let char_label = ui
-                                .horizontal(|ui| {
-                                    let label = ui.label(
-                                        design::semibold("Starting character", 12.5_f32)
-                                            .color(p.text),
-                                    );
-                                    design::action_at_right(ui, |ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0_f32;
-                                        ui.menu_button(
-                                            RichText::new("Swap temperament ▾")
-                                                .size(11.5_f32)
-                                                .color(p.muted),
-                                            |ui| {
-                                                egui::Frame::new()
-                                                    .inner_margin(egui::Margin::symmetric(8, 4))
-                                                    .show(ui, |ui| {
-                                                        ui.with_layout(
-                                                            egui::Layout::top_down(
-                                                                egui::Align::LEFT,
-                                                            ),
-                                                            |ui| {
-                                                                ui.set_min_width(336.0_f32);
-                                                                ui.label(
-                                                                    RichText::new(
-                                                                        "Swap this slot to a built-in temperament seed",
-                                                                    )
-                                                                    .size(11.0_f32)
-                                                                    .color(p.muted),
-                                                                );
-                                                                ui.add_space(4.0_f32);
-                                                                for preset in TEMPERAMENT_PRESETS {
-                                                                    let active = persona
-                                                                        .profile
-                                                                        .trim()
-                                                                        == preset.profile;
-                                                                    let preset_hue =
-                                                                        neural::persona_color(
-                                                                            &slugify_persona_name(
-                                                                                preset.name,
-                                                                            ),
-                                                                        );
-                                                                    let preset_ink =
-                                                                        p.ink(preset_hue);
-                                                                    let title = if active {
-                                                                        format!(
-                                                                            "✓ {} · {}",
-                                                                            preset.name,
-                                                                            preset.temperament
-                                                                        )
-                                                                    } else {
-                                                                        format!(
-                                                                            "{} · {}",
-                                                                            preset.name,
-                                                                            preset.temperament
-                                                                        )
-                                                                    };
-                                                                    if ui
-                                                                        .selectable_label(
-                                                                            active,
-                                                                            design::semibold(
-                                                                                &title, 12.5_f32,
-                                                                            )
-                                                                            .color(if active {
-                                                                                p.text
-                                                                            } else {
-                                                                                preset_ink
-                                                                            }),
-                                                                        )
-                                                                        .on_hover_cursor(
-                                                                            egui::CursorIcon::PointingHand,
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        persona.name =
-                                                                            preset.name.to_owned();
-                                                                        persona.profile = preset
-                                                                            .profile
-                                                                            .to_owned();
-                                                                        ui.close();
-                                                                    }
-                                                                    ui.label(
-                                                                        RichText::new(
-                                                                            preset.traits,
-                                                                        )
-                                                                        .size(11.0_f32)
-                                                                        .color(p.muted),
-                                                                    );
-                                                                    ui.add_space(3.0_f32);
-                                                                }
-                                                            },
-                                                        );
-                                                    });
-                                            },
-                                        )
-                                        .response
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-
-                                        let trimmed_len = persona.profile.trim().chars().count();
-                                        if trimmed_len == 0 {
-                                            ui.label(
-                                                RichText::new("Required")
-                                                    .size(11.5_f32)
-                                                    .color(p.ink_on(theme::ACCENT, card_fill)),
-                                            );
-                                        } else {
-                                            let char_noun =
-                                                if trimmed_len == 1 { "char" } else { "chars" };
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "id: {slug_id} · {trimmed_len} {char_noun}"
-                                                ))
-                                                .size(11.5_f32)
-                                                .color(p.muted),
-                                            );
-                                        }
-                                    });
-                                    label
-                                })
-                                .inner;
-                            ui.add_space(4.0_f32);
-                            ui.add(
-                                egui::TextEdit::multiline(&mut persona.profile)
-                                    .font(egui::FontId::proportional(14.0_f32))
-                                    .desired_rows(4)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text(
-                                        "Describe their traits, temperament, voice, and behavioral tendencies.",
-                                    ),
-                            )
-                            .labelled_by(char_label.id);
-
-                            if provider_route == ProviderRoute::ColabCli {
-                                ui.add_space(6.0_f32);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(
-                                            "Google Colab serves one shared active model for the workspace.",
-                                        )
-                                        .size(11.5_f32)
-                                        .color(p.muted),
-                                    )
-                                    .wrap(),
-                                );
-                            } else if provider_route != ProviderRoute::LocalLlm
-                                && (provider_route == ProviderRoute::OpenRouter
-                                    || !persona.model.trim().is_empty())
-                            {
-                                ui.add_space(6.0_f32);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new("Model (optional)")
-                                            .size(12.0_f32)
-                                            .color(p.muted),
-                                    );
-                                    if let Some(models) =
-                                        openrouter_models_ref.filter(|m| !m.is_empty())
-                                    {
-                                        let selected = if persona.model.trim().is_empty() {
-                                            "Workspace default"
-                                        } else {
-                                            persona.model.trim()
-                                        };
-                                        egui::ComboBox::from_id_salt(("persona-model", i))
-                                            .selected_text(selected)
-                                            .width(240.0_f32)
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(
-                                                    &mut persona.model,
-                                                    String::new(),
-                                                    "Workspace default",
-                                                );
-                                                for choice in models {
-                                                    if openrouter_free_only
-                                                        && choice["is_free"] != true
-                                                    {
-                                                        continue;
-                                                    }
-                                                    if let Some(slug) = choice["slug"].as_str() {
-                                                        let label = if choice["is_free"] == true {
-                                                            format!("[FREE] {slug}")
-                                                        } else {
-                                                            slug.to_owned()
-                                                        };
-                                                        ui.selectable_value(
-                                                            &mut persona.model,
-                                                            slug.to_owned(),
-                                                            label,
-                                                        );
-                                                    }
-                                                }
-                                            });
-                                    }
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut persona.model)
-                                            .font(egui::FontId::proportional(14.0_f32))
-                                            .hint_text("Inherit workspace default model")
-                                            .desired_width(210.0_f32),
-                                    );
-                                });
-                            }
                         }
                     });
-                let rect = card.response.rect;
-                if rect.height() > 22.0_f32 {
-                    let bar = egui::Rect::from_min_max(
-                        egui::Pos2::new(rect.left() + 2.0_f32, rect.top() + 8.0_f32),
-                        egui::Pos2::new(rect.left() + 4.5_f32, rect.bottom() - 8.0_f32),
-                    );
-                    ui.painter().rect_filled(bar, 2, ink);
+                    idx += if right_idx.is_some() { 2 } else { 1 };
                 }
-            });
-            ui.add_space(7.0_f32);
-        }
+            }
+        });
+        ui.add_space(2.0_f32);
 
         let updated_ids = persona_slug_ids(&self.personas);
         for (old_id, new_id) in persona_ids.iter().zip(updated_ids.iter()) {
@@ -3850,7 +4104,26 @@ impl App {
                     }
                 }
             });
+            ui.add_space(1.0_f32);
         }
+        // Curtain of Birth provenance strip
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            let (dot_r, _) =
+                ui.allocate_exact_size(egui::vec2(7.0_f32, 14.0_f32), egui::Sense::hover());
+            ui.painter()
+                .circle_filled(dot_r.center(), 2.8_f32, p.ink(p.purple));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Seeds birth private 18→12 compasses (M0) behind a locked curtain — before briefs or peers — then retire to archive.",
+                    )
+                    .size(11.5_f32)
+                    .color(p.muted_subtle()),
+                )
+                .wrap(),
+            );
+        });
     }
 
     fn setup_connection(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, route_ready: bool) {
@@ -3878,8 +4151,8 @@ impl App {
         let resp = onboarding_card(
             ui,
             "02 · Connection",
-            "Model connection",
-            "Select how personas authenticate and reach a reasoning model.",
+            "Shared reasoning engine",
+            "One direct model connection shared by all colleagues — each private compass steers it upstream before planning.",
             Some(badge),
             card_complete,
             |ui| self.setup_connection_body(ui, ctx),
@@ -4323,17 +4596,49 @@ impl App {
                     } else {
                         trimmed_effort.to_owned()
                     };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.vertical(|ui| {
+                    let model_missing = trimmed_model.is_empty();
+                    let gap = 10.0_f32;
+                    let total_w = ui.available_width().max(220.0_f32);
+                    let wide_row = total_w >= 340.0_f32;
+                    let model_w = if wide_row {
+                        ((total_w - gap) * 0.62_f32).floor().max(150.0_f32)
+                    } else {
+                        total_w
+                    };
+                    let effort_w = if wide_row {
+                        (total_w - gap - model_w).max(110.0_f32)
+                    } else {
+                        total_w
+                    };
+                    let paint_model_picker = |ui: &mut egui::Ui,
+                                              model: &mut String,
+                                              effort: &mut String| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
                             ui.label(design::semibold("Model", 12.5_f32).color(p.text));
+                            if model_missing {
+                                design::pill_tag(ui, "Required", theme::ACCENT, true, false);
+                            }
+                        });
+                        ui.add_space(3.0_f32);
+                        ui.scope(|ui| {
+                            if model_missing {
+                                let accent_stroke =
+                                    egui::Stroke::new(1.25_f32, p.border_for(theme::ACCENT));
+                                ui.visuals_mut().widgets.inactive.bg_stroke = accent_stroke;
+                                ui.visuals_mut().widgets.hovered.bg_stroke =
+                                    egui::Stroke::new(1.35_f32, p.ink(theme::ACCENT));
+                            }
                             egui::ComboBox::from_id_salt("new-model")
+                                .width(model_w)
+                                .truncate()
                                 .selected_text(selected_display.as_str())
                                 .show_ui(ui, |ui| {
                                     for choice in models {
                                         if let Some(slug) = choice["slug"].as_str() {
                                             if ui
                                                 .selectable_value(
-                                                    &mut self.model,
+                                                    model,
                                                     slug.into(),
                                                     choice["display_name"].as_str().unwrap_or(slug),
                                                 )
@@ -4353,7 +4658,7 @@ impl App {
                                                             .collect()
                                                     })
                                                     .unwrap_or_default();
-                                                let current_effort = self.effort.trim();
+                                                let current_effort = effort.trim();
                                                 let unsupported = !choice_efforts.is_empty()
                                                     && !choice_efforts
                                                         .iter()
@@ -4364,7 +4669,7 @@ impl App {
                                                         .unwrap_or("")
                                                         .trim();
                                                     if !def.is_empty() {
-                                                        self.effort = def.into();
+                                                        *effort = def.into();
                                                     }
                                                 }
                                             }
@@ -4372,23 +4677,37 @@ impl App {
                                     }
                                 });
                         });
-                        ui.vertical(|ui| {
-                            ui.label(
-                                design::semibold("Reasoning effort", 12.5_f32).color(p.text),
-                            );
-                            egui::ComboBox::from_id_salt("new-effort")
-                                .selected_text(effort_selected.as_str())
-                                .show_ui(ui, |ui| {
-                                    for label in &effort_choices {
-                                        ui.selectable_value(
-                                            &mut self.effort,
-                                            label.clone(),
-                                            label.as_str(),
-                                        );
-                                    }
-                                });
+                    };
+                    let paint_effort_picker = |ui: &mut egui::Ui, effort: &mut String| {
+                        ui.label(design::semibold("Reasoning effort", 12.5_f32).color(p.text));
+                        ui.add_space(3.0_f32);
+                        egui::ComboBox::from_id_salt("new-effort")
+                            .width(effort_w)
+                            .truncate()
+                            .selected_text(effort_selected.as_str())
+                            .show_ui(ui, |ui| {
+                                for label in &effort_choices {
+                                    ui.selectable_value(effort, label.clone(), label.as_str());
+                                }
+                            });
+                    };
+                    if wide_row {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.vertical(|ui| {
+                                ui.set_width(model_w);
+                                paint_model_picker(ui, &mut self.model, &mut self.effort);
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(effort_w);
+                                paint_effort_picker(ui, &mut self.effort);
+                            });
                         });
-                    });
+                    } else {
+                        paint_model_picker(ui, &mut self.model, &mut self.effort);
+                        ui.add_space(6.0_f32);
+                        paint_effort_picker(ui, &mut self.effort);
+                    }
                 } else {
                     model_and_effort_fields(
                         ui,
@@ -4442,7 +4761,13 @@ impl App {
                         });
                 }
                 ui.add_space(6.0_f32);
-                ui.collapsing("Advanced Codex paths & manual model override", |ui| {
+                egui::CollapsingHeader::new(
+                    RichText::new("Advanced Codex paths & manual model override")
+                        .size(12.0_f32)
+                        .color(p.muted),
+                )
+                .id_salt("wizard-codex-advanced")
+                .show(ui, |ui| {
                     ui.add_space(4.0_f32);
                     field(ui, "Codex executable", &mut self.codex.executable);
                     ui.add_space(4.0_f32);
@@ -4487,15 +4812,15 @@ impl App {
         };
         let (card_eyebrow, card_title, card_subtitle) = if is_social {
             (
-                "03 · Evening Tea",
+                "03 · Opening",
                 "Evening Tea",
-                "Open an unhurried social conversation with no assigned deliverables — topic is optional.",
+                "Unhurried fellowship with zero assigned deliverables — opening topic is optional.",
             )
         } else {
             (
-                "03 · Brief",
-                "Opening brief",
-                "Describe a first task to issue as soon as the studio opens, or leave blank to explore first.",
+                "03 · Opening",
+                "Opening door",
+                "Commission a first task, open an Evening Tea, or leave blank to enter a quiet studio.",
             )
         };
         let resp = onboarding_card(
@@ -4512,12 +4837,8 @@ impl App {
                     "create-opening-kind",
                     &mut self.opening_kind,
                     &[
-                        (OpeningKind::Task, "Task brief", None),
-                        (
-                            OpeningKind::Social,
-                            "Evening Tea (Open conversation)",
-                            None,
-                        ),
+                        (OpeningKind::Task, "Task commission", None),
+                        (OpeningKind::Social, "Evening Tea", None),
                     ],
                     Some(if is_social { p.purple } else { theme::ACCENT }),
                 ) {
@@ -4544,7 +4865,7 @@ impl App {
                 }
                 let is_social = self.opening_kind == OpeningKind::Social;
                 let has_opening = is_social || !self.initial_brief.trim().is_empty();
-                ui.add_space(8.0_f32);
+                ui.add_space(2.0_f32);
                 let hint_text = if is_social {
                     "Optional topic or prompt for Evening Tea (leave blank for an open room)…"
                 } else {
@@ -4553,7 +4874,7 @@ impl App {
                 let brief_resp = ui.add(
                     egui::TextEdit::multiline(&mut self.initial_brief)
                         .font(egui::FontId::proportional(14.0_f32))
-                        .desired_rows(if has_opening { 2 } else { 3 })
+                        .desired_rows(2)
                         .desired_width(f32::INFINITY)
                         .hint_text(hint_text),
                 );
@@ -4565,7 +4886,7 @@ impl App {
                 if has_opening {
                     let (invited_names, _) = self.invited_and_hallway_names(&persona_ids);
                     let has_invitees = !invited_names.is_empty();
-                    ui.add_space(6.0_f32);
+                    ui.add_space(2.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         let auto_label = match invited_names.as_slice() {
                             [single] => {
@@ -4601,252 +4922,316 @@ impl App {
 
                 if !persona_ids.is_empty() {
                     let dark = ui.visuals().dark_mode;
-                    let scope_hue = if is_social { p.purple } else { p.accent };
-                    let total = persona_ids.len();
-                    let mut scope_pills: Vec<(usize, String, String)> = Vec::new();
-                    scope_pills.push((
-                        1,
-                        "Solo (1)".to_owned(),
-                        "Invite 1 colleague to start (others stay in the quiet hallway)".to_owned(),
-                    ));
-                    if total >= 2 {
+                    let show_picker = has_opening || self.show_opening_invitees;
+                    if !show_picker {
+                        let (invited_names, hallway_names) =
+                            self.invited_and_hallway_names(&persona_ids);
+                        ui.add_space(2.0_f32);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if theme::ghost_btn(ui, "Change ▾")
+                                    .on_hover_text("Customize which colleagues receive the first invitation")
+                                    .clicked()
+                                {
+                                    self.show_opening_invitees = true;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let summary = if invited_names.is_empty() {
+                                            format!(
+                                                "First invitation: Open studio · {} quiet neighbors",
+                                                hallway_names.len()
+                                            )
+                                        } else if hallway_names.is_empty() {
+                                            format!(
+                                                "First invitation (when brief added): {}",
+                                                invited_names.join(", ")
+                                            )
+                                        } else {
+                                            format!(
+                                                "First invitation (when brief added): {} · {} quiet {}",
+                                                invited_names.join(", "),
+                                                hallway_names.len(),
+                                                if hallway_names.len() == 1 {
+                                                    "neighbor"
+                                                } else {
+                                                    "neighbors"
+                                                }
+                                            )
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(summary)
+                                                    .size(11.5_f32)
+                                                    .color(p.muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    } else {
+                        let scope_hue = if is_social { p.purple } else { p.accent };
+                        let total = persona_ids.len();
+                        let mut scope_pills: Vec<(usize, String, String)> = Vec::new();
                         scope_pills.push((
-                            2,
-                            "Pair (2)".to_owned(),
-                            "Invite 2 colleagues to start together".to_owned(),
+                            1,
+                            "Solo (1)".to_owned(),
+                            "Invite 1 colleague to start (others stay in the quiet hallway)".to_owned(),
                         ));
-                    }
-                    if total >= 3 {
+                        if total >= 2 {
+                            scope_pills.push((
+                                2,
+                                "Pair (2)".to_owned(),
+                                "Invite 2 colleagues to start together".to_owned(),
+                            ));
+                        }
+                        if total >= 3 {
+                            scope_pills.push((
+                                3,
+                                "Trio (3)".to_owned(),
+                                "Invite 3 colleagues to start together".to_owned(),
+                            ));
+                        }
+                        if total > 3 {
+                            scope_pills.push((
+                                total,
+                                format!("All ({total})"),
+                                format!("Invite all {total} colleagues in this studio"),
+                            ));
+                        }
                         scope_pills.push((
-                            3,
-                            "Trio (3)".to_owned(),
-                            "Invite 3 colleagues to start together".to_owned(),
+                            0,
+                            "Open studio (0)".to_owned(),
+                            "Open the studio with zero initial invitees so colleagues can be invited voluntarily later".to_owned(),
                         ));
-                    }
-                    if total > 3 {
-                        scope_pills.push((
-                            total,
-                            format!("All ({total})"),
-                            format!("Invite all {total} colleagues in this studio"),
-                        ));
-                    }
-                    scope_pills.push((
-                        0,
-                        "Open studio (0)".to_owned(),
-                        "Open the studio with zero initial invitees so colleagues can be invited voluntarily later".to_owned(),
-                    ));
 
-                    let mut clicked_scope: Option<usize> = None;
-                    let mut toggle_invitee: Option<(String, bool)> = None;
+                        let mut clicked_scope: Option<usize> = None;
+                        let mut toggle_invitee: Option<(String, bool)> = None;
 
-                    ui.add_space(7.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
-                        ui.label(
-                            design::semibold("Who enters the room", 12.0_f32).color(p.text),
-                        );
-                        for (target_count, label, tip) in &scope_pills {
-                            let active = self.initial_invitees.len() == *target_count;
-                            let fill = if active {
-                                p.panel.lerp_to_gamma(
-                                    scope_hue,
-                                    if dark { 0.20_f32 } else { 0.12_f32 },
+                        ui.add_space(2.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                            ui.label(
+                                design::semibold("First invitation", 12.0_f32).color(p.text),
+                            );
+                            for (target_count, label, tip) in &scope_pills {
+                                let active = self.initial_invitees.len() == *target_count;
+                                let fill = if active {
+                                    p.panel.lerp_to_gamma(
+                                        scope_hue,
+                                        if dark { 0.20_f32 } else { 0.12_f32 },
+                                    )
+                                } else {
+                                    p.field
+                                };
+                                let text_ink = if active {
+                                    p.ink_on(scope_hue, fill)
+                                } else {
+                                    p.muted
+                                };
+                                let stroke_color = if active {
+                                    p.border.lerp_to_gamma(scope_hue, 0.60_f32)
+                                } else {
+                                    p.border
+                                };
+                                let text = if active {
+                                    design::semibold(label.as_str(), 11.0_f32).color(text_ink)
+                                } else {
+                                    design::medium(label.as_str(), 11.0_f32).color(text_ink)
+                                };
+                                let btn = egui::Button::new(text)
+                                    .fill(fill)
+                                    .stroke(egui::Stroke::new(1.0_f32, stroke_color))
+                                    .corner_radius(10)
+                                    .min_size(egui::vec2(0.0_f32, 21.0_f32));
+                                if ui
+                                    .add(btn)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(tip.as_str())
+                                    .clicked()
+                                {
+                                    clicked_scope = Some(*target_count);
+                                }
+                            }
+                            if !has_opening && theme::ghost_btn(ui, "Hide ▴").clicked() {
+                                self.show_opening_invitees = false;
+                            }
+                        });
+
+                        ui.add_space(4.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                            for (idx, (persona, slug_id)) in
+                                self.personas.iter().zip(persona_ids.iter()).enumerate()
+                            {
+                                let selected = self.initial_invitees.contains(slug_id.as_str());
+                                let hue = neural::persona_color(slug_id);
+                                let fill = if selected {
+                                    p.panel
+                                        .lerp_to_gamma(hue, if dark { 0.22_f32 } else { 0.14_f32 })
+                                } else {
+                                    p.field
+                                };
+                                let text_ink = if selected {
+                                    p.ink_on(hue, fill)
+                                } else {
+                                    p.muted
+                                };
+                                let stroke_color = if selected {
+                                    p.border.lerp_to_gamma(hue, 0.65_f32)
+                                } else {
+                                    p.border
+                                };
+                                let display_name = persona_display_name(persona, idx);
+                                let chip_label = if selected {
+                                    format!("✓ {display_name}")
+                                } else {
+                                    display_name.clone()
+                                };
+                                let btn = egui::Button::new(
+                                    design::semibold(&chip_label, 11.5_f32).color(text_ink),
                                 )
-                            } else {
-                                p.field
-                            };
-                            let text_ink = if active {
-                                p.ink_on(scope_hue, fill)
-                            } else {
-                                p.muted
-                            };
-                            let stroke_color = if active {
-                                p.border.lerp_to_gamma(scope_hue, 0.60_f32)
-                            } else {
-                                p.border
-                            };
-                            let text = if active {
-                                design::semibold(label.as_str(), 11.0_f32).color(text_ink)
-                            } else {
-                                design::medium(label.as_str(), 11.0_f32).color(text_ink)
-                            };
-                            let btn = egui::Button::new(text)
                                 .fill(fill)
                                 .stroke(egui::Stroke::new(1.0_f32, stroke_color))
-                                .corner_radius(10)
-                                .min_size(egui::vec2(0.0_f32, 21.0_f32));
-                            if ui
-                                .add(btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(tip.as_str())
-                                .clicked()
-                            {
-                                clicked_scope = Some(*target_count);
+                                .corner_radius(11)
+                                .min_size(egui::vec2(0.0_f32, 22.0_f32));
+                                let activity_noun = if is_social {
+                                    "Evening Tea conversation"
+                                } else {
+                                    "opening commission"
+                                };
+                                let tip = if selected {
+                                    format!("Remove {display_name} from the {activity_noun}")
+                                } else {
+                                    format!("Invite {display_name} to the {activity_noun}")
+                                };
+                                if ui
+                                    .add(btn)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    toggle_invitee = Some((slug_id.clone(), selected));
+                                }
                             }
-                        }
-                    });
+                        });
 
-                    ui.add_space(5.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
-                        for (idx, (persona, slug_id)) in
-                            self.personas.iter().zip(persona_ids.iter()).enumerate()
-                        {
-                            let selected = self.initial_invitees.contains(slug_id.as_str());
-                            let hue = neural::persona_color(slug_id);
-                            let fill = if selected {
-                                p.panel
-                                    .lerp_to_gamma(hue, if dark { 0.22_f32 } else { 0.14_f32 })
+                        if let Some(target_count) = clicked_scope {
+                            if target_count == 0 {
+                                self.initial_invitees.clear();
+                                self.invitees_unassigned = true;
                             } else {
-                                p.field
-                            };
-                            let text_ink = if selected {
-                                p.ink_on(hue, fill)
+                                self.initial_invitees =
+                                    persona_ids.iter().take(target_count).cloned().collect();
+                                self.invitees_unassigned = false;
+                            }
+                            self.invitees_customized = true;
+                        } else if let Some((slug_id, was_selected)) = toggle_invitee {
+                            if was_selected {
+                                self.initial_invitees.remove(&slug_id);
+                                self.invitees_unassigned = self.initial_invitees.is_empty();
                             } else {
+                                self.initial_invitees.insert(slug_id);
+                                self.invitees_unassigned = false;
+                            }
+                            self.invitees_customized = true;
+                        }
+
+                        let (invited_names, hallway_names) =
+                            self.invited_and_hallway_names(&persona_ids);
+                        ui.add_space(4.0_f32);
+                        let mut room_job = egui::text::LayoutJob::default();
+                        let room_fmt = egui::TextFormat {
+                            font_id: egui::FontId::new(12.0_f32, theme::font_semibold()),
+                            color: if invited_names.is_empty() {
                                 p.muted
-                            };
-                            let stroke_color = if selected {
-                                p.border.lerp_to_gamma(hue, 0.65_f32)
                             } else {
-                                p.border
-                            };
-                            let display_name = persona_display_name(persona, idx);
-                            let chip_label = if selected {
-                                format!("✓ {display_name}")
-                            } else {
-                                display_name.clone()
-                            };
-                            let btn = egui::Button::new(
-                                design::semibold(&chip_label, 11.5_f32).color(text_ink),
-                            )
-                            .fill(fill)
-                            .stroke(egui::Stroke::new(1.0_f32, stroke_color))
-                            .corner_radius(11)
-                            .min_size(egui::vec2(0.0_f32, 22.0_f32));
-                            let activity_noun = if is_social {
-                                "Evening Tea conversation"
-                            } else {
-                                "opening brief"
-                            };
-                            let tip = if selected {
-                                format!("Remove {display_name} from the {activity_noun}")
-                            } else {
-                                format!("Invite {display_name} to the {activity_noun}")
-                            };
-                            if ui
-                                .add(btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                toggle_invitee = Some((slug_id.clone(), selected));
-                            }
-                        }
-                    });
-
-                    if let Some(target_count) = clicked_scope {
-                        if target_count == 0 {
-                            self.initial_invitees.clear();
-                            self.invitees_unassigned = true;
+                                p.text
+                            },
+                            ..Default::default()
+                        };
+                        let hallway_fmt = egui::TextFormat {
+                            font_id: egui::FontId::proportional(12.0_f32),
+                            color: p.muted,
+                            ..Default::default()
+                        };
+                        if invited_names.is_empty() {
+                            room_job.append("Invited (0)", 0.0_f32, room_fmt);
                         } else {
-                            self.initial_invitees =
-                                persona_ids.iter().take(target_count).cloned().collect();
-                            self.invitees_unassigned = false;
+                            room_job.append(
+                                &format!(
+                                    "Invited ({}): {}",
+                                    invited_names.len(),
+                                    invited_names.join(", ")
+                                ),
+                                0.0_f32,
+                                room_fmt,
+                            );
                         }
-                        self.invitees_customized = true;
-                    } else if let Some((slug_id, was_selected)) = toggle_invitee {
-                        if was_selected {
-                            self.initial_invitees.remove(&slug_id);
-                            self.invitees_unassigned = self.initial_invitees.is_empty();
+                        if hallway_names.is_empty() {
+                            room_job.append(" · Quiet hallway (0)", 0.0_f32, hallway_fmt);
                         } else {
-                            self.initial_invitees.insert(slug_id);
-                            self.invitees_unassigned = false;
+                            room_job.append(
+                                &format!(
+                                    " · Quiet hallway ({}): {}",
+                                    hallway_names.len(),
+                                    hallway_names.join(", ")
+                                ),
+                                0.0_f32,
+                                hallway_fmt,
+                            );
                         }
-                        self.invitees_customized = true;
-                    }
+                        ui.add(egui::Label::new(room_job).wrap());
 
-                    let (invited_names, hallway_names) =
-                        self.invited_and_hallway_names(&persona_ids);
-                    ui.add_space(5.0_f32);
-                    let mut room_job = egui::text::LayoutJob::default();
-                    let room_fmt = egui::TextFormat {
-                        font_id: egui::FontId::new(12.0_f32, theme::font_semibold()),
-                        color: if invited_names.is_empty() {
-                            p.muted
-                        } else {
-                            p.text
-                        },
-                        ..Default::default()
-                    };
-                    let hallway_fmt = egui::TextFormat {
-                        font_id: egui::FontId::proportional(12.0_f32),
-                        color: p.muted,
-                        ..Default::default()
-                    };
-                    if invited_names.is_empty() {
-                        room_job.append("In room (0)", 0.0_f32, room_fmt);
-                    } else {
-                        room_job.append(
-                            &format!(
-                                "In room ({}): {}",
-                                invited_names.len(),
-                                invited_names.join(", ")
-                            ),
-                            0.0_f32,
-                            room_fmt,
-                        );
-                    }
-                    if hallway_names.is_empty() {
-                        room_job.append(" · Quiet hallway (0)", 0.0_f32, hallway_fmt);
-                    } else {
-                        room_job.append(
-                            &format!(
-                                " · Quiet hallway ({}): {}",
-                                hallway_names.len(),
-                                hallway_names.join(", ")
-                            ),
-                            0.0_f32,
-                            hallway_fmt,
-                        );
-                    }
-                    ui.add(egui::Label::new(room_job).wrap());
-
-                    if is_social && invited_names.len() == 1 {
-                        ui.add_space(3.0_f32);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "1 colleague selected — Evening Tea works best with 2+ colleagues so peers can talk with each other.",
+                        if is_social && invited_names.len() == 1 {
+                            ui.add_space(3.0_f32);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "1 colleague invited — Evening Tea works best with 2+ colleagues so peers can talk with each other.",
+                                    )
+                                    .size(11.5_f32)
+                                    .color(p.ink(p.amber)),
                                 )
-                                .size(11.5_f32)
-                                .color(p.ink(p.amber)),
-                            )
-                            .wrap(),
+                                .wrap(),
+                            );
+                        }
+
+                        ui.add_space(3.0_f32);
+                        let note = if invited_names.is_empty() {
+                            "Open studio: no colleagues are invited automatically; everyone stays undisturbed in the quiet hallway until you or a colleague invite them voluntarily."
+                        } else if is_social {
+                            "Only invited colleagues receive this Evening Tea; quiet neighbors stay undisturbed in the hallway until you or a colleague invite them voluntarily."
+                        } else {
+                            "Only invited colleagues receive this opening; quiet neighbors stay undisturbed in the hallway until you or a colleague invite them voluntarily."
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(note).size(11.5_f32).color(p.muted))
+                                .wrap(),
                         );
                     }
-
-                    ui.add_space(3.0_f32);
-                    let note = if invited_names.is_empty() {
-                        "Open studio: no colleagues enter automatically; everyone stays undisturbed in the quiet hallway until you invite them or a colleague invites them voluntarily (peer.invite)."
-                    } else if is_social {
-                        "Only colleagues in the room join this Evening Tea; quiet neighbors stay undisturbed until you invite them or a colleague invites them voluntarily (peer.invite)."
-                    } else {
-                        "Only colleagues in the room start on this brief; quiet neighbors stay undisturbed until you invite them mid-task or a colleague invites them voluntarily (peer.invite)."
-                    };
-                    ui.add(
-                        egui::Label::new(RichText::new(note).size(11.5_f32).color(p.muted)).wrap(),
-                    );
                 }
 
                 // Quiet 1-line auto-synced workspace path caption (expands only when clicked or missing)
-                ui.add_space(10.0_f32);
+                ui.add_space(2.0_f32);
                 design::divider_h(ui);
-                ui.add_space(7.0_f32);
+                ui.add_space(1.0_f32);
 
                 let expanded_folders = self.show_folder_settings || !progress.workspace_ready;
                 let slug_preview = std::path::Path::new(self.working_directory.trim())
                     .file_name()
-                    .map(|n| format!("…/{}", n.to_string_lossy()))
+                    .map(|n| {
+                        let raw = n.to_string_lossy();
+                        if let Some(hex) = raw.strip_prefix("workspace-") {
+                            if hex.len() >= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return format!("Auto (…/workspace-{}…)", &hex[..6]);
+                            }
+                        }
+                        format!("…/{raw}")
+                    })
                     .filter(|s| s.len() > 2)
                     .unwrap_or_else(|| {
                         if self.working_directory.trim().is_empty() {
@@ -4944,6 +5329,866 @@ impl App {
             resp.scroll_to_me(Some(egui::Align::TOP));
         }
     }
+}
+
+fn show_persona_tile_hover(
+    resp: egui::Response,
+    display_name: &str,
+    preset: Option<&'static PersonaPreset>,
+    profile: &str,
+    color: Color32,
+) -> egui::Response {
+    if let Some(preset) = preset {
+        let name = display_name.to_owned();
+        resp.on_hover_ui(move |ui| {
+            let tp = theme::palette(ui);
+            ui.set_max_width(320.0_f32);
+            ui.label(
+                design::semibold(format!("{name} · {}", preset.temperament), 12.5_f32)
+                    .color(tp.text),
+            );
+            ui.add(
+                egui::Label::new(RichText::new(preset.summary).size(12.0_f32).color(tp.muted))
+                    .wrap(),
+            );
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                "↑ ",
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: egui::FontId::new(11.0_f32, theme::font_semibold()),
+                    color: tp.ink(color),
+                    ..Default::default()
+                },
+            );
+            job.append(
+                preset.drives,
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(11.0_f32),
+                    color: tp.text.lerp_to_gamma(tp.muted, 0.25_f32),
+                    ..Default::default()
+                },
+            );
+            job.append(
+                "\n↓ ",
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: egui::FontId::new(11.0_f32, theme::font_semibold()),
+                    color: tp.muted_subtle(),
+                    ..Default::default()
+                },
+            );
+            job.append(
+                preset.restraints,
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(11.0_f32),
+                    color: tp.muted_subtle(),
+                    ..Default::default()
+                },
+            );
+            ui.add(egui::Label::new(job).wrap());
+            ui.add_space(2.0_f32);
+            ui.label(
+                RichText::new("Click to edit E0 seed portrait")
+                    .size(11.0_f32)
+                    .color(tp.muted_subtle()),
+            );
+        })
+    } else if profile.trim().is_empty() {
+        resp.on_hover_text(
+            "Click Edit to author contrastive drives (↑) and restraints (↓) (required).",
+        )
+    } else {
+        let preview = preview_seed_lines(profile);
+        resp.on_hover_ui(move |ui| {
+            let tp = theme::palette(ui);
+            ui.set_max_width(320.0_f32);
+            ui.add(egui::Label::new(RichText::new(&preview).size(12.0_f32).color(tp.text)).wrap());
+            ui.add_space(2.0_f32);
+            ui.label(
+                RichText::new("Click to edit E0 seed portrait")
+                    .size(11.0_f32)
+                    .color(tp.muted_subtle()),
+            );
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_collapsed_persona_tile(
+    ui: &mut egui::Ui,
+    idx: usize,
+    persona: &PersonaDraft,
+    slug_id: &str,
+    tile_w: f32,
+    row_has_model: bool,
+    can_remove: bool,
+    provider_route: ProviderRoute,
+    p: theme::Palette,
+    dark: bool,
+    toggle_expand: &mut Option<usize>,
+    remove: &mut Option<usize>,
+) {
+    let color = neural::persona_color(slug_id);
+    let card_fill = p
+        .panel
+        .lerp_to_gamma(color, if dark { 0.045_f32 } else { 0.028_f32 });
+    let ink = p.ink_on(color, card_fill);
+    let display_name = persona_display_name(persona, idx);
+    let preset = preset_for_profile(&persona.profile);
+    let needs_seed = persona.profile.trim().is_empty();
+    let border_col = if needs_seed {
+        p.border_for(theme::ACCENT)
+    } else {
+        p.border
+    };
+    let model_override = (!matches!(
+        provider_route,
+        ProviderRoute::LocalLlm | ProviderRoute::ColabCli
+    ) && !persona.model.trim().is_empty())
+    .then_some(persona.model.trim());
+
+    ui.vertical(|ui| {
+        ui.set_width(tile_w);
+        ui.push_id(idx, |ui| {
+            let card = egui::Frame::new()
+                .fill(card_fill)
+                .stroke(egui::Stroke::new(1.0_f32, border_col))
+                .corner_radius(8)
+                .inner_margin(egui::Margin {
+                    left: 11,
+                    right: 8,
+                    top: 7,
+                    bottom: 7,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0_f32;
+
+                    // Row 1: 24px unborn E0 sigil + Name & temperament + compact Edit / × controls
+                    let row1_h = 24.0_f32;
+                    let row1_w = ui.available_width().max(1.0_f32);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(row1_w, row1_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            let (mark, mark_resp) = ui.allocate_exact_size(
+                                egui::Vec2::splat(24.0_f32),
+                                egui::Sense::click(),
+                            );
+                            let crystal_spec =
+                                seeded_crystal_spec(slug_id, persona.profile.trim(), 0);
+                            design::persona_sigil(ui, mark, &persona.name, color, &crystal_spec);
+                            if mark_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    "Unborn E0 seed silhouette — literal 18→12 M0 compass is forged behind the Curtain of Birth before seeing any brief, then this seed retires to archive. Click to edit seed.",
+                                )
+                                .clicked()
+                            {
+                                *toggle_expand = Some(idx);
+                            }
+
+                            let rest_w = ui.available_width().max(1.0_f32);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(rest_w, row1_h),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0_f32;
+                                    if can_remove {
+                                        let (close_rect, close_resp) = ui.allocate_exact_size(
+                                            egui::vec2(22.0_f32, 22.0_f32),
+                                            egui::Sense::click(),
+                                        );
+                                        let close_vis = ui.style().interact(&close_resp);
+                                        if close_resp.hovered() || close_resp.has_focus() {
+                                            ui.painter().rect_filled(
+                                                close_rect,
+                                                5,
+                                                close_vis.weak_bg_fill,
+                                            );
+                                        }
+                                        if close_resp.has_focus() {
+                                            ui.painter().rect_stroke(
+                                                close_rect,
+                                                5,
+                                                egui::Stroke::new(1.0_f32, p.accent),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                        let close_col =
+                                            if close_resp.hovered() || close_resp.has_focus() {
+                                                close_vis.fg_stroke.color
+                                            } else {
+                                                p.muted
+                                            };
+                                        theme::paint_icon(
+                                            ui.painter(),
+                                            close_rect.shrink(4.5_f32),
+                                            theme::Icon::Close,
+                                            close_col,
+                                        );
+                                        close_resp.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::WidgetType::Button,
+                                                ui.is_enabled(),
+                                                "Remove persona",
+                                            )
+                                        });
+                                        if close_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("Remove persona")
+                                            .clicked()
+                                        {
+                                            *remove = Some(idx);
+                                        }
+                                    }
+
+                                    let edit_resp = ui
+                                        .scope(|ui| {
+                                            ui.spacing_mut().button_padding =
+                                                egui::vec2(6.0_f32, 2.0_f32);
+                                            ui.spacing_mut().interact_size.y = 22.0_f32;
+                                            let w = &mut ui.visuals_mut().widgets;
+                                            w.inactive.fg_stroke =
+                                                egui::Stroke::new(1.0_f32, p.muted);
+                                            w.hovered.weak_bg_fill = p.hover;
+                                            w.hovered.bg_fill = p.hover;
+                                            w.hovered.bg_stroke =
+                                                egui::Stroke::new(1.0_f32, p.hairline);
+                                            w.hovered.fg_stroke =
+                                                egui::Stroke::new(1.0_f32, p.text);
+                                            w.active.weak_bg_fill = p.selection;
+                                            w.active.bg_fill = p.selection;
+                                            w.active.bg_stroke =
+                                                egui::Stroke::new(1.0_f32, p.border);
+                                            w.active.fg_stroke =
+                                                egui::Stroke::new(1.0_f32, p.text);
+                                            ui.add(
+                                                egui::Button::new(design::medium("Edit", 12.0_f32))
+                                                    .frame_when_inactive(false)
+                                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        })
+                                        .inner
+                                        .on_hover_text(
+                                            "Expand to edit starting character or swap temperament",
+                                        );
+                                    if edit_resp.clicked() {
+                                        *toggle_expand = Some(idx);
+                                    }
+
+                                    ui.add_space(4.0_f32);
+                                    let name_w = ui.available_width().max(1.0_f32);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(name_w, row1_h),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let mut title_job = egui::text::LayoutJob::default();
+                                            title_job.append(
+                                                &display_name,
+                                                0.0_f32,
+                                                egui::TextFormat {
+                                                    font_id: egui::FontId::new(
+                                                        13.5_f32,
+                                                        theme::font_semibold(),
+                                                    ),
+                                                    color: p.text,
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            let (tag_text, tag_col) = if let Some(preset) = preset {
+                                                (preset.temperament, ink)
+                                            } else if needs_seed {
+                                                ("Needs seed", p.ink_on(theme::ACCENT, card_fill))
+                                            } else {
+                                                ("Custom", ink)
+                                            };
+                                            title_job.append(
+                                                tag_text,
+                                                7.0_f32,
+                                                egui::TextFormat {
+                                                    font_id: egui::FontId::new(
+                                                        11.0_f32,
+                                                        theme::font_medium(),
+                                                    ),
+                                                    color: tag_col,
+                                                    valign: egui::Align::Center,
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            let name_resp = ui
+                                                .add(
+                                                    egui::Label::new(title_job)
+                                                        .truncate()
+                                                        .selectable(false)
+                                                        .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            let name_resp = show_persona_tile_hover(
+                                                name_resp,
+                                                &display_name,
+                                                preset,
+                                                &persona.profile,
+                                                color,
+                                            );
+                                            if name_resp.clicked() {
+                                                *toggle_expand = Some(idx);
+                                            }
+                                        },
+                                    );
+                                },
+                            );
+                        },
+                    );
+
+                    // Row 2: single clean 1-line drive tags (built-ins) or elided custom summary
+                    if let Some(preset) = preset {
+                        let mut sub_job = egui::text::LayoutJob::default();
+                        sub_job.append(
+                            "↑ ",
+                            0.0_f32,
+                            egui::TextFormat {
+                                font_id: egui::FontId::new(11.0_f32, theme::font_semibold()),
+                                color: ink,
+                                valign: egui::Align::Center,
+                                ..Default::default()
+                            },
+                        );
+                        sub_job.append(
+                            preset.drives,
+                            0.0_f32,
+                            egui::TextFormat {
+                                font_id: egui::FontId::proportional(11.5_f32),
+                                color: p.muted,
+                                ..Default::default()
+                            },
+                        );
+                        let sub_resp = ui
+                            .add(
+                                egui::Label::new(sub_job)
+                                    .truncate()
+                                    .selectable(false)
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let sub_resp = show_persona_tile_hover(
+                            sub_resp,
+                            &display_name,
+                            Some(preset),
+                            &persona.profile,
+                            color,
+                        );
+                        if sub_resp.clicked() {
+                            *toggle_expand = Some(idx);
+                        }
+                    } else {
+                        let (text, col) = if needs_seed {
+                            (
+                                "Click Edit to author drives (↑) and restraints (↓) (required)."
+                                    .to_owned(),
+                                p.ink_on(theme::ACCENT, card_fill),
+                            )
+                        } else {
+                            (preview_seed_lines(&persona.profile), p.muted)
+                        };
+                        let sub_resp = ui
+                            .add(
+                                egui::Label::new(RichText::new(text).size(11.5_f32).color(col))
+                                    .truncate()
+                                    .selectable(false)
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let sub_resp = show_persona_tile_hover(
+                            sub_resp,
+                            &display_name,
+                            None,
+                            &persona.profile,
+                            color,
+                        );
+                        if sub_resp.clicked() {
+                            *toggle_expand = Some(idx);
+                        }
+                    }
+
+                    if let Some(model) = model_override {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Model: {model}"))
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(p.muted_subtle()),
+                            )
+                            .truncate(),
+                        );
+                    } else if row_has_model {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Model: workspace default")
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(p.muted_subtle()),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
+            let rect = card.response.rect;
+            if rect.height() > 18.0_f32 {
+                let bar = egui::Rect::from_min_max(
+                    egui::Pos2::new(rect.left() + 2.0_f32, rect.top() + 7.0_f32),
+                    egui::Pos2::new(rect.left() + 4.5_f32, rect.bottom() - 7.0_f32),
+                );
+                ui.painter().rect_filled(bar, 2, ink);
+            }
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_full_persona_card(
+    ui: &mut egui::Ui,
+    i: usize,
+    persona: &mut PersonaDraft,
+    slug_id: &str,
+    is_expanded: bool,
+    can_remove: bool,
+    provider_route: ProviderRoute,
+    openrouter_free_only: bool,
+    openrouter_models_ref: Option<&Vec<Value>>,
+    p: theme::Palette,
+    dark: bool,
+    toggle_expand: &mut Option<usize>,
+    remove: &mut Option<usize>,
+) {
+    let color = neural::persona_color(slug_id);
+    let card_fill = p.panel.lerp_to_gamma(
+        color,
+        if is_expanded {
+            if dark { 0.09_f32 } else { 0.055_f32 }
+        } else if dark {
+            0.045_f32
+        } else {
+            0.028_f32
+        },
+    );
+    let ink = p.ink_on(color, card_fill);
+    let border_col = if is_expanded {
+        p.border
+            .lerp_to_gamma(color, if dark { 0.45_f32 } else { 0.36_f32 })
+    } else {
+        p.border
+    };
+
+    ui.push_id(i, |ui| {
+        let card = egui::Frame::new()
+            .fill(card_fill)
+            .stroke(egui::Stroke::new(1.0_f32, border_col))
+            .corner_radius(9)
+            .inner_margin(egui::Margin {
+                left: 14,
+                right: 12,
+                top: 9,
+                bottom: 9,
+            })
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    let (mark, mark_resp) =
+                        ui.allocate_exact_size(egui::Vec2::splat(52.0_f32), egui::Sense::click());
+                    let crystal_spec = seeded_crystal_spec(slug_id, persona.profile.trim(), 0);
+                    design::persona_sigil(ui, mark, &persona.name, color, &crystal_spec);
+                    if mark_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(
+                            "Unborn E0 seed silhouette — literal 18→12 M0 compass is forged behind the Curtain of Birth before seeing any brief, then this seed retires to archive. Click to edit seed.",
+                        )
+                        .clicked()
+                    {
+                        *toggle_expand = Some(i);
+                    }
+
+                    ui.add_space(6.0_f32);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        // Row 1: Editable name + temperament tag on left; Edit seed toggle + quiet × on right
+                        let header_row = egui::vec2(
+                            ui.available_width().max(1.0_f32),
+                            ui.spacing().interact_size.y.max(26.0_f32),
+                        );
+                        ui.allocate_ui_with_layout(
+                            header_row,
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                if can_remove
+                                    && theme::icon_button(ui, theme::Icon::Close, "Remove persona")
+                                        .clicked()
+                                {
+                                    *remove = Some(i);
+                                }
+                                let toggle_lbl = if is_expanded {
+                                    "Done ▴"
+                                } else {
+                                    "Edit seed ▾"
+                                };
+                                if theme::ghost_btn(ui, toggle_lbl)
+                                    .on_hover_text(if is_expanded {
+                                        "Collapse starting character editor"
+                                    } else {
+                                        "Expand to edit starting character or swap temperament"
+                                    })
+                                    .clicked()
+                                {
+                                    *toggle_expand = Some(i);
+                                }
+                                let left_w = ui.available_width().max(1.0_f32);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(left_w, header_row.y),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 7.0_f32;
+                                        let name_w = (left_w * 0.56_f32)
+                                            .clamp(64.0_f32, 180.0_f32)
+                                            .min((left_w - 8.0_f32).max(40.0_f32));
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut persona.name)
+                                                .font(egui::FontId::proportional(14.0_f32))
+                                                .hint_text(format!("Persona {}", i + 1))
+                                                .desired_width(name_w),
+                                        );
+                                        if let Some(preset) = preset_for_profile(&persona.profile) {
+                                            design::pill_tag(
+                                                ui,
+                                                preset.temperament,
+                                                color,
+                                                true,
+                                                false,
+                                            );
+                                        } else if persona.profile.trim().is_empty() {
+                                            design::pill_tag(
+                                                ui,
+                                                "Needs seed",
+                                                theme::ACCENT,
+                                                true,
+                                                true,
+                                            );
+                                        } else {
+                                            design::pill_tag(ui, "Custom", color, true, false);
+                                        }
+                                    },
+                                );
+                            },
+                        );
+
+                        // Row 2 (collapsed): contrastive bipolar drives & restraints (zero allocation for built-ins)
+                        if !is_expanded {
+                            ui.add_space(2.0_f32);
+                            if let Some(preset) = preset_for_profile(&persona.profile) {
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(
+                                    preset.summary,
+                                    0.0_f32,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::proportional(12.0_f32),
+                                        color: p.muted,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    "\n↑ ",
+                                    0.0_f32,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::new(11.0_f32, theme::font_semibold()),
+                                        color: p.ink_on(color, card_fill),
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    preset.drives,
+                                    0.0_f32,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::proportional(11.0_f32),
+                                        color: p.text.lerp_to_gamma(p.muted, 0.25_f32),
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    "   ↓ ",
+                                    0.0_f32,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::new(11.0_f32, theme::font_semibold()),
+                                        color: p.muted_subtle(),
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    preset.restraints,
+                                    0.0_f32,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::proportional(11.0_f32),
+                                        color: p.muted_subtle(),
+                                        ..Default::default()
+                                    },
+                                );
+                                let prev_resp = ui
+                                    .add(
+                                        egui::Label::new(job)
+                                            .wrap()
+                                            .selectable(false)
+                                            .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Click to edit E0 seed portrait");
+                                if prev_resp.clicked() {
+                                    *toggle_expand = Some(i);
+                                }
+                            } else {
+                                let preview = preview_seed_lines(&persona.profile);
+                                let (text, col) = if preview.is_empty() {
+                                    (
+                                        "Click Edit seed to author contrastive drives (↑) and restraints (↓) (required)."
+                                            .to_owned(),
+                                        p.ink_on(theme::ACCENT, card_fill),
+                                    )
+                                } else {
+                                    (preview, p.muted)
+                                };
+                                let prev_resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(text).size(12.0_f32).color(col),
+                                        )
+                                        .wrap()
+                                        .selectable(false)
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Click to edit E0 seed portrait");
+                                if prev_resp.clicked() {
+                                    *toggle_expand = Some(i);
+                                }
+                            }
+                            if !matches!(
+                                provider_route,
+                                ProviderRoute::LocalLlm | ProviderRoute::ColabCli
+                            ) && !persona.model.trim().is_empty()
+                            {
+                                ui.add_space(2.0_f32);
+                                ui.label(
+                                    RichText::new(format!("Model: {}", persona.model.trim()))
+                                        .monospace()
+                                        .size(11.0_f32)
+                                        .color(p.muted),
+                                );
+                            }
+                        }
+                    });
+                });
+
+                // Expanded progressive-disclosure drawer: seed prose + temperament swap + optional model
+                if is_expanded {
+                    ui.add_space(8.0_f32);
+                    design::divider_h(ui);
+                    ui.add_space(7.0_f32);
+                    let char_label = ui
+                        .horizontal(|ui| {
+                            let label = ui.label(
+                                design::semibold("Starting character", 12.5_f32).color(p.text),
+                            );
+                            design::action_at_right(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                ui.menu_button(
+                                    RichText::new("Swap temperament ▾")
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                    |ui| {
+                                        egui::Frame::new()
+                                            .inner_margin(egui::Margin::symmetric(8, 4))
+                                            .show(ui, |ui| {
+                                                ui.with_layout(
+                                                    egui::Layout::top_down(egui::Align::LEFT),
+                                                    |ui| {
+                                                        ui.set_min_width(336.0_f32);
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "Swap this slot to a built-in temperament seed",
+                                                            )
+                                                            .size(11.0_f32)
+                                                            .color(p.muted),
+                                                        );
+                                                        ui.add_space(4.0_f32);
+                                                        for preset in TEMPERAMENT_PRESETS {
+                                                            let active = persona.profile.trim()
+                                                                == preset.profile;
+                                                            let preset_hue = neural::persona_color(
+                                                                &slugify_persona_name(preset.name),
+                                                            );
+                                                            let preset_ink = p.ink(preset_hue);
+                                                            let title = if active {
+                                                                format!(
+                                                                    "✓ {} · {}",
+                                                                    preset.name, preset.temperament
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "{} · {}",
+                                                                    preset.name, preset.temperament
+                                                                )
+                                                            };
+                                                            if ui
+                                                                .selectable_label(
+                                                                    active,
+                                                                    design::semibold(
+                                                                        &title, 12.5_f32,
+                                                                    )
+                                                                    .color(if active {
+                                                                        p.text
+                                                                    } else {
+                                                                        preset_ink
+                                                                    }),
+                                                                )
+                                                                .on_hover_cursor(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                persona.name =
+                                                                    preset.name.to_owned();
+                                                                persona.profile =
+                                                                    preset.profile.to_owned();
+                                                                ui.close();
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(preset.traits)
+                                                                    .size(11.0_f32)
+                                                                    .color(p.muted),
+                                                            );
+                                                            ui.add_space(3.0_f32);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                    },
+                                )
+                                .response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                                let trimmed_len = persona.profile.trim().chars().count();
+                                if trimmed_len == 0 {
+                                    ui.label(
+                                        RichText::new("Required")
+                                            .size(11.5_f32)
+                                            .color(p.ink_on(theme::ACCENT, card_fill)),
+                                    );
+                                } else {
+                                    let char_noun =
+                                        if trimmed_len == 1 { "char" } else { "chars" };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "id: {slug_id} · {trimmed_len} {char_noun}"
+                                        ))
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                    );
+                                }
+                            });
+                            label
+                        })
+                        .inner;
+                    ui.add_space(4.0_f32);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut persona.profile)
+                            .font(egui::FontId::proportional(14.0_f32))
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(
+                                "Describe their traits, temperament, voice, and behavioral tendencies.",
+                            ),
+                    )
+                    .labelled_by(char_label.id);
+
+                    if provider_route == ProviderRoute::ColabCli {
+                        ui.add_space(6.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Google Colab serves one shared active model for the workspace.",
+                                )
+                                .size(11.5_f32)
+                                .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    } else if provider_route != ProviderRoute::LocalLlm
+                        && (provider_route == ProviderRoute::OpenRouter
+                            || !persona.model.trim().is_empty())
+                    {
+                        ui.add_space(6.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Model (optional)")
+                                    .size(12.0_f32)
+                                    .color(p.muted),
+                            );
+                            if let Some(models) = openrouter_models_ref.filter(|m| !m.is_empty()) {
+                                let selected = if persona.model.trim().is_empty() {
+                                    "Workspace default"
+                                } else {
+                                    persona.model.trim()
+                                };
+                                egui::ComboBox::from_id_salt(("persona-model", i))
+                                    .selected_text(selected)
+                                    .width(240.0_f32)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut persona.model,
+                                            String::new(),
+                                            "Workspace default",
+                                        );
+                                        for choice in models {
+                                            if openrouter_free_only && choice["is_free"] != true {
+                                                continue;
+                                            }
+                                            if let Some(slug) = choice["slug"].as_str() {
+                                                let label = if choice["is_free"] == true {
+                                                    format!("[FREE] {slug}")
+                                                } else {
+                                                    slug.to_owned()
+                                                };
+                                                ui.selectable_value(
+                                                    &mut persona.model,
+                                                    slug.to_owned(),
+                                                    label,
+                                                );
+                                            }
+                                        }
+                                    });
+                            }
+                            ui.add(
+                                egui::TextEdit::singleline(&mut persona.model)
+                                    .font(egui::FontId::proportional(14.0_f32))
+                                    .hint_text("Inherit workspace default model")
+                                    .desired_width(210.0_f32),
+                            );
+                        });
+                    }
+                }
+            });
+        let rect = card.response.rect;
+        if rect.height() > 22.0_f32 {
+            let bar = egui::Rect::from_min_max(
+                egui::Pos2::new(rect.left() + 2.0_f32, rect.top() + 8.0_f32),
+                egui::Pos2::new(rect.left() + 4.5_f32, rect.bottom() - 8.0_f32),
+            );
+            ui.painter().rect_filled(bar, 2, ink);
+        }
+    });
 }
 
 fn preview_seed_lines(raw: &str) -> String {
@@ -5050,6 +6295,7 @@ impl eframe::App for App {
                 self.error = None;
                 self.codex_models_hint = None;
                 self.library_dark = ctx.style().visuals.dark_mode;
+                save_theme_preference(self.library_dark);
                 theme::apply(ctx, self.library_dark, ctx.zoom_factor());
             }
             return;

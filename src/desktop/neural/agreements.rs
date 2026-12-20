@@ -286,7 +286,7 @@ impl Book {
         decisions: &[Value],
         participations: &[Value],
         evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
-        characters: &BTreeMap<String, data::Character>,
+        characters: &BTreeMap<String, Arc<data::Character>>,
     ) {
         let key = (self.report_serial, decisions.len(), snapshot_generation);
         if self.stance_cache_key == Some(key) {
@@ -329,108 +329,82 @@ impl Book {
         active_in_work: &HashSet<&str>,
     ) -> Option<Action> {
         let mut action = None;
+        let palette = theme::palette(ui);
         let wide = ui.available_width() >= 730.0_f32;
-        egui::ScrollArea::vertical()
-            .id_salt((
-                "agreement-book",
-                &self.work,
-                &self.edition,
-                self.reading,
-                self.index_offset,
-                self.response_offset,
-            ))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let palette = theme::palette(ui);
-                if self.reading && !wide {
-                    if theme::ghost_btn(ui, "← All editions").clicked() {
-                        action = Some(Action::Index);
+
+        // 1) Fixed non-scrolling top controls & status banners (never starved by long terms)
+        if self.reading && !wide {
+            if theme::ghost_btn(ui, "← All editions").clicked() {
+                action = Some(Action::Index);
+            }
+            ui.add_space(6.0_f32);
+        }
+        if let Some(error) = &self.error {
+            let mut retry = false;
+            design::state_card(
+                ui,
+                design::StateKind::Error,
+                "Could not load agreement book",
+                error.as_str(),
+                |ui| {
+                    if theme::tinted_btn(ui, "Retry", theme::ACCENT).clicked() {
+                        retry = true;
                     }
-                    ui.add_space(6.0_f32);
-                }
-                if let Some(error) = &self.error {
-                    let mut retry = false;
-                    design::state_card(
+                },
+            );
+            if retry {
+                self.requested = None;
+            }
+            ui.add_space(10.0_f32);
+        }
+        let Some(report) = &self.report else {
+            if self.pending.is_some() {
+                design::state_card(
+                    ui,
+                    design::StateKind::Loading,
+                    "Loading agreement editions…",
+                    "Reading recorded editions and signed responses for this activity.",
+                    |_| {},
+                );
+            }
+            return action;
+        };
+        let selected = report.detail.as_ref().and_then(|v| v["reference"].as_str());
+        let total = report.index["total"].as_u64().unwrap_or(0);
+        let ended = report.index["ended"] == true;
+        // Avoid duplicate giant CTA when empty state already renders "Propose first edition…".
+        let show_top_propose = !ended && total > 0;
+        let show_top_bar = total > 0 || ended || self.pending.is_some();
+        if show_top_bar {
+            let paint_left_pills = |ui: &mut Ui| {
+                if total > 0 {
+                    design::pill_tag(
                         ui,
-                        design::StateKind::Error,
-                        "Could not load agreement book",
-                        error.as_str(),
-                        |ui| {
-                            if theme::tinted_btn(ui, "Retry", theme::ACCENT).clicked() {
-                                retry = true;
-                            }
-                        },
+                        &counted(total, "edition", "editions"),
+                        PURPLE,
+                        true,
+                        true,
                     );
-                    if retry {
-                        self.requested = None;
-                    }
-                    ui.add_space(10.0_f32);
                 }
-                let Some(report) = &self.report else {
-                    if self.pending.is_some() {
-                        design::state_card(
-                            ui,
-                            design::StateKind::Loading,
-                            "Loading agreement editions…",
-                            "Reading recorded editions and signed responses for this activity.",
-                            |_| {},
-                        );
-                    }
-                    return;
-                };
-                let selected = report.detail.as_ref().and_then(|v| v["reference"].as_str());
-                let total = report.index["total"].as_u64().unwrap_or(0);
-                let ended = report.index["ended"] == true;
-                // Avoid duplicate giant CTA when empty state already renders "Propose first edition…".
-                let show_top_propose = !ended && total > 0;
-                let show_top_bar = total > 0 || ended || self.pending.is_some();
-                if show_top_bar {
-                    let paint_left_pills = |ui: &mut Ui| {
-                        if total > 0 {
-                            design::pill_tag(
-                                ui,
-                                &counted(total, "edition", "editions"),
-                                PURPLE,
-                                true,
-                                true,
-                            );
-                        }
-                        if ended {
-                            design::pill_tag(ui, "Activity ended", theme::ACCENT, false, true);
-                        }
-                        if self.pending.is_some() {
-                            design::inline_calm_spinner(ui, 14.0_f32, palette.accent);
-                        }
-                    };
-                    if show_top_propose && ui.available_width() >= 480.0_f32 {
-                        egui::Sides::new()
-                            .shrink_left()
-                            .height(28.0_f32)
-                            .spacing(8.0_f32)
-                            .show(
-                                ui,
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                    paint_left_pills(ui);
-                                },
-                                |ui| {
-                                    if theme::primary_btn(ui, "Propose terms…").clicked() {
-                                        action = Some(Action::Compose(Form::proposal(
-                                            &self.work,
-                                            operator,
-                                            &report.index,
-                                            None,
-                                        )));
-                                    }
-                                },
-                            );
-                    } else {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                if ended {
+                    design::pill_tag(ui, "Activity ended", theme::ACCENT, false, true);
+                }
+                if self.pending.is_some() {
+                    design::inline_calm_spinner(ui, 14.0_f32, palette.accent);
+                }
+            };
+            if show_top_propose && ui.available_width() >= 480.0_f32 {
+                egui::Sides::new()
+                    .shrink_left()
+                    .height(28.0_f32)
+                    .spacing(8.0_f32)
+                    .show(
+                        ui,
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
                             paint_left_pills(ui);
-                        });
-                        if show_top_propose {
-                            ui.add_space(6.0_f32);
+                        },
+                        |ui| {
                             if theme::primary_btn(ui, "Propose terms…").clicked() {
                                 action = Some(Action::Compose(Form::proposal(
                                     &self.work,
@@ -439,13 +413,37 @@ impl Book {
                                     None,
                                 )));
                             }
-                        }
-                    }
+                        },
+                    );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                    paint_left_pills(ui);
+                });
+                if show_top_propose {
                     ui.add_space(6.0_f32);
-                    design::divider_h(ui);
-                    ui.add_space(8.0_f32);
+                    if theme::primary_btn(ui, "Propose terms…").clicked() {
+                        action = Some(Action::Compose(Form::proposal(
+                            &self.work,
+                            operator,
+                            &report.index,
+                            None,
+                        )));
+                    }
                 }
-                if total == 0 {
+            }
+            ui.add_space(6.0_f32);
+            design::divider_h(ui);
+            ui.add_space(8.0_f32);
+        }
+
+        let body_h = ui.available_height().max(120.0_f32);
+        if total == 0 {
+            egui::ScrollArea::vertical()
+                .id_salt(("agreement-book-empty", &self.work))
+                .max_height(body_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                     design::state_card(
                         ui,
                         design::StateKind::Empty,
@@ -509,83 +507,137 @@ impl Book {
                             }
                         },
                     );
-                    return;
-                }
-                if wide {
-                    let gap = 16.0_f32;
-                    let width = ui.available_width();
-                    let left = (width * 0.29_f32).clamp(210.0_f32, 320.0_f32);
-                    let right = (width - left - gap).max(1.0_f32);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        ui.vertical(|ui| {
-                            ui.set_width(left);
-                            ui.set_max_width(left);
-                            ui.spacing_mut().item_spacing.x = 6.0_f32;
-                            index(
-                                ui,
-                                &report.index,
-                                &report.positions,
-                                selected,
-                                &self.persona_labels,
-                                &self.base_sigils,
-                                active_in_work,
-                                self.participant_count,
-                                &mut action,
-                            );
-                        });
-                        ui.vertical(|ui| {
-                            ui.set_width(right);
-                            ui.set_max_width(right);
-                            ui.spacing_mut().item_spacing.x = 6.0_f32;
-                            if let Some(detail) = &report.detail {
-                                reader(
+                });
+            return action;
+        }
+
+        // 2) Independent split-pane scroll regions in wide mode; single bounded scroll in narrow mode
+        if wide {
+            let gap = 16.0_f32;
+            let width = ui.available_width().max(1.0_f32);
+            let left = (width * 0.29_f32).clamp(210.0_f32, 320.0_f32);
+            let right = (width - left - gap).max(1.0_f32);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left, body_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(left);
+                        ui.set_max_width(left);
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        egui::ScrollArea::vertical()
+                            .id_salt(("agreement-book-index", &self.work, self.index_offset))
+                            .max_height(body_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let content_w = (ui.available_width() - 4.0_f32).max(1.0_f32);
+                                ui.set_width(content_w);
+                                ui.set_max_width(content_w);
+                                index(
                                     ui,
-                                    detail,
-                                    &report.clause_ranges,
-                                    operator,
+                                    &report.index,
+                                    &report.positions,
+                                    selected,
                                     &self.persona_labels,
-                                    &self.stances,
                                     &self.base_sigils,
                                     active_in_work,
                                     self.participant_count,
-                                    self.history,
                                     &mut action,
                                 );
-                            }
-                        });
-                    });
-                } else if self.reading {
-                    if let Some(detail) = &report.detail {
-                        reader(
+                                ui.add_space(12.0_f32);
+                            });
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right, body_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(right);
+                        ui.set_max_width(right);
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        egui::ScrollArea::vertical()
+                            .id_salt((
+                                "agreement-book-reader",
+                                &self.work,
+                                &self.edition,
+                                self.response_offset,
+                                self.history,
+                            ))
+                            .max_height(body_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let content_w = (ui.available_width() - 6.0_f32).max(1.0_f32);
+                                ui.set_width(content_w);
+                                ui.set_max_width(content_w);
+                                if let Some(detail) = &report.detail {
+                                    reader(
+                                        ui,
+                                        detail,
+                                        &report.clause_ranges,
+                                        operator,
+                                        &self.persona_labels,
+                                        &self.stances,
+                                        &self.base_sigils,
+                                        active_in_work,
+                                        self.participant_count,
+                                        self.history,
+                                        &mut action,
+                                    );
+                                }
+                                ui.add_space(14.0_f32);
+                            });
+                    },
+                );
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt((
+                    "agreement-book-narrow",
+                    &self.work,
+                    &self.edition,
+                    self.reading,
+                    self.index_offset,
+                    self.response_offset,
+                ))
+                .max_height(body_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let content_w = (ui.available_width() - 4.0_f32).max(1.0_f32);
+                    ui.set_width(content_w);
+                    ui.set_max_width(content_w);
+                    if self.reading {
+                        if let Some(detail) = &report.detail {
+                            reader(
+                                ui,
+                                detail,
+                                &report.clause_ranges,
+                                operator,
+                                &self.persona_labels,
+                                &self.stances,
+                                &self.base_sigils,
+                                active_in_work,
+                                self.participant_count,
+                                self.history,
+                                &mut action,
+                            );
+                        }
+                    } else {
+                        index(
                             ui,
-                            detail,
-                            &report.clause_ranges,
-                            operator,
+                            &report.index,
+                            &report.positions,
+                            selected,
                             &self.persona_labels,
-                            &self.stances,
                             &self.base_sigils,
                             active_in_work,
                             self.participant_count,
-                            self.history,
                             &mut action,
                         );
                     }
-                } else {
-                    index(
-                        ui,
-                        &report.index,
-                        &report.positions,
-                        selected,
-                        &self.persona_labels,
-                        &self.base_sigils,
-                        active_in_work,
-                        self.participant_count,
-                        &mut action,
-                    );
-                }
-                ui.add_space(14.0_f32);
-            });
+                    ui.add_space(14.0_f32);
+                });
+        }
         action
     }
 }
@@ -1448,7 +1500,7 @@ fn parse_stance_cue(
     decision: &Value,
     participations: &[Value],
     evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
-    characters: &BTreeMap<String, data::Character>,
+    characters: &BTreeMap<String, Arc<data::Character>>,
 ) -> Option<StanceCue> {
     // Synthesize a concise DecisionV4 stance cue from `character_state`,
     // inline or cached `evaluations` / baseline `characters`, and `judgment.reason`.

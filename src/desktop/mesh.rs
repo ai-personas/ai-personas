@@ -65,6 +65,17 @@ impl Mesh {
         }
         Ok(())
     }
+
+    pub(crate) fn copy_summary(&self) -> String {
+        format!(
+            "Envelope: X {} × Y {} × Z {} {}\nTriangles: {}",
+            format_dim(self.extent[0]),
+            format_dim(self.extent[1]),
+            format_dim(self.extent[2]),
+            self.units,
+            format_count(self.triangles),
+        )
+    }
 }
 
 fn parse_3mf_hex_color(value: &str) -> Option<[f32; 3]> {
@@ -867,7 +878,6 @@ impl Viewport {
         }
 
         let app_dark = ui.visuals().dark_mode;
-        let p = theme::palette(ui);
         let dark_stage = self.stage_dark.unwrap_or(app_dark);
         let stage_p = theme::Palette::new(dark_stage);
 
@@ -880,10 +890,7 @@ impl Viewport {
             let dim_z = format_dim(mesh.extent[2]);
             let tri_count = format_count(mesh.triangles);
             let stats_label = format!("{dim_x}×{dim_y}×{dim_z} {} · {tri_count} tri", mesh.units);
-            let copy_text = format!(
-                "Envelope: X {dim_x} × Y {dim_y} × Z {dim_z} {}\nTriangles: {tri_count}",
-                mesh.units
-            );
+            let copy_text = mesh.copy_summary();
             self.cached_stats = Some(CachedMeshStats {
                 mesh: Arc::downgrade(mesh),
                 stats_label,
@@ -907,9 +914,27 @@ impl Viewport {
         } else {
             egui::Color32::from_rgb(236, 233, 226)
         };
-        ui.painter().rect_filled(rect, 8, stage_bg);
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::ZERO, stage_bg);
 
-        // Exclude floating HUD capsules from orbit, pan, wheel zoom, and double-click fit.
+        let safe = super::renderers::shell::hud_safe_zones(ui.ctx());
+        let inset = 10.0_f32;
+        let gap = 8.0_f32;
+        let hud_h = 26.0_f32;
+        let triad_radius = 38.0_f32;
+        let triad_center =
+            rect.right_top() + egui::vec2(-48.0_f32, 48.0_f32 + safe.top_right_inset);
+        let bottom_hud_clearance =
+            if safe.bottom_right_height > 0.0_f32 && rect.width() < 460.0_f32 {
+                safe.bottom_right_height + hud_h + 12.0_f32
+            } else {
+                safe.bottom_right_height.max(hud_h + 6.0_f32)
+            };
+        let triad_bottom_limit = rect.bottom() - inset - bottom_hud_clearance;
+        let triad_visible = rect.width() >= 140.0_f32
+            && triad_center.y + triad_radius + 6.0_f32 <= triad_bottom_limit;
+
+        // Exclude floating HUD capsules AND the clickable orientation triad from orbit/pan/zoom/reset.
         let (pointer_pos, press_origin, delta, shift_down, scroll_y, now) = ui.input(|i| {
             (
                 i.pointer.hover_pos(),
@@ -925,6 +950,7 @@ impl Viewport {
         let in_hud = |pos: egui::Pos2| {
             self.prev_ctrl_rect.is_some_and(|r| r.contains(pos))
                 || self.prev_stats_rect.is_some_and(|r| r.contains(pos))
+                || (triad_visible && triad_center.distance(pos) <= triad_radius + 4.0_f32)
         };
         let pointer_over_hud = popup_open || pointer_pos.is_some_and(in_hud);
         let press_in_hud = popup_open
@@ -1020,30 +1046,12 @@ impl Viewport {
         }
 
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_stroke(
-            rect,
-            8,
-            egui::Stroke::new(1.0_f32, p.hairline),
-            egui::StrokeKind::Inside,
-        );
 
-        let safe = super::renderers::shell::hud_safe_zones(ui.ctx());
-        let inset = 10.0_f32;
-        let gap = 8.0_f32;
-        let hud_h = 26.0_f32;
-
-        // Crisp top-right orientation triad with circular backdrop and offset labels.
-        // Respects hosted ViewerShell top-right Find overlay inset and bottom HUD clearance.
-        let triad_radius = 34.0_f32;
-        let center = rect.right_top() + egui::vec2(-44.0_f32, 44.0_f32 + safe.top_right_inset);
-        let bottom_hud_clearance =
-            if safe.bottom_right_height > 0.0_f32 && rect.width() < 460.0_f32 {
-                safe.bottom_right_height + hud_h + 12.0_f32
-            } else {
-                safe.bottom_right_height.max(hud_h + 6.0_f32)
-            };
-        let triad_bottom_limit = rect.bottom() - inset - bottom_hud_clearance;
-        if rect.width() >= 140.0_f32 && center.y + triad_radius + 6.0_f32 <= triad_bottom_limit {
+        // Crisp top-right interactive orientation triad (`>= 5.75px` worst-case Z clearance)
+        // with click-to-snap on X / Y / Z (clicking an already-snapped axis flips ±axis).
+        let mut triad_snap: Option<&'static str> = None;
+        if triad_visible {
+            let center = triad_center;
             let triad_bg = if dark_stage {
                 egui::Color32::from_rgba_unmultiplied(22, 24, 28, 228)
             } else {
@@ -1061,16 +1069,19 @@ impl Viewport {
                     (
                         Vec3::X,
                         "X",
+                        "Snap to +X right view (click again for −X left)",
                         stage_p.ink_on(egui::Color32::from_rgb(232, 118, 112), triad_surface),
                     ),
                     (
                         Vec3::Y,
                         "Y",
+                        "Snap to +Y back view (click again for −Y front)",
                         stage_p.ink_on(egui::Color32::from_rgb(134, 202, 112), triad_surface),
                     ),
                     (
                         Vec3::Z,
                         "Z",
+                        "Snap to +Z top view (click again for −Z bottom)",
                         stage_p.ink_on(egui::Color32::from_rgb(114, 168, 236), triad_surface),
                     ),
                 ]
@@ -1079,33 +1090,69 @@ impl Viewport {
                     (
                         Vec3::X,
                         "X",
+                        "Snap to +X right view (click again for −X left)",
                         stage_p.ink_on(egui::Color32::from_rgb(186, 56, 50), triad_surface),
                     ),
                     (
                         Vec3::Y,
                         "Y",
+                        "Snap to +Y back view (click again for −Y front)",
                         stage_p.ink_on(egui::Color32::from_rgb(46, 126, 46), triad_surface),
                     ),
                     (
                         Vec3::Z,
                         "Z",
+                        "Snap to +Z top view (click again for −Z bottom)",
                         stage_p.ink_on(egui::Color32::from_rgb(44, 102, 184), triad_surface),
                     ),
                 ]
             };
+            // Back-to-front paint order
             axes.sort_by(|a, b| a.0.dot(eye_dir).total_cmp(&b.0.dot(eye_dir)));
-            let axis_font = egui::FontId::new(10.5_f32, theme::font_mono_bold());
-            for (axis, label, color) in axes {
-                let proj_2d = egui::vec2(axis.dot(right), -axis.dot(up));
-                let tip = center + proj_2d * 20.0_f32;
-                let len = proj_2d.length();
-                let label_pos = if len > 0.12_f32 {
-                    center + proj_2d * 20.0_f32 + (proj_2d / len) * 8.5_f32
-                } else {
-                    tip + egui::vec2(0.0_f32, -8.5_f32)
-                };
-                painter.line_segment([center, tip], egui::Stroke::new(1.75_f32, color));
-                painter.circle_filled(tip, 2.0_f32, color);
+
+            const ARM_LEN: f32 = 18.0_f32;
+            const LABEL_OFF: f32 = 8.0_f32;
+            let axis_geom: [(Vec3, &'static str, &'static str, egui::Color32, egui::Pos2, egui::Pos2); 3] =
+                axes.map(|(axis, label, tip_text, color)| {
+                    let proj_2d = egui::vec2(axis.dot(right), -axis.dot(up));
+                    let tip = center + proj_2d * ARM_LEN;
+                    let len = proj_2d.length();
+                    let label_pos = if len > 0.12_f32 {
+                        tip + (proj_2d / len) * LABEL_OFF
+                    } else {
+                        tip + egui::vec2(0.0_f32, -LABEL_OFF)
+                    };
+                    (axis, label, tip_text, color, tip, label_pos)
+                });
+
+            // Hit-test back-to-front so egui's last-registered-on-top Z-order gives
+            // the front-most axis priority on overlapping foreshortened hit rects.
+            let mut hovered_axis: Option<&'static str> = None;
+            for &(_, label, tip_text, _, _, label_pos) in &axis_geom {
+                let hit_rect = egui::Rect::from_center_size(label_pos, egui::Vec2::splat(18.0_f32));
+                let hit = ui
+                    .interact(hit_rect, ui.id().with(("mesh-triad-axis", label)), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tip_text);
+                if hit.hovered() {
+                    hovered_axis = Some(label);
+                }
+                if hit.clicked() {
+                    triad_snap = Some(label);
+                }
+            }
+
+            let axis_font = egui::FontId::new(10.0_f32, theme::font_mono_bold());
+            for &(_, label, _, color, tip, label_pos) in &axis_geom {
+                let is_hov = hovered_axis == Some(label);
+                painter.line_segment(
+                    [center, tip],
+                    egui::Stroke::new(if is_hov { 2.25_f32 } else { 1.75_f32 }, color),
+                );
+                painter.circle_filled(tip, if is_hov { 2.5_f32 } else { 2.0_f32 }, color);
+                if is_hov {
+                    painter.circle_filled(label_pos, 8.5_f32, color.gamma_multiply(0.24_f32));
+                }
                 painter.text(
                     label_pos,
                     egui::Align2::CENTER_CENTER,
@@ -1120,6 +1167,33 @@ impl Viewport {
                 stage_p.ink_on(stage_p.muted, triad_surface),
             );
         }
+        if let Some(axis_lbl) = triad_snap {
+            match axis_lbl {
+                "X" => {
+                    let at_pos_x = self.yaw.abs() < 0.04_f32 && self.pitch.abs() < 0.04_f32;
+                    self.yaw = if at_pos_x { std::f32::consts::PI } else { 0.0_f32 };
+                    self.pitch = 0.0_f32;
+                }
+                "Y" => {
+                    let at_pos_y = (self.yaw - std::f32::consts::FRAC_PI_2).abs() < 0.04_f32
+                        && self.pitch.abs() < 0.04_f32;
+                    self.yaw = if at_pos_y {
+                        -std::f32::consts::FRAC_PI_2
+                    } else {
+                        std::f32::consts::FRAC_PI_2
+                    };
+                    self.pitch = 0.0_f32;
+                }
+                "Z" => {
+                    let at_top = (self.pitch - 1.565_f32).abs() < 0.04_f32;
+                    self.yaw = -std::f32::consts::FRAC_PI_2;
+                    self.pitch = if at_top { -1.565_f32 } else { 1.565_f32 };
+                }
+                _ => {}
+            }
+            self.target = Vec3::ZERO;
+            ui.ctx().request_repaint();
+        }
 
         // Floating translucent glass HUD overlays inside the 3D viewport rect.
         if rect.width() >= 140.0_f32 && rect.height() >= 76.0_f32 {
@@ -1129,26 +1203,14 @@ impl Viewport {
                     .request_repaint_after(std::time::Duration::from_millis(120));
             }
 
-            let (hud_bg, hud_active_bg, hud_hover_bg) = if dark_stage {
-                (
-                    egui::Color32::from_rgba_unmultiplied(24, 26, 30, 232),
-                    egui::Color32::from_rgba_unmultiplied(244, 174, 139, 34),
-                    egui::Color32::from_rgba_unmultiplied(255, 252, 246, 22),
-                )
-            } else {
-                (
-                    egui::Color32::from_rgba_unmultiplied(251, 249, 244, 240),
-                    egui::Color32::from_rgba_unmultiplied(144, 63, 41, 26),
-                    egui::Color32::from_rgba_unmultiplied(34, 32, 28, 16),
-                )
-            };
-            let hud_surface = stage_bg.blend(hud_bg);
-            let hud_active_surface = hud_surface.blend(hud_active_bg);
-            let hud_border = stage_p.border;
+            let g = super::renderers::canvas_kit::floating_glass_hud_palette(dark_stage, stage_p);
+            let hud_surface = stage_bg.blend(g.bg);
+            let hud_active_surface = hud_surface.blend(g.active_bg);
             let hud_divider = stage_p.hairline;
-            let hud_text = stage_p.ink_on(stage_p.text, hud_surface);
-            let hud_muted = stage_p.ink_on(stage_p.muted_subtle(), hud_surface);
-            let hud_accent = stage_p.ink_on(stage_p.accent, hud_active_surface);
+            let hud_text = stage_p.ink_on(g.text, hud_surface);
+            let hud_muted = stage_p.ink_on(g.muted, hud_surface);
+            let hud_accent = stage_p.ink_on(g.accent, hud_active_surface);
+            let hud_active_bg = g.active_bg;
 
             let max_avail_w = (rect.width() - inset * 2.0_f32).max(80.0_f32);
             let right_reserve = if safe.bottom_right_width > 0.0_f32 {
@@ -1159,7 +1221,7 @@ impl Viewport {
             let compact_views = rect.width() < 460.0_f32;
             let prev_ctrl_w = self.prev_ctrl_rect.map(|r| r.width());
             let prev_stats_w = self.prev_stats_rect.map(|r| r.width());
-            let default_ctrl_w = if compact_views { 252.0_f32 } else { 382.0_f32 };
+            let default_ctrl_w = if compact_views { 286.0_f32 } else { 416.0_f32 };
             let ctrl_w = prev_ctrl_w.unwrap_or(default_ctrl_w).min(max_avail_w);
 
             // 4-zone HUD contract:
@@ -1196,7 +1258,7 @@ impl Viewport {
                 egui::pos2(ctrl_max_right, bottom_y),
             );
             const FIND_OVERLAY_RESERVE_W: f32 = 314.0_f32;
-            let triad_reserve_w = 88.0_f32;
+            let triad_reserve_w = 96.0_f32;
             let (stats_top, max_stats_w) = if safe.top_right_inset > 0.0_f32 {
                 let left_of_find = rect.width() - inset * 2.0_f32 - FIND_OVERLAY_RESERVE_W;
                 if left_of_find >= 160.0_f32 {
@@ -1233,19 +1295,8 @@ impl Viewport {
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 |ui| {
                     ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-                    {
-                        let w = &mut ui.visuals_mut().widgets;
-                        w.hovered.weak_bg_fill = hud_hover_bg;
-                        w.hovered.bg_fill = hud_hover_bg;
-                        w.hovered.bg_stroke = egui::Stroke::NONE;
-                        w.active.weak_bg_fill = hud_active_bg;
-                        w.active.bg_fill = hud_active_bg;
-                        w.active.bg_stroke = egui::Stroke::NONE;
-                    }
-                    egui::Frame::new()
-                        .fill(hud_bg)
-                        .stroke(egui::Stroke::new(1.0_f32, hud_border))
-                        .corner_radius(egui::CornerRadius::same(8))
+                    super::renderers::canvas_kit::apply_glass_hud_widget_visuals(ui, &g);
+                    super::renderers::canvas_kit::floating_glass_hud_frame(dark_stage, stage_p)
                         .inner_margin(egui::Margin::symmetric(7, 3))
                         .show(ui, |ui| {
                             ui.set_height(20.0_f32);
@@ -1265,13 +1316,13 @@ impl Viewport {
 
                             if compact_views {
                                 let (view_label, view_active) = if is_top {
-                                    ("Top", true)
+                                    ("Top ▾", true)
                                 } else if is_front {
-                                    ("Front", true)
+                                    ("Front ▾", true)
                                 } else if is_right {
-                                    ("Right", true)
+                                    ("Right ▾", true)
                                 } else {
-                                    ("Iso", is_iso)
+                                    ("Iso ▾", is_iso)
                                 };
                                 if mesh_hud_btn(
                                     ui,
@@ -1381,7 +1432,7 @@ impl Viewport {
 
                             mesh_hud_divider(ui, hud_divider);
 
-                            let proj_label = if self.ortho { "Ortho" } else { "Persp" };
+                            let proj_label = if self.ortho { "Ortho ▾" } else { "Persp ▾" };
                             if mesh_hud_btn(
                                 ui,
                                 proj_label,
@@ -1401,9 +1452,9 @@ impl Viewport {
                             mesh_hud_divider(ui, hud_divider);
 
                             let mode_label = match self.mode {
-                                RenderMode::Shaded => "Shaded",
-                                RenderMode::Edges => "Edges",
-                                RenderMode::Wire => "Wire",
+                                RenderMode::Shaded => "Shaded ▾",
+                                RenderMode::Edges => "Edges ▾",
+                                RenderMode::Wire => "Wire ▾",
                             };
                             let mode_alt = self.mode != RenderMode::Shaded;
                             if mesh_hud_btn(
@@ -1446,7 +1497,7 @@ impl Viewport {
 
                             mesh_hud_divider(ui, hud_divider);
 
-                            let stage_label = if dark_stage { "Dark" } else { "Paper" };
+                            let stage_label = if dark_stage { "Dark ▾" } else { "Paper ▾" };
                             if mesh_hud_btn(
                                 ui,
                                 stage_label,
@@ -1496,19 +1547,8 @@ impl Viewport {
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     |ui| {
                         ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-                        {
-                            let w = &mut ui.visuals_mut().widgets;
-                            w.hovered.weak_bg_fill = hud_hover_bg;
-                            w.hovered.bg_fill = hud_hover_bg;
-                            w.hovered.bg_stroke = egui::Stroke::NONE;
-                            w.active.weak_bg_fill = hud_active_bg;
-                            w.active.bg_fill = hud_active_bg;
-                            w.active.bg_stroke = egui::Stroke::NONE;
-                        }
-                        egui::Frame::new()
-                            .fill(hud_bg)
-                            .stroke(egui::Stroke::new(1.0_f32, hud_border))
-                            .corner_radius(egui::CornerRadius::same(8))
+                        super::renderers::canvas_kit::apply_glass_hud_widget_visuals(ui, &g);
+                        super::renderers::canvas_kit::floating_glass_hud_frame(dark_stage, stage_p)
                             .inner_margin(egui::Margin::symmetric(5, 3))
                             .show(ui, |ui| {
                                 ui.set_height(20.0_f32);
@@ -1606,7 +1646,12 @@ uniform vec3 edge_color;
 out vec4 frag;
 void main() {
     if (mode == 0) {
-        frag = vec4(v_c, 1.0);
+        float r = length(v_pos.xy);
+        float fade = 1.0 - smoothstep(1.35, 3.0, r);
+        if (fade <= 0.002) {
+            discard;
+        }
+        frag = vec4(v_c, fade * 0.88);
         return;
     }
     if (mode == 2) {
@@ -1822,11 +1867,6 @@ void main() {
             &matrix.to_cols_array(),
         );
         gl.uniform_3_f32(self.u_eye_pos.as_ref(), eye.x, eye.y, eye.z);
-        if grid && self.grid_count > 0 {
-            gl.uniform_1_i32(self.u_mode.as_ref(), 0);
-            self.attributes(self.grid_buffer);
-            gl.draw_arrays(glow::LINES, 0, self.grid_count);
-        }
         self.attributes(self.buffer);
         match mode {
             RenderMode::Shaded => {
@@ -1864,6 +1904,20 @@ void main() {
                     gl.draw_elements(glow::LINES, edge_count, glow::UNSIGNED_INT, 0);
                 }
             }
+        }
+        if grid && self.grid_count > 0 {
+            gl.depth_mask(false);
+            gl.enable(glow::BLEND);
+            gl.blend_func_separate(
+                glow::SRC_ALPHA,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ZERO,
+                glow::ONE,
+            );
+            gl.uniform_1_i32(self.u_mode.as_ref(), 0);
+            self.attributes(self.grid_buffer);
+            gl.draw_arrays(glow::LINES, 0, self.grid_count);
+            gl.disable(glow::BLEND);
         }
         gl.disable(glow::DEPTH_TEST);
         gl.depth_mask(false);
@@ -2027,14 +2081,7 @@ mod renderer_adapter {
 
     impl MeshRenderedView {
         fn copy_summary(&self) -> String {
-            format!(
-                "Envelope: X {} × Y {} × Z {} {}\nTriangles: {}",
-                format_dim(self.mesh.extent[0]),
-                format_dim(self.mesh.extent[1]),
-                format_dim(self.mesh.extent[2]),
-                self.mesh.units,
-                format_count(self.mesh.triangles),
-            )
+            self.mesh.copy_summary()
         }
     }
 

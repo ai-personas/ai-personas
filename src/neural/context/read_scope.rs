@@ -64,16 +64,21 @@ fn actor_in_birth(db: &rusqlite::Connection, actor: &str) -> Result<bool> {
     Ok(record.body.get("model").is_none_or(Value::is_null))
 }
 fn published(db: &rusqlite::Connection, author: &str, digest: &str) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM versions v JOIN objects o ON o.digest=v.digest
-        WHERE v.kind='asset' AND json_extract(CAST(o.bytes AS TEXT),'$.owner')=?1
-        AND json_extract(CAST(o.bytes AS TEXT),'$.blob')=?2)",params![author,digest],|r|r.get(0))?)
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM versions v JOIN objects o ON o.digest=v.digest
+         WHERE v.kind='asset'
+           AND json_valid(CAST(o.bytes AS TEXT))
+           AND json_extract(CAST(o.bytes AS TEXT),'$.owner')=?1
+           AND json_extract(CAST(o.bytes AS TEXT),'$.blob')=?2)",
+    )?;
+    Ok(stmt.query_row(params![author, digest], |r| r.get(0))?)
 }
 fn shared(db: &rusqlite::Connection, author: &str, actor: &str, reference: &str, digest: &str) -> Result<bool> {
     Ok(super::super::relationships::disclosure(db,author,actor,reference)?.is_some()
         || published(db,author,digest)?)
 }
 
-pub(super) fn lookup(db: &rusqlite::Connection, actor: Option<&str>, reference: &str) -> Result<()> {
+pub(in crate::neural) fn lookup(db: &rusqlite::Connection, actor: Option<&str>, reference: &str) -> Result<()> {
     let Some(actor) = actor else {
         return Ok(());
     };
@@ -115,7 +120,7 @@ pub(super) fn lookup(db: &rusqlite::Connection, actor: Option<&str>, reference: 
     }
 }
 
-pub(super) fn record(db: &rusqlite::Connection, actor: Option<&str>, record: &store::Record) -> Result<()> {
+pub(in crate::neural) fn record(db: &rusqlite::Connection, actor: Option<&str>, record: &store::Record) -> Result<()> {
     let Some(actor) = actor else {
         return Ok(());
     };
@@ -159,8 +164,80 @@ pub(super) fn record(db: &rusqlite::Connection, actor: Option<&str>, record: &st
 fn is_work_scoped_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "web.search" | "web.browse" | "web.fetch" | "command.local" | "command.run"
+        "web.search"
+            | "web.browse"
+            | "web.fetch"
+            | "command.local"
+            | "command.run"
+            | "asset.import"
     ) || tool.starts_with("workspace.")
+}
+
+fn actor_accepted_at_seq(
+    db: &rusqlite::Connection,
+    work: &str,
+    actor: &str,
+    seq: i64,
+) -> Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(
+            SELECT 1 FROM events accepted
+            JOIN objects accept_body ON accept_body.digest = accepted.digest
+            WHERE accepted.work = ?1
+              AND accepted.actor = ?2
+              AND accepted.kind = 'invitation_response'
+              AND accepted.seq <= ?3
+              AND json_valid(CAST(accept_body.bytes AS TEXT))
+              AND json_type(CAST(accept_body.bytes AS TEXT), '$.accept') = 'true'
+              AND NOT EXISTS (
+                  SELECT 1 FROM events ended
+                  WHERE ended.work = ?1
+                    AND ended.actor = ?2
+                    AND ended.kind IN ('participation_left', 'invitation_response')
+                    AND ended.seq > accepted.seq
+                    AND ended.seq <= ?3
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM events ended
+                  WHERE ended.work = ?1
+                    AND ended.target = ?2
+                    AND ended.kind IN ('invitation', 'persona_retired')
+                    AND ended.seq > accepted.seq
+                    AND ended.seq <= ?3
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM events ended
+                  WHERE ended.work = ?1
+                    AND ended.kind = 'activity_dissolved'
+                    AND ended.seq > accepted.seq
+                    AND ended.seq <= ?3
+              )
+        )",
+    )?;
+    Ok(stmt.query_row(params![work, actor, seq], |r| r.get(0))?)
+}
+
+/// Authorize work-scoped objects (such as shared `recent_web_evidence` captures)
+/// when `actor` is an active invited or accepted participant in `work`, was
+/// accepted in `work` at `source_event_seq`, or was accepted before dissolution.
+fn actor_authorized_for_work_object(
+    db: &rusqlite::Connection,
+    work: &str,
+    actor: &str,
+    source_event_seq: i64,
+) -> Result<bool> {
+    if let Some(part) = store::head(db, "participation", &format!("{work}/{actor}"))? {
+        let declined = part.body["declined"].as_bool() == Some(true);
+        let departed = !part.body["departure"].is_null();
+        let closed = !part.body["closed_by_activity"].is_null();
+        if !declined && !departed && !closed {
+            return Ok(true);
+        }
+        if part.body["accepted"].as_bool() == Some(true) && closed {
+            return Ok(true);
+        }
+    }
+    actor_accepted_at_seq(db, work, actor, source_event_seq)
 }
 
 fn event_visible_to_actor(
@@ -175,6 +252,22 @@ fn event_visible_to_actor(
 ) -> Result<bool> {
     if (event_actor == actor && invocation.is_some()) || target == actor {
         return Ok(true);
+    }
+    if target == "user" && matches!(kind, "reply" | "message") && invocation.is_some() {
+        let invited_in_work: bool = {
+            let mut stmt = db.prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM events invitation
+                    WHERE invitation.work = ?1
+                      AND invitation.target = ?2
+                      AND invitation.kind = 'invitation'
+                )",
+            )?;
+            stmt.query_row(params![work, actor], |r| r.get(0))?
+        };
+        if invited_in_work {
+            return Ok(true);
+        }
     }
     if target == "*" {
         let invited: bool = {
@@ -199,31 +292,7 @@ fn event_visible_to_actor(
             ) {
                 return Ok(true);
             }
-            let accepted_at_seq: bool = {
-                let mut stmt = db.prepare_cached(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM events accepted
-                        JOIN objects accept_body ON accept_body.digest = accepted.digest
-                        WHERE accepted.work = ?1
-                          AND accepted.actor = ?2
-                          AND accepted.kind = 'invitation_response'
-                          AND accepted.seq <= ?3
-                          AND json_valid(CAST(accept_body.bytes AS TEXT))
-                          AND json_type(CAST(accept_body.bytes AS TEXT), '$.accept') = 'true'
-                          AND NOT EXISTS (
-                              SELECT 1 FROM events ended
-                              WHERE ended.work = ?1
-                                AND ended.seq > accepted.seq
-                                AND ended.seq <= ?3
-                                AND ((ended.actor = ?2 AND ended.kind IN ('participation_left', 'invitation_response'))
-                                  OR (ended.target = ?2 AND ended.kind IN ('invitation', 'persona_retired'))
-                                  OR ended.kind = 'activity_dissolved')
-                          )
-                    )",
-                )?;
-                stmt.query_row(params![work, actor, seq], |r| r.get(0))?
-            };
-            if accepted_at_seq {
+            if actor_accepted_at_seq(db, work, actor, seq)? {
                 return Ok(true);
             }
         }
@@ -320,10 +389,15 @@ fn vault_referenced_owners(db: &rusqlite::Connection, digest: &str) -> Result<Ve
 }
 
 /// A roster-only read carries its witness alongside the bytes, never inside them.
-pub(super) fn object(db: &rusqlite::Connection, actor: Option<&str>, digest: &str, reference: &str) -> Result<Option<Value>> {
+pub(in crate::neural) fn object(db: &rusqlite::Connection, actor: Option<&str>, digest: &str, reference: &str) -> Result<Option<Value>> {
     let Some(actor) = actor else {
         return Ok(None);
     };
+    if !super::super::is_sha256_hex(digest) {
+        return Err(failure(format!(
+            "Malformed object reference {reference:?}: digest must be a 64-character lowercase hex SHA-256 hash (copy the exact object:<sha256> handle from a receipt or discovery result)."
+        )));
+    }
     let obj_meta: Option<(String, i64)> = {
         let mut stmt =
             db.prepare_cached("SELECT media, length(bytes) FROM objects WHERE digest=?1")?;
@@ -402,9 +476,9 @@ pub(super) fn object(db: &rusqlite::Connection, actor: Option<&str>, digest: &st
     }
     // Primary indexed provenance lookup first (avoids unnecessary vault scans and
     // skips JSON parsing on non-JSON / oversized blobs).
-    let prov_rows: Vec<(String, String, String, Option<String>, String)> = {
+    let prov_rows: Vec<(String, String, String, Option<String>, String, i64)> = {
         let mut stmt = db.prepare_cached(
-            "SELECT work, actor, kind, tool, visibility
+            "SELECT work, actor, kind, tool, visibility, source_event_seq
              FROM object_provenance
              WHERE digest = ?1",
         )?;
@@ -416,6 +490,7 @@ pub(super) fn object(db: &rusqlite::Connection, actor: Option<&str>, digest: &st
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -461,7 +536,7 @@ pub(super) fn object(db: &rusqlite::Connection, actor: Option<&str>, digest: &st
     // Skip expensive vault-reference table scan when `object_provenance` already confirms
     // non-vault `tool_output`/`work` provenance.
     let confirmed_non_vault_prov = !prov_rows.is_empty()
-        && prov_rows.iter().all(|(_, _, kind, tool, vis)| {
+        && prov_rows.iter().all(|(_, _, kind, tool, vis, _)| {
             matches!(kind.as_str(), "tool_output" | "tool_result")
                 && matches!(vis.as_str(), "work" | "public")
                 && tool.as_deref() != Some("persona.assess")
@@ -478,14 +553,16 @@ pub(super) fn object(db: &rusqlite::Connection, actor: Option<&str>, digest: &st
     let mut roster_works = BTreeSet::<String>::new();
     if !prov_rows.is_empty() {
         protected = true;
-        for (prov_work, prov_actor, _prov_kind, prov_tool, visibility) in &prov_rows {
+        for (prov_work, prov_actor, _prov_kind, prov_tool, visibility, source_event_seq) in
+            &prov_rows
+        {
             if prov_actor == actor {
                 return Ok(None);
             }
             match visibility.as_str() {
                 "public" => return Ok(None),
                 "work" => {
-                    if store::is_accepted_participant(db, prov_work, actor)? {
+                    if actor_authorized_for_work_object(db, prov_work, actor, *source_event_seq)? {
                         return Ok(None);
                     }
                     if shared(db, prov_actor, actor, reference, digest)? {
@@ -499,7 +576,12 @@ pub(super) fn object(db: &rusqlite::Connection, actor: Option<&str>, digest: &st
                 }
                 _ => {
                     if prov_tool.as_deref().is_some_and(is_work_scoped_tool)
-                        && store::is_accepted_participant(db, prov_work, actor)?
+                        && actor_authorized_for_work_object(
+                            db,
+                            prov_work,
+                            actor,
+                            *source_event_seq,
+                        )?
                     {
                         return Ok(None);
                     }
@@ -557,8 +639,11 @@ pub(super) fn object(db: &rusqlite::Connection, actor: Option<&str>, digest: &st
                 return Ok(None);
             }
         }
-    } else if prov_rows.is_empty() {
-        // Legacy unindexed tool_result wrappers guarded by json_valid().
+    }
+    // Fall through to legacy unindexed tool_result wrappers (guarded by json_valid())
+    // whenever neither `object_provenance` nor `direct_events` granted access, so
+    // cross-work content-hash deduplication cannot shadow an otherwise visible capture.
+    {
         let legacy_tools: Vec<(i64, String, String, String, Option<String>, Option<String>)> = {
             let mut stmt = db.prepare_cached(
                 "SELECT e.seq, e.work, e.actor, e.target, e.invocation,
@@ -590,7 +675,7 @@ pub(super) fn object(db: &rusqlite::Connection, actor: Option<&str>, digest: &st
                     return Ok(None);
                 }
                 if tool.as_deref().is_some_and(is_work_scoped_tool)
-                    && store::is_accepted_participant(db, ev_work, actor)?
+                    && actor_authorized_for_work_object(db, ev_work, actor, *seq)?
                 {
                     return Ok(None);
                 }

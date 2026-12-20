@@ -3360,6 +3360,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     port,
                     auto_stop_on_exit: false,
                     allow_low_tier_fallback,
+                    allow_fallback_model_reselect: true,
                 };
                 let (cancel, cancel_guard) = LocalLlmSignalCancelGuard::spawn();
                 let state = ensure_colab_running(

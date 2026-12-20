@@ -7,7 +7,24 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
+
+/// Cap automatic fresh-inference retries during sustained provider outages.
+/// Across BACKOFF_SECONDS (&[5, 10, 20, 40, 60, 120, 300]), 12 consecutive
+/// recovery attempts span ~35-40 minutes before pausing for operator attention.
+pub const MAX_CONSECUTIVE_RECOVERY_ATTEMPTS: u64 = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScheduleOutcome {
+    NotEligible,
+    Scheduled,
+    Exhausted {
+        consecutive_failures: u64,
+        max_attempts: u64,
+        cause: &'static str,
+    },
+}
 
 fn is_error_event_diagnostic(d: &crate::provider::StreamDiagnostic) -> bool {
     d.stage == "event"
@@ -58,36 +75,15 @@ fn premature_stream_eof(d: &crate::provider::StreamDiagnostic) -> bool {
 }
 
 fn non_retryable_http_error(d: &crate::provider::HttpErrorDiagnostic) -> bool {
-    let permanent_message = d.message.as_deref().is_some_and(|msg| {
+    // Rely primarily on canonical `error_type` / `error_code` normalized by
+    // `provider::http_error`, keeping only minimal un-normalized hard-quota signals.
+    let hard_quota_message = d.message.as_deref().is_some_and(|msg| {
         let lower = msg.to_ascii_lowercase();
         lower.contains("free-models-per-day")
-            || lower.contains("per-day")
             || lower.contains("insufficient credits")
-            || lower.contains("compute units exhausted")
             || lower.contains("compute_units_exhausted")
-            || lower.contains("out of compute units")
-            || lower.contains("insufficient compute units")
-            || lower.contains("backend rejected accelerator")
-            || lower.contains("not signed in to google colab")
-            || lower.contains("no valid default credentials")
-            || lower.contains("no valid google application default credentials")
-            || lower.contains("defaultcredentialserror")
-            || lower.contains("to authorize colab-cli")
-            || lower.contains("enter the authorization code")
-            || lower.contains("invalid_grant")
-            || lower.contains("invalid_token")
-            || lower.contains("reauthentication is needed")
-            || lower.contains("401 unauthorized")
-            || lower.contains("401 client error")
-            || lower.contains("403 forbidden")
-            || lower.contains("403 client error")
-            || lower.contains("permission_denied")
-            || lower.contains("missing required scopes")
-            || lower.contains("keyring is locked")
-            || lower.contains("requires colab pro")
-            || lower.contains("terms of service")
     });
-    permanent_message
+    hard_quota_message
         || matches!(
             d.error_type,
             Some(
@@ -160,7 +156,11 @@ fn parse_http_date_unix(raw: &str) -> Option<i64> {
     let hour: i64 = hms.next()?.parse().ok()?;
     let min: i64 = hms.next()?.parse().ok()?;
     let sec: i64 = hms.next()?.parse().ok()?;
-    if hms.next().is_some() || !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+    if hms.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
         return None;
     }
     let days = days_from_civil(year, month, day);
@@ -168,19 +168,20 @@ fn parse_http_date_unix(raw: &str) -> Option<i64> {
         .checked_add(hour * 3600 + min * 60 + sec)
 }
 
-fn parse_retry_after_ms_value(v: &Value) -> Option<i64> {
-    if let Some(ms) = v.as_u64() {
-        return Some(i64::try_from(ms.saturating_add(999) / 1000).unwrap_or(3600).max(1));
-    }
-    if let Some(ms) = v.as_f64().filter(|x| x.is_finite() && *x >= 0.0) {
-        return Some((ms / 1000.0).ceil().clamp(1.0, 3600.0) as i64);
-    }
-    let s = v.as_str()?.trim();
-    let numeric = s
+fn parse_retry_after_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    let numeric = trimmed
         .strip_suffix("ms")
-        .or_else(|| s.strip_suffix("MS"))
-        .unwrap_or(s)
+        .or_else(|| trimmed.strip_suffix("MS"))
+        .unwrap_or(trimmed)
         .trim();
+    if let Ok(ms) = numeric.parse::<u64>() {
+        return Some(
+            i64::try_from(ms.saturating_add(999) / 1000)
+                .unwrap_or(3600)
+                .clamp(1, 3600),
+        );
+    }
     let ms: f64 = numeric.parse().ok()?;
     if !ms.is_finite() || ms < 0.0 {
         return None;
@@ -235,18 +236,16 @@ fn rate_limit_retry_after_seconds(
     if let Some(raw) = rate_limit.retry_after.as_deref() {
         consider(parse_retry_after_header(raw, current_unix));
     }
-    if let Ok(val) = serde_json::to_value(rate_limit) {
-        if let Some(secs) = val.get("retry_after_seconds").and_then(Value::as_u64) {
-            consider(Some(i64::try_from(secs).unwrap_or(3600)));
-        }
-        if let Some(ms_val) = val.get("retry_after_ms") {
-            consider(parse_retry_after_ms_value(ms_val));
-        }
+    if let Some(secs) = rate_limit.retry_after_seconds {
+        consider(Some(i64::try_from(secs).unwrap_or(3600)));
+    }
+    if let Some(raw_ms) = rate_limit.retry_after_ms.as_deref() {
+        consider(parse_retry_after_ms(raw_ms));
     }
     best
 }
 
-fn apply_deterministic_jitter(
+pub(in crate::neural) fn apply_deterministic_jitter(
     base_delay: i64,
     actor: &str,
     invocation: &str,
@@ -275,70 +274,120 @@ fn apply_deterministic_jitter(
 }
 
 /// If the host wall clock stepped backward after `stored_not_before` was written
-/// (`stored_not_before - current_unix > delay_seconds`), anchor a clamped deadline
-/// at `current_unix + delay_seconds` in memory so retries wait at most `delay_seconds`
-/// without endlessly sliding forward on subsequent polls.
+/// (`stored_not_before - current_unix > delay_seconds`), anchor a monotonic
+/// `Instant` deadline scoped to `(db_identity, invocation_key, stored_not_before)`
+/// so repeated backward jumps cannot stretch backoff and NTP forward steps never
+/// prematurely expire the remaining wait.
 fn clamp_backward_clock_deadline(
-    invocation: &str,
+    db: &Connection,
+    invocation_key: &str,
     stored_not_before: i64,
     delay_seconds: i64,
     current_unix: i64,
 ) -> i64 {
-    static CLOCK_CLAMP_DEADLINES: OnceLock<Mutex<BTreeMap<(String, i64), i64>>> = OnceLock::new();
+    static DEADLINES: OnceLock<Mutex<BTreeMap<(String, String, i64), Instant>>> = OnceLock::new();
+    const MAX_ENTRIES: usize = 1024;
+    const MAX_MONO_WAIT_SECS: u64 = 86_400 * 365 * 10;
+
     let max_wait = delay_seconds.max(0);
-    let key = (invocation.to_string(), stored_not_before);
-    let map = CLOCK_CLAMP_DEADLINES.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let mut guard = match map.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if let Some(&anchored) = guard.get(&key) {
-        if anchored <= current_unix {
-            guard.remove(&key);
-            return anchored;
-        }
-        if anchored.saturating_sub(current_unix) > max_wait {
-            let tightened = current_unix.saturating_add(max_wait);
-            guard.insert(key, tightened);
-            return tightened;
-        }
-        return anchored;
+    if stored_not_before.saturating_sub(current_unix) <= max_wait && DEADLINES.get().is_none() {
+        return stored_not_before;
     }
-    if stored_not_before.saturating_sub(current_unix) > max_wait {
-        let clamped = current_unix.saturating_add(max_wait);
-        if guard.len() >= 1024 {
-            guard.retain(|_, &mut deadline| deadline > current_unix);
-            if guard.len() >= 1024 {
-                if let Some(earliest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, &deadline)| deadline)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&earliest_key);
-                }
+    let now_mono = Instant::now();
+    let key = (
+        db.path()
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("mem:{:p}", db)),
+        invocation_key.to_owned(),
+        stored_not_before,
+    );
+    let mut map = DEADLINES
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let deadline = if let Some(&existing) = map.get(&key) {
+        existing
+    } else if stored_not_before.saturating_sub(current_unix) > max_wait {
+        if map.len() >= MAX_ENTRIES {
+            if let Some(oldest) = map.iter().min_by_key(|(_, &d)| d).map(|(k, _)| k.clone()) {
+                map.remove(&oldest);
             }
         }
-        guard.insert(key, clamped);
-        return clamped;
-    }
-    stored_not_before
+        let d = now_mono
+            .checked_add(Duration::from_secs(
+                u64::try_from(max_wait).unwrap_or(0).min(MAX_MONO_WAIT_SECS),
+            ))
+            .unwrap_or(now_mono);
+        map.insert(key, d);
+        d
+    } else {
+        return stored_not_before;
+    };
+    let rem = deadline.saturating_duration_since(now_mono);
+    let rem_secs = i64::try_from(
+        rem.as_secs()
+            .saturating_add(u64::from(rem.subsec_nanos() > 0)),
+    )
+    .unwrap_or(max_wait)
+    .min(max_wait);
+    current_unix.saturating_add(rem_secs).min(stored_not_before)
 }
 
-
 fn scheduled_with_seq(db: &Connection, invocation: &str) -> Result<Option<(i64, Value)>> {
-    let row: Option<(i64, String)> = db
-        .query_row(
+    let row: Option<(i64, String)> = {
+        let mut stmt = db.prepare_cached(
             "SELECT seq, digest FROM events WHERE invocation=?1 AND kind='inference_recovery_scheduled' ORDER BY seq DESC LIMIT 1",
-            [invocation],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
+        )?;
+        stmt.query_row([invocation], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?
+    };
     row.map(|(seq, digest)| Ok((seq, store::object(db, &digest)?)))
         .transpose()
 }
 
 pub fn scheduled(db: &Connection, invocation: &str) -> Result<Option<Value>> {
     Ok(scheduled_with_seq(db, invocation)?.map(|(_, value)| value))
+}
+
+/// Return the latest non-reset standalone pre-prepare recovery event
+/// (`invocation IS NULL`) for `actor` anchored at or after `min_invocation_rowid`,
+/// as `(event_seq, failed_work, event_body)`.
+pub(in crate::neural) fn latest_standalone_pre_prepare_recovery(
+    db: &Connection,
+    current_work: Option<&str>,
+    actor: &str,
+    min_invocation_rowid: i64,
+) -> Result<Option<(i64, String, Value)>> {
+    let pre_prepare: Option<(i64, String, String)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT seq, work, digest FROM events
+             WHERE actor = 'runtime'
+               AND target = ?1
+               AND kind = 'inference_recovery_scheduled'
+               AND invocation IS NULL
+             ORDER BY seq DESC LIMIT 1",
+        )?;
+        stmt.query_row([actor], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()?
+    };
+    let Some((seq, failed_work, digest)) = pre_prepare else {
+        return Ok(None);
+    };
+    let rec: Value = store::object(db, &digest)?;
+    let anchored_rowid = rec["after_invocation_rowid"].as_i64().unwrap_or(-1);
+    if anchored_rowid < min_invocation_rowid {
+        return Ok(None);
+    }
+    if operator_reset_seq(db, &failed_work, actor)? > seq {
+        return Ok(None);
+    }
+    if let Some(work) = current_work {
+        if work != failed_work && operator_reset_seq(db, work, actor)? > seq {
+            return Ok(None);
+        }
+    }
+    Ok(Some((seq, failed_work, rec)))
 }
 
 /// A later invocation supersedes this scheduling observation. It does not erase
@@ -354,20 +403,47 @@ pub(in crate::neural) fn pending_for_work(
     current_work: Option<&str>,
     actor: &str,
 ) -> Result<Option<Value>> {
-    let latest: Option<(String, String, String)> = db
-        .query_row(
-            "SELECT id, work, state FROM invocations
+    let latest: Option<(String, i64, String, String)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT id, rowid, work, state FROM invocations
              WHERE actor=?1
                AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
                AND state NOT GLOB 'probe_*'
                AND state NOT IN ('abandoned_preparation', 'canceled_response')
              ORDER BY rowid DESC LIMIT 1",
-            [actor],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
+        )?;
+        stmt.query_row([actor], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .optional()?
+    };
+    let latest_inv_rowid = latest.as_ref().map_or(0_i64, |(_, rowid, _, _)| *rowid);
+
+    // Check pre-prepare transient setup recovery events (`invocation IS NULL`)
+    // that have not been superseded by a subsequent non-abandoned invocation.
+    if let Some((seq, failed_work, mut rec)) =
+        latest_standalone_pre_prepare_recovery(db, current_work, actor, latest_inv_rowid)?
+    {
+        if let (Some(stored_not_before), Some(delay_seconds)) = (
+            rec["not_before_unix"].as_i64(),
+            rec["delay_seconds"].as_i64(),
+        ) {
+            let effective = clamp_backward_clock_deadline(
+                db,
+                &format!("pre_prepare:{failed_work}:{actor}:{seq}"),
+                stored_not_before,
+                delay_seconds,
+                now(),
+            );
+            if effective != stored_not_before {
+                rec["not_before_unix"] = json!(effective);
+            }
+        }
+        return Ok(Some(rec));
+    }
+
     match latest {
-        Some((invocation, failed_work, state)) if state == "provider_failed" => {
+        Some((invocation, _rowid, failed_work, state)) if state == "provider_failed" => {
             let Some((seq, mut rec)) = scheduled_with_seq(db, &invocation)? else {
                 return Ok(None);
             };
@@ -384,6 +460,7 @@ pub(in crate::neural) fn pending_for_work(
                 rec["delay_seconds"].as_i64(),
             ) {
                 let effective = clamp_backward_clock_deadline(
+                    db,
                     &invocation,
                     stored_not_before,
                     delay_seconds,
@@ -442,13 +519,6 @@ pub(in crate::neural) fn operator_reset_seq(
            UNION ALL
            SELECT COALESCE(MAX(seq), 0) AS seq
            FROM events
-           WHERE kind = 'configuration_change'
-             AND work IN (?1, '')
-             AND target IN (?2, '*')
-             AND invocation IS NULL
-           UNION ALL
-           SELECT COALESCE(MAX(seq), 0) AS seq
-           FROM events
            WHERE kind = 'workspace_connection_changed'
              AND invocation IS NULL
          )",
@@ -464,34 +534,33 @@ pub(in crate::neural) fn pending_rejection(
     work: &str,
     actor: &str,
 ) -> Result<Option<i64>> {
-    let latest: Option<(String, String)> = db
-        .query_row(
+    let latest: Option<(String, String)> = {
+        let mut stmt = db.prepare_cached(
             "SELECT id, state FROM invocations
              WHERE work=?1 AND actor=?2
                AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
                AND state NOT GLOB 'probe_*'
                AND state NOT IN ('abandoned_preparation', 'canceled_response')
              ORDER BY rowid DESC LIMIT 1",
-            params![work, actor],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
+        )?;
+        stmt.query_row(params![work, actor], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?
+    };
     let Some((invocation, state)) = latest else {
         return Ok(None);
     };
     if state != "rejected" {
         return Ok(None);
     }
-    let Some((seq, digest)): Option<(i64, String)> = db
-        .query_row(
+    let Some((seq, digest)): Option<(i64, String)> = ({
+        let mut stmt = db.prepare_cached(
             "SELECT seq, digest FROM events
              WHERE invocation=?1 AND kind='decision_rejected'
              ORDER BY seq DESC LIMIT 1",
-            [&invocation],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?
-    else {
+        )?;
+        stmt.query_row([&invocation], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?
+    }) else {
         return Ok(None);
     };
     let body: Value = store::object(db, &digest)?;
@@ -501,7 +570,7 @@ pub(in crate::neural) fn pending_rejection(
     let delay_seconds = body["delay_seconds"].as_i64().unwrap_or(60).max(0);
     let current = now();
     let not_before =
-        clamp_backward_clock_deadline(&invocation, stored_not_before, delay_seconds, current);
+        clamp_backward_clock_deadline(db, &invocation, stored_not_before, delay_seconds, current);
     if current >= not_before {
         return Ok(None);
     }
@@ -523,12 +592,12 @@ pub fn schedule(
     receipt_reference: &str,
     error: &ProviderError,
     probe: bool,
-) -> Result<bool> {
+) -> Result<ScheduleOutcome> {
     let ProviderError::Attempt { failure: kind, receipt } = error else {
-        return Ok(false);
+        return Ok(ScheduleOutcome::NotEligible);
     };
     if probe || receipt.response_completed {
-        return Ok(false);
+        return Ok(ScheduleOutcome::NotEligible);
     }
     let is_temporary_overload = receipt.stream_diagnostic.as_ref().is_some_and(|sd| {
         temporary_overload(sd)
@@ -548,7 +617,7 @@ pub fn schedule(
         && receipt.http_status == Some(200)
         && is_temporary_overload;
     if receipt.reported_terminal_status.is_some() && !transient_terminal_failed {
-        return Ok(false);
+        return Ok(ScheduleOutcome::NotEligible);
     }
     let cause = match (kind, receipt.http_status) {
         (
@@ -586,9 +655,7 @@ pub fn schedule(
         // the service is overloaded, rate-limited, or encountering a transient
         // server error (via standalone error or response.failed). Quota,
         // authentication, context-size, and request errors keep their disposition.
-        (Failure::RemoteFailure, Some(200)) if is_temporary_overload => {
-            "provider_overload"
-        }
+        (Failure::RemoteFailure, Some(200)) if is_temporary_overload => "provider_overload",
         // Transient HTTP 429 rate limits before any stream event, excluding
         // quota exhaustion, authentication, permission, and invalid-request errors.
         (Failure::HttpStatus, Some(429))
@@ -613,45 +680,60 @@ pub fn schedule(
         {
             "gateway_http"
         }
-        _ => return Ok(false),
+        _ => return Ok(ScheduleOutcome::NotEligible),
     };
-    let digest = receipt_reference.strip_prefix("object:").ok_or_else(||failure("Expected exact failed receipt"))?;
-    let untouched: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM invocations WHERE id=?1 AND work=?2 AND actor=?3 AND receipt=?4 AND state='provider_failed' AND response IS NULL)
-          AND NOT EXISTS(SELECT 1 FROM versions WHERE invocation=?1)
-          AND NOT EXISTS(SELECT 1 FROM outbox WHERE invocation=?1)",
-        params![invocation,work,actor,digest], |row| row.get(0),
-    )?;
+    let digest = receipt_reference
+        .strip_prefix("object:")
+        .ok_or_else(|| failure("Expected exact failed receipt"))?;
+    let untouched: bool = {
+        let mut stmt = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM invocations WHERE id=?1 AND work=?2 AND actor=?3 AND receipt=?4 AND state='provider_failed' AND response IS NULL)
+              AND NOT EXISTS(SELECT 1 FROM versions WHERE invocation=?1)
+              AND NOT EXISTS(SELECT 1 FROM outbox WHERE invocation=?1)",
+        )?;
+        stmt.query_row(params![invocation, work, actor, digest], |row| row.get(0))?
+    };
     if !untouched || receipt.audit.invocation_id != invocation {
-        return Err(failure("inference recovery requires a failed attempt with no adopted state or effects"));
+        return Err(failure(
+            "inference recovery requires a failed attempt with no adopted state or effects",
+        ));
     }
-    let previous: Option<(String, String)> = db
-        .query_row(
-            "SELECT id, work FROM invocations
+    let previous_inv: Option<(String, i64, String)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT id, rowid, work FROM invocations
              WHERE actor=?1
                AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
                AND state NOT GLOB 'probe_*'
                AND state NOT IN ('abandoned_preparation', 'canceled_response')
                AND rowid<(SELECT rowid FROM invocations WHERE id=?2)
              ORDER BY rowid DESC LIMIT 1",
-            params![actor, invocation],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let previous = match previous {
-        Some((prev_id, prev_work)) => match scheduled_with_seq(db, &prev_id)? {
-            Some((prev_seq, value)) => {
-                if operator_reset_seq(db, &prev_work, actor)? > prev_seq
-                    || (prev_work != work && operator_reset_seq(db, work, actor)? > prev_seq)
-                {
-                    None
-                } else {
-                    Some(value)
+        )?;
+        stmt.query_row(params![actor, invocation], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?
+    };
+    let cutoff_rowid = previous_inv.as_ref().map_or(0_i64, |(_, rowid, _)| *rowid);
+    let previous = if let Some((_, _, rec)) =
+        latest_standalone_pre_prepare_recovery(db, Some(work), actor, cutoff_rowid)?
+    {
+        Some(rec)
+    } else {
+        match previous_inv {
+            Some((prev_id, _prev_rowid, prev_work)) => match scheduled_with_seq(db, &prev_id)? {
+                Some((prev_seq, value)) => {
+                    if operator_reset_seq(db, &prev_work, actor)? > prev_seq
+                        || (prev_work != work && operator_reset_seq(db, work, actor)? > prev_seq)
+                    {
+                        None
+                    } else {
+                        Some(value)
+                    }
                 }
-            }
+                None => None,
+            },
             None => None,
-        },
-        None => None,
+        }
     };
     let failures = previous
         .as_ref()
@@ -664,8 +746,16 @@ pub fn schedule(
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| failure("inference recovery count overflow"))?;
+    if failures > MAX_CONSECUTIVE_RECOVERY_ATTEMPTS {
+        return Ok(ScheduleOutcome::Exhausted {
+            consecutive_failures: failures,
+            max_attempts: MAX_CONSECUTIVE_RECOVERY_ATTEMPTS,
+            cause,
+        });
+    }
     // Space attempts during sustained outages without hammering storage or
-    // providers; the interval saturates at 300s, not the number of attempts.
+    // providers; the interval saturates at 300s and caps at
+    // MAX_CONSECUTIVE_RECOVERY_ATTEMPTS before pausing for operator attention.
     // Scheduling remains subject to all controls and explicit stops.
     const BACKOFF_SECONDS: &[i64] = &[5, 10, 20, 40, 60, 120, 300];
     let idx = usize::try_from(failures - 1)
@@ -686,6 +776,7 @@ pub fn schedule(
         "failed_receipt":receipt_reference,
         "cause":cause,"http_status":receipt.http_status,
         "consecutive_failures":failures,
+        "max_consecutive_failures":MAX_CONSECUTIVE_RECOVERY_ATTEMPTS,
         "delay_seconds":delay_seconds,
         "not_before_unix":not_before_unix,
         "fresh_inference":true,
@@ -695,5 +786,5 @@ pub fn schedule(
         "remote_effects_and_charges_may_remain":receipt.remote_effects_and_charges_may_remain,
         "meaning":"A transport or temporary service failure left no complete decision and adopted no state or operations. Fresh inference may be scheduled after this time using current state and selected context. All controls, explicit stops and current authority still apply. This does not establish remote termination or zero charges."
     }), Some(invocation))?;
-    Ok(true)
+    Ok(ScheduleOutcome::Scheduled)
 }

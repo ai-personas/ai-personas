@@ -115,33 +115,27 @@ impl Numerics {
         if let Some(compass) = &self.compass {
             data["compass"] = compass.clone();
         }
-        if let Some(e) = &self.evaluation {
-            data["character"] = json!(e.inclinations());
-        }
         data
     }
 
     /// Check the retained data and assessment summary, including *absence*,
     /// not merely agreement between the two recorded copies of a wrong vector.
     pub(super) fn verify(&self, model: &Value, input: &Value, arm: &Value) -> Result<()> {
-        if input.get("unblinding").is_some() || input.get("blind_label").is_some() {
+        if input.get("unblinding").is_some()
+            || input.get("blind_label").is_some()
+            || input.get("character").is_some()
+        {
             return Err(failure(
-                "Blind comparison arm input must not carry unblinding metadata or arm labels",
+                "Blind comparison arm input must not carry unblinding metadata, arm labels, or unblinded character duplicates",
             ));
         }
         if let Some(e) = &self.evaluation {
-            if *model != e.model
-                || arm["evaluation"] != json!(e)
-                || input["character"] != json!(e.inclinations())
-            {
+            if *model != e.model || arm["evaluation"] != json!(e) {
                 return Err(failure(
                     "Recorded behavior comparison differs from the numerical evaluation actually supplied",
                 ));
             }
-        } else if input.get("character").is_some()
-            || input.get("compass").is_some()
-            || !arm["evaluation"].is_null()
-        {
+        } else if input.get("compass").is_some() || !arm["evaluation"].is_null() {
             return Err(failure(
                 "Omitted-character arm contains a numerical evaluation",
             ));

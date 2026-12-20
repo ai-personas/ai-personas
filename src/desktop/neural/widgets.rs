@@ -759,36 +759,189 @@ pub(super) fn toolchain_strip(
     }
 }
 
-/// Top N strongest inclination axes for a persona, sorted by magnitude/positive drive.
+/// Top N strongest inclination axes for a persona, balancing dominant positive drives
+/// and strong negative restraints (`|value|` magnitude, filtering non-finite values).
 pub(super) fn top_drives(eval: &Evaluation, count: usize) -> Vec<(String, f64)> {
+    const RESTRAINT_THRESHOLD: f64 = -0.15_f64;
     if count == 0 || eval.outputs.is_empty() {
         return Vec::new();
     }
-    let len = eval.outputs.len();
-    let take = count.min(len);
-    if len <= 16 {
-        let mut stack = [("", 0.0_f64); 16];
-        for (slot, (k, v)) in stack.iter_mut().zip(eval.outputs.iter()) {
-            *slot = (k.as_str(), v.value);
+    let select = |slice: &mut [(&str, f64)]| -> Vec<(String, f64)> {
+        if slice.is_empty() {
+            return Vec::new();
         }
-        let slice = &mut stack[..len];
-        slice.sort_by(|a, b| b.1.total_cmp(&a.1));
+        slice.sort_by(|a, b| {
+            b.1.abs()
+                .total_cmp(&a.1.abs())
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        let take = count.min(slice.len());
+        if take >= 2 && take < slice.len() {
+            let has_restraint = slice[..take]
+                .iter()
+                .any(|&(_, v)| v <= RESTRAINT_THRESHOLD);
+            let has_positive = slice[..take].iter().any(|&(_, v)| v > 0.0_f64);
+            if !has_restraint {
+                if let Some((rel_idx, _)) = slice[take..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &(_, v))| v <= RESTRAINT_THRESHOLD)
+                    .min_by(|(_, a), (_, b)| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)))
+                {
+                    slice.swap(take - 1, take + rel_idx);
+                }
+            } else if !has_positive {
+                if let Some((rel_idx, _)) = slice[take..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &(_, v))| v > 0.0_f64)
+                    .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+                {
+                    slice.swap(take - 1, take + rel_idx);
+                }
+            }
+        }
         slice[..take]
             .iter()
             .map(|&(k, v)| (k.to_owned(), v))
             .collect()
+    };
+
+    let len = eval.outputs.len();
+    if len <= 16 {
+        let mut stack = [("", 0.0_f64); 16];
+        let mut n = 0usize;
+        for (k, v) in &eval.outputs {
+            if v.value.is_finite() {
+                stack[n] = (k.as_str(), v.value);
+                n += 1;
+            }
+        }
+        select(&mut stack[..n])
     } else {
         let mut pairs: Vec<(&str, f64)> = eval
             .outputs
             .iter()
+            .filter(|(_, v)| v.value.is_finite())
             .map(|(k, v)| (k.as_str(), v.value))
             .collect();
-        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-        pairs
-            .into_iter()
-            .take(take)
-            .map(|(k, v)| (k.to_owned(), v))
+        select(&mut pairs)
+    }
+}
+
+/// Top N salient inclination axes `(axis_id, live_value, delta_from_baseline)`.
+///
+/// Guarantees the largest contextual shifts (`|delta| >= 0.015`, up to 2 slots —
+/// matching `paint_top_shift_drives`) surface even on negative or near-zero axes,
+/// while remaining slots capture dominant positive drives AND the strongest negative
+/// restraint (`<= -0.15`) so bipolar bars visibly span both sides of `0.0`.
+pub(super) fn top_salient_drives(
+    live: &Evaluation,
+    baseline: Option<&Evaluation>,
+    count: usize,
+) -> Vec<(String, f64, f64)> {
+    const SHIFT_THRESHOLD: f64 = 0.015_f64;
+    const RESTRAINT_THRESHOLD: f64 = -0.15_f64;
+    if count == 0 || live.outputs.is_empty() {
+        return Vec::new();
+    }
+    let select = |entries: &mut [(&str, f64, f64)]| -> Vec<(String, f64, f64)> {
+        let take = count.min(entries.len());
+        if take == 0 {
+            return Vec::new();
+        }
+        let mut chosen_end = 0usize;
+        if baseline.is_some() {
+            // 1. Lock in up to 2 genuine contextual shifts by |delta| desc.
+            entries.sort_by(|a, b| {
+                b.2.abs()
+                    .total_cmp(&a.2.abs())
+                    .then_with(|| b.1.abs().total_cmp(&a.1.abs()))
+                    .then_with(|| b.1.total_cmp(&a.1))
+                    .then_with(|| a.0.cmp(b.0))
+            });
+            let shift_slots = take.min(2);
+            while chosen_end < shift_slots && entries[chosen_end].2.abs() >= SHIFT_THRESHOLD {
+                chosen_end += 1;
+            }
+        }
+        // 2. Fill remaining slots by magnitude |value| desc (drives AND restraints).
+        if chosen_end < take {
+            entries[chosen_end..].sort_by(|a, b| {
+                b.1.abs()
+                    .total_cmp(&a.1.abs())
+                    .then_with(|| b.2.abs().total_cmp(&a.2.abs()))
+                    .then_with(|| b.1.total_cmp(&a.1))
+                    .then_with(|| a.0.cmp(b.0))
+            });
+        }
+        // 3. Ensure bipolar coverage (strongest restraint <= -0.15 alongside positive drives).
+        if take >= 2 && take < entries.len() {
+            let has_restraint = entries[..take]
+                .iter()
+                .any(|&(_, v, _)| v <= RESTRAINT_THRESHOLD);
+            let has_positive = entries[..take].iter().any(|&(_, v, _)| v > 0.0_f64);
+            if !has_restraint {
+                if let Some((rel_idx, _)) = entries[take..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &(_, v, _))| v <= RESTRAINT_THRESHOLD)
+                    .min_by(|(_, a), (_, b)| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)))
+                {
+                    entries.swap(take - 1, take + rel_idx);
+                }
+            } else if !has_positive {
+                if let Some((rel_idx, _)) = entries[take..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &(_, v, _))| v > 0.0_f64)
+                    .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+                {
+                    entries.swap(take - 1, take + rel_idx);
+                }
+            }
+        }
+        // 4. Present chosen drives cleanly by magnitude |value| desc.
+        entries[..take].sort_by(|a, b| {
+            b.1.abs()
+                .total_cmp(&a.1.abs())
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| b.2.abs().total_cmp(&a.2.abs()))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        entries[..take]
+            .iter()
+            .map(|&(k, v, d)| (k.to_owned(), v, d))
             .collect()
+    };
+
+    let delta_for = |axis: &str, val: f64| -> f64 {
+        baseline
+            .and_then(|b| b.outputs.get(axis))
+            .map(|o| o.value)
+            .filter(|b| b.is_finite())
+            .map_or(0.0_f64, |base_v| val - base_v)
+    };
+
+    if live.outputs.len() <= 16 {
+        let mut stack = [("", 0.0_f64, 0.0_f64); 16];
+        let mut n = 0usize;
+        for (k, v) in &live.outputs {
+            if v.value.is_finite() {
+                stack[n] = (k.as_str(), v.value, delta_for(k.as_str(), v.value));
+                n += 1;
+            }
+        }
+        select(&mut stack[..n])
+    } else {
+        let mut entries: Vec<(&str, f64, f64)> = live
+            .outputs
+            .iter()
+            .filter(|(_, v)| v.value.is_finite())
+            .map(|(k, v)| (k.as_str(), v.value, delta_for(k.as_str(), v.value)))
+            .collect();
+        select(&mut entries)
     }
 }
 

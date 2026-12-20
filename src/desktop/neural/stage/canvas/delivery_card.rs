@@ -3,16 +3,16 @@
 use super::super::super::widgets;
 use super::super::{
     clock,
-    model::{clip, DeliveryNode, Entry, Node, WorkNode},
-    Action, Actions, Focus, Tool, View,
+    model::{clip, DeliveryNode, Entry, Node, PersonaNow, WorkNode},
+    stream, Action, Actions, Focus, Tool, View,
 };
 use super::{
     delta_stage::{
         compact_bytes, delta_is_visual, match_delivery_revision, revision_format_badge,
         revision_headline,
     },
-    lit_opacity, stage_hover_text, tooltips_allowed, DeliveryFilter, DeliveryListCache, LitSet,
-    StageDeltaView, State, COL_INSET_X,
+    edges, lit_opacity, stage_hover_text, tooltips_allowed, DeliveryFilter, DeliveryListCache,
+    LitSet, StageDeltaView, State, COL_INSET_X,
 };
 use crate::desktop::{
     delta::{
@@ -21,9 +21,10 @@ use crate::desktop::{
     },
     design, document, theme,
 };
+use ai_personas::neural::live::LivePreviewKind;
 use eframe::egui::{
-    self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Margin, Rect, RichText, Sense,
-    Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
+    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Rect, RichText,
+    Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, Vec2, WidgetText,
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -67,11 +68,12 @@ impl DeliveryCardMetrics {
 }
 
 fn delivery_has_issue(d: &DeliveryNode) -> bool {
-    d.checks_failed > 0
+    d.checks_failed > 0 || d.accepted == Some(false)
 }
 
 fn delivery_is_verified(d: &DeliveryNode) -> bool {
-    d.checks > 0 && d.checks_failed == 0
+    d.accepted == Some(true)
+        || (d.checks > 0 && d.checks_failed == 0 && d.accepted != Some(false))
 }
 
 fn delivery_is_unreviewed(d: &DeliveryNode) -> bool {
@@ -222,14 +224,14 @@ fn paint_delivery_filters(
         let verbose_labels = [
             format!("All ({total_n})"),
             if verified_n > 0 {
-                format!("✓ Checked ({verified_n})")
+                format!("✓ Accepted ({verified_n})")
             } else {
-                "✓ Checked".into()
+                "✓ Accepted".into()
             },
             if issues_n > 0 {
-                format!("! Issues ({issues_n})")
+                format!("! Flagged ({issues_n})")
             } else {
-                "! Issues".into()
+                "! Flagged".into()
             },
             if unrev_n > 0 {
                 format!("Review ({unrev_n})")
@@ -258,9 +260,24 @@ fn paint_delivery_filters(
     let [g_all, g_ver, g_iss, g_unrev] = galleys;
     let filters = [
         (DeliveryFilter::All, g_all, p.accent, "All deliveries"),
-        (DeliveryFilter::Verified, g_ver, p.green, "Checks passed"),
-        (DeliveryFilter::Issues, g_iss, p.coral, "Check issues"),
-        (DeliveryFilter::Unreviewed, g_unrev, p.amber, "Awaiting operator review"),
+        (
+            DeliveryFilter::Verified,
+            g_ver,
+            p.green,
+            "Accepted or checks passed",
+        ),
+        (
+            DeliveryFilter::Issues,
+            g_iss,
+            p.coral,
+            "Returned or failed checks",
+        ),
+        (
+            DeliveryFilter::Unreviewed,
+            g_unrev,
+            p.amber,
+            "Awaiting operator review",
+        ),
     ];
 
     let mut changed = false;
@@ -304,6 +321,95 @@ fn paint_delivery_filters(
     changed
 }
 
+/// Paint a smooth bottom gradient fade (`Shape::mesh`, >= 16px) + subtle `▾ N earlier` cue
+/// over a vertical scroll viewport so the last visible card never terminates as a sliced line.
+fn paint_scroll_bottom_fade_cue(
+    ui: &Ui,
+    scroll_rect: Rect,
+    remaining_count: usize,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let fade_h = 24.0_f32.min((scroll_rect.height() * 0.25_f32).max(16.0_f32));
+    if scroll_rect.height() < fade_h + 12.0_f32 || scroll_rect.width() < 40.0_f32 {
+        return;
+    }
+    let fade_rect = Rect::from_min_max(
+        pos2(scroll_rect.left(), scroll_rect.bottom() - fade_h),
+        scroll_rect.max,
+    );
+    let solid = Color32::from_rgb(p.canvas.r(), p.canvas.g(), p.canvas.b());
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(fade_rect.left_top(), Color32::TRANSPARENT);
+    mesh.colored_vertex(fade_rect.right_top(), Color32::TRANSPARENT);
+    mesh.colored_vertex(fade_rect.right_bottom(), solid);
+    mesh.colored_vertex(fade_rect.left_bottom(), solid);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(scroll_rect));
+    painter.add(Shape::mesh(mesh));
+
+    let label = if remaining_count > 0 {
+        format!("▾ {remaining_count} earlier")
+    } else {
+        "▾ earlier".to_owned()
+    };
+    let galley = WidgetText::from(
+        RichText::new(label)
+            .monospace()
+            .size(9.4_f32)
+            .color(p.muted),
+    )
+    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let gsz = galley.size();
+    let pill_w = gsz.x + 12.0_f32;
+    let pill_h = (gsz.y + 3.0_f32).max(15.0_f32);
+    let pill_rect = Rect::from_center_size(
+        pos2(scroll_rect.center().x, scroll_rect.bottom() - pill_h * 0.5_f32 - 2.0_f32),
+        vec2(pill_w, pill_h),
+    );
+    let pill_fill = p
+        .panel
+        .lerp_to_gamma(p.canvas, if dark { 0.30_f32 } else { 0.25_f32 });
+    painter.rect_filled(pill_rect, CornerRadius::same(8), pill_fill);
+    painter.rect_stroke(
+        pill_rect,
+        CornerRadius::same(8),
+        Stroke::new(0.75_f32, p.hairline),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            pill_rect.center().x - gsz.x * 0.5_f32,
+            pill_rect.center().y - gsz.y * 0.5_f32,
+        ),
+        galley,
+        p.muted,
+    );
+}
+
+fn collect_live_table_speakers<'a>(
+    view: &View<'a>,
+    social_works: &[&'a WorkNode],
+) -> Vec<(&'a WorkNode, &'a PersonaNow)> {
+    let mut out: Vec<(&'a WorkNode, &'a PersonaNow)> = Vec::new();
+    for &w in social_works {
+        for mid in w.members.iter().chain(w.invited_members.iter()) {
+            if out.iter().any(|&(ew, ep)| ew.id == w.id && ep.id == *mid) {
+                continue;
+            }
+            if let Some(pr) = view
+                .model
+                .persona_in_work(mid, &w.id)
+                .filter(|pr| pr.state.is_live())
+            {
+                out.push((w, pr));
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_deliveries_column<'a>(
     ui: &mut Ui,
@@ -316,10 +422,13 @@ pub(super) fn paint_deliveries_column<'a>(
     state: &mut State,
     active_lit: &LitSet,
     has_focus: bool,
+    time: f64,
+    animating: bool,
     focus: &mut Focus,
     actions: &mut Actions,
     next_hovered: &mut Option<Node>,
     delivery_rects: &mut Vec<(&'a str, &'a str, &'a str, Rect)>,
+    social_exchange_rects: &mut Vec<(&'a str, &'a str, i64, Rect)>,
     p: theme::Palette,
     dark: bool,
 ) {
@@ -332,10 +441,16 @@ pub(super) fn paint_deliveries_column<'a>(
             ui,
             view,
             &social_works,
+            col_rect,
             card_w,
+            active_lit,
+            has_focus,
+            time,
+            animating,
             allow_tooltips,
             focus,
             next_hovered,
+            social_exchange_rects,
             p,
             dark,
         );
@@ -344,6 +459,27 @@ pub(super) fn paint_deliveries_column<'a>(
 
     let (total_n, verified_n, issues_n, unrev_n, mut ordered_indices) =
         ensure_delivery_list_cache(state, view, focus);
+
+    // Mixed `tea-and-task` mode: when unscoped Stage has BOTH task deliveries AND open Evening
+    // Tea works with exchanges/live speakers, fill the lower half of Col 3 with a warm
+    // `EVENING TEA · N` section so Col 3 has zero empty void and connects visibly to Col 2!
+    let mixed_social_works: Vec<&'a WorkNode> = if view.scope_work.is_none() {
+        view.model
+            .works
+            .iter()
+            .filter(|w| w.is_open() && w.is_social())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mixed_live_speakers = collect_live_table_speakers(view, &mixed_social_works);
+    let mixed_exchanges = if mixed_social_works.is_empty() {
+        Vec::new()
+    } else {
+        super::collect_social_room_exchanges(view.model, &mixed_social_works, 3)
+    };
+    let has_mixed_tea = !mixed_social_works.is_empty()
+        && (!mixed_exchanges.is_empty() || !mixed_live_speakers.is_empty());
 
     // Inline borderless underline filter tabs (shown when scoped deliveries > 5 or an explicit filter is active)
     let show_filters = total_n > 5 || state.delivery_filter != DeliveryFilter::All;
@@ -415,107 +551,169 @@ pub(super) fn paint_deliveries_column<'a>(
         }
     }
 
-    let list_viewport = Rect::from_min_max(
-        pos2(col_rect.left(), ui.cursor().min.y),
-        pos2(col_rect.right(), col_rect.bottom().max(ui.cursor().min.y + 20.0_f32)),
-    );
+    let avail_body_h = (col_rect.bottom() - ui.cursor().min.y).max(120.0_f32);
+    let card_metrics = DeliveryCardMetrics::compute(ui);
+    let del_max_h = if has_mixed_tea {
+        let natural = if ordered_indices.is_empty() {
+            64.0_f32
+        } else {
+            (ordered_indices.len() as f32) * (card_metrics.card_h + 8.0_f32) + 4.0_f32
+        };
+        let tea_reserve = (avail_body_h * 0.42_f32).clamp(158.0_f32, 320.0_f32);
+        Some(natural.min((avail_body_h - tea_reserve).max(138.0_f32)))
+    } else {
+        None
+    };
 
     if ordered_indices.is_empty() {
-        egui::ScrollArea::vertical()
+        let mut empty_scroll = egui::ScrollArea::vertical()
             .id_salt("stage-deliveries-empty")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
-                    .show(ui, |ui| {
-                        ui.set_min_width(card_w);
-                        ui.set_max_width(card_w);
-                        ui.add_space(10.0_f32);
-                        let msg = if total_n == 0 {
-                            "No deliverables yet."
-                        } else {
-                            "No deliverables match this filter."
-                        };
-                        ui.label(RichText::new(msg).size(12.0_f32).color(p.muted));
-                        if state.delivery_filter != DeliveryFilter::All {
-                            ui.add_space(4.0_f32);
-                            if ui
-                                .small_button("Show all")
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                state.delivery_filter = DeliveryFilter::All;
-                            }
-                        } else if total_n == 0 {
-                            paint_empty_deliveries_workspace_drafts(
-                                ui,
-                                view,
-                                ledger,
-                                delta_view,
-                                card_w,
-                                allow_tooltips,
-                                actions,
-                                p,
-                                dark,
-                            );
-                        }
-                        ui.add_space(12.0_f32);
-                    });
-            });
-        return;
-    }
-
-    let hovered_node = state.hovered.as_ref();
-    let card_metrics = DeliveryCardMetrics::compute(ui);
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 8.0_f32;
-        let mut scroll = egui::ScrollArea::vertical()
-            .id_salt("stage-deliveries")
-            .auto_shrink([false, false]);
-        if reset_scroll {
-            scroll = scroll.vertical_scroll_offset(0.0_f32);
+            .auto_shrink([false, has_mixed_tea]);
+        if let Some(mh) = del_max_h {
+            empty_scroll = empty_scroll.max_height(mh);
         }
-        scroll.show_rows(ui, card_metrics.card_h, ordered_indices.len(), |ui, row_range| {
+        empty_scroll.show(ui, |ui| {
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
                 .show(ui, |ui| {
                     ui.set_min_width(card_w);
-                    let start = row_range.start.min(ordered_indices.len());
-                    let end = row_range.end.min(ordered_indices.len()).max(start);
-                    for &del_idx in &ordered_indices[start..end] {
-                        let Some(d) = view.model.deliveries.get(del_idx) else {
-                            continue;
-                        };
-                        let card_rect = paint_delivery_card(
+                    ui.set_max_width(card_w);
+                    ui.add_space(8.0_f32);
+                    let msg = if total_n == 0 {
+                        "No deliverables yet."
+                    } else {
+                        "No deliverables match this filter."
+                    };
+                    ui.label(RichText::new(msg).size(12.0_f32).color(p.muted));
+                    if state.delivery_filter != DeliveryFilter::All {
+                        ui.add_space(4.0_f32);
+                        if ui
+                            .small_button("Show all")
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            state.delivery_filter = DeliveryFilter::All;
+                        }
+                    } else if total_n == 0 {
+                        paint_empty_deliveries_workspace_drafts(
                             ui,
                             view,
                             ledger,
-                            delta_service,
                             delta_view,
-                            d,
                             card_w,
-                            card_metrics,
-                            active_lit,
-                            has_focus,
-                            hovered_node,
-                            focus,
-                            next_hovered,
+                            allow_tooltips,
+                            actions,
                             p,
                             dark,
                         );
-                        let cy = card_rect.center().y;
-                        if cy >= list_viewport.top() && cy <= list_viewport.bottom() {
-                            delivery_rects.push((
-                                d.reference.as_str(),
-                                d.work.as_str(),
-                                d.owner.as_str(),
-                                card_rect,
-                            ));
-                        }
                     }
+                    ui.add_space(8.0_f32);
                 });
         });
-    });
+    } else {
+        let hovered_node = state.hovered.as_ref();
+        let list_top_y = ui.cursor().min.y;
+        let list_bottom_y = match del_max_h {
+            Some(mh) => (list_top_y + mh).min(col_rect.bottom()),
+            None => col_rect.bottom(),
+        };
+        let list_viewport = Rect::from_min_max(
+            pos2(col_rect.left(), list_top_y),
+            pos2(col_rect.right(), list_bottom_y.max(list_top_y + 20.0_f32)),
+        );
+        let mut rendered_end = 0usize;
+        let mut hidden_below_in_range = 0usize;
+        let scroll_out = ui
+            .scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0_f32;
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt("stage-deliveries")
+                    .auto_shrink([false, has_mixed_tea]);
+                if let Some(mh) = del_max_h {
+                    scroll = scroll.max_height(mh);
+                }
+                if reset_scroll {
+                    scroll = scroll.vertical_scroll_offset(0.0_f32);
+                }
+                scroll.show_rows(ui, card_metrics.card_h, ordered_indices.len(), |ui, row_range| {
+                    egui::Frame::new()
+                        .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(card_w);
+                            let start = row_range.start.min(ordered_indices.len());
+                            let end = row_range.end.min(ordered_indices.len()).max(start);
+                            rendered_end = end;
+                            for &del_idx in &ordered_indices[start..end] {
+                                let Some(d) = view.model.deliveries.get(del_idx) else {
+                                    continue;
+                                };
+                                let card_rect = paint_delivery_card(
+                                    ui,
+                                    view,
+                                    ledger,
+                                    delta_service,
+                                    delta_view,
+                                    d,
+                                    card_w,
+                                    card_metrics,
+                                    active_lit,
+                                    has_focus,
+                                    hovered_node,
+                                    focus,
+                                    next_hovered,
+                                    p,
+                                    dark,
+                                );
+                                let cy = card_rect.center().y;
+                                if cy >= list_viewport.top() && cy <= list_viewport.bottom() {
+                                    delivery_rects.push((
+                                        d.reference.as_str(),
+                                        d.work.as_str(),
+                                        d.owner.as_str(),
+                                        card_rect,
+                                    ));
+                                } else if card_rect.top() >= list_viewport.bottom() - 4.0_f32 {
+                                    hidden_below_in_range += 1;
+                                }
+                            }
+                        });
+                })
+            })
+            .inner;
+
+        let can_scroll_down = scroll_out.content_size.y > scroll_out.inner_rect.height() + 4.0_f32
+            && scroll_out.state.offset.y + scroll_out.inner_rect.height()
+                < scroll_out.content_size.y - 6.0_f32;
+        if can_scroll_down {
+            let remaining = ordered_indices
+                .len()
+                .saturating_sub(rendered_end)
+                .saturating_add(hidden_below_in_range);
+            paint_scroll_bottom_fade_cue(ui, scroll_out.inner_rect, remaining, p, dark);
+        }
+    }
+
+    if has_mixed_tea {
+        paint_mixed_evening_tea_section(
+            ui,
+            view,
+            &mixed_social_works,
+            &mixed_live_speakers,
+            &mixed_exchanges,
+            col_rect,
+            card_w,
+            active_lit,
+            has_focus,
+            time,
+            animating,
+            allow_tooltips,
+            focus,
+            next_hovered,
+            social_exchange_rects,
+            p,
+            dark,
+        );
+    }
 }
 
 enum DeliveryFocusTarget<'a> {
@@ -668,7 +866,7 @@ fn paint_delivery_card(
         );
         Stroke::new(1.15_f32, col)
     } else {
-        Stroke::new(1.0_f32, p.border)
+        Stroke::new(0.85_f32, p.hairline.lerp_to_gamma(p.border, 0.45_f32))
     };
 
     let mut card_rect = Rect::NOTHING;
@@ -689,6 +887,16 @@ fn paint_delivery_card(
             painter.rect_filled(rect, corner, fill);
             painter.rect_stroke(rect, corner, card_stroke, StrokeKind::Inside);
 
+            // 2.5px owner-hue left spine on every delivery card
+            let spine_col = p
+                .ink_on(owner_col, fill)
+                .gamma_multiply(if selected || hovered { 0.95_f32 } else { 0.72_f32 });
+            let spine_rect = Rect::from_min_max(
+                pos2(rect.left() + 2.0_f32, rect.top() + 7.0_f32),
+                pos2(rect.left() + 4.5_f32, rect.bottom() - 7.0_f32),
+            );
+            painter.rect_filled(spine_rect, CornerRadius::same(1), spine_col);
+
             design::specimen_card_chrome(
                 painter,
                 rect,
@@ -700,14 +908,17 @@ fn paint_delivery_card(
         }
 
         let inner_rect = Rect::from_min_max(
-            pos2(rect.left() + 11.0_f32, rect.top() + 7.0_f32),
-            pos2((rect.right() - 11.0_f32).max(rect.left() + 12.0_f32), rect.bottom() - 7.0_f32),
+            pos2(rect.left() + 12.5_f32, rect.top() + 7.0_f32),
+            pos2(
+                (rect.right() - 11.0_f32).max(rect.left() + 14.0_f32),
+                rect.bottom() - 7.0_f32,
+            ),
         );
         let inner_w = inner_rect.width().max(56.0_f32);
 
         // Row 1: Owner dot + owner name · check/scope & peer review badges | right review stamp / time
         let header_rect = Rect::from_min_size(inner_rect.min, vec2(inner_w, metrics.header_h));
-        let peer_pill_rect =
+        let header_hits =
             paint_delivery_header(ui, view, d, header_rect, owner_col, fill, p, dark);
 
         // Visual-only preview gating: render right-pinned 72×60px thumbnail ONLY when
@@ -774,12 +985,12 @@ fn paint_delivery_card(
             }
         }
 
-        // Row 3: Bottom-pinned primary artifact filename + byte size (or record-only metadata)
+        // Row 3: Bottom-pinned primary deliverable artifact + crisp `+N files` pill + timestamp
         let footer_rect = Rect::from_min_size(
             pos2(inner_rect.left(), inner_rect.bottom() - metrics.footer_h),
             vec2(left_w, metrics.footer_h),
         );
-        paint_delivery_artifacts_row(ui, d, footer_rect, p, dark);
+        paint_delivery_artifacts_row(ui, d, footer_rect, !header_hits.showed_time, p, dark);
 
         // Paint right-pinned 72×60px genuine visual thumbnail ONLY when `show_visual_thumb` is true
         let mut thumb_hit: Option<(Rect, u64, &FileRevision, Option<Arc<DeltaResult>>)> = None;
@@ -827,7 +1038,7 @@ fn paint_delivery_card(
         let allow_tooltips = tooltips_allowed(ui, view);
         let mut peer_clicked = false;
         let mut peer_hovered = false;
-        if let Some(pill_rect) = peer_pill_rect {
+        if let Some(pill_rect) = header_hits.peer_pill_rect {
             let presp = ui
                 .interact(
                     pill_rect,
@@ -846,6 +1057,30 @@ fn paint_delivery_card(
                 presp
             };
             if presp.clicked() {
+                peer_clicked = true;
+            }
+        }
+
+        let mut scope_hovered = false;
+        if let Some((scope_rect, scope_tip)) = header_hits.scope_pill_tip {
+            let sresp = ui
+                .interact(
+                    scope_rect,
+                    ui.id().with(("del-card-scope", &d.reference)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let sresp = if sresp.hovered() {
+                scope_hovered = true;
+                if allow_tooltips {
+                    sresp.on_hover_text(scope_tip)
+                } else {
+                    sresp
+                }
+            } else {
+                sresp
+            };
+            if sresp.clicked() {
                 peer_clicked = true;
             }
         }
@@ -890,7 +1125,7 @@ fn paint_delivery_card(
             }
         }
 
-        let resp = if resp.hovered() && !peer_hovered && !thumb_hovered && allow_tooltips {
+        let resp = if resp.hovered() && !peer_hovered && !scope_hovered && !thumb_hovered && allow_tooltips {
             let mut tip = d.title.clone();
             if !d.supported_use.trim().is_empty() {
                 tip.push_str(&format!("\n{}", document::excerpt(&d.supported_use, 240)));
@@ -921,7 +1156,7 @@ fn paint_delivery_card(
             resp
         };
 
-        if resp.hovered() || thumb_hovered || peer_hovered {
+        if resp.hovered() || thumb_hovered || peer_hovered || scope_hovered {
             *next_hovered = Some(Node::Delivery(d.reference.clone()));
         }
         if !thumb_acted && (resp.clicked() || peer_clicked) {
@@ -936,6 +1171,7 @@ fn paint_delivery_card(
     card_rect
 }
 
+/// Word-boundary-safe excerpt helper for Room Exchanges (never slices mid-word into `surpri…`).
 fn social_excerpt(text: &str, max_chars: usize) -> String {
     let mut lines: Vec<&str> = Vec::new();
     for line in text.lines() {
@@ -954,24 +1190,554 @@ fn social_excerpt(text: &str, max_chars: usize) -> String {
         .char_indices()
         .nth(keep)
         .map_or(joined.len(), |(i, _)| i);
-    format!("{}…", joined[..end].trim_end())
+    let slice = &joined[..end];
+    let next_char_is_word = joined[end..]
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_whitespace());
+    let cut = if next_char_is_word {
+        slice
+            .rfind(char::is_whitespace)
+            .filter(|&ws| ws * 2 >= slice.len())
+            .map_or(slice, |ws| &slice[..ws])
+    } else {
+        slice
+    };
+    let clean = cut.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '—' | '–')
+    });
+    format!("{clean}…")
 }
 
+fn short_speaker_name(label: &str) -> String {
+    let trimmed = label.trim();
+    let token = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    clip(token, 12)
+}
+
+/// Identify a live streaming peer in the same tea room who is actively reacting to `entry`'s author.
+fn find_reacting_live_peer<'a>(
+    view: &View<'a>,
+    entry: &Entry,
+    is_newest_in_work: bool,
+    live_speakers: &[(&'a WorkNode, &'a PersonaNow)],
+) -> Option<&'a PersonaNow> {
+    let author_label = view.model.label(&entry.actor).to_ascii_lowercase();
+    // 1. Explicit peer match in `live_peer_target`, `tool_target`, or `doing`
+    for &(sw, pr) in live_speakers {
+        if sw.id != entry.work || pr.id == entry.actor {
+            continue;
+        }
+        let is_speaking_composing = pr
+            .live_reply
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || matches!(
+                pr.active_phase_detail.as_deref(),
+                Some("Composing" | "Streaming response")
+            );
+        let live_target_hit = !is_speaking_composing
+            && pr
+                .live_peer_target
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("user") && *t != "*")
+                .is_some_and(|t| {
+                    t.eq_ignore_ascii_case(&entry.actor)
+                        || (!author_label.is_empty() && t.eq_ignore_ascii_case(&author_label))
+                });
+        let target_hit = pr.tool_target.as_deref().is_some_and(|t| {
+            t.eq_ignore_ascii_case(&entry.actor)
+                || (!author_label.is_empty() && t.eq_ignore_ascii_case(&author_label))
+        });
+        let doing_hit = !author_label.is_empty()
+            && pr.doing.to_ascii_lowercase().contains(&author_label);
+        if live_target_hit || target_hit || doing_hit {
+            return Some(pr);
+        }
+    }
+    // 2. Fallback on the newest exchange in this work when a colleague is actively composing
+    if is_newest_in_work {
+        for &(sw, pr) in live_speakers {
+            if sw.id == entry.work && pr.id != entry.actor {
+                return Some(pr);
+            }
+        }
+    }
+    None
+}
+
+/// Paint a posture-aware breathing live presence card at the top of Col 3
+/// (`SteppingIn`, `AddressingPeer`, `Speaking / Composing`, or `ThinkingSelf`)
+/// when a peer is active inside an Evening Tea room.
 #[allow(clippy::too_many_arguments)]
-fn paint_social_room_exchanges_column(
+fn paint_live_composing_table_card<'a>(
     ui: &mut Ui,
-    view: &View,
-    social_works: &[&WorkNode],
+    view: &View<'a>,
+    work: &'a WorkNode,
+    speaker: &'a PersonaNow,
     card_w: f32,
+    compact: bool,
+    time: f64,
+    animating: bool,
     allow_tooltips: bool,
     focus: &mut Focus,
     next_hovered: &mut Option<Node>,
     p: theme::Palette,
     dark: bool,
+) -> Rect {
+    let speaker_col = view.color(&speaker.id);
+    let selected = matches!(focus, Focus::Persona(pid) if pid == &speaker.id);
+    let breath = if animating {
+        design::organic_breath(time, 3.2_f64, edges::phase_for(&speaker.id))
+    } else {
+        0.50_f32
+    };
+
+    let is_stepping_in = work.invited_members.iter().any(|id| id == &speaker.id)
+        || speaker
+            .tool
+            .as_deref()
+            .is_some_and(|t| t.contains("peer.respond") || t.contains("invitation"))
+        || speaker.active_phase_detail.as_deref().is_some_and(|d| {
+            d.eq_ignore_ascii_case("Considering invitation")
+                || d.to_ascii_lowercase().contains("invitation")
+        });
+    let addressed_peer_label: Option<String> = speaker
+        .live_peer_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("user") && *t != "*")
+        .map(|tgt| {
+            if view.model.persona(tgt).is_some() {
+                view.model.label(tgt).to_owned()
+            } else {
+                view.model
+                    .personas
+                    .iter()
+                    .find(|other| other.id != speaker.id && other.label.eq_ignore_ascii_case(tgt))
+                    .map_or_else(|| view.model.label(tgt).to_owned(), |other| other.label.clone())
+            }
+        });
+    let is_speaking_composing = speaker
+        .live_reply
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || matches!(
+            speaker.active_phase_detail.as_deref(),
+            Some("Composing" | "Streaming response")
+        );
+    let is_addressing_peer = !is_speaking_composing
+        && (addressed_peer_label.is_some()
+            || speaker.active_phase_detail.as_deref() == Some("To Peer")
+            || speaker.live_kind == Some(LivePreviewKind::PeerMessage)
+            || speaker
+                .live_peer_text
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()));
+
+    let amethyst = p.purple.lerp_to_gamma(speaker_col, 0.25_f32);
+    let (posture_subtitle, posture_tone, tooltip_verb, whisper_fallback): (
+        String,
+        Color32,
+        String,
+        &'static str,
+    ) = if is_stepping_in {
+        (
+            "Stepping into the room…".to_owned(),
+            p.amber,
+            "is stepping into".to_owned(),
+            "Weighing the invitation…",
+        )
+    } else if is_speaking_composing {
+        (
+            "Composing at the table…".to_owned(),
+            p.amber.lerp_to_gamma(speaker_col, 0.28_f32),
+            "is composing in".to_owned(),
+            "Gathering thoughts…",
+        )
+    } else if is_addressing_peer {
+        let sub = match addressed_peer_label.as_deref() {
+            Some(peer_lbl) => format!("Addressing {peer_lbl}…"),
+            None => "Addressing a peer…".to_owned(),
+        };
+        let verb = match addressed_peer_label.as_deref() {
+            Some(peer_lbl) => format!("is addressing {peer_lbl} in"),
+            None => "is addressing a peer in".to_owned(),
+        };
+        (sub, speaker_col, verb, "Framing a reply…")
+    } else {
+        (
+            "Contemplating at the table…".to_owned(),
+            amethyst,
+            "is contemplating in".to_owned(),
+            "Gathering thoughts…",
+        )
+    };
+
+    let fill = p
+        .panel
+        .lerp_to_gamma(posture_tone, if dark { 0.085_f32 } else { 0.048_f32 })
+        .lerp_to_gamma(speaker_col, if dark { 0.045_f32 } else { 0.025_f32 });
+    let actor_ink = p.ink_on(speaker_col, fill);
+    let posture_ink = p.ink_on(posture_tone, fill);
+    let border_col = actor_ink.lerp_to_gamma(posture_ink, 0.45_f32);
+    let border = Stroke::new(
+        if selected { 1.35_f32 } else { 1.0_f32 },
+        border_col.gamma_multiply(0.55_f32 + 0.35_f32 * breath),
+    );
+    let pad_l = 13i8;
+    let pad_r = 10i8;
+    let pad_y = if compact { 6i8 } else { 8i8 };
+    let inner_w = (card_w - f32::from(pad_l + pad_r) - 2.0_f32).max(60.0_f32);
+
+    let frame_resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(border)
+        .corner_radius(CornerRadius::same(9))
+        .shadow(widgets::folio_shadow(dark))
+        .inner_margin(Margin {
+            left: pad_l,
+            right: pad_r,
+            top: pad_y,
+            bottom: pad_y,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().item_spacing.y = 4.0_f32;
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                let (sigil_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0_f32), Sense::hover());
+                view.paint_sigil(ui, sigil_rect, &speaker.id);
+
+                let (dot_r, _) = ui.allocate_exact_size(vec2(8.0_f32, 16.0_f32), Sense::hover());
+                let dc = dot_r.center();
+                if !design::is_software_gl() {
+                    ui.painter().circle_filled(
+                        dc,
+                        3.6_f32 + 1.4_f32 * breath,
+                        posture_ink.gamma_multiply(0.24_f32 * breath),
+                    );
+                }
+                ui.painter().circle_filled(dc, 2.5_f32, posture_ink);
+
+                let hdr_max_w = ui.available_width().max(24.0_f32);
+                let mut hdr_job = egui::text::LayoutJob::default();
+                hdr_job.wrap.max_width = hdr_max_w;
+                hdr_job.wrap.max_rows = 1;
+                hdr_job.wrap.break_anywhere = true;
+                hdr_job.wrap.overflow_character = Some('…');
+                hdr_job.append(
+                    &speaker.label,
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::new(11.5_f32, theme::font_semibold()),
+                        color: actor_ink,
+                        ..Default::default()
+                    },
+                );
+                hdr_job.append(
+                    " ",
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(11.2_f32),
+                        color: posture_ink,
+                        ..Default::default()
+                    },
+                );
+                hdr_job.append(
+                    &posture_subtitle,
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::new(11.2_f32, theme::font_italic()),
+                        color: posture_ink,
+                        ..Default::default()
+                    },
+                );
+                let hdr_g = ui.painter().layout_job(hdr_job);
+                let (hdr_r, _) = ui.allocate_exact_size(
+                    vec2(hdr_g.size().x.min(hdr_max_w), hdr_g.size().y),
+                    Sense::hover(),
+                );
+                ui.painter().galley(hdr_r.min, hdr_g, actor_ink);
+            });
+
+            // Show live outward reply / peer-message preview when actively streaming outward speech;
+            // otherwise calm whisper (never leaks inner thinking trace into outward speech card).
+            fn non_empty(opt: Option<&str>) -> Option<&str> {
+                opt.map(str::trim).filter(|s| !s.is_empty())
+            }
+            let outward_preview = non_empty(speaker.live_reply.as_deref())
+                .or_else(|| non_empty(speaker.live_peer_text.as_deref()))
+                .or_else(|| {
+                    non_empty(speaker.live_draft.as_deref()).filter(|_| {
+                        matches!(
+                            speaker.active_phase_detail.as_deref(),
+                            Some("Streaming response" | "Composing" | "To Peer")
+                        )
+                    })
+                });
+            let clean_preview = outward_preview
+                .map(|raw| {
+                    stream::sanitize_single_line_preview(&stream::strip_workspace_prefixes(
+                        raw, view.root,
+                    ))
+                })
+                .filter(|clean| !clean.is_empty());
+            if let Some(clean) = clean_preview {
+                let body_col = p.text.lerp_to_gamma(p.muted, 0.16_f32);
+                let mut job = egui::text::LayoutJob::simple(
+                    social_excerpt(&clean, if compact { 120 } else { 180 }),
+                    FontId::proportional(11.3_f32),
+                    body_col,
+                    inner_w,
+                );
+                job.wrap.max_rows = 2;
+                job.wrap.overflow_character = Some('…');
+                let g = ui.painter().layout_job(job);
+                let (r, _) = ui.allocate_exact_size(vec2(inner_w, g.size().y), Sense::hover());
+                ui.painter().galley(r.min, g, body_col);
+            } else {
+                ui.add(
+                    egui::Label::new(design::italic(whisper_fallback, 11.0_f32).color(p.muted))
+                        .truncate()
+                        .selectable(false),
+                );
+            }
+        });
+
+    let card_rect = frame_resp.response.rect;
+    // Breathing 2.5px posture-tinted left spine
+    let spine_col = if is_stepping_in || (!is_addressing_peer && !is_speaking_composing) {
+        posture_ink
+    } else {
+        actor_ink
+    };
+    let spine_rect = Rect::from_min_max(
+        pos2(card_rect.left() + 2.0_f32, card_rect.top() + 6.0_f32),
+        pos2(card_rect.left() + 4.5_f32, card_rect.bottom() - 6.0_f32),
+    );
+    ui.painter().rect_filled(
+        spine_rect,
+        CornerRadius::same(1),
+        spine_col.gamma_multiply(0.55_f32 + 0.42_f32 * breath),
+    );
+
+    let resp = stage_hover_text(
+        frame_resp
+            .response
+            .interact(Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand),
+        allow_tooltips,
+        format!(
+            "{} {tooltip_verb} “{}”\nClick to focus persona",
+            speaker.label,
+            clip(&work.title, 48)
+        ),
+    );
+    if resp.hovered() {
+        *next_hovered = Some(Node::Persona(speaker.id.clone()));
+    }
+    if resp.clicked() {
+        if selected {
+            *focus = Focus::None;
+        } else {
+            *focus = Focus::Persona(speaker.id.clone());
+        }
+    }
+    card_rect
+}
+
+/// Warm `EVENING TEA · N` section painted below Deliverables in unscoped mixed `tea-and-task`
+/// mode so Column 3 has zero empty void and visibly links Col 2's Evening Tea Hearth to Col 3.
+#[allow(clippy::too_many_arguments)]
+fn paint_mixed_evening_tea_section<'a>(
+    ui: &mut Ui,
+    view: &View<'a>,
+    social_works: &[&'a WorkNode],
+    live_speakers: &[(&'a WorkNode, &'a PersonaNow)],
+    exchanges: &[&'a Entry],
+    col_rect: Rect,
+    card_w: f32,
+    active_lit: &LitSet,
+    has_focus: bool,
+    time: f64,
+    animating: bool,
+    allow_tooltips: bool,
+    focus: &mut Focus,
+    next_hovered: &mut Option<Node>,
+    social_exchange_rects: &mut Vec<(&'a str, &'a str, i64, Rect)>,
+    p: theme::Palette,
+    dark: bool,
 ) {
-    let exchanges = super::collect_social_room_exchanges(view.model, social_works, 24);
+    let total_exchanges = social_works
+        .iter()
+        .map(|w| w.social_exchange_count)
+        .sum::<usize>()
+        .max(exchanges.len());
+    let brass = if dark {
+        Color32::from_rgb(220, 172, 92)
+    } else {
+        p.ink(p.amber)
+    };
+
+    ui.add_space(4.0_f32);
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
+        .show(ui, |ui| {
+            ui.set_width(card_w);
+            let rule_y = ui.cursor().min.y;
+            let rule_x0 = ui.cursor().left();
+            ui.painter().hline(
+                rule_x0..=rule_x0 + card_w,
+                rule_y,
+                Stroke::new(0.8_f32, brass.gamma_multiply(if dark { 0.36_f32 } else { 0.42_f32 })),
+            );
+            ui.add_space(6.0_f32);
+
+            let hdr_text = if total_exchanges > 0 {
+                format!("EVENING TEA · {total_exchanges}")
+            } else {
+                "EVENING TEA".to_owned()
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                let (dot_r, _) = ui.allocate_exact_size(vec2(7.0_f32, 13.0_f32), Sense::hover());
+                ui.painter().circle_filled(dot_r.center(), 2.6_f32, brass);
+                ui.add(
+                    egui::Label::new(
+                        design::mono_bold(hdr_text, 10.0_f32)
+                            .extra_letter_spacing(0.9_f32)
+                            .color(brass),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+            });
+        });
+
     let show_work_tag = social_works.len() > 1;
-    if exchanges.is_empty() {
+    let mut prev_clock: Option<String> = None;
+    let mut hidden_below = 0usize;
+    let tea_scroll_top = ui.cursor().min.y;
+    let scroll_out = egui::ScrollArea::vertical()
+        .id_salt("stage-mixed-social-exchanges")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
+                .show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
+                    ui.add_space(2.0_f32);
+                    ui.spacing_mut().item_spacing.y = 6.0_f32;
+
+                    for &(sw, speaker) in live_speakers {
+                        let rect = paint_live_composing_table_card(
+                            ui,
+                            view,
+                            sw,
+                            speaker,
+                            card_w,
+                            true,
+                            time,
+                            animating,
+                            allow_tooltips,
+                            focus,
+                            next_hovered,
+                            p,
+                            dark,
+                        );
+                        let cy = rect.center().y;
+                        if cy >= tea_scroll_top && cy <= col_rect.bottom() {
+                            social_exchange_rects.push((sw.id.as_str(), speaker.id.as_str(), -1, rect));
+                        }
+                    }
+
+                    for (idx, &entry) in exchanges.iter().enumerate() {
+                        let cur_clock = (entry.created > 0).then(|| clock(entry.created));
+                        let show_clock = cur_clock.is_some() && cur_clock != prev_clock;
+                        if cur_clock.is_some() {
+                            prev_clock = cur_clock;
+                        }
+                        let reacting_peer =
+                            find_reacting_live_peer(view, entry, idx == 0, live_speakers);
+                        let rect = paint_social_exchange_card(
+                            ui,
+                            view,
+                            entry,
+                            show_work_tag,
+                            true,
+                            show_clock,
+                            reacting_peer,
+                            card_w,
+                            active_lit,
+                            has_focus,
+                            time,
+                            animating,
+                            allow_tooltips,
+                            focus,
+                            next_hovered,
+                            p,
+                            dark,
+                        );
+                        let cy = rect.center().y;
+                        if cy >= tea_scroll_top && cy <= col_rect.bottom() {
+                            social_exchange_rects.push((
+                                entry.work.as_str(),
+                                entry.actor.as_str(),
+                                entry.seq,
+                                rect,
+                            ));
+                        } else if rect.top() >= col_rect.bottom() - 4.0_f32 {
+                            hidden_below += 1;
+                        }
+                    }
+                    ui.add_space(10.0_f32);
+                });
+        });
+
+    let can_scroll_down = scroll_out.content_size.y > scroll_out.inner_rect.height() + 4.0_f32
+        && scroll_out.state.offset.y + scroll_out.inner_rect.height()
+            < scroll_out.content_size.y - 6.0_f32;
+    if can_scroll_down {
+        let earlier = total_exchanges
+            .saturating_sub(exchanges.len())
+            .saturating_add(hidden_below);
+        paint_scroll_bottom_fade_cue(ui, scroll_out.inner_rect, earlier, p, dark);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_social_room_exchanges_column<'a>(
+    ui: &mut Ui,
+    view: &View<'a>,
+    social_works: &[&'a WorkNode],
+    col_rect: Rect,
+    card_w: f32,
+    active_lit: &LitSet,
+    has_focus: bool,
+    time: f64,
+    animating: bool,
+    allow_tooltips: bool,
+    focus: &mut Focus,
+    next_hovered: &mut Option<Node>,
+    social_exchange_rects: &mut Vec<(&'a str, &'a str, i64, Rect)>,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let live_speakers = collect_live_table_speakers(view, social_works);
+    let exchanges = super::collect_social_room_exchanges(view.model, social_works, 24);
+    let total_exchanges = social_works
+        .iter()
+        .map(|w| w.social_exchange_count)
+        .sum::<usize>()
+        .max(exchanges.len());
+    let show_work_tag = social_works.len() > 1;
+
+    if exchanges.is_empty() && live_speakers.is_empty() {
         egui::ScrollArea::vertical()
             .id_salt("stage-social-exchanges-empty")
             .auto_shrink([false, false])
@@ -1021,7 +1787,9 @@ fn paint_social_room_exchanges_column(
         return;
     }
 
-    egui::ScrollArea::vertical()
+    let mut prev_clock: Option<String> = None;
+    let mut hidden_below = 0usize;
+    let scroll_out = egui::ScrollArea::vertical()
         .id_salt("stage-social-exchanges")
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -1032,38 +1800,108 @@ fn paint_social_room_exchanges_column(
                     ui.set_max_width(card_w);
                     ui.add_space(2.0_f32);
                     ui.spacing_mut().item_spacing.y = 7.0_f32;
-                    for entry in exchanges {
-                        paint_social_exchange_card(
+
+                    // Live "Composing at the table…" breathing card(s) pinned at top of Col 3
+                    for &(sw, speaker) in &live_speakers {
+                        let live_rect = paint_live_composing_table_card(
                             ui,
                             view,
-                            entry,
-                            show_work_tag,
+                            sw,
+                            speaker,
                             card_w,
+                            false,
+                            time,
+                            animating,
                             allow_tooltips,
                             focus,
                             next_hovered,
                             p,
                             dark,
                         );
+                        if live_rect.intersects(col_rect) {
+                            social_exchange_rects.push((
+                                sw.id.as_str(),
+                                speaker.id.as_str(),
+                                -1,
+                                live_rect,
+                            ));
+                        }
                     }
-                    ui.add_space(12.0_f32);
+
+                    for (idx, &entry) in exchanges.iter().enumerate() {
+                        let cur_clock = (entry.created > 0).then(|| clock(entry.created));
+                        let show_clock = cur_clock.is_some() && cur_clock != prev_clock;
+                        if cur_clock.is_some() {
+                            prev_clock = cur_clock;
+                        }
+                        let reacting_peer =
+                            find_reacting_live_peer(view, entry, idx == 0, &live_speakers);
+                        let card_rect = paint_social_exchange_card(
+                            ui,
+                            view,
+                            entry,
+                            show_work_tag,
+                            false,
+                            show_clock,
+                            reacting_peer,
+                            card_w,
+                            active_lit,
+                            has_focus,
+                            time,
+                            animating,
+                            allow_tooltips,
+                            focus,
+                            next_hovered,
+                            p,
+                            dark,
+                        );
+                        let cy = card_rect.center().y;
+                        if cy >= col_rect.top() && cy <= col_rect.bottom() {
+                            social_exchange_rects.push((
+                                entry.work.as_str(),
+                                entry.actor.as_str(),
+                                entry.seq,
+                                card_rect,
+                            ));
+                        } else if card_rect.top() >= col_rect.bottom() - 4.0_f32 {
+                            hidden_below += 1;
+                        }
+                    }
+                    ui.add_space(16.0_f32);
                 });
         });
+
+    let can_scroll_down = scroll_out.content_size.y > scroll_out.inner_rect.height() + 4.0_f32
+        && scroll_out.state.offset.y + scroll_out.inner_rect.height()
+            < scroll_out.content_size.y - 6.0_f32;
+    if can_scroll_down {
+        let earlier = total_exchanges
+            .saturating_sub(exchanges.len())
+            .saturating_add(hidden_below);
+        paint_scroll_bottom_fade_cue(ui, scroll_out.inner_rect, earlier, p, dark);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_social_exchange_card(
+fn paint_social_exchange_card<'a>(
     ui: &mut Ui,
-    view: &View,
-    entry: &Entry,
+    view: &View<'a>,
+    entry: &'a Entry,
     show_work_tag: bool,
+    compact: bool,
+    show_clock: bool,
+    reacting_peer: Option<&'a PersonaNow>,
     card_w: f32,
+    active_lit: &LitSet,
+    has_focus: bool,
+    time: f64,
+    animating: bool,
     allow_tooltips: bool,
     focus: &mut Focus,
     next_hovered: &mut Option<Node>,
     p: theme::Palette,
     dark: bool,
-) {
+) -> Rect {
     let model = view.model;
     let selected = matches!(focus, Focus::Event(seq) if *seq == entry.seq);
     let actor_is_persona = model.persona(&entry.actor).is_some();
@@ -1075,169 +1913,366 @@ fn paint_social_exchange_card(
         p.amber
     };
     let is_invite_resp = entry.kind == "invitation_response";
+    let is_direct_to_you = !entry.actor.eq_ignore_ascii_case("user")
+        && entry.target.eq_ignore_ascii_case("user");
+    let target_is_persona = !entry.target.is_empty()
+        && entry.target != entry.actor
+        && model.persona(&entry.target).is_some();
+
+    let is_lit = active_lit.is_empty()
+        || active_lit.has_persona(&entry.actor)
+        || (target_is_persona && active_lit.has_persona(&entry.target))
+        || active_lit.has_work(&entry.work);
+    let alpha = lit_opacity(dark, is_lit, active_lit.is_empty(), has_focus).max(0.55_f32);
+
+    let gold_accent = p.amber.lerp_to_gamma(p.accent, 0.35_f32);
     let base_fill = if selected {
         p.panel
             .lerp_to_gamma(actor_col, if dark { 0.14_f32 } else { 0.08_f32 })
+    } else if is_direct_to_you {
+        p.panel
+            .lerp_to_gamma(gold_accent, if dark { 0.055_f32 } else { 0.032_f32 })
     } else {
         p.panel
-            .lerp_to_gamma(p.amber, if dark { 0.025_f32 } else { 0.015_f32 })
+            .lerp_to_gamma(p.amber, if dark { 0.028_f32 } else { 0.016_f32 })
     };
+    let reacting_col = reacting_peer.map(|rp| view.color(&rp.id));
     let border = if selected {
         Stroke::new(1.3_f32, p.ink_on(actor_col, base_fill))
+    } else if let Some(rc) = reacting_col {
+        let breath = if animating {
+            design::organic_breath(time, 3.0_f64, edges::phase_for(&entry.actor))
+        } else {
+            0.5_f32
+        };
+        Stroke::new(
+            1.1_f32,
+            p.ink_on(rc, base_fill).gamma_multiply(0.45_f32 + 0.35_f32 * breath),
+        )
+    } else if is_direct_to_you {
+        Stroke::new(
+            0.9_f32,
+            p.ink_on(gold_accent, base_fill).gamma_multiply(0.42_f32),
+        )
     } else {
-        Stroke::new(0.85_f32, p.border)
+        Stroke::new(0.75_f32, p.hairline)
     };
-    let inner_w = (card_w - 22.0_f32).max(60.0_f32);
 
-    let frame_resp = egui::Frame::new()
-        .fill(base_fill)
-        .stroke(border)
-        .corner_radius(CornerRadius::same(9))
-        .shadow(widgets::folio_shadow(dark))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_min_width(inner_w);
-            ui.set_max_width(inner_w);
-            ui.spacing_mut().item_spacing.y = 4.0_f32;
+    let pad_l = 13i8;
+    let pad_r = 10i8;
+    let pad_y = if compact { 6i8 } else { 8i8 };
+    let inner_w = (card_w - f32::from(pad_l + pad_r) - 2.0_f32).max(60.0_f32);
+    let mut card_rect = Rect::NOTHING;
 
-            let from_label = model.label(&entry.actor);
-            let to_label = (!entry.target.is_empty() && entry.target != entry.actor)
-                .then(|| model.label(&entry.target));
-            let actor_ink = p.ink_on(actor_col, base_fill);
+    ui.scope(|ui| {
+        if alpha < 0.99_f32 {
+            ui.multiply_opacity(alpha);
+        }
 
-            egui::Sides::new()
-                .height(16.0_f32)
-                .spacing(6.0_f32)
-                .shrink_left()
-                .show(
-                    ui,
-                    |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0_f32;
-                            let (dot_r, _) =
-                                ui.allocate_exact_size(vec2(7.0_f32, 14.0_f32), Sense::hover());
-                            ui.painter().circle_filled(dot_r.center(), 2.8_f32, actor_ink);
+        let frame_resp = egui::Frame::new()
+            .fill(base_fill)
+            .stroke(border)
+            .corner_radius(CornerRadius::same(9))
+            .shadow(widgets::folio_shadow(dark))
+            .inner_margin(Margin {
+                left: pad_l,
+                right: pad_r,
+                top: pad_y,
+                bottom: pad_y,
+            })
+            .show(ui, |ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 4.0_f32;
 
-                            let mut hdr_job = egui::text::LayoutJob::default();
-                            hdr_job.append(
-                                from_label,
-                                0.0_f32,
-                                egui::TextFormat {
-                                    font_id: FontId::proportional(11.5_f32),
-                                    color: actor_ink,
-                                    ..Default::default()
-                                },
-                            );
-                            if let Some(to) = to_label {
+                let from_label = model.label(&entry.actor);
+                let actor_ink = p.ink_on(actor_col, base_fill);
+                let gold_ink = p.ink_on(gold_accent, base_fill);
+
+                egui::Sides::new()
+                    .height(21.0_f32)
+                    .spacing(6.0_f32)
+                    .shrink_left()
+                    .show(
+                        ui,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                // 20px persona micro-sigil beside speaker name
+                                let (sigil_rect, _) = ui
+                                    .allocate_exact_size(Vec2::splat(20.0_f32), Sense::hover());
+                                if actor_is_persona {
+                                    view.paint_sigil(ui, sigil_rect, &entry.actor);
+                                } else {
+                                    let c = sigil_rect.center();
+                                    let emb_fill = widgets::dual_wash(p, dark, actor_col);
+                                    ui.painter().circle_filled(c, 9.0_f32, emb_fill);
+                                    ui.painter().circle_stroke(
+                                        c,
+                                        9.0_f32,
+                                        Stroke::new(0.95_f32, actor_ink),
+                                    );
+                                    ui.painter().text(
+                                        c,
+                                        Align2::CENTER_CENTER,
+                                        if entry.actor.eq_ignore_ascii_case("user") { "Y" } else { "T" },
+                                        FontId::monospace(9.5_f32),
+                                        actor_ink,
+                                    );
+                                }
+
+                                let mut hdr_job = egui::text::LayoutJob::default();
                                 hdr_job.append(
-                                    " → ",
+                                    from_label,
                                     0.0_f32,
                                     egui::TextFormat {
-                                        font_id: FontId::proportional(11.0_f32),
-                                        color: p.muted,
+                                        font_id: FontId::new(11.5_f32, theme::font_semibold()),
+                                        color: actor_ink,
                                         ..Default::default()
                                     },
                                 );
-                                hdr_job.append(
-                                    to,
-                                    0.0_f32,
-                                    egui::TextFormat {
-                                        font_id: FontId::proportional(11.5_f32),
-                                        color: p.text,
-                                        ..Default::default()
-                                    },
+                                if target_is_persona {
+                                    // Color BOTH sender and recipient in exchange headers
+                                    let target_ink =
+                                        p.ink_on(view.color(&entry.target), base_fill);
+                                    hdr_job.append(
+                                        " → ",
+                                        0.0_f32,
+                                        egui::TextFormat {
+                                            font_id: FontId::proportional(11.0_f32),
+                                            color: p.muted,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    hdr_job.append(
+                                        model.label(&entry.target),
+                                        0.0_f32,
+                                        egui::TextFormat {
+                                            font_id: FontId::new(11.5_f32, theme::font_semibold()),
+                                            color: target_ink,
+                                            ..Default::default()
+                                        },
+                                    );
+                                } else if is_invite_resp {
+                                    hdr_job.append(
+                                        " · room",
+                                        0.0_f32,
+                                        egui::TextFormat {
+                                            font_id: FontId::monospace(9.6_f32),
+                                            color: p.muted,
+                                            ..Default::default()
+                                        },
+                                    );
+                                } else if !is_direct_to_you {
+                                    hdr_job.append(
+                                        " · Tea Table",
+                                        0.0_f32,
+                                        egui::TextFormat {
+                                            font_id: FontId::monospace(9.4_f32),
+                                            color: p
+                                                .ink_on(p.amber, base_fill)
+                                                .gamma_multiply(0.82_f32),
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                // Pre-measure direct `→ You` pill so its width is reserved before truncating `hdr_job`
+                                let you_pill = is_direct_to_you.then(|| {
+                                    let pill_fill = widgets::dual_wash(p, dark, gold_accent);
+                                    let pill_ink = p.ink_on(gold_accent, pill_fill);
+                                    let g = WidgetText::from(
+                                        design::mono_bold("→ You", 9.0_f32).color(pill_ink),
+                                    )
+                                    .into_galley(
+                                        ui,
+                                        Some(TextWrapMode::Extend),
+                                        f32::INFINITY,
+                                        TextStyle::Small,
+                                    );
+                                    let pill_w = g.size().x.ceil() + 10.0_f32;
+                                    (g, pill_fill, pill_ink, pill_w)
+                                });
+                                let reserve = you_pill
+                                    .as_ref()
+                                    .map_or(0.0_f32, |(_, _, _, w)| *w + 5.0_f32);
+                                let hdr_max_w = (ui.available_width() - reserve).max(20.0_f32);
+                                hdr_job.wrap.max_width = hdr_max_w;
+                                hdr_job.wrap.max_rows = 1;
+                                hdr_job.wrap.break_anywhere = true;
+                                hdr_job.wrap.overflow_character = Some('…');
+                                let hdr_galley = ui.painter().layout_job(hdr_job);
+                                let hdr_w = hdr_galley.size().x.min(hdr_max_w);
+                                let (hdr_rect, _) = ui.allocate_exact_size(
+                                    vec2(hdr_w, hdr_galley.size().y),
+                                    Sense::hover(),
                                 );
-                            } else if is_invite_resp {
-                                hdr_job.append(
-                                    " · room",
-                                    0.0_f32,
-                                    egui::TextFormat {
-                                        font_id: FontId::monospace(9.8_f32),
-                                        color: p.muted,
-                                        ..Default::default()
-                                    },
+                                ui.painter().galley(hdr_rect.min, hdr_galley, actor_ink);
+
+                                // Highlight direct `→ You` messages with a warm gold/accent pill!
+                                if let Some((g, pill_fill, pill_ink, pill_w)) = you_pill {
+                                    let gsz = g.size();
+                                    let (pr, _) =
+                                        ui.allocate_exact_size(vec2(pill_w, 15.5_f32), Sense::hover());
+                                    ui.painter().rect_filled(pr, CornerRadius::same(8), pill_fill);
+                                    ui.painter().rect_stroke(
+                                        pr,
+                                        CornerRadius::same(8),
+                                        Stroke::new(0.75_f32, pill_ink.gamma_multiply(0.45_f32)),
+                                        StrokeKind::Inside,
+                                    );
+                                    ui.painter().galley(
+                                        pos2(
+                                            pr.center().x - gsz.x * 0.5_f32,
+                                            pr.center().y - gsz.y * 0.5_f32,
+                                        ),
+                                        g,
+                                        pill_ink,
+                                    );
+                                }
+                            });
+                        },
+                        |ui| {
+                            if (show_clock || selected) && entry.created > 0 {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(clock(entry.created))
+                                            .monospace()
+                                            .size(9.5_f32)
+                                            .color(if is_direct_to_you { gold_ink } else { p.muted }),
+                                    )
+                                    .wrap_mode(TextWrapMode::Extend)
+                                    .selectable(false),
                                 );
                             }
-                            ui.add(egui::Label::new(hdr_job).truncate().selectable(false));
-                        });
-                    },
-                    |ui| {
-                        if entry.created > 0 {
+                        },
+                    );
+
+                let raw_body = if !entry.full_text.trim().is_empty() {
+                    entry.full_text.trim()
+                } else {
+                    entry.summary.trim()
+                };
+                if !raw_body.is_empty() {
+                    let body_col = if is_invite_resp {
+                        p.muted
+                    } else {
+                        p.text.lerp_to_gamma(p.muted, 0.14_f32)
+                    };
+                    let (char_cap, max_rows) = if compact { (150, 2) } else { (260, 4) };
+                    let mut body_job = egui::text::LayoutJob::simple(
+                        social_excerpt(raw_body, char_cap),
+                        FontId::proportional(if compact { 11.3_f32 } else { 11.6_f32 }),
+                        body_col,
+                        inner_w,
+                    );
+                    body_job.wrap.max_rows = max_rows;
+                    body_job.wrap.overflow_character = Some('…');
+                    let galley = ui.painter().layout_job(body_job);
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(inner_w, galley.size().y), Sense::hover());
+                    ui.painter().galley(rect.min, galley, body_col);
+                }
+
+                // Optional bottom metadata row: multi-room work tag + reacting live peer micro-pill
+                if reacting_peer.is_some() || (show_work_tag && !entry.work.is_empty()) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        ui.spacing_mut().item_spacing.y = 3.0_f32;
+                        if show_work_tag && !entry.work.is_empty() {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(clock(entry.created))
+                                    RichText::new(clip(model.work_title(&entry.work), 28))
                                         .monospace()
-                                        .size(9.5_f32)
-                                        .color(p.muted),
+                                        .size(9.2_f32)
+                                        .color(p.muted_subtle()),
                                 )
-                                .wrap_mode(TextWrapMode::Extend)
+                                .truncate()
                                 .selectable(false),
                             );
                         }
-                    },
-                );
+                        if let Some(rp) = reacting_peer {
+                            let rc = view.color(&rp.id);
+                            let rfill = widgets::dual_wash(p, dark, rc);
+                            let rink = p.ink_on(rc, rfill);
+                            let lbl = format!("◎ {} responding…", short_speaker_name(&rp.label));
+                            let max_pill_text_w = (inner_w - 10.0_f32).max(24.0_f32);
+                            let g = WidgetText::from(design::medium(&lbl, 9.6_f32).color(rink))
+                                .into_galley(
+                                    ui,
+                                    Some(TextWrapMode::Truncate),
+                                    max_pill_text_w,
+                                    TextStyle::Small,
+                                );
+                            let gsz = g.size();
+                            let pill_w = (gsz.x.ceil() + 10.0_f32).min(inner_w);
+                            let (pr, _) = ui.allocate_exact_size(
+                                vec2(pill_w, (gsz.y + 3.0_f32).max(15.5_f32)),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(pr, CornerRadius::same(8), rfill);
+                            ui.painter().galley(
+                                pos2(
+                                    pr.center().x - gsz.x * 0.5_f32,
+                                    pr.center().y - gsz.y * 0.5_f32,
+                                ),
+                                g,
+                                rink,
+                            );
+                        }
+                    });
+                }
+            });
 
-            let raw_body = if !entry.full_text.trim().is_empty() {
-                entry.full_text.trim()
-            } else {
-                entry.summary.trim()
-            };
-            if !raw_body.is_empty() {
-                let body_col = if is_invite_resp {
-                    p.muted
-                } else {
-                    p.text.lerp_to_gamma(p.muted, 0.14_f32)
-                };
-                let mut body_job = egui::text::LayoutJob::simple(
-                    social_excerpt(raw_body, 260),
-                    FontId::proportional(11.6_f32),
-                    body_col,
-                    inner_w,
-                );
-                body_job.wrap.max_rows = 4;
-                body_job.wrap.overflow_character = Some('…');
-                let galley = ui.painter().layout_job(body_job);
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(inner_w, galley.size().y), Sense::hover());
-                ui.painter().galley(rect.min, galley, body_col);
-            }
-
-            if show_work_tag && !entry.work.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(clip(model.work_title(&entry.work), 36))
-                            .monospace()
-                            .size(9.5_f32)
-                            .color(p.muted_subtle()),
-                    )
-                    .truncate()
-                    .selectable(false),
-                );
-            }
-        });
-
-    let resp = stage_hover_text(
-        frame_resp
-            .response
-            .interact(Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand),
-        allow_tooltips,
-        "Click to inspect full exchange",
-    );
-    if resp.hovered() {
-        if actor_is_persona {
-            *next_hovered = Some(Node::Persona(entry.actor.clone()));
-        } else if !entry.work.is_empty() {
-            *next_hovered = Some(Node::Work(entry.work.clone()));
-        }
-    }
-    if resp.clicked() {
-        if selected {
-            *focus = Focus::None;
+        card_rect = frame_resp.response.rect;
+        // 2.5px speaker-hue left spine (or luminous warm gold/accent spine for direct `→ You` messages!)
+        let spine_col = if is_direct_to_you {
+            p.ink_on(gold_accent, base_fill)
+                .gamma_multiply(if selected { 1.0_f32 } else { 0.92_f32 })
         } else {
-            *focus = Focus::Event(entry.seq);
+            p.ink_on(actor_col, base_fill)
+                .gamma_multiply(if selected { 0.96_f32 } else { 0.76_f32 })
+        };
+        let spine_rect = Rect::from_min_max(
+            pos2(card_rect.left() + 2.0_f32, card_rect.top() + 6.0_f32),
+            pos2(card_rect.left() + 4.5_f32, card_rect.bottom() - 6.0_f32),
+        );
+        ui.painter()
+            .rect_filled(spine_rect, CornerRadius::same(1), spine_col);
+
+        let tip = if entry.created > 0 {
+            format!(
+                "{} · {}\nClick to inspect full exchange",
+                model.label(&entry.actor),
+                clock(entry.created)
+            )
+        } else {
+            "Click to inspect full exchange".to_owned()
+        };
+        let resp = stage_hover_text(
+            frame_resp
+                .response
+                .interact(Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand),
+            allow_tooltips,
+            tip,
+        );
+        if resp.hovered() {
+            if actor_is_persona {
+                *next_hovered = Some(Node::Persona(entry.actor.clone()));
+            } else if !entry.work.is_empty() {
+                *next_hovered = Some(Node::Work(entry.work.clone()));
+            }
         }
-    }
+        if resp.clicked() {
+            if selected {
+                *focus = Focus::None;
+            } else {
+                *focus = Focus::Event(entry.seq);
+            }
+        }
+    });
+
+    card_rect
 }
 
 struct DraftFileRow<'a> {
@@ -1679,6 +2714,13 @@ impl HeaderStamp {
     }
 }
 
+#[derive(Default)]
+struct DeliveryHeaderHits {
+    peer_pill_rect: Option<Rect>,
+    scope_pill_tip: Option<(Rect, &'static str)>,
+    showed_time: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_delivery_header(
     ui: &Ui,
@@ -1689,10 +2731,10 @@ fn paint_delivery_header(
     card_fill: Color32,
     p: theme::Palette,
     dark: bool,
-) -> Option<Rect> {
+) -> DeliveryHeaderHits {
     let header_clip = header_rect.intersect(ui.clip_rect());
     if !header_clip.is_positive() {
-        return None;
+        return DeliveryHeaderHits::default();
     }
     let inner_w = header_rect.width();
     let cy = header_rect.center().y;
@@ -1703,6 +2745,7 @@ fn paint_delivery_header(
         view.model.label(&d.owner)
     };
 
+    let mut showed_time = false;
     let right_stamp: Option<HeaderStamp> = match d.accepted {
         Some(true) => {
             let col = p.ink_on(p.green, card_fill);
@@ -1736,7 +2779,10 @@ fn paint_delivery_header(
         }
         None => {
             let text = match d.issued_created {
-                Some(ts) => Some(clock(ts)),
+                Some(ts) => {
+                    showed_time = true;
+                    Some(clock(ts))
+                }
                 None if d.reviewed => Some("Reviewed".to_owned()),
                 None => None,
             };
@@ -1753,6 +2799,7 @@ fn paint_delivery_header(
         }
     };
 
+    let mut scope_tooltip: Option<&'static str> = None;
     let (badge_text, badge_tone): (Option<String>, Color32) = if d.checks_failed > 0 {
         (Some(format!("! {} failed", d.checks_failed)), p.coral)
     } else if d.checks_passed > 0 {
@@ -1763,7 +2810,16 @@ fn paint_delivery_header(
         (Some(format!("✓ {} {noun}", d.checks)), p.green)
     } else if !d.scope.trim().is_empty() {
         let label = match d.scope.as_str() {
-            "claimed_complete" => "Claimed".to_owned(),
+            "claimed_complete" => {
+                scope_tooltip = Some(
+                    "Self-claimed complete by persona — no automated check runs recorded yet",
+                );
+                "Self-claimed".to_owned()
+            }
+            "partial" => {
+                scope_tooltip = Some("Partial deliverable — further work remains");
+                "Partial".to_owned()
+            }
             other => other.replace('_', " "),
         };
         (Some(label), p.muted)
@@ -1816,20 +2872,21 @@ fn paint_delivery_header(
     let badge_w = badge_prepared.as_ref().map_or(0.0_f32, |(_, pw, _, _)| pw + 5.0_f32);
     let peer_w = peer_prepared.as_ref().map_or(0.0_f32, |(_, pw, _, _, _)| pw + 5.0_f32);
 
+    // Keep owner name crisp (`>= 44px`) before displaying secondary pills
     let (show_badge, show_peer) = match (badge_prepared.is_some(), peer_prepared.is_some()) {
         (true, true) => {
-            if inner_w - stamp_w - badge_w - peer_w - 17.0_f32 >= 36.0_f32 {
+            if inner_w - stamp_w - badge_w - peer_w - 17.0_f32 >= 44.0_f32 {
                 (true, true)
-            } else if badge_tone == p.muted && inner_w - stamp_w - peer_w - 17.0_f32 >= 32.0_f32 {
+            } else if badge_tone == p.muted && inner_w - stamp_w - peer_w - 17.0_f32 >= 44.0_f32 {
                 (false, true)
-            } else if inner_w - stamp_w - badge_w - 17.0_f32 >= 32.0_f32 {
+            } else if inner_w - stamp_w - badge_w - 17.0_f32 >= 44.0_f32 {
                 (true, false)
             } else {
-                (false, inner_w - stamp_w - peer_w - 17.0_f32 >= 32.0_f32)
+                (false, inner_w - stamp_w - peer_w - 17.0_f32 >= 44.0_f32)
             }
         }
-        (true, false) => (inner_w - stamp_w - badge_w - 17.0_f32 >= 32.0_f32, false),
-        (false, true) => (false, inner_w - stamp_w - peer_w - 17.0_f32 >= 32.0_f32),
+        (true, false) => (inner_w - stamp_w - badge_w - 17.0_f32 >= 44.0_f32, false),
+        (false, true) => (false, inner_w - stamp_w - peer_w - 17.0_f32 >= 44.0_f32),
         (false, false) => (false, false),
     };
     let used_badge_w = if show_badge { badge_w } else { 0.0_f32 };
@@ -1850,6 +2907,7 @@ fn paint_delivery_header(
     painter.galley(pos2(x, cy - osz.y * 0.5_f32), owner_galley, owner_ink);
     x += osz.x.min(owner_max_w) + 5.0_f32;
 
+    let mut scope_pill_tip = None;
     if show_badge {
         if let Some((galley, pill_w, fill, ink)) = badge_prepared {
             let max_right = header_rect.right() - stamp_w - used_peer_w;
@@ -1858,19 +2916,17 @@ fn paint_delivery_header(
                 let pill_h = (bsz.y.ceil() + 4.0_f32).clamp(17.0_f32, header_rect.height() - 2.0_f32);
                 let pill_rect =
                     Rect::from_min_size(pos2(x, cy - pill_h * 0.5_f32), vec2(pill_w, pill_h));
-                let stroke_col = if badge_tone == p.muted {
-                    p.border
-                        .lerp_to_gamma(ink, if dark { 0.18_f32 } else { 0.24_f32 })
-                } else {
-                    ink.gamma_multiply(if dark { 0.38_f32 } else { 0.34_f32 })
-                };
                 painter.rect_filled(pill_rect, CornerRadius::same(9), fill);
-                painter.rect_stroke(
-                    pill_rect,
-                    CornerRadius::same(9),
-                    Stroke::new(0.75_f32, stroke_col),
-                    StrokeKind::Inside,
-                );
+                // Omit nested border on muted neutral scope pills (`Self-claimed`, `Partial`)
+                if badge_tone != p.muted {
+                    let stroke_col = ink.gamma_multiply(if dark { 0.38_f32 } else { 0.34_f32 });
+                    painter.rect_stroke(
+                        pill_rect,
+                        CornerRadius::same(9),
+                        Stroke::new(0.75_f32, stroke_col),
+                        StrokeKind::Inside,
+                    );
+                }
                 painter.galley(
                     pos2(
                         pill_rect.center().x - bsz.x * 0.5_f32,
@@ -1879,6 +2935,12 @@ fn paint_delivery_header(
                     galley,
                     ink,
                 );
+                if let Some(tip) = scope_tooltip {
+                    let hit = pill_rect.intersect(header_clip);
+                    if hit.is_positive() {
+                        scope_pill_tip = Some((hit, tip));
+                    }
+                }
                 x += pill_w + 5.0_f32;
             }
         }
@@ -1893,19 +2955,16 @@ fn paint_delivery_header(
                 let pill_h = (psz.y.ceil() + 4.0_f32).clamp(17.0_f32, header_rect.height() - 2.0_f32);
                 let pill_rect =
                     Rect::from_min_size(pos2(x, cy - pill_h * 0.5_f32), vec2(pill_w, pill_h));
-                let stroke_col = if tone == p.muted {
-                    p.border
-                        .lerp_to_gamma(ink, if dark { 0.18_f32 } else { 0.24_f32 })
-                } else {
-                    ink.gamma_multiply(if dark { 0.38_f32 } else { 0.34_f32 })
-                };
                 painter.rect_filled(pill_rect, CornerRadius::same(9), fill);
-                painter.rect_stroke(
-                    pill_rect,
-                    CornerRadius::same(9),
-                    Stroke::new(0.75_f32, stroke_col),
-                    StrokeKind::Inside,
-                );
+                if tone != p.muted {
+                    let stroke_col = ink.gamma_multiply(if dark { 0.38_f32 } else { 0.34_f32 });
+                    painter.rect_stroke(
+                        pill_rect,
+                        CornerRadius::same(9),
+                        Stroke::new(0.75_f32, stroke_col),
+                        StrokeKind::Inside,
+                    );
+                }
                 painter.galley(
                     pos2(
                         pill_rect.center().x - psz.x * 0.5_f32,
@@ -1923,7 +2982,11 @@ fn paint_delivery_header(
         match stamp {
             HeaderStamp::Text { galley, color } => {
                 let sz = galley.size();
-                painter.galley(pos2(header_rect.right() - sz.x, cy - sz.y * 0.5_f32), galley, color);
+                painter.galley(
+                    pos2(header_rect.right() - sz.x, cy - sz.y * 0.5_f32),
+                    galley,
+                    color,
+                );
             }
             HeaderStamp::Pill {
                 galley,
@@ -1941,7 +3004,10 @@ fn paint_delivery_header(
                 painter.rect_stroke(
                     pill_rect,
                     CornerRadius::same(9),
-                    Stroke::new(0.8_f32, ink.gamma_multiply(if dark { 0.45_f32 } else { 0.38_f32 })),
+                    Stroke::new(
+                        0.8_f32,
+                        ink.gamma_multiply(if dark { 0.45_f32 } else { 0.38_f32 }),
+                    ),
                     StrokeKind::Inside,
                 );
                 painter.galley(
@@ -1956,7 +3022,11 @@ fn paint_delivery_header(
         }
     }
 
-    peer_pill_rect
+    DeliveryHeaderHits {
+        peer_pill_rect,
+        scope_pill_tip,
+        showed_time,
+    }
 }
 
 fn format_delivery_peer_tooltip(view: &View, d: &DeliveryNode) -> String {
@@ -1990,10 +3060,35 @@ fn format_delivery_peer_tooltip(view: &View, d: &DeliveryNode) -> String {
     tip
 }
 
+/// Pick the primary user-facing deliverable artifact so cards lead with the core package,
+/// report, schematic, or visual rather than an auxiliary `.log`/`.tmp` file.
+fn primary_artifact_index(d: &DeliveryNode) -> usize {
+    if d.artifacts.len() <= 1 {
+        return 0;
+    }
+    let rank = |badge: &str, name: &str| -> u8 {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".log") || lower.ends_with(".tmp") || lower.ends_with(".bak") {
+            return 9;
+        }
+        match badge {
+            "ZIP" | "PDF" | "PCB" | "SCH" | "3D" | "IMG" | "SVG" | "HTML" => 0,
+            "MD" | "DOC" | "XLSX" | "CSV" | "JSON" | "PY" | "RS" => 1,
+            _ => 2,
+        }
+    };
+    d.artifacts
+        .iter()
+        .enumerate()
+        .min_by_key(|(idx, a)| (rank(a.badge, &a.name), *idx))
+        .map_or(0, |(idx, _)| idx)
+}
+
 fn paint_delivery_artifacts_row(
     ui: &Ui,
     d: &DeliveryNode,
     footer_rect: Rect,
+    show_time: bool,
     p: theme::Palette,
     dark: bool,
 ) {
@@ -2004,8 +3099,8 @@ fn paint_delivery_artifacts_row(
     let cy = footer_rect.center().y;
     let painter = ui.painter().with_clip_rect(footer_clip);
 
-    let Some(primary) = d.artifacts.first() else {
-        // Record-only delivery: quiet label + optional right-aligned issue timestamp
+    let Some(primary) = d.artifacts.get(primary_artifact_index(d)) else {
+        // Record-only delivery: quiet label + right-aligned issue timestamp
         let rec_galley = WidgetText::from(RichText::new("Record only").size(10.5_f32).color(p.muted))
             .into_galley(
                 ui,
@@ -2018,23 +3113,29 @@ fn paint_delivery_artifacts_row(
             rec_galley,
             p.muted,
         );
-        if let Some(ts) = d.issued_created {
-            let ts_g = WidgetText::from(
-                RichText::new(clock(ts))
-                    .monospace()
-                    .size(10.0_f32)
-                    .color(p.muted),
-            )
-            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
-            let tsz = ts_g.size();
-            painter.galley(pos2(footer_rect.right() - tsz.x, cy - tsz.y * 0.5_f32), ts_g, p.muted);
+        if show_time {
+            if let Some(ts) = d.issued_created {
+                let ts_g = WidgetText::from(
+                    RichText::new(clock(ts))
+                        .monospace()
+                        .size(9.8_f32)
+                        .color(p.muted),
+                )
+                .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+                let tsz = ts_g.size();
+                painter.galley(
+                    pos2(footer_rect.right() - tsz.x, cy - tsz.y * 0.5_f32),
+                    ts_g,
+                    p.muted,
+                );
+            }
         }
         return;
     };
 
     let mut left_x = footer_rect.left();
 
-    // Primary artifact format badge pill (`ZIP`, `MD`, `JSON`, `CSV`, etc.)
+    // Primary artifact format badge pill (`ZIP`, `MD`, `JSON`, `CSV`, etc.) — clean tonal wash, no heavy box stroke
     if !primary.badge.is_empty() {
         let [r, g, b] = primary.color;
         let col = Color32::from_rgb(r, g, b);
@@ -2045,14 +3146,9 @@ fn paint_delivery_artifacts_row(
         let gsz = galley.size();
         let pill_w = gsz.x.ceil() + 10.0_f32;
         let pill_h = (gsz.y.ceil() + 4.0_f32).clamp(16.0_f32, footer_rect.height() - 2.0_f32);
-        let pill_rect = Rect::from_min_size(pos2(left_x, cy - pill_h * 0.5_f32), vec2(pill_w, pill_h));
+        let pill_rect =
+            Rect::from_min_size(pos2(left_x, cy - pill_h * 0.5_f32), vec2(pill_w, pill_h));
         painter.rect_filled(pill_rect, CornerRadius::same(4), fill);
-        painter.rect_stroke(
-            pill_rect,
-            CornerRadius::same(4),
-            Stroke::new(0.75_f32, ink.gamma_multiply(0.38_f32)),
-            StrokeKind::Inside,
-        );
         painter.galley(
             pos2(
                 pill_rect.center().x - gsz.x * 0.5_f32,
@@ -2066,20 +3162,68 @@ fn paint_delivery_artifacts_row(
 
     let mut right_x = footer_rect.right();
 
-    // Extra file count (`+3`) right-aligned when package contains multiple artifacts
+    // Always render delivery timestamp (even while `Awaiting review` or `✓ Accepted`)
+    if show_time {
+        if let Some(ts) = d.issued_created {
+            let ts_g = WidgetText::from(
+                RichText::new(clock(ts))
+                    .monospace()
+                    .size(9.6_f32)
+                    .color(p.muted),
+            )
+            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+            let tsz = ts_g.size();
+            if right_x - tsz.x - left_x >= 44.0_f32 {
+                painter.galley(
+                    pos2(right_x - tsz.x, cy - tsz.y * 0.5_f32),
+                    ts_g,
+                    p.muted,
+                );
+                right_x -= tsz.x + 6.0_f32;
+            }
+        }
+    }
+
+    // Crisp `+1 file` / `+N files` pill (NEVER bare `+1`!)
     let extra_files = d.artifacts.len().saturating_sub(1);
     if extra_files > 0 {
-        let extra_g = WidgetText::from(
-            RichText::new(format!("+{extra_files}"))
-                .monospace()
-                .size(10.0_f32)
-                .color(p.muted),
-        )
-        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+        let extra_lbl = if extra_files == 1 {
+            "+1 file".to_owned()
+        } else {
+            format!("+{extra_files} files")
+        };
+        let pill_fill = if dark {
+            p.field
+        } else {
+            p.plinth.lerp_to_gamma(p.field, 0.45_f32)
+        };
+        let extra_ink = p.ink_on(p.muted, pill_fill);
+        let extra_g = WidgetText::from(design::mono_bold(&extra_lbl, 9.0_f32).color(extra_ink))
+            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
         let esz = extra_g.size();
-        if right_x - esz.x - left_x >= 44.0_f32 {
-            painter.galley(pos2(right_x - esz.x, cy - esz.y * 0.5_f32), extra_g, p.muted);
-            right_x -= esz.x + 6.0_f32;
+        let pill_w = esz.x.ceil() + 10.0_f32;
+        let pill_h = (esz.y.ceil() + 3.0_f32).clamp(15.0_f32, footer_rect.height() - 2.0_f32);
+        if right_x - pill_w - left_x >= 42.0_f32 {
+            let pill_rect = Rect::from_min_size(
+                pos2(right_x - pill_w, cy - pill_h * 0.5_f32),
+                vec2(pill_w, pill_h),
+            );
+            painter.rect_filled(pill_rect, CornerRadius::same(7), pill_fill);
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(7),
+                Stroke::new(0.7_f32, p.hairline),
+                StrokeKind::Inside,
+            );
+            painter.galley(
+                pos2(
+                    pill_rect.center().x - esz.x * 0.5_f32,
+                    pill_rect.center().y - esz.y * 0.5_f32,
+                ),
+                extra_g,
+                extra_ink,
+            );
+            right_x = pill_rect.left() - 6.0_f32;
         }
     }
 

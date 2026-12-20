@@ -473,7 +473,11 @@ impl App {
                                 theme::badge(
                                     ui,
                                     &format!("Epoch {}", body["epoch"]),
-                                    if change == "Rollback" { PURPLE } else { TEAL },
+                                    match change {
+                                        "Rollback" => character::ROLLBACK_CORAL_CRIMSON,
+                                        "Activation" => character::ADOPTION_ANTIQUE_BRASS,
+                                        _ => TEAL,
+                                    },
                                 );
                                 ui.label(
                                     design::semibold(change, 14.0_f32)
@@ -493,10 +497,20 @@ impl App {
                                 Some(false) => ("Metadata rewrap · weights unchanged", p.amber),
                                 None => ("Output diff input-dependent", p.muted),
                             };
+                            let wrapper_hash = s(body, "model");
+                            let weight_digest = body["numerical"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|d| !d.is_empty())
+                                .or_else(|| {
+                                    (wrapper_hash == character.baseline.model
+                                        && !character.numerical.is_empty())
+                                    .then_some(character.numerical.as_str())
+                                });
                             character::paint_identity_triptych(
                                 ui,
-                                s(body, "model"),
-                                body["numerical"].as_str(),
+                                wrapper_hash,
+                                weight_digest,
                                 diff_lbl,
                                 diff_tone,
                                 body["prior_numerical"].as_str().map(|pn| {

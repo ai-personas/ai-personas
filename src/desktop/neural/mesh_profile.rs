@@ -285,6 +285,7 @@ impl Window {
                     });
                 });
             });
+        let win_rect = win.as_ref().map(|r| r.response.rect);
         if let Some(resp) = win {
             let layer_painter = ctx.layer_painter(resp.response.layer_id);
             design::specimen_card_chrome(
@@ -296,11 +297,16 @@ impl Window {
                 dark,
             );
         }
+        let scrim_dismiss = scrim.clicked()
+            && win_rect.is_none_or(|rect| {
+                ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+                    .is_none_or(|pos| !rect.contains(pos))
+            });
         if visible
             && !popup_open_before
             && !egui::Popup::is_any_open(ctx)
             && ctx.memory(|m| m.top_modal_layer().is_none())
-            && (scrim.clicked()
+            && (scrim_dismiss
                 || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
         {
             visible = false;

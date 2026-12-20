@@ -798,6 +798,25 @@ pub(super) fn format_ms(ms: u64) -> String {
     }
 }
 
+/// Compact human wall-clock readout (`450 ms`, `14.2s`, `5m 04s`, `2h 11m 38s`).
+pub(super) fn format_ms_human(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms} ms")
+    } else if ms < 59_950 {
+        format!("{:.1}s", ms as f64 / 1_000.0_f64)
+    } else {
+        let total_secs = ms.saturating_add(500) / 1_000;
+        let hrs = total_secs / 3_600;
+        let mins = (total_secs % 3_600) / 60;
+        let secs = total_secs % 60;
+        if hrs > 0 {
+            format!("{hrs}h {mins:02}m {secs:02}s")
+        } else {
+            format!("{mins}m {secs:02}s")
+        }
+    }
+}
+
 pub(super) fn format_measure(m: &Measure, fmt_sum: impl FnOnce(u64) -> String) -> String {
     if m.reported == 0 {
         "unknown".to_owned()
@@ -862,7 +881,7 @@ pub(super) fn persona_name<'a>(personas: &'a PersonaIndex, actor: &'a str) -> &'
 }
 
 pub(super) fn human_bytes(bytes: u64) -> String {
-    desktop_fmt::format_bytes(bytes)
+    crate::desktop::llm_tracker::ui::fmt_bytes_compact(bytes)
 }
 
 pub(super) fn call_kind(call: &Value) -> CallKind {

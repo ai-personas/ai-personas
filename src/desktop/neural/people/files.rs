@@ -1232,7 +1232,7 @@ impl App {
                             egui::Label::new(
                                 design::semibold(basename, 14.5_f32).color(p.text),
                             )
-                            .wrap_mode(egui::TextWrapMode::Extend),
+                            .truncate(),
                         )
                         .on_hover_text(path);
                     },

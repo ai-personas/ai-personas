@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap, VecDeque},
+    collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque},
     hash::{Hash, Hasher},
     path::Path,
 };
@@ -44,8 +44,32 @@ struct LifeBaseData {
     activities: HashMap<String, (String, bool)>,
     stances: HashMap<String, HashMap<String, String>>,
     candidate_intents: HashMap<String, String>,
+    persona_ids: HashSet<String>,
+    current_epoch: u64,
+    epoch_milestones: Vec<(i64, u64)>,
     entries: Vec<LifeBaseEntry>,
     counts: [usize; 6],
+}
+
+impl LifeBaseData {
+    fn epoch_for(&self, e: &Value) -> Option<u64> {
+        if e["kind"] == "model_changed" {
+            if let Some(ep) = e["body"]["epoch"].as_u64() {
+                return Some(ep);
+            }
+        }
+        if let Some(seq) = e["event"].as_i64() {
+            if !self.epoch_milestones.is_empty() {
+                let idx = self.epoch_milestones.partition_point(|&(ms, _)| ms <= seq);
+                if idx > 0 {
+                    return Some(self.epoch_milestones[idx - 1].1);
+                }
+                let first_ep = self.epoch_milestones[0].1;
+                return Some(first_ep.saturating_sub(1));
+            }
+        }
+        (self.current_epoch > 0).then_some(self.current_epoch)
+    }
 }
 
 #[derive(Clone)]
@@ -251,6 +275,28 @@ impl App {
             }
         }
 
+        let mut persona_ids: HashSet<String> = HashSet::new();
+        let mut current_epoch: u64 = 0;
+        for r in self.records("personas") {
+            let id = s(&r["body"], "id");
+            if !id.is_empty() {
+                persona_ids.insert(id.to_owned());
+                if id == self.persona {
+                    current_epoch = r["body"]["epoch"].as_u64().unwrap_or(0);
+                }
+            }
+        }
+
+        let mut epoch_milestones: Vec<(i64, u64)> = Vec::new();
+        for e in &self.events {
+            if e["kind"] == "model_changed" && e["actor"] == self.persona {
+                if let (Some(seq), Some(ep)) = (e["event"].as_i64(), e["body"]["epoch"].as_u64()) {
+                    epoch_milestones.push((seq, ep));
+                }
+            }
+        }
+        epoch_milestones.sort_by_key(|&(seq, _)| seq);
+
         let mut entries = Vec::new();
         let mut counts = [0usize; 6];
         for (event_idx, e) in self.events.iter().enumerate().rev() {
@@ -296,6 +342,9 @@ impl App {
             activities,
             stances,
             candidate_intents,
+            persona_ids,
+            current_epoch,
+            epoch_milestones,
             entries,
             counts,
         }
@@ -342,7 +391,7 @@ impl App {
             let heading = life_event_heading(kind, b);
             let body_text = self.life_event_body(kind, b, &base.candidate_intents);
             let stance_quote = stance_for(base, e).unwrap_or("");
-            let route = self.life_event_route(e);
+            let route = self.life_event_route(e, &base.persona_ids);
             if heading.to_lowercase().contains(needle)
                 || body_text.to_lowercase().contains(needle)
                 || activity.to_lowercase().contains(needle)
@@ -417,27 +466,26 @@ impl App {
         let counts = base.counts;
 
         let mut next_filter = self.life_filter;
-        let filter_items: [(usize, &str, Option<usize>); 6] = [
-            (LIFE_FILTERS[0].0, LIFE_FILTERS[0].1, Some(counts[0])),
-            (LIFE_FILTERS[1].0, LIFE_FILTERS[1].1, Some(counts[1])),
-            (LIFE_FILTERS[2].0, LIFE_FILTERS[2].1, Some(counts[2])),
-            (LIFE_FILTERS[3].0, LIFE_FILTERS[3].1, Some(counts[3])),
-            (LIFE_FILTERS[4].0, LIFE_FILTERS[4].1, Some(counts[4])),
-            (LIFE_FILTERS[5].0, LIFE_FILTERS[5].1, Some(counts[5])),
+        let filter_items: [(usize, &str, usize); 6] = [
+            (LIFE_FILTERS[0].0, LIFE_FILTERS[0].1, counts[0]),
+            (LIFE_FILTERS[1].0, LIFE_FILTERS[1].1, counts[1]),
+            (LIFE_FILTERS[2].0, LIFE_FILTERS[2].1, counts[2]),
+            (LIFE_FILTERS[3].0, LIFE_FILTERS[3].1, counts[3]),
+            (LIFE_FILTERS[4].0, LIFE_FILTERS[4].1, counts[4]),
+            (LIFE_FILTERS[5].0, LIFE_FILTERS[5].1, counts[5]),
         ];
         let mut search_changed = false;
         let avail_bar = ui.available_width();
         if avail_bar >= 760.0_f32 {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0_f32;
-                design::segmented_tabs(
+                life_filter_rail(
                     ui,
                     ("persona-life-filters", self.persona.as_str()),
                     &mut next_filter,
                     &filter_items,
-                    Some(TEAL),
                 );
-                let search_w = ui.available_width().clamp(180.0_f32, 320.0_f32);
+                let search_w = ui.available_width().clamp(160.0_f32, 290.0_f32);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.allocate_ui_with_layout(
                         egui::vec2(search_w, 28.0_f32),
@@ -454,12 +502,11 @@ impl App {
                 });
             });
         } else {
-            design::segmented_tabs(
+            life_filter_rail(
                 ui,
                 ("persona-life-filters", self.persona.as_str()),
                 &mut next_filter,
                 &filter_items,
-                Some(TEAL),
             );
             ui.add_space(4.0_f32);
             search_changed = design::search_field(
@@ -561,50 +608,83 @@ impl App {
         };
 
         let mut page_next = page;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0_f32;
-            if total > LIFE_PAGE_SIZE {
-                let (prev, next) =
-                    design::editorial_pager(ui, &range_label, page > 0, page < last_page);
-                if prev {
-                    page_next = page.saturating_sub(1);
-                } else if next {
-                    page_next = (page + 1).min(last_page);
+        if total > LIFE_PAGE_SIZE || is_filtered {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                if total > LIFE_PAGE_SIZE {
+                    let (prev, next) =
+                        design::editorial_pager(ui, &range_label, page > 0, page < last_page);
+                    if prev {
+                        page_next = page.saturating_sub(1);
+                    } else if next {
+                        page_next = (page + 1).min(last_page);
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(&range_label)
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    );
                 }
-            } else {
-                ui.label(
-                    RichText::new(&range_label)
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(p.muted),
-                );
-            }
-            if is_filtered
-                && ui
-                    .small_button("Show all")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-            {
-                next_filter = 0;
-                search_query.clear();
-                page_next = 0;
-            }
-        });
-        ui.add_space(6.0_f32);
+                if is_filtered
+                    && ui
+                        .small_button("Show all")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                {
+                    next_filter = 0;
+                    search_query.clear();
+                    page_next = 0;
+                }
+            });
+            ui.add_space(4.0_f32);
+        }
 
         let mut selected = None;
-        egui::ScrollArea::vertical()
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt(("persona-life", &self.persona, next_filter, page))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let mut spine_nodes: Vec<(f32, f32, f32, f32, Color32)> =
+                let mut spine_nodes: Vec<(f32, f32, f32, f32, Color32, Option<Color32>)> =
                     Vec::with_capacity(slice.len());
+                let mut last_day: Option<&str> = None;
                 for (row_idx, &event_idx) in slice.iter().enumerate() {
                     let Some(e) = self.events.get(event_idx) else {
                         continue;
                     };
-                    if row_idx > 0 {
-                        ui.add_space(6.0_f32);
+                    let created_utc = s(e, "created_utc");
+                    let (day_part, time_part) = split_utc_date_time(created_utc);
+                    if !day_part.is_empty() && last_day != Some(day_part) {
+                        if row_idx > 0 {
+                            ui.add_space(7.0_f32);
+                        }
+                        last_day = Some(day_part);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0_f32;
+                            ui.add_space(22.0_f32);
+                            ui.label(
+                                RichText::new(day_part)
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(p.muted),
+                            );
+                            let avail = ui.available_width();
+                            if avail > 16.0_f32 {
+                                let (line_r, _) = ui.allocate_exact_size(
+                                    egui::vec2(avail, 10.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().hline(
+                                    line_r.x_range(),
+                                    line_r.center().y,
+                                    Stroke::new(0.7_f32, p.hairline.gamma_multiply(0.75_f32)),
+                                );
+                            }
+                        });
+                        ui.add_space(3.0_f32);
+                    } else if row_idx > 0 {
+                        ui.add_space(5.0_f32);
                     }
                     let b = &e["body"];
                     let work = s(e, "work");
@@ -614,29 +694,42 @@ impl App {
                         .get(work)
                         .map(|(label, s)| (label.as_str(), *s))
                         .unwrap_or((work, false));
-                    let color = match kind {
-                        "model_changed" | "personal_trial_proposed" => TEAL,
+                    let (color, outer_ring): (Color32, Option<Color32>) = match kind {
+                        "model_changed" | "personal_trial_proposed" => (TEAL, Some(PURPLE)),
+                        "invitation" => (theme::BLUE, None),
+                        "invitation_response" => {
+                            if b["accept"] == true {
+                                (theme::GREEN, None)
+                            } else {
+                                (theme::ACCENT, None)
+                            }
+                        }
+                        "reply" | "message" => (Color32::from_rgb(218, 174, 88), None),
                         "package_review" => match s(b, "verdict") {
-                            "concern" => theme::ACCENT,
-                            "supported" => TEAL,
-                            _ => PURPLE,
+                            "concern" => (theme::ACCENT, None),
+                            "supported" => (TEAL, None),
+                            _ => (PURPLE, None),
                         },
-                        "agreement_proposed" => theme::BLUE,
+                        "agreement_proposed" => (theme::BLUE, None),
                         "agreement_response" => match s(b, "position") {
-                            "endorse" => theme::GREEN,
-                            "dissent" => PURPLE,
-                            _ => theme::BLUE,
+                            "endorse" => (theme::GREEN, None),
+                            "dissent" => (PURPLE, None),
+                            _ => (theme::BLUE, None),
                         },
-                        "asset_feedback" => PURPLE,
-                        _ if social => PURPLE,
-                        _ => theme::ACCENT,
+                        "asset_feedback" => (PURPLE, None),
+                        _ if social => (theme::GREEN, None),
+                        _ => (theme::ACCENT, None),
                     };
                     let ink = p.ink(color);
+                    let outer_ink = outer_ring.map(|c| p.ink(c));
                     let heading = life_event_heading(kind, b);
                     let text = self.life_event_body(kind, b, &base.candidate_intents);
                     let stance_quote = stance_for(&base, e);
-                    let route = self.life_event_route(e);
+                    let route = self.life_event_route(e, &base.persona_ids);
+                    let epoch_num = base.epoch_for(e);
                     let sequence = e["event"].as_i64().unwrap_or_default();
+                    let is_character_shift =
+                        matches!(kind, "model_changed" | "personal_trial_proposed");
 
                     let spine_x = ui.cursor().left() + 9.0_f32;
                     let card_rect = ui
@@ -644,43 +737,119 @@ impl App {
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0_f32;
                                 ui.add_space(22.0_f32);
-                                egui::Frame::new()
+                                let card_border = if is_character_shift {
+                                    p.border_for(TEAL)
+                                } else {
+                                    p.border
+                                };
+                                let frame_resp = egui::Frame::new()
                                     .fill(p.panel)
-                                    .stroke(Stroke::new(1.0_f32, p.border))
+                                    .stroke(Stroke::new(1.0_f32, card_border))
                                     .corner_radius(7)
                                     .inner_margin(egui::Margin::symmetric(10, 7))
                                     .show(ui, |ui| {
                                         ui.vertical(|ui| {
                                             ui.set_min_width(ui.available_width());
                                             ui.spacing_mut().item_spacing.y = 3.0_f32;
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.spacing_mut().item_spacing =
-                                                    egui::vec2(7.0_f32, 2.0_f32);
-                                                ui.label(
-                                                    design::semibold(heading.as_str(), 14.0_f32)
-                                                        .color(p.text),
+                                            egui::Sides::new()
+                                                .shrink_left()
+                                                .spacing(8.0_f32)
+                                                .show(
+                                                    ui,
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                                        ui.label(
+                                                            design::semibold(
+                                                                heading.as_str(),
+                                                                13.5_f32,
+                                                            )
+                                                            .color(p.text),
+                                                        );
+                                                        if let Some(ep) = epoch_num {
+                                                            let badge_col = if is_character_shift {
+                                                                PURPLE
+                                                            } else {
+                                                                p.muted
+                                                            };
+                                                            let fill = if is_character_shift {
+                                                                p.wash(PURPLE)
+                                                            } else {
+                                                                p.field
+                                                            };
+                                                            let badge_ink =
+                                                                p.ink_on(badge_col, fill);
+                                                            egui::Frame::new()
+                                                                .fill(fill)
+                                                                .stroke(Stroke::new(
+                                                                    0.75_f32,
+                                                                    if is_character_shift {
+                                                                        p.border_for(PURPLE)
+                                                                    } else {
+                                                                        p.hairline
+                                                                    },
+                                                                ))
+                                                                .corner_radius(4)
+                                                                .inner_margin(
+                                                                    egui::Margin::symmetric(5, 1),
+                                                                )
+                                                                .show(ui, |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "E{ep}"
+                                                                        ))
+                                                                        .monospace()
+                                                                        .size(10.0_f32)
+                                                                        .color(badge_ink),
+                                                                    );
+                                                                })
+                                                                .response
+                                                                .on_hover_text(format!(
+                                                                    "Character epoch E{ep}"
+                                                                ));
+                                                        }
+                                                        let time_disp = if !time_part.is_empty() {
+                                                            format!("{time_part} UTC")
+                                                        } else {
+                                                            created_utc.to_owned()
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(time_disp)
+                                                                .monospace()
+                                                                .size(11.0_f32)
+                                                                .color(p.muted),
+                                                        )
+                                                        .on_hover_text(created_utc);
+                                                    },
+                                                    |ui| {
+                                                        if theme::ghost_btn(ui, "Inspect ↗")
+                                                            .clicked()
+                                                        {
+                                                            selected = Some(format!(
+                                                                "experience:event-{sequence}@1"
+                                                            ));
+                                                        }
+                                                    },
                                                 );
-                                                ui.label(
-                                                    RichText::new(s(e, "created_utc"))
-                                                        .monospace()
-                                                        .size(11.0_f32)
-                                                        .color(p.muted),
-                                                );
-                                                if ui
-                                                    .small_button("Inspect")
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .clicked()
-                                                {
-                                                    selected = Some(format!(
-                                                        "experience:event-{sequence}@1"
-                                                    ));
-                                                }
-                                            });
                                             if !text.is_empty() {
-                                                let preview = document::excerpt(&text, 220);
-                                                let hover = document::excerpt(&text, 520);
-                                                ui.add(egui::Label::new(&preview).truncate())
-                                                    .on_hover_text(hover);
+                                                let humanized = humanize_life_text(&text);
+                                                let budget = ((ui.available_width() / 6.8_f32)
+                                                    * 1.9_f32)
+                                                    .clamp(96.0_f32, 220.0_f32)
+                                                    as usize;
+                                                let preview =
+                                                    word_boundary_excerpt(&humanized, budget);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&preview)
+                                                            .size(12.5_f32)
+                                                            .color(p.text),
+                                                    )
+                                                    .wrap(),
+                                                )
+                                                .on_hover_ui(|ui| {
+                                                    ui.set_max_width(440.0_f32);
+                                                    ui.label(document::excerpt(&text, 520));
+                                                });
                                             }
                                             if let Some(effect) = stance_quote {
                                                 ui.add(
@@ -693,43 +862,73 @@ impl App {
                                                     )
                                                     .truncate(),
                                                 )
-                                                .on_hover_text(format!(
-                                                    "Behavioral stance on this decision:\n“{effect}”"
-                                                ));
+                                                .on_hover_ui(|ui| {
+                                                    ui.set_max_width(400.0_f32);
+                                                    ui.label(format!(
+                                                        "Behavioral stance on this decision:\n“{effect}”"
+                                                    ));
+                                                });
                                             }
-                                            if let Some(parent) = b["reply_to"].as_str() {
-                                                if ui
-                                                    .small_button("In reply to ↗")
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .clicked()
-                                                {
-                                                    selected = Some(parent.to_owned());
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                                if let Some(parent) = b["reply_to"].as_str() {
+                                                    if ui
+                                                        .small_button("In reply to ↗")
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        selected = Some(parent.to_owned());
+                                                    }
                                                 }
-                                            }
-                                            let meta = format!("{route} · {activity}");
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&meta).small().color(p.muted),
+                                                let act_human = humanize_life_text(activity);
+                                                let meta = format!("{route} · {act_human}");
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&meta).small().color(p.muted),
+                                                    )
+                                                    .truncate(),
                                                 )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(meta);
+                                                .on_hover_ui(|ui| {
+                                                    ui.set_max_width(420.0_f32);
+                                                    ui.label(format!("{route} · {activity}"));
+                                                });
+                                            });
                                         });
                                     })
-                                    .response
-                                    .rect
+                                    .response;
+                                if is_character_shift {
+                                    let r = frame_resp.rect;
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(r.left() + 1.5_f32, r.top() + 5.0_f32),
+                                            egui::pos2(r.left() + 1.5_f32, r.bottom() - 5.0_f32),
+                                        ],
+                                        Stroke::new(2.2_f32, ink),
+                                    );
+                                }
+                                frame_resp.rect
                             })
                             .inner
                         })
                         .inner;
 
                     let dot_y = (card_rect.top() + 14.0_f32).min(card_rect.center().y);
-                    spine_nodes.push((spine_x, card_rect.top(), dot_y, card_rect.bottom(), ink));
+                    spine_nodes.push((
+                        spine_x,
+                        card_rect.top(),
+                        dot_y,
+                        card_rect.bottom(),
+                        ink,
+                        outer_ink,
+                    ));
                 }
 
                 // Paint the continuous timeline spine dynamically from each card's actual rect
                 let painter = ui.painter();
-                for (i, &(x, top, dot_y, bottom, ink)) in spine_nodes.iter().enumerate() {
+                for (i, &(x, top, dot_y, bottom, ink, outer_ink)) in spine_nodes.iter().enumerate()
+                {
                     let seg_top = if i == 0 {
                         if page == 0 { dot_y } else { top }
                     } else {
@@ -743,13 +942,21 @@ impl App {
                     if seg_bottom > seg_top {
                         painter.line_segment(
                             [egui::pos2(x, seg_top), egui::pos2(x, seg_bottom)],
-                            Stroke::new(1.5_f32, ink.gamma_multiply(0.48_f32)),
+                            Stroke::new(1.5_f32, ink.gamma_multiply(0.45_f32)),
                         );
                     }
                     let center = egui::pos2(x, dot_y);
-                    painter.circle_filled(center, 6.0_f32, ink.gamma_multiply(0.18_f32));
-                    painter.circle_filled(center, 4.5_f32, p.canvas);
-                    painter.circle_filled(center, 3.5_f32, ink);
+                    if let Some(ring_col) = outer_ink {
+                        // Second Heartbeat double-ring (violet outer ring + teal inner jewel)
+                        painter.circle_filled(center, 7.5_f32, ring_col.gamma_multiply(0.18_f32));
+                        painter.circle_stroke(center, 6.0_f32, Stroke::new(1.3_f32, ring_col));
+                        painter.circle_filled(center, 4.2_f32, p.canvas);
+                        painter.circle_filled(center, 3.0_f32, ink);
+                    } else {
+                        painter.circle_filled(center, 6.0_f32, ink.gamma_multiply(0.18_f32));
+                        painter.circle_filled(center, 4.5_f32, p.canvas);
+                        painter.circle_filled(center, 3.5_f32, ink);
+                    }
                 }
 
                 if total > LIFE_PAGE_SIZE {
@@ -763,6 +970,30 @@ impl App {
                     }
                 }
             });
+
+        // Paint a soft bottom fade scrim when more cards exist below the viewport fold
+        let overflows_bottom =
+            scroll_out.state.offset.y + scroll_out.inner_rect.height() + 2.0_f32
+                < scroll_out.content_size.y;
+        if overflows_bottom {
+            let vp = scroll_out.inner_rect;
+            let fade_h = 16.0_f32.min(vp.height() * 0.25_f32);
+            let fade_rect = egui::Rect::from_min_max(
+                egui::pos2(vp.left(), vp.bottom() - fade_h),
+                vp.max,
+            );
+            let mut mesh = egui::Mesh::default();
+            let top_c = Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 0);
+            let bot_c =
+                Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 228);
+            mesh.colored_vertex(fade_rect.left_top(), top_c);
+            mesh.colored_vertex(fade_rect.right_top(), top_c);
+            mesh.colored_vertex(fade_rect.right_bottom(), bot_c);
+            mesh.colored_vertex(fade_rect.left_bottom(), bot_c);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            ui.painter().with_clip_rect(vp).add(mesh);
+        }
 
         self.life_filter = next_filter;
         ui.ctx().data_mut(|d| {
@@ -872,24 +1103,266 @@ impl App {
         }
     }
 
-    fn life_event_route(&self, e: &Value) -> String {
-        let actor_raw = s(e, "actor");
-        let author = actor_raw
-            .strip_prefix("operator:")
-            .map(|name| format!("Operator {name}"))
-            .unwrap_or_else(|| self.label(actor_raw).to_owned());
+    fn life_event_route(&self, e: &Value, persona_ids: &HashSet<String>) -> String {
+        let format_party = |raw: &str| -> String {
+            if let Some(name) = raw.strip_prefix("operator:") {
+                format!("Operator · {name}")
+            } else if raw == "user" {
+                "You".to_owned()
+            } else if persona_ids.contains(raw) {
+                self.label(raw).to_owned()
+            } else if raw.is_empty() {
+                String::new()
+            } else {
+                format!("Operator · {raw}")
+            }
+        };
+        let author = format_party(s(e, "actor"));
         match s(e, "target") {
+            "*" if s(e, "kind") == "user_message" => format!("{author} → Everyone"),
             "*" => author,
             "user" => format!("{author} → You"),
-            to => {
-                let to_label = to
-                    .strip_prefix("operator:")
-                    .map(|name| format!("Operator {name}"))
-                    .unwrap_or_else(|| self.label(to).to_owned());
-                format!("{author} → {to_label}")
-            }
+            to => format!("{author} → {}", format_party(to)),
         }
     }
+}
+
+fn life_filter_rail(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    current: &mut usize,
+    items: &[(usize, &str, usize)],
+) {
+    let p = theme::palette(ui);
+    let rail_fill = if p.dark { p.plinth } else { p.header };
+    ui.push_id(id, |ui| {
+        egui::Frame::new()
+            .fill(rail_fill)
+            .stroke(Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::same(3))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(3.0_f32, 3.0_f32);
+                    for &(value, label, count) in items {
+                        let active = *current == value;
+                        let is_empty = count == 0 && !active;
+                        let is_character_lit = value == 3 && count > 0;
+                        let count_text = count.to_string();
+                        let label_rich = if active {
+                            design::semibold(label, 12.5_f32)
+                        } else {
+                            design::medium(label, 12.5_f32)
+                        };
+                        let label_galley = egui::WidgetText::from(label_rich).into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        );
+                        let count_galley = egui::WidgetText::from(
+                            RichText::new(&count_text).monospace().size(10.5_f32),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        );
+                        let pad_x = 9.0_f32;
+                        let pad_y = 4.0_f32;
+                        let dot_w = if is_character_lit { 9.0_f32 } else { 0.0_f32 };
+                        let count_w = count_galley.size().x + 12.0_f32;
+                        let total_w =
+                            (pad_x * 2.0_f32 + dot_w + label_galley.size().x + count_w).ceil();
+                        let total_h = (label_galley.size().y + pad_y * 2.0_f32)
+                            .max(25.0_f32)
+                            .ceil();
+                        let (rect, resp) = ui
+                            .allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let hovered = resp.hovered();
+                        let (fill, stroke, text_col) = if active {
+                            let f = p.wash(TEAL);
+                            let ink = p.ink_on(TEAL, f);
+                            (f, Stroke::new(1.0_f32, p.border_for(TEAL)), ink)
+                        } else if hovered {
+                            (p.hover.gamma_multiply(0.78_f32), Stroke::NONE, p.text)
+                        } else if is_empty {
+                            (Color32::TRANSPARENT, Stroke::NONE, p.muted.gamma_multiply(0.55_f32))
+                        } else if is_character_lit {
+                            (Color32::TRANSPARENT, Stroke::NONE, p.text)
+                        } else {
+                            (Color32::TRANSPARENT, Stroke::NONE, p.muted)
+                        };
+                        let painter = ui.painter();
+                        if fill != Color32::TRANSPARENT {
+                            painter.rect_filled(rect, 5.0_f32, fill);
+                        }
+                        if stroke != Stroke::NONE {
+                            painter.rect_stroke(rect, 5.0_f32, stroke, egui::StrokeKind::Inside);
+                        }
+                        let mut x = rect.left() + pad_x;
+                        let cy = rect.center().y;
+                        if is_character_lit {
+                            painter.circle_filled(
+                                egui::pos2(x + 2.5_f32, cy),
+                                2.8_f32,
+                                p.ink(TEAL),
+                            );
+                            x += dot_w;
+                        }
+                        let label_w = label_galley.size().x;
+                        painter.galley(
+                            egui::pos2(x, cy - label_galley.size().y * 0.5_f32),
+                            label_galley,
+                            text_col,
+                        );
+                        let badge_rect = egui::Rect::from_center_size(
+                            egui::pos2(
+                                x + label_w + 5.0_f32 + (count_galley.size().x + 8.0_f32) * 0.5_f32,
+                                cy,
+                            ),
+                            egui::vec2(count_galley.size().x + 8.0_f32, 16.0_f32),
+                        );
+                        let (badge_fill, badge_ink) = if active {
+                            (p.canvas.gamma_multiply(0.45_f32), text_col)
+                        } else if is_character_lit {
+                            let wf = p.wash(TEAL);
+                            (wf, p.ink_on(TEAL, wf))
+                        } else if is_empty {
+                            (Color32::TRANSPARENT, p.muted.gamma_multiply(0.45_f32))
+                        } else {
+                            (p.field.gamma_multiply(0.85_f32), p.muted)
+                        };
+                        if badge_fill != Color32::TRANSPARENT {
+                            painter.rect_filled(badge_rect, 4.0_f32, badge_fill);
+                        }
+                        painter.galley(
+                            egui::pos2(
+                                badge_rect.center().x - count_galley.size().x * 0.5_f32,
+                                badge_rect.center().y - count_galley.size().y * 0.5_f32,
+                            ),
+                            count_galley,
+                            badge_ink,
+                        );
+                        if resp.clicked() {
+                            *current = value;
+                        }
+                    }
+                });
+            });
+    });
+}
+
+fn split_utc_date_time(utc: &str) -> (&str, &str) {
+    let trimmed = utc.trim();
+    if let Some((date, rest)) = trimmed.split_once('T').or_else(|| trimmed.split_once(' ')) {
+        let hhmm = rest.strip_suffix('Z').unwrap_or(rest);
+        let short_time = hhmm.get(..5).unwrap_or(hhmm);
+        if date.len() == 10 && date.as_bytes().get(4) == Some(&b'-') {
+            return (date, short_time);
+        }
+    }
+    ("", trimmed)
+}
+
+fn humanize_life_text(raw: &str) -> String {
+    if !raw.contains("object:") && !raw.contains('/') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let ws_end = rest
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(rest.len());
+        if ws_end > 0 {
+            out.push_str(&rest[..ws_end]);
+            rest = &rest[ws_end..];
+            continue;
+        }
+        let tok_end = rest
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(rest.len());
+        let tok = &rest[..tok_end];
+        rest = &rest[tok_end..];
+        let trimmed_lead = tok.trim_start_matches(|c: char| matches!(c, '(' | '[' | '"' | '\'' | '`'));
+        let lead = &tok[..tok.len() - trimmed_lead.len()];
+        let core = trimmed_lead.trim_end_matches(|c: char| {
+            matches!(c, ')' | ']' | ',' | '.' | ';' | ':' | '"' | '\'' | '`')
+        });
+        let trail = &trimmed_lead[core.len()..];
+
+        out.push_str(lead);
+        if let Some(hex) = core.strip_prefix("object:") {
+            let hex_prefix_len = hex.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+            if hex_prefix_len >= 16 {
+                out.push_str("object:");
+                out.push_str(&hex[..8]);
+                out.push('…');
+                if hex_prefix_len < hex.len() {
+                    out.push_str(&hex[hex_prefix_len..]);
+                }
+            } else {
+                out.push_str(core);
+            }
+        } else {
+            let path_body = core.strip_prefix("file://").unwrap_or(core);
+            if path_body.starts_with('/') && path_body.len() > 30 {
+                let segs: Vec<&str> = path_body.split('/').filter(|s| !s.is_empty()).collect();
+                if segs.len() >= 3 {
+                    out.push('…');
+                    out.push('/');
+                    out.push_str(segs[segs.len() - 2]);
+                    out.push('/');
+                    out.push_str(segs[segs.len() - 1]);
+                } else {
+                    out.push_str(core);
+                }
+            } else {
+                out.push_str(core);
+            }
+        }
+        out.push_str(trail);
+    }
+    out
+}
+
+fn word_boundary_excerpt(text: &str, max_chars: usize) -> String {
+    let mut normalized = String::with_capacity(text.len().min(max_chars + 16));
+    let mut prev_ws = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                normalized.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_ws = false;
+        }
+    }
+    let s = normalized.trim_end();
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let mut cut_byte = 0usize;
+    let mut last_space_byte = None;
+    let min_space_chars = (max_chars * 3) / 5;
+    for (idx, (byte_i, ch)) in s.char_indices().enumerate() {
+        if idx >= max_chars {
+            break;
+        }
+        cut_byte = byte_i + ch.len_utf8();
+        if ch == ' ' && idx >= min_space_chars {
+            last_space_byte = Some(byte_i);
+        }
+    }
+    let end = last_space_byte.unwrap_or(cut_byte);
+    let mut out = s[..end].trim_end().to_owned();
+    out.push('…');
+    out
 }
 
 fn is_membership_event(kind: &str) -> bool {

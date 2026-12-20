@@ -386,10 +386,14 @@ impl App {
                             bottom: 2,
                         }))
                         .show_inside(ui, |ui| {
-                            let h = ui.available_height().max(80.0_f32);
-                            reading_pane(ui, detail_id, h, |ui| {
-                                self.history_pane(ui, false, action)
-                            });
+                            let avail = ui.available_size();
+                            ui.scope_builder(
+                                egui::UiBuilder::new().id(detail_id),
+                                |ui| {
+                                    ui.set_min_size(egui::vec2(avail.x.max(120.0_f32), avail.y.max(80.0_f32)));
+                                    self.history_pane(ui, false, action);
+                                },
+                            );
                         });
                 },
             );
@@ -633,7 +637,7 @@ impl App {
                             }
                         });
 
-                        // Row 2: Editor with Optical Astrolabe persona_sigil
+                        // Row 2: Editor with Optical Astrolabe persona_sigil (`[sigil] Mira · Saved`)
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0_f32;
                             match row["editor"]["person"].as_str() {
@@ -651,11 +655,6 @@ impl App {
                                             row["editor"]["work"].as_str(),
                                         );
                                     }
-                                    ui.label(
-                                        RichText::new(verb(s(row, "tool")))
-                                            .size(12.0_f32)
-                                            .color(muted_ink),
-                                    );
                                     let who_col = if is_persona {
                                         p.ink_on(persona_color(who), highlight)
                                     } else {
@@ -669,6 +668,16 @@ impl App {
                                         .truncate()
                                         .selectable(false)
                                         .sense(egui::Sense::hover()),
+                                    );
+                                    ui.label(
+                                        RichText::new("·")
+                                            .size(12.0_f32)
+                                            .color(muted_ink),
+                                    );
+                                    ui.label(
+                                        RichText::new(verb(s(row, "tool")))
+                                            .size(12.0_f32)
+                                            .color(muted_ink),
                                     );
                                 }
                                 None => {
@@ -742,10 +751,10 @@ impl App {
                 if max_bytes > 0 {
                     if let Some(b) = row["bytes"].as_u64() {
                         let frac = (b as f32 / max_bytes as f32).clamp(0.0_f32, 1.0_f32);
-                        let inset_x = 6.0_f32;
+                        let inset_x = 10.0_f32;
                         let track_w = (response.rect.width() - inset_x * 2.0_f32).max(0.0_f32);
                         if track_w > 6.0_f32 {
-                            let y_bot = response.rect.bottom() - 2.0_f32;
+                            let y_bot = response.rect.bottom() - 4.0_f32;
                             let y_top = y_bot - 2.0_f32;
                             let track = egui::Rect::from_min_max(
                                 egui::pos2(response.rect.left() + inset_x, y_top),
@@ -824,65 +833,132 @@ impl App {
             .map(Vec::as_slice)
             .unwrap_or_default();
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
-            ui.label(
-                design::semibold(format!("Revision {}", revision(reference)), 19.0_f32)
-                    .color(p.text),
-            );
-            design::pill_tag(ui, probed.tag, probed.color, true, false);
-            if row["pegboard"].is_object() {
-                status_pill(ui, "Pegboard", TEAL, p.canvas, dark);
-            }
-            if !active_warnings.is_empty() {
-                status_pill(
-                    ui,
-                    &format!("Active warnings ({})", active_warnings.len()),
-                    theme::CORAL,
-                    p.canvas,
-                    dark,
-                );
-            }
-            if row["current"] == true {
-                status_pill(ui, "Current", theme::GREEN, p.canvas, dark);
-            }
-            if reference == self.file_history.opened {
-                status_pill(ui, "Opened", TEAL, p.canvas, dark);
-            }
-            if row["retired"] == true {
-                status_pill(ui, "Retired", p.muted, p.canvas, dark);
-            }
-            if let Some(bytes) = row["bytes"].as_u64() {
-                ui.label(
-                    RichText::new(size(bytes))
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(p.muted),
-                )
-                .on_hover_text(counted(bytes, "byte", "bytes"));
-            }
-            link(ui, "Open exact file ↗", Some(reference), action);
-            if row["record_verified"] == true
-                && print_preview::is_html(path, media)
-                && ui
-                    .add_enabled(
-                        row["bytes_verified"] == true,
-                        egui::Button::new("Print preview").small(),
-                    )
-                    .on_disabled_hover_text("The retained contents are unavailable.")
-                    .clicked()
-            {
-                *action = Some(Action::Print {
-                    reference: reference.into(),
-                    path: path.into(),
+        // Band 1: Identity + pills + verified sha256 + right-aligned Open exact file ↗
+        let sha_full = row["sha256"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        ui.horizontal(|ui| {
+            ui.set_width(ui.available_width());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                link(ui, "Open exact file ↗", Some(reference), action);
+                if row["record_verified"] == true
+                    && print_preview::is_html(path, media)
+                    && ui
+                        .add_enabled(
+                            row["bytes_verified"] == true,
+                            egui::Button::new("Print preview").small(),
+                        )
+                        .on_disabled_hover_text("The retained contents are unavailable.")
+                        .clicked()
+                {
+                    *action = Some(Action::Print {
+                        reference: reference.into(),
+                        path: path.into(),
+                    });
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                        ui.label(
+                            design::semibold(
+                                format!("Revision {}", revision(reference)),
+                                17.5_f32,
+                            )
+                            .color(p.text),
+                        );
+                        design::pill_tag(ui, probed.tag, probed.color, true, false);
+                        if row["pegboard"].is_object() {
+                            status_pill(ui, "Pegboard", TEAL, p.canvas, dark);
+                        }
+                        if !active_warnings.is_empty() {
+                            status_pill(
+                                ui,
+                                &format!("Warnings ({})", active_warnings.len()),
+                                theme::CORAL,
+                                p.canvas,
+                                dark,
+                            );
+                        }
+                        if row["current"] == true {
+                            status_pill(ui, "Current", theme::GREEN, p.canvas, dark);
+                        }
+                        if reference == self.file_history.opened {
+                            status_pill(ui, "Opened", TEAL, p.canvas, dark);
+                        }
+                        if row["retired"] == true {
+                            status_pill(ui, "Retired", p.muted, p.canvas, dark);
+                        }
+                        if let Some(bytes) = row["bytes"].as_u64() {
+                            ui.label(
+                                RichText::new(size(bytes))
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(p.muted),
+                            )
+                            .on_hover_text(counted(bytes, "byte", "bytes"));
+                        }
+                        if let Some(sha) = sha_full {
+                            let short_sha: String = sha.chars().take(8).collect();
+                            let sha_btn = egui::Button::new(
+                                RichText::new(format!("✓ sha256:{short_sha}…"))
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(p.ink(theme::GREEN)),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .frame(false);
+                            if ui
+                                .add(sha_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "Verified SHA-256 (click to copy)\n{sha}\nRef: {reference}"
+                                ))
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(sha.to_owned());
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("! unverified")
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(p.ink(p.amber)),
+                            );
+                        }
+                        let ref_btn = egui::Button::new(
+                            RichText::new(reference)
+                                .monospace()
+                                .size(10.0_f32)
+                                .color(p.muted),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .frame(false);
+                        if ui
+                            .add(ref_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Click to copy exact retained file reference")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(reference.to_owned());
+                        }
+                    });
                 });
-            }
+            });
         });
         if let Some(row_path) = row["path"].as_str() {
             if row_path != self.file_history.opened_path {
                 ui.add(
-                    egui::Label::new(RichText::new(row_path).monospace().size(12.0_f32).color(p.muted))
-                        .wrap(),
+                    egui::Label::new(
+                        RichText::new(row_path)
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    )
+                    .wrap(),
                 );
             }
         }
@@ -1050,87 +1126,171 @@ impl App {
                     }
                 });
         }
-        ui.add_space(5.0_f32);
+        ui.add_space(3.0_f32);
 
-        // Provenance summary
+        // Band 2: Author + full-width Activity (truncate, zero char cut) + inline [Decision] [Receipt] [Deliveries (N)]
         let editor = &row["editor"];
         let origin = &row["content_origin"];
         let same_source = editor.is_object() && editor == origin;
         let editor_who = editor["person"].as_str();
         let origin_who = origin["person"].as_str();
-        if editor_who.is_none() && origin_who.is_none() {
-            ui.label(
-                RichText::new("Editor & content origin unverified")
-                    .size(12.0_f32)
-                    .color(p.muted),
-            );
-            self.file_evidence(ui, editor, "Revision", action);
-        } else {
-            if let Some(who) = editor_who {
-                let edit = if same_source && s(editor, "tool") == "asset.save" {
-                    "Saved and authored"
-                } else {
-                    verb(s(editor, "tool"))
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    let is_persona = self.is_persona(who);
-                    if is_persona {
-                        let (sig_rect, _) = ui
-                            .allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
-                        self.paint_persona_sigil(ui, sig_rect, who, editor["work"].as_str());
-                    }
-                    ui.label(RichText::new(format!("{edit} by")).color(p.muted));
-                    let who_col = if is_persona {
-                        p.ink_on(persona_color(who), p.canvas)
-                    } else {
-                        p.text
-                    };
-                    ui.label(design::semibold(self.label(who), theme::BODY_TEXT).color(who_col))
-                        .on_hover_text(who);
-                });
-            } else {
-                ui.label(RichText::new("Revision editor unverified").color(p.muted));
-            }
-            self.file_evidence(ui, editor, "Revision", action);
-            if same_source {
-                if matches!(s(origin, "tool"), "asset.register" | "asset.import") {
-                    ui.weak("Original content author unrecorded");
+        let delivery_count = self
+            .stage
+            .model
+            .deliveries
+            .iter()
+            .filter(|d| d.artifacts.iter().any(|a| a.reference == reference))
+            .count();
+        let deliv_open_id = ui.make_persistent_id(("file-history-deliveries-open", reference));
+        let mut deliv_open = ui.data_mut(|d| d.get_temp::<bool>(deliv_open_id).unwrap_or(false));
+
+        ui.horizontal(|ui| {
+            ui.set_width(ui.available_width());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                let deliv_lbl = format!("Deliveries ({delivery_count})");
+                if toolbar_chip_btn(ui, &deliv_lbl, deliv_open, p, dark)
+                    .on_hover_text("Show deliveries referencing this exact file revision")
+                    .clicked()
+                {
+                    deliv_open = !deliv_open;
+                    ui.data_mut(|d| d.insert_temp(deliv_open_id, deliv_open));
                 }
-            } else if let Some(who) = origin_who {
-                let role = match s(origin, "tool") {
-                    "asset.save" => "Content authored by",
-                    "asset.register" => "Content registered by",
-                    "asset.import" => "Content imported by",
-                    _ => "Content supplied by",
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    if self.is_persona(who) {
-                        let (sig_rect, _) = ui
-                            .allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
-                        self.paint_persona_sigil(ui, sig_rect, who, origin["work"].as_str());
-                    }
-                    ui.label(format!("{role} {}", self.label(who)))
-                        .on_hover_text(who);
-                    if let Some(source) = origin["reference"].as_str().filter(|r| *r != reference) {
-                        link(
-                            ui,
-                            &format!("Source revision {}", revision(source)),
-                            Some(source),
-                            action,
+                if let Some(exact) = editor["receipt"].as_str() {
+                    evidence_link(
+                        toolbar_chip_btn(ui, "Receipt", false, p, dark),
+                        exact,
+                        action,
+                    );
+                }
+                if let Some(exact) = editor["decision"].as_str() {
+                    evidence_link(
+                        toolbar_chip_btn(ui, "Decision", false, p, dark),
+                        exact,
+                        action,
+                    );
+                }
+
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    if let Some(who) = editor_who {
+                        let edit = if same_source && s(editor, "tool") == "asset.save" {
+                            "Saved"
+                        } else {
+                            verb(s(editor, "tool"))
+                        };
+                        let is_persona = self.is_persona(who);
+                        if is_persona {
+                            let (sig_rect, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(16.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            self.paint_persona_sigil(ui, sig_rect, who, editor["work"].as_str());
+                        }
+                        let who_col = if is_persona {
+                            p.ink_on(persona_color(who), p.canvas)
+                        } else {
+                            p.text
+                        };
+                        ui.label(design::semibold(self.label(who), 12.0_f32).color(who_col))
+                            .on_hover_text(who);
+                        ui.label(RichText::new("·").size(11.5_f32).color(p.muted_subtle()));
+                        ui.label(RichText::new(edit).size(11.5_f32).color(p.muted));
+                    } else if origin_who.is_none() {
+                        ui.label(
+                            RichText::new("Editor & origin unverified")
+                                .size(11.5_f32)
+                                .color(p.muted),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Editor unverified")
+                                .size(11.5_f32)
+                                .color(p.muted),
                         );
                     }
+                    if let Some(work) = editor["work"].as_str() {
+                        let name = self.work_name(work);
+                        ui.label(RichText::new("·").size(11.5_f32).color(p.muted_subtle()));
+                        ui.label(RichText::new("Activity").size(11.5_f32).color(p.muted));
+                        let link_col = p.ink(p.accent);
+                        let work_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(&name).size(12.0_f32).color(link_col),
+                                )
+                                .truncate()
+                                .selectable(false)
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("{name}\n{work}"));
+                        if work_resp.hovered() {
+                            let r = work_resp.rect;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(r.left(), r.bottom() - 1.0_f32),
+                                    egui::pos2(r.right(), r.bottom() - 1.0_f32),
+                                ],
+                                Stroke::new(1.0_f32, link_col),
+                            );
+                        }
+                        if work_resp.clicked() {
+                            *action = Some(Action::Open(Target::Activity(work.into())));
+                        }
+                    }
                 });
-                if origin["decision"] != editor["decision"]
-                    || origin["receipt"] != editor["receipt"]
-                {
-                    self.file_evidence(ui, origin, "Content", action);
-                }
-            } else {
-                ui.weak("Content origin unverified");
+            });
+        });
+
+        if same_source {
+            if matches!(s(origin, "tool"), "asset.register" | "asset.import") {
+                ui.label(
+                    RichText::new("Original content author unrecorded")
+                        .size(11.0_f32)
+                        .color(p.muted),
+                );
             }
+        } else if let Some(who) = origin_who {
+            let role = match s(origin, "tool") {
+                "asset.save" => "Content authored by",
+                "asset.register" => "Content registered by",
+                "asset.import" => "Content imported by",
+                _ => "Content supplied by",
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                if self.is_persona(who) {
+                    let (sig_rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(15.0_f32), egui::Sense::hover());
+                    self.paint_persona_sigil(ui, sig_rect, who, origin["work"].as_str());
+                }
+                ui.label(
+                    RichText::new(format!("{role} {}", self.label(who)))
+                        .size(11.5_f32)
+                        .color(p.muted),
+                )
+                .on_hover_text(who);
+                if let Some(source) = origin["reference"].as_str().filter(|r| *r != reference) {
+                    link(
+                        ui,
+                        &format!("Source rev {}", revision(source)),
+                        Some(source),
+                        action,
+                    );
+                }
+            });
+            if origin["decision"] != editor["decision"] || origin["receipt"] != editor["receipt"] {
+                self.file_evidence(ui, origin, "Content", action);
+            }
+        } else if editor_who.is_some() {
+            ui.label(
+                RichText::new("Content origin unverified")
+                    .size(11.0_f32)
+                    .color(p.muted),
+            );
         }
+
         let capture = &origin["command_capture"];
         if let Some(capture_path) = capture["path"].as_str() {
             egui::CollapsingHeader::new("Matching command capture")
@@ -1159,60 +1319,80 @@ impl App {
                     });
                 });
         }
-        self.file_deliveries(ui, reference, action);
+        if deliv_open {
+            ui.add_space(3.0_f32);
+            self.file_deliveries(ui, reference, action);
+        }
 
-        ui.add_space(6.0_f32);
+        ui.add_space(4.0_f32);
         design::divider_h(ui);
-        ui.add_space(6.0_f32);
+        ui.add_space(4.0_f32);
 
-        // Mode switcher: Changes (Diff / Comparison) vs Inline preview (ViewerShell)
+        // Band 3: [Changes | Inline preview] + inline comparison summary (no redundant summary box)
         let previous = row["previous"].as_str();
         let changes_tab_label = if previous.is_some() {
             "Changes"
         } else {
             "Summary"
         };
-        let tab_changed = design::segmented_tabs(
-            ui,
-            ("file-history-detail-tab", reference),
-            &mut self.file_history.detail_tab,
-            &[
-                (DetailTab::Changes, changes_tab_label, None),
-                (DetailTab::Preview, "Inline preview", None),
-            ],
-            None,
-        );
+        let mut tab_changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
+            tab_changed = toolbar_segmented_pair(
+                ui,
+                ("file-history-detail-tab", reference),
+                &mut self.file_history.detail_tab,
+                (DetailTab::Changes, changes_tab_label),
+                (DetailTab::Preview, "Inline preview"),
+                p,
+                dark,
+            );
+            if self.file_history.detail_tab == DetailTab::Changes {
+                if let Some(prev_ref) = previous {
+                    if self.file_history.comparison.matches(prev_ref, reference) {
+                        if let Some(Ok(comp)) = self.file_history.comparison.result.as_ref() {
+                            paint_inline_comparison_summary(ui, comp, p, action);
+                        }
+                    }
+                    let changed_meta = fields(row);
+                    if !changed_meta.is_empty() {
+                        ui.label(RichText::new("·").size(11.0_f32).color(p.muted_subtle()));
+                        ui.label(
+                            RichText::new(format!("Meta: {}", changed_meta.join(", ")))
+                                .size(11.0_f32)
+                                .color(p.muted),
+                        );
+                    }
+                }
+            }
+        });
         if tab_changed {
             self.file_history.tab_user_chosen = true;
             if self.file_history.detail_tab == DetailTab::Preview {
                 self.file_history.sync_inline_preview(ui.ctx(), &self.root);
             }
         }
-        ui.add_space(6.0_f32);
+        ui.add_space(5.0_f32);
 
+        let self_scrolling_diff = self.file_history.comparison.result.as_ref().is_some_and(|r| {
+            matches!(r, Ok(c) if matches!(c.content, compare::Content::Lines { .. }))
+        });
         match self.file_history.detail_tab {
-            DetailTab::Changes => {
+            DetailTab::Changes if self_scrolling_diff => {
                 self.revision_changes_section(ui, row, reference, previous, action);
+            }
+            DetailTab::Changes => {
+                egui::ScrollArea::vertical()
+                    .id_salt(("file-history-changes-scroll", reference))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.revision_changes_section(ui, row, reference, previous, action);
+                    });
             }
             DetailTab::Preview => {
                 self.revision_preview_section(ui, reference, previous, action);
             }
         }
-
-        ui.add_space(8.0_f32);
-        egui::CollapsingHeader::new("Exact references")
-            .id_salt(("file-history-refs", reference))
-            .show(ui, |ui| {
-                ui.label(RichText::new(reference).monospace())
-                    .on_hover_text("Exact retained file");
-                if ui.small_button("Copy file reference").clicked() {
-                    ui.ctx().copy_text(reference.into());
-                }
-                if let Some(sha) = row["sha256"].as_str() {
-                    ui.small("Verified SHA-256");
-                    ui.add(egui::Label::new(RichText::new(sha).monospace()).wrap());
-                }
-            });
     }
 
     fn revision_changes_section(
@@ -1225,15 +1405,6 @@ impl App {
     ) {
         let p = theme::palette(ui);
         if let Some(previous) = previous {
-            let changed = fields(row);
-            if !changed.is_empty() {
-                ui.label(
-                    RichText::new(format!("Changed metadata · {}", changed.join(", ")))
-                        .size(12.0_f32)
-                        .color(p.muted),
-                );
-                ui.add_space(4.0_f32);
-            }
             let pair_matches = self.file_history.comparison.matches(previous, reference);
             let comp_result = self.file_history.comparison.result.clone();
             if !pair_matches || comp_result.is_none() {
@@ -1277,6 +1448,7 @@ impl App {
                                 }
                             }
                         }
+                        let allow_shortcuts = self.file_history_allows_shortcuts(ui.ctx());
                         let diff_view = self
                             .file_history
                             .diff_view
@@ -1286,7 +1458,7 @@ impl App {
                                     && *b == comparison.after.reference
                             })
                             .map(|(_, _, state)| state);
-                        show_comparison(ui, &comparison, diff_view, action);
+                        show_comparison(ui, &comparison, diff_view, allow_shortcuts, action);
                     }
                     Err(reason) => {
                         design::state_card(
@@ -1402,8 +1574,7 @@ impl App {
             return;
         }
 
-        let viewport_h = ui.ctx().content_rect().height();
-        let preview_h = (viewport_h * 0.50_f32).clamp(280.0_f32, 560.0_f32);
+        let preview_h = ui.available_height().max(240.0_f32);
         let avail_w = ui.available_width().max(200.0_f32);
         let shell_actions = ui
             .allocate_ui_with_layout(
@@ -1416,6 +1587,21 @@ impl App {
                 },
             )
             .inner;
+        if self.file_history_allows_shortcuts(ui.ctx())
+            && !self.file_history.preview_shell.find_open
+            && self
+                .file_history
+                .preview_shell
+                .outcome
+                .as_ref()
+                .is_some_and(|o| o.view.capabilities().searchable)
+            && ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        {
+            self.file_history.preview_shell.open_find();
+            ui.ctx().request_repaint();
+        }
         let mut switch_renderer: Option<String> = None;
         for act in shell_actions {
             match act {
@@ -1434,31 +1620,417 @@ impl App {
         }
     }
 
+    fn file_history_allows_shortcuts(&self, ctx: &egui::Context) -> bool {
+        let operator_desk_open = ctx.memory(|m| {
+            let desk_layer =
+                egui::LayerId::new(egui::Order::Foreground, egui::Id::new("operator-desk"));
+            m.areas().visible_layer_ids().contains(&desk_layer)
+        });
+        !egui::Popup::is_any_open(ctx)
+            && !self.workspace_find.open
+            && !self.stage.palette.open
+            && self.dialog.is_none()
+            && !self.command_bench.open
+            && self.print_preview.is_none()
+            && self.export_dialog.is_none()
+            && self.intake.is_none()
+            && self.finding_notice.is_none()
+            && self.role_receipts.is_none()
+            && self.rejection.is_none()
+            && !self.requested_activities.is_open()
+            && !operator_desk_open
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+    }
+
     fn file_evidence(&self, ui: &mut Ui, source: &Value, label: &str, action: &mut Option<Action>) {
         if !source.is_object() {
             return;
         }
-        ui.horizontal_wrapped(|ui| {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0_f32;
             if let Some(work) = source["work"].as_str() {
                 let name = self.work_name(work);
-                ui.small("Activity");
-                if ui
-                    .link(excerpt(&name, 52))
-                    .on_hover_text(format!("{name}\n{work}"))
-                    .clicked()
-                {
+                ui.label(RichText::new("Activity").size(11.5_f32).color(p.muted));
+                let link_col = p.ink(p.accent);
+                let resp = ui
+                    .add(
+                        egui::Label::new(RichText::new(&name).size(11.5_f32).color(link_col))
+                            .truncate()
+                            .selectable(false)
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{name}\n{work}"));
+                if resp.clicked() {
                     *action = Some(Action::Open(Target::Activity(work.into())));
                 }
             }
-        });
-        ui.horizontal_wrapped(|ui| {
             for (field, name) in [("decision", "decision"), ("receipt", "receipt")] {
                 if let Some(exact) = source[field].as_str() {
-                    evidence_link(ui.small_button(format!("{label} {name}")), exact, action);
+                    evidence_link(
+                        toolbar_chip_btn(ui, &format!("{label} {name}"), false, p, dark),
+                        exact,
+                        action,
+                    );
                 }
             }
         });
     }
+}
+
+const DIFF_TOOLBAR_H: f32 = 26.0_f32;
+
+fn toolbar_chip_btn(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> egui::Response {
+    let fill = if active {
+        p.panel
+            .lerp_to_gamma(p.accent, if dark { 0.22_f32 } else { 0.14_f32 })
+    } else {
+        p.field
+    };
+    let stroke = if active {
+        p.border
+            .lerp_to_gamma(p.accent, if dark { 0.45_f32 } else { 0.35_f32 })
+    } else {
+        p.border
+    };
+    let ink = if active {
+        p.ink_on(p.accent, fill)
+    } else {
+        p.muted
+    };
+    ui.add(
+        egui::Button::new(if active {
+            design::semibold(label, 11.0_f32).color(ink)
+        } else {
+            design::medium(label, 11.0_f32).color(ink)
+        })
+        .fill(fill)
+        .stroke(Stroke::new(0.85_f32, stroke))
+        .corner_radius(5.0_f32)
+        .min_size(egui::vec2(0.0_f32, 22.0_f32)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn toolbar_stat_pill(ui: &mut Ui, text: &str, tint: Color32, p: theme::Palette, dark: bool) {
+    let bg = p
+        .panel
+        .lerp_to_gamma(tint, if dark { 0.20_f32 } else { 0.14_f32 });
+    let border = p
+        .border
+        .lerp_to_gamma(tint, if dark { 0.42_f32 } else { 0.34_f32 });
+    let ink = p.ink_on(tint, bg);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), FontId::monospace(11.5_f32), ink);
+    let w = (galley.size().x + 16.0_f32).max(32.0_f32);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, DIFF_TOOLBAR_H), egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        5.0_f32,
+        bg,
+        Stroke::new(0.85_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5_f32,
+        rect.center().y - galley.size().y * 0.5_f32,
+    );
+    ui.painter().galley(pos, galley, ink);
+}
+
+fn toolbar_segmented_pair<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    value: &mut T,
+    first: (T, &str),
+    second: (T, &str),
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let mut changed = false;
+    let items = [first, second];
+    let font_active = FontId::new(11.5_f32, theme::font_semibold());
+    let font_idle = FontId::new(11.5_f32, theme::font_medium());
+    let mut seg_widths = [0.0_f32; 2];
+    for (i, (val, label)) in items.iter().enumerate() {
+        let font = if *val == *value {
+            font_active.clone()
+        } else {
+            font_idle.clone()
+        };
+        let g = ui
+            .painter()
+            .layout_no_wrap((*label).to_owned(), font, p.text);
+        seg_widths[i] = (g.size().x + 20.0_f32).max(52.0_f32);
+    }
+    let pad = 2.0_f32;
+    let total_w = seg_widths[0] + seg_widths[1] + pad * 2.0_f32;
+    let (outer_rect, _) =
+        ui.allocate_exact_size(egui::vec2(total_w, DIFF_TOOLBAR_H), egui::Sense::hover());
+    ui.painter().rect(
+        outer_rect,
+        5.0_f32,
+        p.field,
+        Stroke::new(0.85_f32, p.border),
+        egui::StrokeKind::Inside,
+    );
+    let mut x = outer_rect.left() + pad;
+    ui.push_id(id, |ui| {
+        for (i, (val, label)) in items.iter().enumerate() {
+            let w = seg_widths[i];
+            let seg_rect = egui::Rect::from_min_size(
+                egui::pos2(x, outer_rect.top() + pad),
+                egui::vec2(w, (DIFF_TOOLBAR_H - pad * 2.0_f32).max(16.0_f32)),
+            );
+            x += w;
+            let active = *val == *value;
+            let resp = ui
+                .interact(seg_rect, ui.id().with(i), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if active {
+                let fill = p
+                    .panel
+                    .lerp_to_gamma(p.accent, if dark { 0.22_f32 } else { 0.14_f32 });
+                let stroke = p
+                    .border
+                    .lerp_to_gamma(p.accent, if dark { 0.45_f32 } else { 0.35_f32 });
+                ui.painter().rect(
+                    seg_rect,
+                    3.5_f32,
+                    fill,
+                    Stroke::new(0.75_f32, stroke),
+                    egui::StrokeKind::Inside,
+                );
+            } else if resp.hovered() {
+                ui.painter()
+                    .rect_filled(seg_rect, 3.5_f32, p.panel.gamma_multiply(0.55_f32));
+            }
+            let ink = if active {
+                p.ink_on(p.accent, p.panel)
+            } else if resp.hovered() {
+                p.text
+            } else {
+                p.muted
+            };
+            let galley = ui.painter().layout_no_wrap(
+                (*label).to_owned(),
+                if active {
+                    font_active.clone()
+                } else {
+                    font_idle.clone()
+                },
+                ink,
+            );
+            let pos = egui::pos2(
+                seg_rect.center().x - galley.size().x * 0.5_f32,
+                seg_rect.center().y - galley.size().y * 0.5_f32,
+            );
+            ui.painter().galley(pos, galley, ink);
+            if resp.clicked() && !active {
+                *value = *val;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn toolbar_action_btn(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    tint_override: Option<Color32>,
+    p: theme::Palette,
+    dark: bool,
+) -> egui::Response {
+    let fill = if selected {
+        p.panel
+            .lerp_to_gamma(p.accent, if dark { 0.22_f32 } else { 0.14_f32 })
+    } else {
+        p.field
+    };
+    let stroke = if selected {
+        p.border
+            .lerp_to_gamma(p.accent, if dark { 0.48_f32 } else { 0.36_f32 })
+    } else {
+        p.border
+    };
+    let ink = tint_override.unwrap_or_else(|| {
+        if selected {
+            p.ink_on(p.accent, fill)
+        } else {
+            p.text
+        }
+    });
+    let font = if selected || tint_override.is_some() {
+        FontId::new(11.5_f32, theme::font_semibold())
+    } else {
+        FontId::new(11.5_f32, theme::font_medium())
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
+    let w = (galley.size().x + 20.0_f32).max(40.0_f32);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, DIFF_TOOLBAR_H), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let eff_fill = if resp.hovered() && !selected {
+        p.panel
+    } else {
+        fill
+    };
+    let eff_stroke = if resp.hovered() {
+        p.border_for(p.accent)
+    } else {
+        stroke
+    };
+    ui.painter().rect(
+        rect,
+        5.0_f32,
+        eff_fill,
+        Stroke::new(0.85_f32, eff_stroke),
+        egui::StrokeKind::Inside,
+    );
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5_f32,
+        rect.center().y - galley.size().y * 0.5_f32,
+    );
+    ui.painter().galley(pos, galley, ink);
+    resp
+}
+
+fn toolbar_icon_btn(ui: &mut Ui, glyph: &str, p: theme::Palette) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(DIFF_TOOLBAR_H, DIFF_TOOLBAR_H), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.painter().rect(
+        rect,
+        5.0_f32,
+        if resp.hovered() { p.panel } else { p.field },
+        Stroke::new(
+            0.85_f32,
+            if resp.hovered() {
+                p.border_for(p.accent)
+            } else {
+                p.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let ink = if resp.hovered() { p.text } else { p.muted };
+    let galley = ui.painter().layout_no_wrap(
+        glyph.to_owned(),
+        FontId::new(10.5_f32, theme::font_medium()),
+        ink,
+    );
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5_f32,
+        rect.center().y - galley.size().y * 0.5_f32,
+    );
+    ui.painter().galley(pos, galley, ink);
+    resp
+}
+
+fn paint_inline_comparison_summary(
+    ui: &mut Ui,
+    comparison: &compare::Comparison,
+    p: theme::Palette,
+    action: &mut Option<Action>,
+) {
+    let previous = &comparison.before;
+    let current = &comparison.after;
+    let prev_probed = probe_path(&previous.path, None);
+    let curr_probed = probe_path(&current.path, None);
+    let delta = i128::from(current.bytes) - i128::from(previous.bytes);
+    let (delta_str, delta_col) = if delta > 0 {
+        (format!("+{}", size(delta as u64)), p.ink(theme::GREEN))
+    } else if delta < 0 {
+        (
+            format!("−{}", size(delta.unsigned_abs() as u64)),
+            p.ink(theme::CORAL),
+        )
+    } else {
+        ("±0 B".to_owned(), p.muted)
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0_f32;
+        if prev_probed.tag != curr_probed.tag {
+            design::pill_tag(ui, prev_probed.tag, prev_probed.color, true, false);
+            ui.label(RichText::new("→").size(11.0_f32).color(p.muted));
+            design::pill_tag(ui, curr_probed.tag, curr_probed.color, true, false);
+        }
+        link(
+            ui,
+            &format!("Rev {}", revision(&previous.reference)),
+            Some(&previous.reference),
+            action,
+        );
+        ui.label(
+            RichText::new(format!("({})", size(previous.bytes)))
+                .monospace()
+                .size(11.0_f32)
+                .color(p.muted),
+        )
+        .on_hover_text(counted(previous.bytes, "byte", "bytes"));
+        ui.label(RichText::new("→").size(11.5_f32).color(p.muted));
+        link(
+            ui,
+            &format!("Rev {}", revision(&current.reference)),
+            Some(&current.reference),
+            action,
+        );
+        ui.label(
+            RichText::new(format!("({},", size(current.bytes)))
+                .monospace()
+                .size(11.0_f32)
+                .color(p.muted),
+        )
+        .on_hover_text(counted(current.bytes, "byte", "bytes"));
+        ui.label(
+            RichText::new(format!("{delta_str})"))
+                .monospace()
+                .size(11.0_f32)
+                .color(delta_col),
+        );
+        if previous.format != current.format {
+            ui.label(
+                RichText::new(format!("· {} → {}", previous.format, current.format))
+                    .size(11.0_f32)
+                    .color(p.muted),
+            );
+        }
+    });
+}
+
+fn paint_diff_bottom_fade(painter: &egui::Painter, rect: egui::Rect, bg: Color32) {
+    let fade_h = 18.0_f32.min(rect.height() * 0.25_f32);
+    if fade_h <= 1.0_f32 || rect.width() <= 24.0_f32 {
+        return;
+    }
+    let fade_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 1.0_f32, rect.bottom() - fade_h - 1.0_f32),
+        egui::pos2(rect.right() - 12.0_f32, rect.bottom() - 1.0_f32),
+    );
+    let stops: [(f32, u8); 4] = [(0.0, 0), (0.45, 76), (0.80, 178), (1.0, 232)];
+    let mut mesh = egui::Mesh::default();
+    for (t, alpha) in stops {
+        let y = egui::lerp(fade_rect.top()..=fade_rect.bottom(), t);
+        let c = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha);
+        mesh.colored_vertex(egui::pos2(fade_rect.left(), y), c);
+        mesh.colored_vertex(egui::pos2(fade_rect.right(), y), c);
+    }
+    for i in 0..3u32 {
+        let base = i * 2;
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base + 1, base + 3, base + 2);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn fields(row: &Value) -> Vec<String> {
@@ -1523,97 +2095,32 @@ fn show_comparison(
     ui: &mut Ui,
     comparison: &compare::Comparison,
     diff_view: Option<&mut DiffPanelState>,
+    allow_shortcuts: bool,
     action: &mut Option<Action>,
 ) {
     let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
     let previous = &comparison.before;
     let current = &comparison.after;
 
-    let prev_probed = probe_path(&previous.path, None);
-    let curr_probed = probe_path(&current.path, None);
-    let delta = i128::from(current.bytes) - i128::from(previous.bytes);
-    let (delta_str, delta_col) = if delta > 0 {
-        (format!("+{}", size(delta as u64)), p.ink(theme::GREEN))
-    } else if delta < 0 {
-        (
-            format!("−{}", size(delta.unsigned_abs() as u64)),
-            p.ink(theme::CORAL),
-        )
-    } else {
-        ("±0 B".to_owned(), p.muted)
-    };
+    if previous.path != current.path {
+        ui.label(
+            RichText::new(format!("Path: {} → {}", previous.path, current.path))
+                .monospace()
+                .size(11.0_f32)
+                .color(p.muted),
+        );
+        ui.add_space(4.0_f32);
+    }
 
-    let card_resp = egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .fill(p.panel)
-        .stroke(Stroke::new(0.85_f32, p.border))
-        .corner_radius(6)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0_f32;
-                if prev_probed.tag != curr_probed.tag {
-                    design::pill_tag(ui, prev_probed.tag, prev_probed.color, true, false);
-                    ui.label(RichText::new("→").size(11.0_f32).color(p.muted));
-                    design::pill_tag(ui, curr_probed.tag, curr_probed.color, true, false);
-                }
-                link(
-                    ui,
-                    &format!("Rev {}", revision(&previous.reference)),
-                    Some(&previous.reference),
-                    action,
-                );
-                ui.label(
-                    RichText::new(format!("({})", size(previous.bytes)))
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(p.muted),
-                )
-                .on_hover_text(counted(previous.bytes, "byte", "bytes"));
-                ui.label(RichText::new("→").size(12.0_f32).color(p.muted));
-                link(
-                    ui,
-                    &format!("Rev {}", revision(&current.reference)),
-                    Some(&current.reference),
-                    action,
-                );
-                ui.label(
-                    RichText::new(format!("({},", size(current.bytes)))
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(p.muted),
-                )
-                .on_hover_text(counted(current.bytes, "byte", "bytes"));
-                ui.label(
-                    RichText::new(format!("{delta_str})"))
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(delta_col),
-                );
-                if previous.format != current.format {
-                    ui.label(
-                        RichText::new(format!("· {} → {}", previous.format, current.format))
-                            .size(11.5_f32)
-                            .color(p.muted),
-                    );
-                }
-            });
-            if previous.path != current.path {
-                ui.add_space(2.0_f32);
-                ui.label(
-                    RichText::new(format!("{} → {}", previous.path, current.path))
-                        .monospace()
-                        .size(11.0_f32)
-                        .color(p.muted),
-                );
-            }
-        })
-        .response;
-    design::specimen_card_chrome(ui.painter(), card_resp.rect, 6.0_f32, None, p, dark);
-    ui.add_space(6.0_f32);
-
-    show_comparison_content(ui, previous, current, &comparison.content, diff_view, action);
+    show_comparison_content(
+        ui,
+        previous,
+        current,
+        &comparison.content,
+        diff_view,
+        allow_shortcuts,
+        action,
+    );
 }
 
 fn show_comparison_content(
@@ -1622,6 +2129,7 @@ fn show_comparison_content(
     current: &compare::File,
     content: &compare::Content,
     mut diff_view: Option<&mut DiffPanelState>,
+    allow_shortcuts: bool,
     action: &mut Option<Action>,
 ) {
     let p = theme::palette(ui);
@@ -1720,25 +2228,21 @@ fn show_comparison_content(
             removed,
             shortened,
         } => {
+            let dark = ui.visuals().dark_mode;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                design::pill_tag(
-                    ui,
-                    &format!("+{}", number(*added as u64)),
-                    theme::GREEN,
-                    true,
-                    false,
-                );
-                design::pill_tag(
+                ui.spacing_mut().interact_size.y = DIFF_TOOLBAR_H;
+                toolbar_stat_pill(ui, &format!("+{}", number(*added as u64)), theme::GREEN, p, dark);
+                toolbar_stat_pill(
                     ui,
                     &format!("−{}", number(*removed as u64)),
                     theme::CORAL,
-                    true,
-                    false,
+                    p,
+                    dark,
                 );
                 if let Some(panel) = diff_view.as_deref_mut() {
                     let mut compact = panel.view.is_compact();
-                    if design::segmented_tabs(
+                    if toolbar_segmented_pair(
                         ui,
                         (
                             "file-history-diff-density",
@@ -1746,23 +2250,15 @@ fn show_comparison_content(
                             &current.reference,
                         ),
                         &mut compact,
-                        &[(false, "Full", None), (true, "Compact", None)],
-                        None,
+                        (false, "Full"),
+                        (true, "Compact"),
+                        p,
+                        dark,
                     ) {
                         panel.view.set_compact(compact);
                     }
                     let split_on = panel.view.is_split();
-                    if ui
-                        .add(
-                            egui::Button::new(if split_on {
-                                design::semibold("Split", 11.5_f32)
-                            } else {
-                                design::medium("Split", 11.5_f32)
-                            })
-                            .small()
-                            .selected(split_on),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    if toolbar_action_btn(ui, "Split", split_on, None, p, dark)
                         .on_hover_text(
                             "Toggle side-by-side split view (combines with Full or Compact)",
                         )
@@ -1771,27 +2267,47 @@ fn show_comparison_content(
                         panel.view.set_split(!split_on);
                     }
                     let wrap_on = panel.view.wrap();
-                    if ui
-                        .add(
-                            egui::Button::new(if wrap_on {
-                                design::semibold("Wrap", 11.5_f32)
-                            } else {
-                                design::medium("Wrap", 11.5_f32)
-                            })
-                            .small()
-                            .selected(wrap_on),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    if toolbar_action_btn(ui, "Wrap", wrap_on, None, p, dark)
                         .on_hover_text("Toggle soft line wrapping")
                         .clicked()
                     {
                         panel.view.toggle_wrap();
                     }
+                    let find_id = ui.make_persistent_id((
+                        "file-history-diff-find",
+                        &previous.reference,
+                        &current.reference,
+                    ));
+                    if allow_shortcuts
+                        && ui
+                            .ctx()
+                            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+                    {
+                        ui.memory_mut(|m| m.request_focus(find_id));
+                    }
                     let find_resp = ui.add(
                         egui::TextEdit::singleline(&mut panel.query)
+                            .id(find_id)
                             .hint_text("Find in diff…")
-                            .desired_width(126.0_f32),
+                            .font(FontId::proportional(11.5_f32))
+                            .margin(egui::Margin::symmetric(8, 5))
+                            .vertical_align(egui::Align::Center)
+                            .min_size(egui::vec2(132.0_f32, DIFF_TOOLBAR_H))
+                            .desired_width(132.0_f32),
                     );
+                    if allow_shortcuts
+                        && !panel.query.is_empty()
+                        && (find_resp.has_focus()
+                            || find_resp.lost_focus()
+                            || !ui.ctx().wants_keyboard_input())
+                        && ui
+                            .ctx()
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                    {
+                        panel.query.clear();
+                        panel.view.set_query(String::new());
+                        ui.ctx().request_repaint();
+                    }
                     if find_resp.changed() {
                         panel.view.set_query(panel.query.clone());
                     }
@@ -1804,25 +2320,19 @@ fn show_comparison_content(
                         find_resp.request_focus();
                     }
                     if !panel.query.is_empty() {
-                        if ui
-                            .add(egui::Button::new(design::medium("▲", 10.5_f32)).small())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        if toolbar_icon_btn(ui, "▲", p)
                             .on_hover_text("Previous match (Shift+Enter)")
                             .clicked()
                         {
                             panel.view.prev_match();
                         }
-                        if ui
-                            .add(egui::Button::new(design::medium("▼", 10.5_f32)).small())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        if toolbar_icon_btn(ui, "▼", p)
                             .on_hover_text("Next match (Enter)")
                             .clicked()
                         {
                             panel.view.next_match();
                         }
-                        if ui
-                            .add(egui::Button::new(design::medium("×", 11.0_f32)).small())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        if toolbar_icon_btn(ui, "×", p)
                             .on_hover_text("Clear search")
                             .clicked()
                         {
@@ -1836,14 +2346,8 @@ fn show_comparison_content(
                         ui.ctx().request_repaint_after(Duration::from_millis(250));
                     }
                     let copy_lbl = if copied { "✓ Copied" } else { "Copy patch" };
-                    let copy_rich = if copied {
-                        design::semibold(copy_lbl, 11.5_f32).color(p.ink(theme::GREEN))
-                    } else {
-                        design::medium(copy_lbl, 11.5_f32)
-                    };
-                    if ui
-                        .add(egui::Button::new(copy_rich).small())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    let copy_tint = copied.then(|| p.ink(theme::GREEN));
+                    if toolbar_action_btn(ui, copy_lbl, copied, copy_tint, p, dark)
                         .on_hover_text("Copy complete unified diff patch")
                         .clicked()
                     {
@@ -1854,22 +2358,21 @@ fn show_comparison_content(
                     }
                 }
             });
-            ui.add_space(4.0_f32);
+            ui.add_space(5.0_f32);
             if *shortened {
                 ui.label(
                     RichText::new(
                         "Long lines are shortened here. Switch to Inline preview or open either revision to inspect complete lines.",
                     )
-                    .size(12.0_f32)
+                    .size(11.5_f32)
                     .color(p.muted),
                 );
                 ui.add_space(4.0_f32);
             }
             if let Some(panel) = diff_view {
-                let viewport_h = ui.ctx().content_rect().height();
-                let diff_h = (viewport_h * 0.46_f32).clamp(240.0_f32, 540.0_f32);
+                let diff_h = ui.available_height().max(220.0_f32);
                 let avail_w = ui.available_width().max(200.0_f32);
-                ui.allocate_ui_with_layout(
+                let diff_resp = ui.allocate_ui_with_layout(
                     egui::vec2(avail_w, diff_h),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
@@ -1878,6 +2381,9 @@ fn show_comparison_content(
                         panel.view.ui(ui);
                     },
                 );
+                if rows.len() > 8 {
+                    paint_diff_bottom_fade(ui.painter(), diff_resp.response.rect, p.canvas);
+                }
             }
         }
         compare::Content::ImageDiff {
@@ -1940,6 +2446,7 @@ fn show_comparison_content(
                         current,
                         inner_content,
                         diff_view,
+                        allow_shortcuts,
                         action,
                     );
                 }

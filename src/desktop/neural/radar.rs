@@ -324,6 +324,7 @@ fn axis_legend_columns(inner_w: f32) -> usize {
 }
 
 /// Estimated vertical height of [`paint_axis_code_legend`] for layout budgeting.
+#[allow(dead_code)]
 pub(super) fn estimate_axis_code_legend_height(
     width: f32,
     axis_count: usize,

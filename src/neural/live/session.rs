@@ -146,22 +146,39 @@ impl SessionOwner {
         })
     }
 
-    pub fn update_workers(&mut self, workers: &BTreeMap<String, String>) {
+    pub async fn update_workers_async(&mut self, workers: &BTreeMap<String, String>) {
         if self.last_workers == *workers {
             return;
         }
-        let published = (|| -> Result<()> {
-            let mut temp = tempfile::NamedTempFile::new_in(self.workers_path.parent().unwrap())?;
-            serde_json::to_writer(&mut temp, &(&self.id, workers))?;
-            temp.persist(&self.workers_path)?;
-            Ok(())
-        })();
-        if published.is_ok() {
-            self.last_workers.clone_from(workers);
-        } else {
-            let _ = std::fs::remove_file(&self.workers_path);
+        let workers_path = self.workers_path.clone();
+        let id = self.id.clone();
+        let next_workers = workers.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let ok = publish_workers_file(&workers_path, &id, &next_workers);
+            (ok, next_workers)
+        })
+        .await;
+        if let Ok((true, next_workers)) = res {
+            self.last_workers = next_workers;
         }
     }
+}
+
+fn publish_workers_file(
+    workers_path: &Path,
+    session_id: &str,
+    workers: &BTreeMap<String, String>,
+) -> bool {
+    let published = (|| -> Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(workers_path.parent().unwrap())?;
+        serde_json::to_writer(&mut temp, &(session_id, workers))?;
+        temp.persist(workers_path)?;
+        Ok(())
+    })();
+    if published.is_err() {
+        let _ = std::fs::remove_file(workers_path);
+    }
+    published.is_ok()
 }
 
 pub(crate) fn finish_requested(db: &Connection, session_id: Option<&str>) -> Result<bool> {
@@ -258,5 +275,6 @@ pub(crate) fn request_finish(
         })?;
     let request = json!({"session": session.id, "scope": session.scope, "requested_by": operator, "requested_at": now()});
     store::write(db, "run_finish", session_id, 0, &request, None)?;
+    crate::neural::runner::notify_control_change(root);
     Ok(request)
 }

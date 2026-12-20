@@ -949,7 +949,8 @@ pub(in crate::desktop::neural) struct Form {
     resume_workspace_after_colab: bool,
     workspace_colab_model: Option<String>,
     colab_session_check_started: Option<std::time::Instant>,
-    footer_height_cache: Option<((bool, bool, bool, bool), f32)>,
+    draft_scale: f32,
+    last_applied_scale: f32,
     codex_switch_model: String,
     codex_switch_effort: String,
     platform_switch_model: String,
@@ -1229,7 +1230,8 @@ impl Form {
             resume_workspace_after_colab: false,
             workspace_colab_model,
             colab_session_check_started: None,
-            footer_height_cache: None,
+            draft_scale: app.layout.scale.clamp(theme::MIN_ZOOM, theme::MAX_ZOOM),
+            last_applied_scale: app.layout.scale.clamp(theme::MIN_ZOOM, theme::MAX_ZOOM),
             codex_switch_model: if any_local {
                 "gpt-5.4".into()
             } else {
@@ -1976,10 +1978,10 @@ impl Form {
             let min_body_h = 80.0_f32;
             let max_footer_h =
                 (avail_h - min_body_h - body_footer_gap - footer_bottom_safety).max(60.0_f32);
-            let reserved_footer_h = self
-                .footer_height_cache
-                .filter(|(k, _)| *k == footer_key)
-                .map(|(_, h)| h.max(44.0_f32))
+            let footer_cache_id = window_id.with(("footer-h", footer_key));
+            let reserved_footer_h = ctx
+                .data(|d| d.get_temp::<f32>(footer_cache_id))
+                .map(|h| h.max(44.0_f32))
                 .unwrap_or(est_footer_h)
                 .min(max_footer_h);
             let body_h = (avail_h - reserved_footer_h - body_footer_gap - footer_bottom_safety)
@@ -2180,14 +2182,18 @@ impl Form {
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                    let key_str = if cfg!(target_os = "macos") {
+                                        "⌘↵"
+                                    } else {
+                                        "Ctrl+↵"
+                                    };
+                                    design::paint_keycap(ui, key_str, p);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(format!(
-                                                "{} to apply",
-                                                ui.ctx().format_shortcut(&SUBMIT_SHORTCUT)
-                                            ))
-                                            .size(11.5_f32)
-                                            .color(p.muted_subtle()),
+                                            RichText::new("to apply")
+                                                .size(11.5_f32)
+                                                .color(p.muted_subtle()),
                                         )
                                         .truncate(),
                                     );
@@ -2205,14 +2211,8 @@ impl Form {
                 app.error.is_some(),
                 outcome.colab_action_required.is_some(),
             );
-            let prev_cached = self
-                .footer_height_cache
-                .filter(|(k, _)| *k == actual_key)
-                .map(|(_, h)| h);
-            if prev_cached.is_none_or(|h| (h - actual_footer_h).abs() > 1.0_f32) {
-                self.footer_height_cache = Some((actual_key, actual_footer_h));
-                ctx.request_repaint();
-            }
+            let actual_cache_id = window_id.with(("footer-h", actual_key));
+            let _ = design::update_layout_height_bounded(ctx, actual_cache_id, actual_footer_h);
 
             if !app.busy && command.is_none() {
                 if secondary_clicked {
@@ -2231,18 +2231,19 @@ impl Form {
             }
         });
 
-        if let Some(resp) = &win_resp {
-            let win_rect = resp.response.rect;
+        let win_rect = win_resp.as_ref().map(|resp| {
+            let rect = resp.response.rect;
             let layer_painter = ctx.layer_painter(resp.response.layer_id);
             design::specimen_card_chrome(
                 &layer_painter,
-                win_rect.intersect(viewport),
+                rect.intersect(viewport),
                 10.0_f32,
                 Some(theme::ACCENT),
                 pal,
                 dark,
             );
-        }
+            rect
+        });
 
         let mut dismissed = header_closed || (!app.busy && close_clicked);
         if !dismissed
@@ -2251,7 +2252,12 @@ impl Form {
             && !egui::Popup::is_any_open(ctx)
             && ctx.memory(|m| m.top_modal_layer().is_none())
         {
-            let scrim_clicked = allow_scrim && scrim_resp.clicked();
+            let scrim_clicked = allow_scrim
+                && scrim_resp.clicked()
+                && win_rect.is_none_or(|rect| {
+                    ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+                        .is_none_or(|pos| !rect.contains(pos))
+                });
             let escape_pressed = !scrim_clicked
                 && allow_escape
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -2392,7 +2398,7 @@ impl Form {
                 Stroke::new(2.0_f32, p.accent),
             );
         }
-        ui.add_space(10.0_f32);
+        ui.add_space(6.0_f32);
         changed
     }
 
@@ -3007,8 +3013,19 @@ impl Form {
             ui.add_space(6.0_f32);
         }
 
-        design::quiet_section_label(ui, "Provider for future calls");
-        ui.add_space(6.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Shared engine · preserves private compasses & history")
+                        .size(11.5_f32)
+                        .color(palette.muted_subtle()),
+                );
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    design::quiet_section_label(ui, "Provider for future calls");
+                });
+            });
+        });
+        ui.add_space(4.0_f32);
         let prev_choice = self.choice;
         let tab_changed = ui
             .add_enabled_ui(editable, |ui| {
@@ -3042,9 +3059,9 @@ impl Form {
             }
             ui.ctx().request_repaint();
         }
-        ui.add_space(10.0_f32);
+        ui.add_space(5.0_f32);
         design::divider_h(ui);
-        ui.add_space(10.0_f32);
+        ui.add_space(5.0_f32);
 
         match self.choice {
             None => {
@@ -3747,7 +3764,7 @@ impl Form {
         let wf = (!app.work.is_empty()).then_some(app.work.as_str());
         let personas = app.records("personas");
 
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 7.0_f32;
             design::quiet_section_label(ui, "Current ensemble");
             if let Some(pill) = count_pill {
@@ -3862,30 +3879,44 @@ impl Form {
                     let ui = &mut frame.content_ui;
                     ui.set_min_width(ui.available_width());
                     ui.style_mut().interaction.selectable_labels = false;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0_f32;
-                        let (mark, _) = ui.allocate_exact_size(
-                            egui::Vec2::splat(22.0_f32),
-                            egui::Sense::hover(),
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                        let name_col_w = 136.0_f32.min((ui.available_width() * 0.32_f32).max(96.0_f32));
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(name_col_w, 24.0_f32),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0_f32;
+                                let (mark, _) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(22.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                app.paint_persona_sigil(ui, mark, id, wf);
+                                ui.add(
+                                    egui::Label::new(design::semibold(label, 13.5_f32).color(ink))
+                                        .truncate(),
+                                );
+                            },
                         );
-                        app.paint_persona_sigil(ui, mark, id, wf);
-                        ui.label(design::semibold(label, 13.5_f32).color(ink));
-                        if !model.is_empty() {
-                            modal_pill(ui, &model, TEAL);
-                        }
-                        if !effort.is_empty()
-                            && !(matches!(
-                                parse_access_mode(&settings["mode"]),
-                                Some(AccessMode::LocalLlm | AccessMode::ColabCli)
-                            ) && effort == "default")
-                        {
-                            modal_pill(ui, effort, palette.amber);
-                        }
-                        ui.label(
-                            RichText::new(route)
-                                .size(12.0_f32)
-                                .color(palette.muted_subtle()),
-                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
+                            if !model.is_empty() {
+                                modal_pill(ui, &model, TEAL);
+                            }
+                            if !effort.is_empty()
+                                && !(matches!(
+                                    parse_access_mode(&settings["mode"]),
+                                    Some(AccessMode::LocalLlm | AccessMode::ColabCli)
+                                ) && effort == "default")
+                            {
+                                modal_pill(ui, effort, palette.amber);
+                            }
+                            ui.label(
+                                RichText::new(route)
+                                    .size(12.0_f32)
+                                    .color(palette.muted_subtle()),
+                            );
+                        });
                     });
                 }
                 let row_resp = frame.allocate_space(ui);
@@ -3962,125 +3993,297 @@ impl Form {
             .max(body_row_h + 4.0_f32)
             .max(combo_inner_h + orig_pad_y * 2.0_f32);
         let combo_pad_y = ((row_h - combo_inner_h) * 0.5_f32).max(orig_pad_y);
-        ui.scope(|ui| {
-            ui.spacing_mut().interact_size.y = row_h;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 6.0_f32);
-                let selected_label = personas
-                    .iter()
-                    .find(|p| s(&p["body"], "id") == self.edit_persona_id)
-                    .map(|p| s(&p["body"], "label"))
-                    .unwrap_or(self.edit_persona_id.as_str())
-                    .to_owned();
-                ui.add_enabled_ui(editable, |ui| {
-                    ui.scope(|ui| {
-                        ui.spacing_mut().button_padding.y = combo_pad_y;
-                        egui::ComboBox::from_id_salt("settings-edit-persona")
-                            .truncate()
-                            .selected_text(selected_label)
-                            .show_ui(ui, |ui| {
-                                ui.spacing_mut().button_padding.y = orig_pad_y;
-                                let pal = theme::palette(ui);
-                                for person in personas {
-                                    let pid = s(&person["body"], "id");
-                                    let plabel = s(&person["body"], "label");
-                                    let is_sel = self.edit_persona_id == pid;
-                                    let ink = pal.ink(persona_color(pid));
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                        let (sr, sr_resp) = ui.allocate_exact_size(
-                                            egui::Vec2::splat(18.0_f32),
-                                            egui::Sense::click(),
-                                        );
-                                        app.paint_persona_sigil(ui, sr, pid, wf);
-                                        let resp = ui.selectable_label(
-                                            is_sel,
-                                            design::semibold(plabel, 13.0_f32)
-                                                .color(if is_sel { pal.text } else { ink }),
-                                        );
-                                        let sr_clicked = sr_resp
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked();
-                                        if sr_clicked || resp.clicked() {
-                                            let (eff_model, _) =
-                                                effective_persona_model(&person["body"]["provider"]);
-                                            self.edit_persona_id = pid.to_owned();
-                                            self.edit_model = eff_model;
-                                            self.edit_effort =
-                                                s(&person["body"]["provider"], "effort").to_owned();
-                                            if sr_clicked {
-                                                ui.close();
-                                            }
-                                            ui.ctx().request_repaint();
-                                        }
-                                    });
-                                }
-                            });
-                    });
-                });
-                ui.add_enabled(
-                    editable,
-                    egui::TextEdit::singleline(&mut self.edit_model)
-                        .hint_text(if self.choice == Some(Choice::Colab) {
-                            "Colab model ID (e.g. Qwen/Qwen2.5-7B-Instruct)"
-                        } else {
-                            "Model slug"
-                        })
-                        .desired_width(230.0_f32)
-                        .min_size(egui::vec2(0.0_f32, row_h))
-                        .vertical_align(egui::Align::Center),
-                );
-                if self.choice == Some(Choice::Colab) {
-                    let colab_models = self.colab.selectable_models();
-                    if !colab_models.is_empty() {
-                        ui.add_enabled_ui(editable, |ui| {
-                            ui.scope(|ui| {
-                                ui.spacing_mut().button_padding.y = combo_pad_y;
-                                egui::ComboBox::from_id_salt("settings-edit-colab-model")
-                                    .truncate()
-                                    .selected_text("Pick Colab model")
-                                    .width(150.0_f32)
-                                    .show_ui(ui, |ui| {
-                                        ui.spacing_mut().button_padding.y = orig_pad_y;
-                                        for slug in &colab_models {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.edit_model,
-                                                    slug.clone(),
-                                                    slug.as_str(),
-                                                )
-                                                .changed()
-                                            {
-                                                if self.edit_effort.trim().is_empty() {
-                                                    self.edit_effort = "default".to_owned();
+        let selected_person = personas
+            .iter()
+            .find(|p| s(&p["body"], "id") == self.edit_persona_id);
+        let selected_label = selected_person
+            .map(|p| s(&p["body"], "label"))
+            .unwrap_or(self.edit_persona_id.as_str())
+            .to_owned();
+        let (cur_model, cur_effort) = selected_person
+            .map(|p| {
+                let (m, _) = effective_persona_model(&p["body"]["provider"]);
+                (m, s(&p["body"]["provider"], "effort").to_owned())
+            })
+            .unwrap_or_default();
+
+        let is_colab_choice = self.choice == Some(Choice::Colab);
+        let colab_models = if is_colab_choice {
+            self.colab.selectable_models()
+        } else {
+            Vec::new()
+        };
+        let wide_fields = ui.available_width() >= 480.0_f32;
+
+        // Row 1: Persona (labeled) + Full-width Model ID (labeled, unclipped!) + inline Colab presets
+        if wide_fields {
+            let gap = 12.0_f32;
+            let persona_w = 180.0_f32;
+            let model_w = (ui.available_width() - persona_w - gap).max(200.0_f32);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.vertical(|ui| {
+                    ui.set_width(persona_w);
+                    let persona_lbl = form_label(ui, "Persona");
+                    ui.add_space(4.0_f32);
+                    ui.add_enabled_ui(editable, |ui| {
+                        ui.scope(|ui| {
+                            ui.spacing_mut().interact_size.y = row_h;
+                            ui.spacing_mut().button_padding.y = combo_pad_y;
+                            egui::ComboBox::from_id_salt("settings-edit-persona")
+                                .width(persona_w)
+                                .truncate()
+                                .selected_text(&selected_label)
+                                .show_ui(ui, |ui| {
+                                    ui.spacing_mut().button_padding.y = orig_pad_y;
+                                    let pal = theme::palette(ui);
+                                    for person in personas {
+                                        let pid = s(&person["body"], "id");
+                                        let plabel = s(&person["body"], "label");
+                                        let is_sel = self.edit_persona_id == pid;
+                                        let ink = pal.ink(persona_color(pid));
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                            let (sr, sr_resp) = ui.allocate_exact_size(
+                                                egui::Vec2::splat(18.0_f32),
+                                                egui::Sense::click(),
+                                            );
+                                            app.paint_persona_sigil(ui, sr, pid, wf);
+                                            let resp = ui.selectable_label(
+                                                is_sel,
+                                                design::semibold(plabel, 13.0_f32)
+                                                    .color(if is_sel { pal.text } else { ink }),
+                                            );
+                                            let sr_clicked = sr_resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked();
+                                            if sr_clicked || resp.clicked() {
+                                                let (eff_model, _) =
+                                                    effective_persona_model(&person["body"]["provider"]);
+                                                self.edit_persona_id = pid.to_owned();
+                                                self.edit_model = eff_model;
+                                                self.edit_effort =
+                                                    s(&person["body"]["provider"], "effort").to_owned();
+                                                if sr_clicked {
+                                                    ui.close();
                                                 }
                                                 ui.ctx().request_repaint();
                                             }
-                                        }
-                                    });
+                                        });
+                                    }
+                                })
+                                .response
+                                .labelled_by(persona_lbl.id);
+                        });
+                    });
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(model_w);
+                    let mut model_lbl_id = None;
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !colab_models.is_empty() {
+                                ui.add_enabled_ui(editable, |ui| {
+                                    ui.menu_button(
+                                        design::medium("Presets ▾", 12.0_f32)
+                                            .color(palette.ink(TEAL)),
+                                        |ui| {
+                                            ui.set_min_width(260.0_f32);
+                                            for slug in &colab_models {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut self.edit_model,
+                                                        slug.clone(),
+                                                        slug.as_str(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    if self.edit_effort.trim().is_empty() {
+                                                        self.edit_effort = "default".to_owned();
+                                                    }
+                                                    ui.close();
+                                                    ui.ctx().request_repaint();
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                model_lbl_id = Some(form_label(ui, "Model ID").id);
                             });
                         });
+                    });
+                    ui.add_space(4.0_f32);
+                    let mut model_edit = ui.add_enabled(
+                        editable,
+                        egui::TextEdit::singleline(&mut self.edit_model)
+                            .hint_text(if is_colab_choice {
+                                "e.g. hf/unsloth/Qwen3.5-9B-GGUF:Q4_K_M"
+                            } else {
+                                "e.g. gpt-5.4 or anthropic/claude-sonnet-4"
+                            })
+                            .desired_width(f32::INFINITY)
+                            .min_size(egui::vec2(0.0_f32, row_h))
+                            .vertical_align(egui::Align::Center),
+                    );
+                    if let Some(id) = model_lbl_id {
+                        model_edit = model_edit.labelled_by(id);
                     }
-                }
-                ui.add_enabled(
-                    editable,
-                    egui::TextEdit::singleline(&mut self.edit_effort)
-                        .hint_text("effort")
-                        .desired_width(78.0_f32)
-                        .min_size(egui::vec2(0.0_f32, row_h))
-                        .vertical_align(egui::Align::Center),
-                );
+                    let _ = model_edit;
+                });
             });
-        });
-        ui.add_space(6.0_f32);
-        ui.add_enabled(
-            editable,
-            egui::TextEdit::singleline(&mut self.edit_reason)
-                .hint_text("Reason for model update (optional)")
-                .desired_width(f32::INFINITY),
-        );
+        } else {
+            let persona_lbl = form_label(ui, "Persona");
+            ui.add_space(3.0_f32);
+            ui.add_enabled_ui(editable, |ui| {
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size.y = row_h;
+                    ui.spacing_mut().button_padding.y = combo_pad_y;
+                    egui::ComboBox::from_id_salt("settings-edit-persona")
+                        .width(ui.available_width().clamp(160.0_f32, 320.0_f32))
+                        .truncate()
+                        .selected_text(&selected_label)
+                        .show_ui(ui, |ui| {
+                            ui.spacing_mut().button_padding.y = orig_pad_y;
+                            let pal = theme::palette(ui);
+                            for person in personas {
+                                let pid = s(&person["body"], "id");
+                                let plabel = s(&person["body"], "label");
+                                let is_sel = self.edit_persona_id == pid;
+                                let ink = pal.ink(persona_color(pid));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    let (sr, sr_resp) = ui.allocate_exact_size(
+                                        egui::Vec2::splat(18.0_f32),
+                                        egui::Sense::click(),
+                                    );
+                                    app.paint_persona_sigil(ui, sr, pid, wf);
+                                    let resp = ui.selectable_label(
+                                        is_sel,
+                                        design::semibold(plabel, 13.0_f32)
+                                            .color(if is_sel { pal.text } else { ink }),
+                                    );
+                                    let sr_clicked = sr_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked();
+                                    if sr_clicked || resp.clicked() {
+                                        let (eff_model, _) =
+                                            effective_persona_model(&person["body"]["provider"]);
+                                        self.edit_persona_id = pid.to_owned();
+                                        self.edit_model = eff_model;
+                                        self.edit_effort =
+                                            s(&person["body"]["provider"], "effort").to_owned();
+                                        if sr_clicked {
+                                            ui.close();
+                                        }
+                                        ui.ctx().request_repaint();
+                                    }
+                                });
+                            }
+                        })
+                        .response
+                        .labelled_by(persona_lbl.id);
+                });
+            });
+            ui.add_space(8.0_f32);
+            let model_lbl = form_label(ui, "Model ID");
+            ui.add_space(3.0_f32);
+            ui.add_enabled(
+                editable,
+                egui::TextEdit::singleline(&mut self.edit_model)
+                    .hint_text("e.g. hf/unsloth/Qwen3.5-9B-GGUF:Q4_K_M")
+                    .desired_width(f32::INFINITY)
+                    .min_size(egui::vec2(0.0_f32, row_h))
+                    .vertical_align(egui::Align::Center),
+            )
+            .labelled_by(model_lbl.id);
+        }
 
+        ui.add_space(9.0_f32);
+        // Row 2: Reasoning effort (labeled) + Swap log note (labeled)
+        if wide_fields {
+            let gap = 12.0_f32;
+            let effort_w = 180.0_f32;
+            let note_w = (ui.available_width() - effort_w - gap).max(200.0_f32);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.vertical(|ui| {
+                    ui.set_width(effort_w);
+                    let effort_lbl = form_label(ui, "Reasoning effort");
+                    ui.add_space(4.0_f32);
+                    ui.add_enabled(
+                        editable,
+                        egui::TextEdit::singleline(&mut self.edit_effort)
+                            .hint_text("default / low / medium / high")
+                            .desired_width(f32::INFINITY)
+                            .min_size(egui::vec2(0.0_f32, row_h))
+                            .vertical_align(egui::Align::Center),
+                    )
+                    .labelled_by(effort_lbl.id);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(note_w);
+                    let reason_lbl = form_label(ui, "Swap log note (optional)");
+                    ui.add_space(4.0_f32);
+                    ui.add_enabled(
+                        editable,
+                        egui::TextEdit::singleline(&mut self.edit_reason)
+                            .hint_text("Logged separately from character growth…")
+                            .desired_width(f32::INFINITY)
+                            .min_size(egui::vec2(0.0_f32, row_h))
+                            .vertical_align(egui::Align::Center),
+                    )
+                    .labelled_by(reason_lbl.id);
+                });
+            });
+        } else {
+            let effort_lbl = form_label(ui, "Reasoning effort");
+            ui.add_space(3.0_f32);
+            ui.add_enabled(
+                editable,
+                egui::TextEdit::singleline(&mut self.edit_effort)
+                    .hint_text("default / low / medium / high")
+                    .desired_width(f32::INFINITY)
+                    .min_size(egui::vec2(0.0_f32, row_h))
+                    .vertical_align(egui::Align::Center),
+            )
+            .labelled_by(effort_lbl.id);
+            ui.add_space(8.0_f32);
+            let reason_lbl = form_label(ui, "Swap log note (optional)");
+            ui.add_space(3.0_f32);
+            ui.add_enabled(
+                editable,
+                egui::TextEdit::singleline(&mut self.edit_reason)
+                    .hint_text("Logged separately from character growth…")
+                    .desired_width(f32::INFINITY)
+                    .min_size(egui::vec2(0.0_f32, row_h))
+                    .vertical_align(egui::Align::Center),
+            )
+            .labelled_by(reason_lbl.id);
+        }
+
+        ui.add_space(12.0_f32);
+        editorial_quote(ui, TEAL, |ui| {
+            let p = theme::palette(ui);
+            ui.label(design::caption("Engine swap provenance", p.ink_on(TEAL, p.panel)));
+            ui.add_space(3.0_f32);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Changing a persona's reasoning engine keeps their continuing identity, private 18→12 character compass, open promises, and history intact — recorded separately from character growth.",
+                    )
+                    .size(12.0_f32)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+        });
+
+        let has_changes = self.edit_model.trim() != cur_model.trim()
+            || self.edit_effort.trim() != cur_effort.trim();
         let can_save = ready
+            && has_changes
             && !self.edit_persona_id.trim().is_empty()
             && !self.edit_model.trim().is_empty()
             && !self.edit_effort.trim().is_empty();
@@ -4091,6 +4294,8 @@ impl Form {
             Some("Google Colab runtime provisioning is still in progress.".to_owned())
         } else if self.colab.is_stopping() {
             Some("Google Colab VM release is still in progress.".to_owned())
+        } else if !has_changes {
+            Some("Select a different model or reasoning effort to update this persona.".to_owned())
         } else {
             None
         };
@@ -4127,18 +4332,187 @@ impl Form {
 
         design::quiet_section_label(ui, "Studio theme");
         ui.add_space(6.0_f32);
-        let dark = show_segmented_tabs(
-            ui,
-            "settings-appearance-theme",
-            &mut app.layout.dark,
-            &[(true, "Graphite"), (false, "Paper")],
-            None,
-        );
-        ui.add_space(4.0_f32);
+        let mut dark_changed = false;
+        let swatch_gap = 12.0_f32;
+        let avail_w = ui.available_width();
+        let wide_swatches = avail_w >= 440.0_f32;
+        let swatch_w = if wide_swatches {
+            ((avail_w - swatch_gap) * 0.5_f32).clamp(200.0_f32, 320.0_f32)
+        } else {
+            avail_w.max(200.0_f32)
+        };
+        let cur_dark = app.layout.dark;
+        let paint_theme_swatch =
+            |ui: &mut Ui, target_dark: bool, title: &str, subtitle: &str| -> bool {
+                let sw = theme::Palette::new(target_dark);
+                let active = cur_dark == target_dark;
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(swatch_w, 108.0_f32),
+                    egui::Sense::click(),
+                );
+                let hovered = resp.hovered();
+                let border_col = if active {
+                    p.ink(p.accent)
+                } else if hovered {
+                    p.border_for(p.accent)
+                } else {
+                    p.border
+                };
+                let painter = ui.painter();
+                painter.rect_filled(rect, 9, sw.canvas);
+                // Miniature atelier preview: header hairline + left card + right card + jewel dots
+                let inner = rect.shrink(10.0_f32);
+                let mini_h = 46.0_f32;
+                let mini_rect = egui::Rect::from_min_size(
+                    inner.min,
+                    egui::vec2(inner.width(), mini_h),
+                );
+                painter.rect(
+                    mini_rect,
+                    6,
+                    sw.panel,
+                    Stroke::new(0.85_f32, sw.border),
+                    egui::StrokeKind::Inside,
+                );
+                let sample_g = egui::WidgetText::from(design::safe_display_serif(
+                    "Studio",
+                    20.0_f32,
+                    sw.text,
+                ))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Body,
+                );
+                painter.galley(
+                    egui::pos2(mini_rect.left() + 10.0_f32, mini_rect.top() + 7.0_f32),
+                    sample_g,
+                    sw.text,
+                );
+                // Three jewel persona dots on right of mini specimen
+                let dot_y = mini_rect.center().y;
+                for (i, dot_col) in [sw.accent, sw.teal, sw.purple].into_iter().enumerate() {
+                    let cx = mini_rect.right() - 14.0_f32 - (i as f32) * 14.0_f32;
+                    painter.circle_filled(egui::pos2(cx, dot_y), 4.2_f32, sw.ink_on(dot_col, sw.panel));
+                }
+                // Mini accent hairline bar inside specimen
+                painter.line_segment(
+                    [
+                        egui::pos2(mini_rect.left() + 10.0_f32, mini_rect.bottom() - 8.0_f32),
+                        egui::pos2(mini_rect.left() + 76.0_f32, mini_rect.bottom() - 8.0_f32),
+                    ],
+                    Stroke::new(2.0_f32, sw.ink_on(sw.accent, sw.panel)),
+                );
+                // Swatch title + caption + active badge at bottom
+                let title_g = egui::WidgetText::from(
+                    design::semibold(title, 13.5_f32).color(sw.text),
+                )
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Body,
+                );
+                let sub_g = egui::WidgetText::from(
+                    RichText::new(subtitle).size(11.0_f32).color(sw.muted),
+                )
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Body,
+                );
+                let title_y = mini_rect.bottom() + 7.0_f32;
+                painter.galley(egui::pos2(inner.left(), title_y), title_g, sw.text);
+                painter.galley(
+                    egui::pos2(inner.left(), title_y + 17.0_f32),
+                    sub_g,
+                    sw.muted,
+                );
+                if active {
+                    let tag_fill = sw.wash(sw.accent);
+                    let tag_ink = sw.ink_on(sw.accent, tag_fill);
+                    let tag_g = egui::WidgetText::from(
+                        design::mono_bold("ACTIVE", 10.0_f32).color(tag_ink),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Body,
+                    );
+                    let tw = tag_g.size().x + 12.0_f32;
+                    let th = tag_g.size().y + 4.0_f32;
+                    let tag_rect = egui::Rect::from_min_size(
+                        egui::pos2(inner.right() - tw, title_y + 2.0_f32),
+                        egui::vec2(tw, th),
+                    );
+                    painter.rect(
+                        tag_rect,
+                        5,
+                        tag_fill,
+                        Stroke::new(0.8_f32, sw.border_for(sw.accent)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        egui::pos2(
+                            tag_rect.center().x - tag_g.size().x * 0.5_f32,
+                            tag_rect.center().y - tag_g.size().y * 0.5_f32,
+                        ),
+                        tag_g,
+                        tag_ink,
+                    );
+                }
+                painter.rect_stroke(
+                    rect,
+                    9,
+                    Stroke::new(if active { 1.75_f32 } else { 1.0_f32 }, border_col),
+                    egui::StrokeKind::Inside,
+                );
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("Switch to {title}"))
+                    .clicked()
+            };
+
+        if wide_swatches {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = swatch_gap;
+                if paint_theme_swatch(ui, true, "Graphite", "Candlelit walnut-obsidian atelier")
+                    && !app.layout.dark
+                {
+                    app.layout.dark = true;
+                    dark_changed = true;
+                }
+                if paint_theme_swatch(ui, false, "Paper", "Sunlit warm vellum drafting table")
+                    && app.layout.dark
+                {
+                    app.layout.dark = false;
+                    dark_changed = true;
+                }
+            });
+        } else {
+            if paint_theme_swatch(ui, true, "Graphite", "Candlelit walnut-obsidian atelier")
+                && !app.layout.dark
+            {
+                app.layout.dark = true;
+                dark_changed = true;
+            }
+            ui.add_space(8.0_f32);
+            if paint_theme_swatch(ui, false, "Paper", "Sunlit warm vellum drafting table")
+                && app.layout.dark
+            {
+                app.layout.dark = false;
+                dark_changed = true;
+            }
+        }
+        ui.add_space(5.0_f32);
         ui.label(
-            RichText::new("Applies immediately across the Stage, dialogs, and artifact viewers.")
-                .size(12.0_f32)
-                .color(p.muted_subtle()),
+            RichText::new(
+                "Applies immediately across the Start Library, Stage, dialogs, and artifact viewers.",
+            )
+            .size(12.5_f32)
+            .color(p.muted),
         );
 
         ui.add_space(12.0_f32);
@@ -4147,46 +4521,170 @@ impl Form {
 
         design::quiet_section_label(ui, "Interface scale");
         ui.add_space(6.0_f32);
+        let current_scale = app.layout.scale.clamp(theme::MIN_ZOOM, theme::MAX_ZOOM);
+        if (current_scale - self.last_applied_scale).abs() > 0.001_f32 {
+            self.draft_scale = current_scale;
+            self.last_applied_scale = current_scale;
+        }
+        let mut preset_committed = false;
+        let dark_mode = ui.visuals().dark_mode;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 5.0_f32);
+            for (scale_val, label) in [
+                (0.85_f32, "85%"),
+                (1.00_f32, "100%"),
+                (1.15_f32, "115%"),
+                (1.25_f32, "125%"),
+                (1.50_f32, "150%"),
+            ] {
+                let is_active = (self.draft_scale - scale_val).abs() < 0.015_f32;
+                let fill = if is_active {
+                    p.panel
+                        .lerp_to_gamma(p.accent, if dark_mode { 0.22_f32 } else { 0.13_f32 })
+                } else {
+                    p.field
+                };
+                let fg = if is_active {
+                    p.ink_on(p.accent, fill)
+                } else {
+                    p.text
+                };
+                let stroke = if is_active {
+                    Stroke::new(1.1_f32, p.border_for(p.accent))
+                } else {
+                    Stroke::new(0.9_f32, p.border)
+                };
+                let btn = egui::Button::new(design::mono_bold(label, 12.0_f32).color(fg))
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(6)
+                    .min_size(egui::vec2(48.0_f32, 26.0_f32));
+                if ui
+                    .add(btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("Set interface scale to {label}"))
+                    .clicked()
+                {
+                    self.draft_scale = scale_val;
+                    preset_committed = true;
+                }
+            }
+        });
+        ui.add_space(7.0_f32);
+
         let mut scale_reset = false;
         let (zoom_resp, zoom_changed) = ui
             .horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0_f32;
                 let resp = ui.add(
                     egui::Slider::new(
-                        &mut app.layout.scale,
+                        &mut self.draft_scale,
                         theme::MIN_ZOOM..=theme::MAX_ZOOM,
                     )
-                    .text(if ui.available_width() < 360.0_f32 {
-                        "Scale"
-                    } else {
-                        "Interface scale"
-                    })
-                    .step_by(0.05_f64),
+                    .step_by(0.05_f64)
+                    .clamping(egui::SliderClamping::Always)
+                    .update_while_editing(false)
+                    .custom_formatter(|n, _| format!("{}%", (n * 100.0_f64).round() as i32))
+                    .custom_parser(|raw| {
+                        let t = raw.trim().trim_end_matches('%').trim();
+                        let v = t.parse::<f64>().ok()?;
+                        Some(if v > 10.0_f64 { v / 100.0_f64 } else { v })
+                    }),
                 );
-                let at_default = (app.layout.scale - 1.0_f32).abs() < 0.005_f32;
+                let at_default = (self.draft_scale - 1.0_f32).abs() < 0.005_f32
+                    && (app.layout.scale - 1.0_f32).abs() < 0.005_f32;
+                let reset_btn = egui::Button::new(
+                    design::medium("Reset scale", 12.5_f32).color(if at_default {
+                        p.muted_subtle()
+                    } else {
+                        p.text
+                    }),
+                )
+                .fill(p.field)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(6)
+                .min_size(egui::vec2(0.0_f32, 26.0_f32));
                 if ui
-                    .add_enabled_ui(!at_default, |ui| theme::ghost_btn(ui, "Reset scale"))
-                    .inner
+                    .add_enabled(!at_default, reset_btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Restore 100% interface scale")
+                    .on_disabled_hover_text("Interface scale is already at 100%")
                     .clicked()
                 {
-                    app.layout.scale = 1.0_f32;
+                    self.draft_scale = 1.0_f32;
                     scale_reset = true;
                 }
                 let ch = resp.changed();
                 (resp, ch)
             })
             .inner;
-        if dark || zoom_changed || scale_reset {
-            theme::apply(ctx, app.layout.dark, app.layout.scale);
-            ctx.request_repaint();
+
+        let draft_pct = (self.draft_scale * 100.0_f32).round() as i32;
+        let active_pct = (app.layout.scale * 100.0_f32).round() as i32;
+        if zoom_resp.dragged() || draft_pct != active_pct {
+            ui.add_space(5.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0_f32;
+                modal_pill(ui, &format!("Preview: {draft_pct}%"), p.accent);
+                ui.label(
+                    RichText::new("Release to apply interface scale without layout jitter.")
+                        .size(12.0_f32)
+                        .color(p.muted_subtle()),
+                );
+            });
         }
-        if dark
+
+        // Live typography scale specimen strip
+        ui.add_space(8.0_f32);
+        let specimen_ratio = (self.draft_scale / current_scale.max(0.5_f32)).clamp(0.75_f32, 1.65_f32);
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(Stroke::new(0.85_f32, p.hairline))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0_f32, 4.0_f32);
+                    ui.label(design::safe_display_serif(
+                        "Editorial Title",
+                        (22.0_f32 * specimen_ratio).clamp(18.0_f32, 34.0_f32),
+                        p.text,
+                    ));
+                    ui.label(
+                        RichText::new("Body 16px")
+                            .size((15.0_f32 * specimen_ratio).clamp(11.0_f32, 22.0_f32))
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new("Mono 14px")
+                            .monospace()
+                            .size((13.5_f32 * specimen_ratio).clamp(10.0_f32, 20.0_f32))
+                            .color(p.ink(TEAL)),
+                    );
+                    ui.label(design::caption(&format!("SCALE {draft_pct}%"), p.muted_subtle()));
+                });
+            });
+
+        // Never thrash `pixels_per_point` / `zoom_factor` mid-drag: commit STRICTLY on
+        // drag release (`drag_stopped()`), reset, discrete preset click, or non-drag numeric entry.
+        let commit_zoom = preset_committed
             || scale_reset
             || zoom_resp.drag_stopped()
-            || (zoom_changed && !zoom_resp.dragged())
-        {
+            || (zoom_changed && !zoom_resp.dragged());
+        if commit_zoom {
+            let clamped = self.draft_scale.clamp(theme::MIN_ZOOM, theme::MAX_ZOOM);
+            self.draft_scale = clamped;
+            app.layout.scale = clamped;
+            self.last_applied_scale = clamped;
+        }
+        if dark_changed {
+            crate::desktop::start::save_theme_preference(app.layout.dark);
+        }
+        if dark_changed || commit_zoom {
+            theme::apply(ctx, app.layout.dark, app.layout.scale);
             app.save_layout();
+            ctx.request_repaint();
         }
 
         ui.add_space(12.0_f32);
@@ -4198,14 +4696,39 @@ impl Form {
         ui.add(
             egui::Label::new(
                 RichText::new("Restore default theme, interface scale, and pane focus for this workspace.")
-                    .size(theme::SMALL_TEXT)
+                    .size(12.5_f32)
                     .color(p.muted),
             )
             .wrap(),
         );
         ui.add_space(6.0_f32);
-        if theme::ghost_btn(ui, "Reset layout").clicked() {
+        let def_layout = Layout::default();
+        let layout_is_default = matches!(app.layout.focus, Focus::None)
+            && app.layout.delivery == def_layout.delivery
+            && app.layout.dark == def_layout.dark
+            && (app.layout.scale - def_layout.scale).abs() < 0.005_f32;
+        let reset_layout_btn = egui::Button::new(
+            design::medium("Reset layout", 12.5_f32).color(if layout_is_default {
+                p.muted_subtle()
+            } else {
+                p.text
+            }),
+        )
+        .fill(p.field)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(6)
+        .min_size(egui::vec2(0.0_f32, 26.0_f32));
+        if ui
+            .add_enabled(!layout_is_default, reset_layout_btn)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Restore default theme, scale, and pane layout")
+            .on_disabled_hover_text("Layout is already at workspace defaults")
+            .clicked()
+        {
             app.layout = Layout::default();
+            self.draft_scale = app.layout.scale;
+            self.last_applied_scale = app.layout.scale;
+            crate::desktop::start::save_theme_preference(app.layout.dark);
             theme::apply(ctx, app.layout.dark, app.layout.scale);
             app.save_layout();
             ctx.request_repaint();

@@ -1144,8 +1144,9 @@ impl Inline {
         !matches!(self.view, View::Note(_))
     }
 
-    /// Compact clickable `[Bytes intact]` provenance + qualifications popover button
-    /// for the unified 32px file header bar.
+    /// Compact clickable `[✓ Bytes intact]` (teal) and optional `[! N qual.]` (amber)
+    /// pills for the unified 32px file header bar, keeping cryptographic byte verification
+    /// strictly separate from author-declared usage qualifications.
     pub fn verified_popover_pill(
         &self,
         ui: &mut Ui,
@@ -1160,187 +1161,182 @@ impl Inline {
         }
         let inner_open = matches!(self.view, View::Studio)
             && self.studio.as_ref().is_some_and(|v| v.inside_archive());
-        let (label, tone) = match (&self.identity, has_quals) {
-            (Some(_), true) => (
-                format!("Bytes intact · !{}", file.qualifications.len()),
-                p.amber,
-            ),
-            (Some(_), false) => (
-                if inner_open {
-                    "Archive intact".to_owned()
-                } else {
-                    "Bytes intact".to_owned()
-                },
-                p.teal,
-            ),
-            (None, true) => (
-                format!("! {} qual", file.qualifications.len()),
-                p.amber,
-            ),
-            (None, false) => return,
-        };
-        let wash = widgets::dual_wash(p, dark, tone);
-        let ink = p.ink_on(tone, wash);
-        let border = widgets::dual_border(p, dark, tone);
-        let mut hover = if self.identity.is_some() {
-            "SHA-256 digest checked against the issuing decision, original write, and retained bytes.\nClick for file digest, provenance, metadata, and SHA-256.".to_owned()
-        } else {
-            "Click for recorded file qualifications and metadata.".to_owned()
-        };
-        if has_quals {
-            hover.push_str(&format!(
-                "\n{} recorded.",
-                counted(file.qualifications.len() as u64, "qualification", "qualifications")
-            ));
-        }
-        let btn = ui
-            .add(
-                egui::Button::new(design::mono_bold(&label, 10.5_f32).color(ink))
-                .fill(wash)
-                .stroke(Stroke::new(0.85_f32, border))
-                .corner_radius(egui::CornerRadius::same(10))
-                .min_size(egui::vec2(0.0_f32, 20.0_f32))
-                .small(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(hover);
-
         let popup_w = 420.0_f32.min((ui.ctx().content_rect().width() - 24.0_f32).max(220.0_f32));
-        egui::Popup::from_toggle_button_response(&btn)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .width(popup_w)
-            .show(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        design::semibold(
-                            if self.identity.is_some() {
-                                if inner_open {
-                                    "Archive digest & provenance"
-                                } else {
-                                    "File digest & provenance"
-                                }
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0_f32;
+
+            // 1. Cryptographic byte integrity pill (strictly teal)
+            if let Some(identity) = &self.identity {
+                let integrity_lbl = if inner_open {
+                    "✓ Archive intact"
+                } else {
+                    "✓ Bytes intact"
+                };
+                let wash = widgets::dual_wash(p, dark, p.teal);
+                let ink = p.ink_on(p.teal, wash);
+                let border = widgets::dual_border(p, dark, p.teal);
+                let btn = ui
+                    .add(
+                        egui::Button::new(design::mono_bold(integrity_lbl, 10.5_f32).color(ink))
+                            .fill(wash)
+                            .stroke(Stroke::new(0.85_f32, border))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .min_size(egui::vec2(0.0_f32, 20.0_f32))
+                            .small(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(
+                        "SHA-256 digest checked against the issuing decision, original write, and retained bytes.\nClick for file digest, provenance, metadata, and SHA-256.",
+                    );
+
+                egui::Popup::from_toggle_button_response(&btn)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .width(popup_w)
+                    .show(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                design::semibold(
+                                    if inner_open {
+                                        "Archive digest & provenance"
+                                    } else {
+                                        "File digest & provenance"
+                                    },
+                                    theme::BODY_TEXT,
+                                )
+                                .color(p.text),
+                            );
+                            let mut meta_parts: Vec<String> = Vec::new();
+                            meta_parts.push(if self.detected_pdf(&file.reference) {
+                                "PDF document".to_owned()
                             } else {
-                                "File metadata & qualifications"
-                            },
-                            theme::BODY_TEXT,
-                        )
-                        .color(p.text),
-                    );
-                    let mut meta_parts: Vec<String> = Vec::new();
-                    meta_parts.push(if self.detected_pdf(&file.reference) {
-                        "PDF document".to_owned()
-                    } else {
-                        file.format.label.clone()
+                                file.format.label.clone()
+                            });
+                            if let Some(rev) = super::revision(&file.reference) {
+                                meta_parts.push(format!("Rev {rev}"));
+                            }
+                            if let Some(n) = file.bytes {
+                                meta_parts.push(size(n));
+                            }
+                            if let Some(author) = author_label {
+                                meta_parts.push(author.to_owned());
+                            }
+                            ui.label(
+                                RichText::new(meta_parts.join(" · "))
+                                    .small()
+                                    .color(p.muted),
+                            );
+                            if self.reference == file.reference {
+                                if let View::Registry(state) = &self.view {
+                                    let chips = state.outcome.view.metadata_chips();
+                                    if !chips.is_empty() {
+                                        let summary = chips
+                                            .iter()
+                                            .map(|c| c.label.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(" · ");
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(summary)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(p.text),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                }
+                            }
+                            ui.add_space(5.0_f32);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "SHA-256 digest matched against the issuing decision, original file write, and retained bytes (confirms byte integrity, not content review).",
+                                    )
+                                    .small()
+                                    .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(4.0_f32);
+                            let details = identity.details_text();
+                            egui::Frame::new()
+                                .fill(p.field)
+                                .stroke(Stroke::new(0.75_f32, p.border))
+                                .corner_radius(5)
+                                .inner_margin(8)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&details).small().monospace(),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                            ui.add_space(5.0_f32);
+                            if ui.small_button("Copy file identity").clicked() {
+                                ui.ctx().copy_text(details);
+                                ui.close();
+                            }
+                        });
                     });
-                    if let Some(rev) = super::revision(&file.reference) {
-                        meta_parts.push(format!("Rev {rev}"));
-                    }
-                    if let Some(n) = file.bytes {
-                        meta_parts.push(size(n));
-                    }
-                    if let Some(author) = author_label {
-                        meta_parts.push(author.to_owned());
-                    }
-                    ui.label(
-                        RichText::new(meta_parts.join(" · "))
-                            .small()
-                            .color(p.muted),
-                    );
-                    if self.reference == file.reference {
-                        if let View::Registry(state) = &self.view {
-                            let chips = state.outcome.view.metadata_chips();
-                            if !chips.is_empty() {
-                                let summary = chips
-                                    .iter()
-                                    .map(|c| c.label.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(" · ");
+            }
+
+            // 2. Separate author-declared qualifications pill (strictly amber, only when present)
+            if has_quals {
+                let qual_lbl = format!("! {} qual.", file.qualifications.len());
+                let q_wash = widgets::dual_wash(p, dark, p.amber);
+                let q_ink = p.ink_on(p.amber, q_wash);
+                let q_border = widgets::dual_border(p, dark, p.amber);
+                let q_hover = format!(
+                    "{} recorded by the author on this file revision.\nClick to read recorded qualifications.",
+                    counted(file.qualifications.len() as u64, "qualification", "qualifications"),
+                );
+                let q_btn = ui
+                    .add(
+                        egui::Button::new(design::mono_bold(&qual_lbl, 10.5_f32).color(q_ink))
+                            .fill(q_wash)
+                            .stroke(Stroke::new(0.85_f32, q_border))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .min_size(egui::vec2(0.0_f32, 20.0_f32))
+                            .small(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(q_hover);
+
+                egui::Popup::from_toggle_button_response(&q_btn)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .width(popup_w)
+                    .show(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                design::semibold(
+                                    if file.qualifications.len() == 1 {
+                                        "Recorded file qualification"
+                                    } else {
+                                        "Recorded file qualifications"
+                                    },
+                                    theme::BODY_TEXT,
+                                )
+                                .color(q_ink),
+                            );
+                            ui.add_space(4.0_f32);
+                            for q in &file.qualifications {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(summary)
-                                            .monospace()
+                                        RichText::new(format!("• {q}"))
                                             .small()
                                             .color(p.text),
                                     )
                                     .wrap(),
                                 );
                             }
-                        }
-                    }
-                    if has_quals {
-                        ui.add_space(5.0_f32);
-                        let q_wash = widgets::dual_wash(p, dark, theme::ACCENT);
-                        let q_ink = p.ink_on(theme::ACCENT, q_wash);
-                        egui::Frame::new()
-                            .fill(q_wash)
-                            .stroke(Stroke::new(
-                                0.8_f32,
-                                widgets::dual_border(p, dark, theme::ACCENT),
-                            ))
-                            .corner_radius(5)
-                            .inner_margin(egui::Margin::symmetric(8, 5))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    design::semibold(
-                                        if file.qualifications.len() == 1 {
-                                            "Recorded qualification"
-                                        } else {
-                                            "Recorded qualifications"
-                                        },
-                                        theme::SMALL_TEXT,
-                                    )
-                                    .color(q_ink),
-                                );
-                                for q in &file.qualifications {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("• {q}"))
-                                                .small()
-                                                .color(p.text),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                            });
-                    }
-                    if let Some(identity) = &self.identity {
-                        ui.add_space(5.0_f32);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "SHA-256 digest matched against the issuing decision, original file write, and retained bytes (confirms byte integrity, not content review).",
-                                )
-                                .small()
-                                .color(p.muted),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(4.0_f32);
-                        let details = identity.details_text();
-                        egui::Frame::new()
-                            .fill(p.field)
-                            .stroke(Stroke::new(0.75_f32, p.border))
-                            .corner_radius(5)
-                            .inner_margin(8)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&details).small().monospace(),
-                                    )
-                                    .wrap()
-                                    .selectable(true),
-                                );
-                            });
-                        ui.add_space(5.0_f32);
-                        if ui.small_button("Copy file identity").clicked() {
-                            ui.ctx().copy_text(details);
-                            ui.close();
-                        }
-                    }
-                });
-            });
+                        });
+                    });
+            }
+        });
     }
 
     /// The embedded reader can descend farther than the delivery’s first
@@ -1766,6 +1762,7 @@ impl Inline {
                 });
                 let doc_source = self.doc_source;
                 let mut bar_follow = None;
+                let bar_top = ui.cursor().top();
                 if let Some(picked) = view_bar(ui, &pills, active_id, false, |ui| {
                     if let Some(key) = doc_key {
                         bar_follow = doc.show_bar_controls(ui, key, doc_source);
@@ -1773,7 +1770,8 @@ impl Inline {
                 }) {
                     self.doc_source = picked == "source";
                 }
-                let inner_h = stage_height.map(|h| (h - 31.0_f32).max(200.0_f32));
+                let bar_used = (ui.cursor().top() - bar_top).max(0.0_f32);
+                let inner_h = stage_height.map(|h| (h - bar_used).max(180.0_f32));
                 if let Some(key) = doc_key {
                     let body_follow = doc.show(ui, key, self.doc_source, inner_h);
                     follow = bar_follow.or(body_follow);
@@ -1813,8 +1811,14 @@ impl Inline {
                 };
 
                 // Keyboard shortcuts for floating Find overlay: Ctrl/Cmd+F and Esc.
-                let allow_find_shortcut =
-                    caps.searchable && (state.find_open || ui.ui_contains_pointer());
+                let unoccluded = !ui.ctx().data(|d| {
+                    d.get_temp::<bool>(egui::Id::new("studio_tool_sheet_occluded"))
+                        .unwrap_or(false)
+                }) && ui.ctx().memory(|m| m.top_modal_layer().is_none());
+                let allow_find_shortcut = unoccluded
+                    && caps.searchable
+                    && !ui.ctx().wants_keyboard_input()
+                    && !egui::Popup::is_any_open(ui.ctx());
                 if allow_find_shortcut
                     && ui
                         .ctx()
@@ -1823,7 +1827,9 @@ impl Inline {
                     state.find_open = true;
                     state.find_just_opened = true;
                 }
-                if state.find_open
+                if unoccluded
+                    && state.find_open
+                    && !egui::Popup::is_any_open(ui.ctx())
                     && ui
                         .ctx()
                         .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -1891,7 +1897,26 @@ impl Inline {
                 let mut toggle_wrap = false;
                 let mut click_fit = false;
                 let mut click_copy = false;
-                let mut chrome_h = 0.0_f32;
+                let active_offer_group = state
+                    .outcome
+                    .offers
+                    .iter()
+                    .find(|o| o.id == state.outcome.active_id)
+                    .map(|o| o.group);
+                let (copy_lbl, copy_tip) = if state.outcome.active_id == BUILTIN_HEX_ID
+                    || active_offer_group == Some(RendererGroup::Binary)
+                {
+                    ("Copy hex", "Copy hexadecimal byte dump")
+                } else if state.outcome.active_id == BUILTIN_SOURCE_ID
+                    || active_offer_group == Some(RendererGroup::Source)
+                {
+                    ("Copy source", "Copy raw file source")
+                } else if path.to_ascii_lowercase().ends_with(".svg") {
+                    ("Copy SVG", "Copy SVG markup")
+                } else {
+                    ("Copy source", "Copy active view content")
+                };
+                let bar_top = ui.cursor().top();
 
                 if show_bar {
                     if let Some(picked) = view_bar(
@@ -1902,7 +1927,7 @@ impl Inline {
                         |ui| {
                             // Right side of egui::Sides lays out RTL (first = rightmost).
                             if caps.copyable
-                                && hairline_action_btn(ui, "Copy", false, "Copy content")
+                                && hairline_action_btn(ui, copy_lbl, false, copy_tip)
                             {
                                 click_copy = true;
                             }
@@ -1968,8 +1993,8 @@ impl Inline {
                             switch_renderer = Some(picked);
                         }
                     }
-                    chrome_h = 31.0_f32;
                 }
+                let bar_used = (ui.cursor().top() - bar_top).max(0.0_f32);
                 drop(pills);
 
                 if toggle_find {
@@ -2005,7 +2030,7 @@ impl Inline {
                 }
 
                 let height = stage_height
-                    .map(|h| (h - chrome_h).max(220.0_f32))
+                    .map(|h| (h - bar_used).max(180.0_f32))
                     .unwrap_or_else(|| {
                         (ui.ctx().content_rect().height() * 0.58_f32).clamp(240.0_f32, 620.0_f32)
                     });
@@ -2040,6 +2065,7 @@ impl Inline {
                             |ui| {
                                 ui.set_width(inner_w);
                                 ui.set_min_height(height);
+                                ui.set_max_height(height);
                                 state.outcome.view.ui(ui, &mut actions);
                             },
                         )
@@ -2263,9 +2289,12 @@ impl Inline {
                 let in_source = !(doc.is_large_markdown && doc.markdown_reading);
                 let has_body = !doc.body.is_empty();
                 let mut copy_clicked = false;
+                let bar_top = ui.cursor().top();
                 let picked = view_bar(ui, &pills, active_id, in_source, |ui| {
                     if in_source {
-                        if has_body && hairline_action_btn(ui, "Copy", false, "Copy full file text") {
+                        if has_body
+                            && hairline_action_btn(ui, "Copy source", false, "Copy full file source")
+                        {
                             copy_clicked = true;
                         }
                         if hairline_action_btn(ui, "Wrap", self.source_wrap, "Toggle soft line wrapping") {
@@ -2273,6 +2302,7 @@ impl Inline {
                         }
                     }
                 });
+                let bar_used = (ui.cursor().top() - bar_top).max(0.0_f32);
                 drop(pills);
                 if copy_clicked {
                     ui.ctx().copy_text(doc.body.clone());
@@ -2286,7 +2316,7 @@ impl Inline {
                         switch_renderer = Some(picked);
                     }
                 }
-                let inner_h = stage_height.map(|h| (h - 31.0_f32).max(200.0_f32));
+                let inner_h = stage_height.map(|h| (h - bar_used).max(180.0_f32));
                 if doc.is_large_markdown && doc.markdown_reading {
                     if doc.body.len() > LARGE_MARKDOWN_READ_LIMIT {
                         ui.small(
@@ -2364,12 +2394,14 @@ impl Inline {
                     });
                 }
                 let inner_h = if pills.len() > 1 {
+                    let bar_top = ui.cursor().top();
                     if let Some(picked) = view_bar(ui, &pills, hex_pill_id, false, |_| {}) {
                         if picked != hex_pill_id {
                             switch_renderer = Some(picked);
                         }
                     }
-                    stage_height.map(|h| (h - 31.0_f32).max(200.0_f32))
+                    let bar_used = (ui.cursor().top() - bar_top).max(0.0_f32);
+                    stage_height.map(|h| (h - bar_used).max(180.0_f32))
                 } else {
                     stage_height
                 };

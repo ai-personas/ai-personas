@@ -185,6 +185,45 @@ struct ExpandedCache {
     buckets: Vec<Bucket>,
 }
 
+#[derive(PartialEq, Eq)]
+struct HeaderStatsCacheKey {
+    timeline_generation: u64,
+    timeline_len: usize,
+    last_event_seq: Option<i64>,
+    scope_work: Option<String>,
+    quiet: bool,
+    follow_focus: bool,
+    focus_node: Option<Node>,
+}
+
+impl HeaderStatsCacheKey {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        timeline_generation: u64,
+        timeline_len: usize,
+        last_event_seq: Option<i64>,
+        scope_work: Option<&str>,
+        quiet: bool,
+        follow_focus: bool,
+        focus_node: Option<&Node>,
+    ) -> bool {
+        self.timeline_generation == timeline_generation
+            && self.timeline_len == timeline_len
+            && self.last_event_seq == last_event_seq
+            && self.scope_work.as_deref() == scope_work
+            && self.quiet == quiet
+            && self.follow_focus == follow_focus
+            && self.focus_node.as_ref() == focus_node
+    }
+}
+
+struct HeaderStatsCache {
+    key: HeaderStatsCacheKey,
+    event_count: usize,
+    error_count: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     /// Active event-kind filter tab.
@@ -203,6 +242,9 @@ pub(crate) struct State {
     visible_row_range: Option<(usize, usize)>,
     /// Cached expanded rows and scrubber buckets.
     cache: Option<ExpandedCache>,
+    /// Cached `(event_count, error_count)` for the Live Dock header tab readout so
+    /// non-`RawLog` tabs never rescan `model.timeline` on 30 Hz stream ticks.
+    header_stats_cache: Option<HeaderStatsCache>,
 }
 
 fn norm_actor_target(target: &str) -> &str {
@@ -526,14 +568,98 @@ fn muted_amber_tone(p: theme::Palette) -> Color32 {
     p.amber.lerp_to_gamma(p.muted, 0.25_f32)
 }
 
+fn humanize_timeline_summary(view: &View, input: &str) -> String {
+    let mut s = if input.contains("wake_at_unix") {
+        input
+            .replace("wake_at_unix_secs", "wake timer")
+            .replace("wake_at_unix", "wake timer")
+    } else {
+        input.to_owned()
+    };
+
+    if s.contains("work:") {
+        let mut replaced = String::with_capacity(s.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = s[cursor..].find("work:") {
+            let start = cursor + rel;
+            let left_ok = start == 0 || !s.as_bytes()[start - 1].is_ascii_alphanumeric();
+            replaced.push_str(&s[cursor..start]);
+            if !left_ok {
+                replaced.push_str("work:");
+                cursor = start + 5;
+                continue;
+            }
+            let id_start = start + 5;
+            let mut id_end = id_start;
+            let bytes = s.as_bytes();
+            while id_end < bytes.len()
+                && (bytes[id_end].is_ascii_alphanumeric()
+                    || matches!(bytes[id_end], b'-' | b'_' | b'@' | b'.'))
+            {
+                id_end += 1;
+            }
+            let raw_id = s[id_start..id_end].trim_end_matches('.');
+            let consumed_end = id_start + raw_id.len();
+            if !raw_id.is_empty() {
+                let base_id = raw_id.split('@').next().unwrap_or(raw_id);
+                let full_handle = format!("work:{base_id}");
+                let resolved = view
+                    .model
+                    .work(base_id)
+                    .or_else(|| view.model.work(&full_handle))
+                    .map(|w| w.title.as_str())
+                    .filter(|t| !t.trim().is_empty());
+                if let Some(title) = resolved {
+                    replaced.push_str(&format!("“{}”", clip(title, 36)));
+                } else if raw_id.starts_with("work-") {
+                    replaced.push_str("this work");
+                } else {
+                    replaced.push_str(&s[start..consumed_end]);
+                }
+                cursor = consumed_end;
+            } else {
+                replaced.push_str("work:");
+                cursor = id_start;
+            }
+        }
+        replaced.push_str(&s[cursor..]);
+        s = replaced;
+    }
+
+    if s.contains(']') {
+        let mut cleaned = String::with_capacity(s.len());
+        let mut open_brackets = 0usize;
+        for ch in s.chars() {
+            match ch {
+                '[' => {
+                    open_brackets += 1;
+                    cleaned.push(ch);
+                }
+                ']' => {
+                    if open_brackets > 0 {
+                        open_brackets -= 1;
+                        cleaned.push(ch);
+                    }
+                }
+                _ => cleaned.push(ch),
+            }
+        }
+        s = cleaned;
+    }
+
+    s
+}
+
 fn format_entry_summary(view: &View, e: &Entry) -> String {
     let raw = if !e.summary.is_empty() {
         e.summary.as_str()
     } else {
         e.full_text.as_str()
     };
-    let sanitized =
-        stream::sanitize_single_line_preview(&stream::strip_workspace_prefixes(raw, view.root));
+    let sanitized = humanize_timeline_summary(
+        view,
+        &stream::sanitize_single_line_preview(&stream::strip_workspace_prefixes(raw, view.root)),
+    );
     if !is_local_cancellation_entry(e) {
         return sanitized;
     }
@@ -590,24 +716,44 @@ fn is_error_entry(e: &Entry) -> bool {
         || is_error_pause_control(e)
 }
 
-/// Fast `(event_count, error_count)` readout for the Live Dock header & Raw Log tab.
-pub(crate) fn raw_log_header_stats(view: &View, state: &State) -> (usize, usize) {
+/// Fast O(1)-cached `(event_count, error_count)` readout for the Live Dock header & Raw Log tab.
+pub(crate) fn raw_log_header_stats(view: &View, state: &mut State) -> (usize, usize) {
     let model = view.model;
-    if let Some(cache) = state.cache.as_ref() {
-        if cache.key.timeline_generation == model.timeline_generation
-            && cache.key.timeline_len == model.timeline.len()
-            && cache.key.scope_work.as_deref() == view.scope_work
-            && cache.key.quiet == state.quiet
-            && cache.key.follow_focus == state.follow_focus
-        {
-            return (cache.counts.all, cache.counts.errors);
-        }
-    }
+    let timeline_generation = model.timeline_generation;
+    let timeline_len = model.timeline.len();
+    let last_event_seq = model.timeline.last().map(|e| e.seq);
     let focus_node = if state.follow_focus {
         state.pinned_focus.as_ref()
     } else {
         None
     };
+
+    if let Some(cache) = state.cache.as_ref() {
+        if cache.key.timeline_generation == timeline_generation
+            && cache.key.timeline_len == timeline_len
+            && cache.key.scope_work.as_deref() == view.scope_work
+            && cache.key.quiet == state.quiet
+            && cache.key.follow_focus == state.follow_focus
+            && cache.key.focus_node.as_ref() == focus_node
+        {
+            return (cache.counts.all, cache.counts.errors);
+        }
+    }
+
+    if let Some(cached) = state.header_stats_cache.as_ref() {
+        if cached.key.matches(
+            timeline_generation,
+            timeline_len,
+            last_event_seq,
+            view.scope_work,
+            state.quiet,
+            state.follow_focus,
+            focus_node,
+        ) {
+            return (cached.event_count, cached.error_count);
+        }
+    }
+
     let (collapsed, _, _) = collect_scoped_collapsed_rows(
         model,
         view.scope_work,
@@ -625,7 +771,21 @@ pub(crate) fn raw_log_header_stats(view: &View, state: &State) -> (usize, usize)
             errors += 1;
         }
     }
-    (collapsed.len(), errors)
+    let event_count = collapsed.len();
+    state.header_stats_cache = Some(HeaderStatsCache {
+        key: HeaderStatsCacheKey {
+            timeline_generation,
+            timeline_len,
+            last_event_seq,
+            scope_work: view.scope_work.map(str::to_owned),
+            quiet: state.quiet,
+            follow_focus: state.follow_focus,
+            focus_node: focus_node.cloned(),
+        },
+        event_count,
+        error_count: errors,
+    });
+    (event_count, errors)
 }
 
 fn has_focus_node(focus: &Focus, model: &StageModel) -> bool {
@@ -762,27 +922,24 @@ fn show_expanded_body(
     } else {
         None
     };
-    let count_text = if truncated {
-        match known_unfiltered_total {
+    let count_text: Option<String> = if truncated {
+        Some(match known_unfiltered_total {
             Some(total) => format!(
                 "latest {} of {}",
                 format_count(rows_len as u64),
                 format_count(total as u64)
             ),
             None => format!("latest {}+", format_count(rows_len as u64)),
-        }
-    } else if rows_len == scoped_total {
-        format!(
-            "{} {}",
-            format_count(rows_len as u64),
-            if rows_len == 1 { "event" } else { "events" }
-        )
-    } else {
-        format!(
+        })
+    } else if rows_len != scoped_total {
+        Some(format!(
             "{} / {}",
             format_count(rows_len as u64),
             format_count(scoped_total as u64)
-        )
+        ))
+    } else {
+        // Avoid repeating `N events` beside `All (N)` and the `Raw Log (N)` dock tab.
+        None
     };
 
     let mut next_filter: Option<KindFilter> = None;
@@ -794,13 +951,15 @@ fn show_expanded_body(
         let ultra_compact = hdr_w < 580.0_f32;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
-            ui.label(
-                RichText::new(&count_text)
-                    .monospace()
-                    .size(10.5_f32)
-                    .color(p.muted),
-            );
-            ui.add_space(4.0_f32);
+            if let Some(ref ct) = count_text {
+                ui.label(
+                    RichText::new(ct)
+                        .monospace()
+                        .size(10.5_f32)
+                        .color(p.muted),
+                );
+                ui.add_space(4.0_f32);
+            }
             for kind in KindFilter::ALL {
                 let active = active_filter == kind;
                 let cnt = counts.for_kind(kind);
@@ -839,13 +998,15 @@ fn show_expanded_body(
                 ui,
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0_f32;
-                    ui.label(
-                        RichText::new(&count_text)
-                            .monospace()
-                            .size(10.5_f32)
-                            .color(p.muted),
-                    );
-                    ui.add_space(6.0_f32);
+                    if let Some(ref ct) = count_text {
+                        ui.label(
+                            RichText::new(ct)
+                                .monospace()
+                                .size(10.5_f32)
+                                .color(p.muted),
+                        );
+                        ui.add_space(6.0_f32);
+                    }
                     for kind in KindFilter::ALL {
                         let active = active_filter == kind;
                         let cnt = counts.for_kind(kind);
@@ -1017,7 +1178,7 @@ fn show_expanded_body(
                 .take()
                 .and_then(|seq| find_row_pos(&model.timeline, &cache.rows, seq))
                 .map(|idx| (idx.saturating_sub(2) as f32) * (ROW_HEIGHT + ROW_SPACING));
-            let show_work = model.works.len() > 1;
+            let show_work = view.scope_work.is_none() && model.works.len() > 1;
             let latest_ts = cache.t_max;
             let time_col_w = ui
                 .painter()
@@ -1039,7 +1200,7 @@ fn show_expanded_body(
                 if let Some(offset) = scroll_target {
                     scroll = scroll.vertical_scroll_offset(offset);
                 }
-                scroll.show_rows(ui, ROW_HEIGHT, cache.rows.len(), |ui, range| {
+                let scroll_out = scroll.show_rows(ui, ROW_HEIGHT, cache.rows.len(), |ui, range| {
                     next_visible_range = Some((range.start, range.end));
                     for idx in range {
                         if let Some(row_item) = cache.rows.get(idx) {
@@ -1069,6 +1230,28 @@ fn show_expanded_body(
                         }
                     }
                 });
+                // Clean bottom scroll fade so partial rows never appear guillotined at viewport floor.
+                let vp = scroll_out.inner_rect;
+                let hidden_below = scroll_out.state.offset.y + vp.height()
+                    < scroll_out.content_size.y - 1.5_f32;
+                if hidden_below && vp.height() >= 28.0_f32 {
+                    let fade_h = 16.0_f32.min(vp.height() * 0.25_f32);
+                    let fade_r = Rect::from_min_max(
+                        pos2(vp.left(), vp.bottom() - fade_h),
+                        pos2(vp.right(), vp.bottom() + 1.0_f32),
+                    );
+                    let solid = Color32::from_rgb(p.panel.r(), p.panel.g(), p.panel.b());
+                    let mut mesh = egui::Mesh::default();
+                    mesh.colored_vertex(fade_r.left_top(), Color32::TRANSPARENT);
+                    mesh.colored_vertex(fade_r.right_top(), Color32::TRANSPARENT);
+                    mesh.colored_vertex(fade_r.right_bottom(), solid);
+                    mesh.colored_vertex(fade_r.left_bottom(), solid);
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    ui.painter()
+                        .with_clip_rect(ui.clip_rect().intersect(vp.expand(1.0_f32)))
+                        .add(Shape::mesh(mesh));
+                }
             });
         }
     }
@@ -1174,7 +1357,7 @@ fn inline_toggle_btn(
         TextStyle::Small,
     );
     let gsz = galley.size();
-    let dot_space = 11.0_f32;
+    let dot_space = 13.0_f32;
     let w = (gsz.x + dot_space + 10.0_f32).ceil();
     let h = 20.0_f32;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
@@ -1187,12 +1370,35 @@ fn inline_toggle_btn(
         painter.rect_filled(rect, CornerRadius::same(4), p.hover.gamma_multiply(0.55_f32));
     }
 
-    let dot_c = pos2(rect.left() + 7.5_f32, rect.center().y);
+    let box_r = Rect::from_center_size(
+        pos2(rect.left() + 8.0_f32, rect.center().y),
+        vec2(9.0_f32, 9.0_f32),
+    );
     if active {
-        painter.circle_filled(dot_c, 2.6_f32, active_ink);
+        painter.rect_filled(box_r, CornerRadius::same(2), active_ink);
+        let check_col = p.panel;
+        painter.line_segment(
+            [
+                pos2(box_r.left() + 2.0_f32, box_r.center().y + 0.3_f32),
+                pos2(box_r.center().x - 0.5_f32, box_r.bottom() - 2.1_f32),
+            ],
+            Stroke::new(1.3_f32, check_col),
+        );
+        painter.line_segment(
+            [
+                pos2(box_r.center().x - 0.5_f32, box_r.bottom() - 2.1_f32),
+                pos2(box_r.right() - 1.9_f32, box_r.top() + 2.2_f32),
+            ],
+            Stroke::new(1.3_f32, check_col),
+        );
     } else {
-        let ring_col = if hovered { p.text } else { p.muted };
-        painter.circle_stroke(dot_c, 2.4_f32, Stroke::new(1.0_f32, ring_col));
+        let box_stroke = if hovered { p.text } else { p.muted };
+        painter.rect_stroke(
+            box_r,
+            CornerRadius::same(2),
+            Stroke::new(1.0_f32, box_stroke),
+            StrokeKind::Inside,
+        );
     }
 
     let text_col = if active {
@@ -1203,7 +1409,7 @@ fn inline_toggle_btn(
         p.muted
     };
     painter.galley(
-        pos2(rect.left() + 14.0_f32, rect.center().y - gsz.y * 0.5_f32),
+        pos2(rect.left() + 16.0_f32, rect.center().y - gsz.y * 0.5_f32),
         galley,
         text_col,
     );
@@ -1228,6 +1434,8 @@ fn entry_hover_tip(
             " {}",
             format_grouped_target_label(view.model, e, &recipient_ids)
         )
+    } else if e.kind == "user_message" && e.target == "*" {
+        " → Everyone".to_owned()
     } else if !e.target.is_empty() && e.target != e.actor && e.target != "*" {
         format!(" → {}", view.model.label(&e.target))
     } else {
@@ -1267,6 +1475,7 @@ fn entry_hover_tip(
 struct Bucket {
     count: usize,
     error_count: usize,
+    has_compass: bool,
     latest_idx: Option<usize>,
     latest_error_idx: Option<usize>,
     dominant_actor: Option<String>,
@@ -1409,6 +1618,7 @@ fn build_adaptive_buckets(
     let actual_slots: usize = alloc.iter().sum::<usize>() + n_breaks;
     let mut counts = vec![0usize; actual_slots];
     let mut err_counts = vec![0usize; actual_slots];
+    let mut compass_flags = vec![false; actual_slots];
     let mut latest: Vec<Option<usize>> = vec![None; actual_slots];
     let mut latest_err: Vec<Option<usize>> = vec![None; actual_slots];
     let mut actors: Vec<Vec<(&str, usize)>> = vec![Vec::new(); actual_slots];
@@ -1436,6 +1646,9 @@ fn build_adaptive_buckets(
             let bucket_idx = (slot_cursor + local_slot).min(actual_slots.saturating_sub(1));
             counts[bucket_idx] += 1;
             latest[bucket_idx] = Some(timeline_idx);
+            if entry.kind == "model_changed" {
+                compass_flags[bucket_idx] = true;
+            }
             if is_error_entry(entry) {
                 err_counts[bucket_idx] += 1;
                 latest_err[bucket_idx] = Some(timeline_idx);
@@ -1464,6 +1677,7 @@ fn build_adaptive_buckets(
                 Bucket {
                     count: 0,
                     error_count: 0,
+                    has_compass: false,
                     latest_idx: None,
                     latest_error_idx: None,
                     dominant_actor: None,
@@ -1474,6 +1688,7 @@ fn build_adaptive_buckets(
                 Bucket {
                     count: counts[i],
                     error_count: err_counts[i],
+                    has_compass: compass_flags[i],
                     latest_idx: latest[i],
                     latest_error_idx: latest_err[i],
                     dominant_actor: pick_dominant_actor(&actors[i]),
@@ -1660,39 +1875,67 @@ fn scrubber(
     let hovered_gap = pointer_bucket.filter(|&idx| buckets.get(idx).is_some_and(|b| b.is_gap_break));
     let hovered_target = pointer_bucket.and_then(|idx| nearest_non_empty(buckets, idx));
 
-    // Visible-rows viewport bracket showing which chronological span is currently in view.
+    // Visible-rows viewport bracket(s) split around `//` idle-gap breaks so compressed
+    // gap markers NEVER sit inside a selection bracket or overlap bars.
+    let mut top_visible_bucket: Option<usize> = None;
     if let Some((r_start, r_end)) = visible_row_range {
         let len = cache.row_bucket.len();
         if len > 0 && r_start < len {
+            top_visible_bucket = Some(usize::from(cache.row_bucket[r_start]));
             let end_clamped = r_end.min(len);
             if end_clamped > r_start && (r_start > 0 || end_clamped < len) {
                 let mut b_min = usize::MAX;
                 let mut b_max = 0usize;
                 for &b in &cache.row_bucket[r_start..end_clamped] {
                     let bu = usize::from(b);
-                    b_min = b_min.min(bu);
-                    b_max = b_max.max(bu);
+                    if buckets.get(bu).is_some_and(|bk| !bk.is_gap_break) {
+                        b_min = b_min.min(bu);
+                        b_max = b_max.max(bu);
+                    }
                 }
                 if b_min <= b_max && b_max < n_buckets {
-                    let vx0 = inner.left() + b_min as f32 * slot_w;
-                    let vx1 = (inner.left() + (b_max + 1) as f32 * slot_w)
-                        .max(vx0 + 6.0_f32)
-                        .min(inner.right());
-                    let vp_rect = Rect::from_min_max(
-                        Pos2::new(vx0, rect.top() + 1.0_f32),
-                        Pos2::new(vx1, rect.bottom() - 1.0_f32),
-                    );
                     let vp_fill = p
                         .text
                         .gamma_multiply(if dark { 0.085_f32 } else { 0.065_f32 });
                     let vp_stroke = p.muted.gamma_multiply(if dark { 0.55_f32 } else { 0.48_f32 });
-                    painter.rect_filled(vp_rect, CornerRadius::same(2), vp_fill);
-                    painter.rect_stroke(
-                        vp_rect,
-                        CornerRadius::same(2),
-                        Stroke::new(0.85_f32, vp_stroke),
-                        StrokeKind::Inside,
-                    );
+                    let mut seg_start: Option<usize> = None;
+                    for b_idx in b_min..=b_max {
+                        let is_gap = buckets[b_idx].is_gap_break;
+                        if !is_gap && seg_start.is_none() {
+                            seg_start = Some(b_idx);
+                        }
+                        let end_seg = if let Some(s) = seg_start {
+                            if is_gap {
+                                Some((s, b_idx.saturating_sub(1)))
+                            } else if b_idx == b_max {
+                                Some((s, b_idx))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((s, e)) = end_seg {
+                            seg_start = None;
+                            if s <= e {
+                                let vx0 = inner.left() + s as f32 * slot_w;
+                                let vx1 = (inner.left() + (e + 1) as f32 * slot_w)
+                                    .max(vx0 + 4.0_f32)
+                                    .min(inner.right());
+                                let vp_rect = Rect::from_min_max(
+                                    Pos2::new(vx0, rect.top() + 1.0_f32),
+                                    Pos2::new(vx1, rect.bottom() - 1.0_f32),
+                                );
+                                painter.rect_filled(vp_rect, CornerRadius::same(2), vp_fill);
+                                painter.rect_stroke(
+                                    vp_rect,
+                                    CornerRadius::same(2),
+                                    Stroke::new(0.85_f32, vp_stroke),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1709,6 +1952,7 @@ fn scrubber(
 
     let accent_tick = p.ink_on(p.accent, p.plinth);
     let coral_ink = p.ink_on(CORAL, p.plinth);
+    let compass_ink = p.ink_on(p.purple, p.plinth);
     for (i, b) in buckets.iter().enumerate() {
         let slot_left = inner.left() + i as f32 * slot_w;
         let slot_rect = Rect::from_min_max(
@@ -1718,23 +1962,30 @@ fn scrubber(
         let contains_focused = focused_bucket == Some(i);
 
         if b.is_gap_break {
-            // Subtle idle-gap compression break (`//` diagonal pair)
+            // Subtle idle-gap compression break (`//` diagonal pair) kept cleanly inside its own slot
             let cx = slot_rect.center().x;
             let break_col = if hovered_gap == Some(i) {
                 p.text.gamma_multiply(0.75_f32)
             } else {
-                p.muted.gamma_multiply(0.45_f32)
+                p.muted.gamma_multiply(0.42_f32)
             };
-            let slant = 1.6_f32;
-            let top_y = inner.top() + 2.0_f32;
-            let bot_y = inner.bottom() - 1.5_f32;
+            let slant = (slot_w * 0.16_f32).clamp(0.8_f32, 1.4_f32);
+            let pair_off = (slot_w * 0.18_f32).clamp(1.0_f32, 1.5_f32);
+            let top_y = inner.top() + 2.5_f32;
+            let bot_y = inner.bottom() - 2.0_f32;
             painter.line_segment(
-                [Pos2::new(cx - 1.2_f32 + slant, top_y), Pos2::new(cx - 1.2_f32 - slant, bot_y)],
-                Stroke::new(0.9_f32, break_col),
+                [
+                    Pos2::new(cx - pair_off + slant, top_y),
+                    Pos2::new(cx - pair_off - slant, bot_y),
+                ],
+                Stroke::new(0.85_f32, break_col),
             );
             painter.line_segment(
-                [Pos2::new(cx + 1.6_f32 + slant, top_y), Pos2::new(cx + 1.6_f32 - slant, bot_y)],
-                Stroke::new(0.9_f32, break_col),
+                [
+                    Pos2::new(cx + pair_off + slant, top_y),
+                    Pos2::new(cx + pair_off - slant, bot_y),
+                ],
+                Stroke::new(0.85_f32, break_col),
             );
             continue;
         }
@@ -1801,7 +2052,22 @@ fn scrubber(
                     ],
                     Stroke::new(bar_w.clamp(1.6_f32, 2.8_f32), coral_ink),
                 );
+            } else if b.has_compass {
+                // Amethyst compass jewel pip highlighting character epoch transitions.
+                let cx = slot_rect.center().x;
+                painter.circle_filled(Pos2::new(cx, rect.top() + 2.6_f32), 2.1_f32, compass_ink);
             }
+        }
+
+        if top_visible_bucket == Some(i) && !contains_focused {
+            let cx = slot_rect.center().x;
+            painter.line_segment(
+                [
+                    Pos2::new(cx, rect.top() + 1.0_f32),
+                    Pos2::new(cx, rect.top() + 3.2_f32),
+                ],
+                Stroke::new(1.5_f32, p.text.gamma_multiply(0.55_f32)),
+            );
         }
 
         if contains_focused {
@@ -1853,6 +2119,7 @@ fn scrubber(
         if let Some(latest) = b.latest_idx.and_then(|idx| view.model.timeline.get(idx)) {
             let count = b.count;
             let err_count = b.error_count;
+            let has_compass = b.has_compass;
             resp.on_hover_ui(move |ui| {
                 let count_word = if count == 1 { "event" } else { "events" };
                 let who = view.model.label(&latest.actor);
@@ -1877,6 +2144,11 @@ fn scrubber(
                         ui.label(
                             design::semibold(format!("· {err_count} {ew}"), 11.5_f32)
                                 .color(p.ink(CORAL)),
+                        );
+                    }
+                    if has_compass {
+                        ui.label(
+                            design::semibold("· Compass epoch", 11.5_f32).color(p.ink(p.purple)),
                         );
                     }
                     ui.label(RichText::new("·").size(11.5_f32).color(p.muted));
@@ -1947,94 +2219,147 @@ fn row(
         p.panel
     };
 
+    let row_w = ui.available_width().max(120.0_f32);
     let bg_slot = ui.painter().add(Shape::Noop);
-    let resp = ui
-        .horizontal(|ui| {
-            ui.set_width(ui.available_width());
-            ui.set_height(ROW_HEIGHT);
-            ui.spacing_mut().item_spacing.x = 5.0_f32;
-            ui.add_space(3.0_f32);
+    let row_resp = ui
+        .allocate_ui_with_layout(
+            vec2(row_w, ROW_HEIGHT),
+            egui::Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_width(row_w);
+                ui.set_min_height(ROW_HEIGHT);
+                ui.set_max_height(ROW_HEIGHT);
+                egui::Sides::new()
+                    .height(ROW_HEIGHT)
+                    .spacing(6.0_f32)
+                    .shrink_left()
+                    .show(
+                        ui,
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            ui.add_space(3.0_f32);
 
-            // HH:MM:SS mono clock for recent events (HH:MM for older historical rows),
-            // right-aligned inside a compact fixed-width slot so every event tag aligns vertically.
-            let time_str = format_event_time(e.created, now_unix, latest_ts);
-            let time_col = if selected {
-                p.ink_on(p.muted, base_bg)
-            } else {
-                p.muted
-            };
-            let time_g = WidgetText::from(
-                RichText::new(&time_str)
-                    .monospace()
-                    .size(10.0_f32)
-                    .color(time_col),
-            )
-            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
-            let tsz = time_g.size();
-            let (tr, _) = ui.allocate_exact_size(vec2(time_col_w, ROW_HEIGHT), Sense::hover());
-            let tx = (tr.right() - tsz.x).max(tr.left());
-            ui.painter()
-                .with_clip_rect(ui.clip_rect().intersect(tr))
-                .galley(pos2(tx, tr.center().y - tsz.y * 0.5_f32), time_g, time_col);
+                            // HH:MM:SS mono clock for recent events (HH:MM for older historical rows),
+                            // right-aligned inside a compact fixed-width slot so every event tag aligns vertically.
+                            let time_str = format_event_time(e.created, now_unix, latest_ts);
+                            let time_col = if selected {
+                                p.ink_on(p.muted, base_bg)
+                            } else {
+                                p.muted
+                            };
+                            let time_g = WidgetText::from(
+                                RichText::new(&time_str)
+                                    .monospace()
+                                    .size(10.0_f32)
+                                    .color(time_col),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(TextWrapMode::Extend),
+                                f32::INFINITY,
+                                TextStyle::Small,
+                            );
+                            let tsz = time_g.size();
+                            let (tr, _) =
+                                ui.allocate_exact_size(vec2(time_col_w, ROW_HEIGHT), Sense::hover());
+                            let tx = (tr.right() - tsz.x).max(tr.left());
+                            ui.painter()
+                                .with_clip_rect(ui.clip_rect().intersect(tr))
+                                .galley(pos2(tx, tr.center().y - tsz.y * 0.5_f32), time_g, time_col);
 
-            // Compact borderless monospace event tag (content-fit >= 44px, zero duplicate dot).
-            let (kind_label, kind_tone) = kind_tag(e, p);
-            paint_event_tag(ui, kind_label, kind_tone, EVENT_TAG_WIDTH, base_bg, p);
-            if paired_pause.is_some() {
-                mini_pill(ui, "PAUSED", p.amber, p, dark);
-            }
+                            // Compact borderless monospace event tag (content-fit >= 44px, zero duplicate dot).
+                            let (kind_label, kind_tone) = kind_tag(e, p);
+                            if e.kind == "model_changed" {
+                                mini_pill(ui, kind_label, kind_tone, p, dark);
+                            } else {
+                                paint_event_tag(
+                                    ui,
+                                    kind_label,
+                                    kind_tone,
+                                    EVENT_TAG_WIDTH,
+                                    base_bg,
+                                    p,
+                                );
+                            }
+                            if paired_pause.is_some() {
+                                mini_pill(ui, "PAUSED", p.amber, p, dark);
+                            }
 
-            // Colored 5.5px actor dot + semibold Actor (+ optional → Target).
-            let raw_actor = actor_color(view, &e.actor, p);
-            let ink_actor = p.ink_on(raw_actor, base_bg);
-            paint_dot(ui, ink_actor, 5.5_f32);
-            ui.label(design::semibold(model.label(&e.actor), 12.0_f32).color(ink_actor));
-            if !grouped_indices.is_empty() {
-                let recipient_ids = grouped_recipient_ids(&model.timeline, e, grouped_indices);
-                if recipient_ids.len() >= 2 {
-                    let target_lbl = format_grouped_target_label(model, e, &recipient_ids);
-                    ui.label(
-                        design::semibold(target_lbl, 11.5_f32)
-                            .color(p.ink_on(p.accent, base_bg)),
+                            // Colored 5.5px actor dot + semibold Actor (+ optional → Target).
+                            let raw_actor = actor_color(view, &e.actor, p);
+                            let ink_actor = p.ink_on(raw_actor, base_bg);
+                            paint_dot(ui, ink_actor, 5.5_f32);
+                            ui.label(
+                                design::semibold(model.label(&e.actor), 12.0_f32).color(ink_actor),
+                            );
+                            if !grouped_indices.is_empty() {
+                                let recipient_ids =
+                                    grouped_recipient_ids(&model.timeline, e, grouped_indices);
+                                if recipient_ids.len() >= 2 {
+                                    let target_lbl =
+                                        format_grouped_target_label(model, e, &recipient_ids);
+                                    ui.label(
+                                        design::semibold(target_lbl, 11.5_f32)
+                                            .color(p.ink_on(p.accent, base_bg)),
+                                    );
+                                } else if (e.kind == "user_message" && e.target == "*")
+                                    || (!e.target.is_empty()
+                                        && e.target != e.actor
+                                        && e.target != "*")
+                                {
+                                    paint_target_label(ui, view, &e.target, base_bg, time_col, p);
+                                }
+                            } else if (e.kind == "user_message" && e.target == "*")
+                                || (!e.target.is_empty()
+                                    && e.target != e.actor
+                                    && e.target != "*")
+                            {
+                                paint_target_label(ui, view, &e.target, base_bg, time_col, p);
+                            }
+
+                            // Crisp Markdown-stripped truncated summary.
+                            let is_local_cancel = is_local_cancellation_entry(e);
+                            let summary_color = if selected {
+                                p.text
+                            } else if e.kind == "model_changed" {
+                                p.ink_on(p.purple, base_bg)
+                            } else if is_local_cancel {
+                                p.ink_on(muted_amber_tone(p), base_bg)
+                            } else if is_error_entry(e) {
+                                p.ink_on(CORAL, base_bg)
+                            } else {
+                                p.text.lerp_to_gamma(p.muted, 0.25_f32)
+                            };
+                            let sanitized_summary = format_entry_summary(view, e);
+                            let clean_summary = document::excerpt(&sanitized_summary, 240);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&clean_summary)
+                                        .size(12.0_f32)
+                                        .color(summary_color),
+                                )
+                                .truncate(),
+                            );
+                        },
+                        |ui| {
+                            // Right-aligned work tag ONLY when unscoped across multiple works so messages stay aligned!
+                            if show_work && !e.work.is_empty() {
+                                ui.add_space(4.0_f32);
+                                let work_label = clip(model.work_title(&e.work), 20);
+                                let work_tone = work_pill_tone(&e.work, p);
+                                mini_pill(ui, &work_label, work_tone, p, dark);
+                            }
+                        },
                     );
-                } else if !e.target.is_empty() && e.target != e.actor && e.target != "*" {
-                    paint_target_label(ui, view, &e.target, base_bg, time_col, p);
-                }
-            } else if !e.target.is_empty() && e.target != e.actor && e.target != "*" {
-                paint_target_label(ui, view, &e.target, base_bg, time_col, p);
-            }
-
-            // Deterministic distinct hue per work pill ONLY when the workspace has more than one work.
-            if show_work && !e.work.is_empty() {
-                let work_label = clip(model.work_title(&e.work), 22);
-                let work_tone = work_pill_tone(&e.work, p);
-                mini_pill(ui, &work_label, work_tone, p, dark);
-            }
-
-            // Crisp Markdown-stripped truncated summary.
-            let is_local_cancel = is_local_cancellation_entry(e);
-            let summary_color = if selected {
-                p.text
-            } else if is_local_cancel {
-                p.ink_on(muted_amber_tone(p), base_bg)
-            } else if is_error_entry(e) {
-                p.ink_on(CORAL, base_bg)
-            } else {
-                p.text.lerp_to_gamma(p.muted, 0.25_f32)
-            };
-            let sanitized_summary = format_entry_summary(view, e);
-            let clean_summary = document::excerpt(&sanitized_summary, 240);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&clean_summary)
-                        .size(12.0_f32)
-                        .color(summary_color),
-                )
-                .truncate(),
-            );
-        })
-        .response
-        .interact(egui::Sense::click())
+            },
+        )
+        .response;
+    let resp = ui
+        .interact(
+            row_resp.rect,
+            ui.id().with(("timeline-row", e.seq, row_idx)),
+            egui::Sense::click(),
+        )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_ui(|ui| {
             ui.label(entry_hover_tip(view, e, paired_pause, grouped_indices));
@@ -2094,7 +2419,7 @@ fn paint_target_label(
     p: theme::Palette,
 ) {
     let label = format!("→ {}", view.model.label(target));
-    if target.eq_ignore_ascii_case("user") {
+    if target.eq_ignore_ascii_case("user") || target == "*" {
         ui.label(design::semibold(label, 11.5_f32).color(p.ink_on(p.accent, base_bg)));
     } else if matches!(target, "runtime" | "system" | "System") {
         ui.label(design::medium(label, 11.5_f32).color(muted_col));
@@ -2106,6 +2431,7 @@ fn paint_target_label(
 
 fn kind_tag(e: &Entry, p: theme::Palette) -> (&'static str, Color32) {
     match e.kind.as_str() {
+        "model_changed" => return ("COMPASS", p.purple),
         "reply" | "request_reply" => return ("REPLY", p.accent),
         "message"
             if !e.actor.is_empty()

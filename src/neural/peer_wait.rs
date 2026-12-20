@@ -2,33 +2,35 @@
 //! issue in this activity. Neither assigns work nor changes the peer's state.
 use super::{
     context::Snapshot,
-    failure,
+    controls, failure,
     protocol::{Continuation, Operation, Participation, PeerPublication, PublicationKind},
     store, tray, Result,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// Minimum lead time in seconds above `now_unix` / decision creation required for
+/// Minimum lead time in seconds above `now_unix` required for
 /// `Continuation::Wait.wake_at_unix` to be accepted or treated as a live future timer.
-/// Rejecting `wake_at_unix <= now_unix + 5` (while directing personas to set `null`
-/// or at least `now_unix + 10`) prevents 0 ms spin loops when a model copies `now_unix`.
-pub(super) const MIN_FUTURE_WAKE_SECS: i64 = 5;
+/// Rejecting `wake_at_unix <= now_unix + 10` (or `wake_at_unix <= adopt_now`)
+/// prevents 0 ms spin loops when a model copies `now_unix` or when inference exceeds
+/// a short requested timer.
+pub(super) const MIN_FUTURE_WAKE_SECS: i64 = 10;
 
-/// True iff `wake_at_unix` is strictly more than `MIN_FUTURE_WAKE_SECS` seconds
-/// after `snapshot.data["now_unix"]` (falling back to `adopt_now` if absent).
-/// Validating against the snapshot clock rather than post-inference wall clock
-/// ensures slow 20-80s inference never falsely rejects valid short timers.
-pub(super) fn is_future_wake(wake_at_unix: i64, snapshot: &Snapshot, adopt_now: i64) -> bool {
-    let reference_unix = snapshot.data["now_unix"].as_i64().unwrap_or(adopt_now);
-    wake_at_unix > reference_unix.saturating_add(MIN_FUTURE_WAKE_SECS)
+/// True iff `wake_at_unix` is strictly after `adopt_now` and strictly more than
+/// `MIN_FUTURE_WAKE_SECS` seconds after `snapshot.data["now_unix"]` (falling back
+/// to `adopt_now` if absent).
+fn is_future_wake(wake_at_unix: i64, snapshot: &Snapshot, adopt_now: i64) -> bool {
+    let snapshot_now = snapshot.data["now_unix"].as_i64().unwrap_or(adopt_now);
+    wake_at_unix > adopt_now
+        && wake_at_unix > snapshot_now.saturating_add(MIN_FUTURE_WAKE_SECS)
 }
 
 /// Check whether an event `(kind, target)` emitted in this activity will actually
 /// wake a waiting peer under `store::wait_signal` / `store::matching_event_inner`.
-/// Only checks inbox wake conditions (`on_events` or completely unfiltered wait);
-/// `on_peer_publication` and `on_peer_settled` are checked separately.
+/// Only checks inbox wake conditions (`on_events`, high-priority overrides, async
+/// outbox `tool_result`, or completely unfiltered wait); `on_peer_publication` and
+/// `on_peer_settled` are checked separately.
 pub(super) fn wait_matches_inbox_event(
     continuation: &Value,
     peer: &str,
@@ -36,7 +38,7 @@ pub(super) fn wait_matches_inbox_event(
     target: &str,
     from_peer: bool,
 ) -> bool {
-    wait_matches_inbox_event_for(continuation, peer, kind, target, from_peer, true)
+    wait_matches_inbox_event_for(continuation, peer, kind, target, from_peer, true, from_peer)
 }
 
 fn wait_matches_inbox_event_for(
@@ -46,6 +48,7 @@ fn wait_matches_inbox_event_for(
     target: &str,
     from_peer: bool,
     peer_accepted: bool,
+    has_invocation: bool,
 ) -> bool {
     if target != peer && target != "*" {
         return false;
@@ -62,8 +65,14 @@ fn wait_matches_inbox_event_for(
     {
         return false;
     }
-    if continuation["kind"].as_str().is_some_and(|k| k != "wait") {
+    if continuation["kind"].as_str() != Some("wait") {
         return false;
+    }
+    let direct_to_actor = target == peer;
+    if store::is_high_priority_wait_event(kind, direct_to_actor, has_invocation)
+        || (kind == "tool_result" && direct_to_actor && !from_peer)
+    {
+        return true;
     }
     let on_events = continuation["on_events"].as_array();
     let on_peer_settled = continuation["on_peer_settled"].as_array();
@@ -76,47 +85,22 @@ fn wait_matches_inbox_event_for(
     if !check_inbox {
         return false;
     }
-    let runtime_bookkeeping = matches!(
-        kind,
-        "appraisal_selected"
-            | "decision_rejected"
-            | "control_changed"
-            | "inference_recovery_scheduled"
-            | "provider_failure"
-            | "context_recovery_scheduled"
-            | "output_recovery_scheduled"
-            | "character_input_unverified"
-            | "runner_failure"
-            | "activity_execution_ended"
-            | "configuration_changed"
-            | "persona_retired"
-            | "operator_render"
-    );
     if !has_events {
-        return !runtime_bookkeeping;
+        return !store::is_runtime_bookkeeping_kind(kind);
     }
     // Restrict "peer_message" alias strictly to direct peer events addressed to `peer`.
-    let incoming_peer_message = from_peer
-        && target == peer
-        && matches!(
-            kind,
-            "message"
-                | "reply"
-                | "handoff_offered"
-                | "contribution_proposal"
-                | "asset_feedback"
-                | "request_reply"
-                | "request_delivery"
-                | "requester_message"
-                | "requester_review"
-                | "request_declined"
-                | "request_left"
-        );
+    let incoming_peer_message =
+        from_peer && direct_to_actor && store::is_direct_peer_message_kind(kind);
+    let incoming_room_update = from_peer
+        && (direct_to_actor || target == "*")
+        && store::is_room_coordination_kind(kind);
     on_events
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .any(|requested| store::wait_event_matches(requested, kind, incoming_peer_message))
+        .any(|requested| {
+            store::wait_event_matches(requested, kind, incoming_peer_message, incoming_room_update)
+        })
 }
 
 fn wait_matches_publication(continuation: &Value, actor: &str, pub_kind: &str) -> bool {
@@ -147,39 +131,41 @@ fn peer_watches_actor_settlement(
         })
 }
 
-fn has_active_inference_or_outbox(exec: &Value, work: &str) -> bool {
-    exec["inference"].as_array().is_some_and(|a| {
+/// True when a peer's execution state (`has_inference`, `has_outbox`) can still
+/// cause the peer to take another turn under `continuation_kind`:
+/// - Live inference can always produce a new decision regardless of continuation.
+/// - Pending/dispatched outbox effects wake `Wait` (via async outbox `tool_result`)
+///   or accompany `Ready`, but NEVER wake `Stop` (stopped peers stay asleep after
+///   outbox completion).
+fn execution_keeps_peer_alive(
+    has_inference: bool,
+    has_outbox: bool,
+    continuation_kind: Option<&str>,
+) -> bool {
+    has_inference || (has_outbox && matches!(continuation_kind, Some("wait" | "ready")))
+}
+
+fn snapshot_execution_keeps_peer_alive(
+    exec: &Value,
+    work: &str,
+    continuation: &Value,
+) -> bool {
+    let has_inference = exec["inference"].as_array().is_some_and(|a| {
         a.iter()
             .any(|item| item["work"].as_str().is_none_or(|w| w == work))
-    }) || exec["unfinished_effects"].as_array().is_some_and(|a| {
+    });
+    let has_outbox = exec["unfinished_effects"].as_array().is_some_and(|a| {
         a.iter().any(|item| {
             item["work"].as_str().is_none_or(|w| w == work) && item["state"] != "uncertain"
         })
-    })
-}
-
-fn has_active_execution(
-    exec: &Value,
-    work: &str,
-    peer: &str,
-    continuation: &Value,
-    peer_accepted: bool,
-) -> bool {
-    exec["inference"].as_array().is_some_and(|a| {
-        a.iter()
-            .any(|item| item["work"].as_str().is_none_or(|w| w == work))
-    }) || (wait_matches_inbox_event_for(continuation, peer, "tool_result", peer, false, peer_accepted)
-        && exec["unfinished_effects"].as_array().is_some_and(|a| {
-            a.iter().any(|item| {
-                item["work"].as_str().is_none_or(|w| w == work) && item["state"] != "uncertain"
-            })
-        }))
+    });
+    execution_keeps_peer_alive(has_inference, has_outbox, continuation["kind"].as_str())
 }
 
 /// True when `op` mutates shared/workspace/persona state or emits a peer-visible
 /// effect, rather than being a pure read-only query (`tools.search`, `asset.list`,
 /// `work.outcomes`, `experience.search`, etc.).
-pub(super) fn is_mutating_or_peer_visible_op(op: &Operation) -> bool {
+fn is_mutating_or_peer_visible_op(op: &Operation) -> bool {
     matches!(
         op.tool.as_str(),
         "asset.save"
@@ -245,7 +231,7 @@ fn asset_feedback_recipient(db: &Connection, op: &Operation) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(super) fn op_event_for_peer(
+fn op_event_for_peer(
     db: &Connection,
     op: &Operation,
     peer: &str,
@@ -312,33 +298,11 @@ fn wakes_peer(
         let Some((kind, target, pub_kind)) = op_event_for_peer(db, op, peer) else {
             return false;
         };
-        wait_matches_inbox_event_for(continuation, peer, kind, &target, true, peer_accepted)
+        wait_matches_inbox_event_for(continuation, peer, kind, &target, true, peer_accepted, true)
             || (peer_accepted
-                && pub_kind.is_some_and(|pk| wait_matches_publication(continuation, &snapshot.actor, pk)))
+                && pub_kind
+                    .is_some_and(|pk| wait_matches_publication(continuation, &snapshot.actor, pk)))
     })
-}
-
-fn has_live_invocation_or_outbox(db: &Connection, work: &str, peer: &str) -> Result<bool> {
-    let active_inv: bool = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM invocations
-            WHERE work = ?1 AND actor = ?2 AND state IN ('prepared', 'dispatched', 'responded')
-        )",
-        params![work, peer],
-        |r| r.get(0),
-    )?;
-    if active_inv {
-        return Ok(true);
-    }
-    let active_outbox: bool = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM outbox
-            WHERE work = ?1 AND actor = ?2 AND state IN ('pending', 'dispatched')
-        )",
-        params![work, peer],
-        |r| r.get(0),
-    )?;
-    Ok(active_outbox)
 }
 
 fn parse_settled_peer<'a>(work: &str, reference: &'a str) -> Option<&'a str> {
@@ -354,13 +318,10 @@ enum CycleState {
     Blocked { reaches_actor: bool },
 }
 
-/// Explicit allowlist of non-peer external wait triggers (operator events,
-/// human-request handles/aliases, outbox/recovery completions, and cross-activity
-/// request returns). Unknown or misspelled event names never bypass deadlock detection.
-fn is_external_wait_event(kind: &str) -> bool {
-    if kind.starts_with("human_request:") || kind.starts_with('$') {
-        return true;
-    }
+/// Unconditional non-peer external wait triggers (operator events and
+/// outbox/recovery completions). Cross-activity `request_*`/`requester_*` events
+/// and `human_request:` handles are gated on actual open request state.
+fn is_unconditional_external_wait_event(kind: &str) -> bool {
     matches!(
         kind,
         "user_message"
@@ -373,7 +334,13 @@ fn is_external_wait_event(kind: &str) -> bool {
             | "tool_result"
             | "uncertain_effect"
             | "recovered_invocation"
-            | "request_return"
+    )
+}
+
+fn is_cross_activity_request_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "request_return"
             | "request_status"
             | "request_reply"
             | "request_delivery"
@@ -396,219 +363,433 @@ fn is_stopped_participation(body: &Value) -> bool {
         || is_inactive_participation(body)
 }
 
-fn is_persona_retired_or_missing(db: &Connection, peer: &str) -> Result<bool> {
-    let Some(rec) = store::head(db, "persona", peer)? else {
-        return Ok(true);
-    };
-    Ok(rec.body["lifecycle"].as_str() == Some("retired"))
-}
-
-fn can_freshly_invite_peer(db: &Connection, work: &str, peer: &str) -> Result<bool> {
-    if store::stopped(db, work, peer)?.is_some() || is_persona_retired_or_missing(db, peer)? {
-        return Ok(false);
-    }
-    let key = format!("{work}/{peer}");
-    let Some(head) = store::head(db, "participation", &key)? else {
-        return Ok(true);
-    };
-    Ok(is_inactive_participation(&head.body))
-}
-
 fn peer_control_is_running(peer_entry: &Value) -> bool {
     peer_entry["execution"]["persona_control"]["state"]
         .as_str()
         .is_none_or(|state| state == "running")
 }
 
-fn peer_is_live_and_running(
-    db: &Connection,
-    work: &str,
-    peer: &str,
-    peer_entry: &Value,
-) -> Result<bool> {
-    if !peer_control_is_running(peer_entry) {
-        return Ok(false);
+fn persona_control_stopped(db: &Connection, peer: &str) -> Result<Option<Value>> {
+    let scope = format!("persona:{peer}");
+    let Some(control) = controls::current(db, &scope)? else {
+        return Ok(None);
+    };
+    if control["state"].as_str().is_some_and(|s| s != "running") {
+        Ok(Some(control))
+    } else {
+        Ok(None)
     }
-    if store::stopped(db, work, peer)?.is_some() {
-        return Ok(false);
-    }
-    if is_persona_retired_or_missing(db, peer)? {
-        return Ok(false);
-    }
-    Ok(true)
 }
 
-fn check_peer_cycle_state(
+enum PeerCycleNode {
+    Alive,
+    BlockedDeadEnd,
+    Waiting { deps: Vec<String> },
+}
+
+struct OpenCrossActivity {
+    work_is_open_child: bool,
+    requesters_with_open_child: HashSet<String>,
+}
+
+#[derive(Default)]
+struct PeerCycleCache {
+    work_loaded: bool,
+    participations: HashMap<String, store::Record>,
+    active_inference_actors: HashSet<String>,
+    active_outbox_actors: HashSet<String>,
+    work_or_global_stopped: bool,
+    stopped_personas: HashSet<String>,
+    active_personas: HashSet<String>,
+    open_cross_activity: Option<OpenCrossActivity>,
+    human_request_open: HashMap<String, bool>,
+    nodes: HashMap<String, PeerCycleNode>,
+    /// Lazily built union of active participants in `snapshot.work` and `peer.invite` targets.
+    active_event_peers: Option<Vec<String>>,
+}
+
+impl PeerCycleCache {
+    fn ensure_work_loaded(&mut self, db: &Connection, work: &str) -> Result<()> {
+        if self.work_loaded {
+            return Ok(());
+        }
+        let prefix = format!("{work}/");
+        for record in store::in_work(db, "participation", work)? {
+            let persona = record.body["persona"]
+                .as_str()
+                .filter(|who| !who.is_empty())
+                .map(str::to_owned)
+                .or_else(|| record.reference.id.strip_prefix(&prefix).map(str::to_owned));
+            if let Some(persona) = persona {
+                self.participations.insert(persona, record);
+            }
+        }
+        {
+            let mut stmt = db.prepare_cached(
+                "SELECT 0, actor FROM invocations
+                  WHERE work = ?1 AND state IN ('prepared', 'dispatched', 'responded')
+                 UNION ALL
+                 SELECT 1, actor FROM outbox
+                  WHERE work = ?1 AND state IN ('pending', 'dispatched')",
+            )?;
+            let mut rows = stmt.query([work])?;
+            while let Some(row) = rows.next()? {
+                let kind: i64 = row.get(0)?;
+                let actor: String = row.get(1)?;
+                if kind == 0 {
+                    self.active_inference_actors.insert(actor);
+                } else {
+                    self.active_outbox_actors.insert(actor);
+                }
+            }
+        }
+        {
+            let work_scope = format!("work:{work}");
+            let mut stmt = db.prepare_cached(
+                "SELECT 'work_dissolved' FROM heads h JOIN objects o ON o.digest = h.digest
+                  WHERE h.kind = 'work' AND h.id = ?1
+                    AND json_valid(CAST(o.bytes AS TEXT))
+                    AND json_extract(CAST(o.bytes AS TEXT), '$.phase') = 'dissolved'
+                 UNION ALL
+                 SELECT scope FROM controls
+                  WHERE state != 'running'
+                    AND (scope IN ('global', ?2) OR scope LIKE 'persona:%')",
+            )?;
+            let mut rows = stmt.query(params![work, work_scope])?;
+            while let Some(row) = rows.next()? {
+                let scope: String = row.get(0)?;
+                if let Some(persona) = scope.strip_prefix("persona:") {
+                    self.stopped_personas.insert(persona.to_owned());
+                } else {
+                    self.work_or_global_stopped = true;
+                }
+            }
+        }
+        {
+            let mut stmt = db.prepare_cached(
+                "SELECT h.id FROM heads h JOIN objects o ON o.digest = h.digest
+                  WHERE h.kind = 'persona'
+                    AND (NOT json_valid(CAST(o.bytes AS TEXT))
+                         OR COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.lifecycle'), '') != 'retired')",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                self.active_personas.insert(row.get(0)?);
+            }
+        }
+        self.work_loaded = true;
+        Ok(())
+    }
+
+    fn is_stopped(&self, peer: &str) -> bool {
+        self.work_or_global_stopped || self.stopped_personas.contains(peer)
+    }
+
+    fn is_persona_retired_or_missing(&self, peer: &str) -> bool {
+        !self.active_personas.contains(peer)
+    }
+
+    fn can_freshly_invite_peer(&self, peer: &str) -> bool {
+        if self.is_stopped(peer) || self.is_persona_retired_or_missing(peer) {
+            return false;
+        }
+        self.participations
+            .get(peer)
+            .is_none_or(|head| is_inactive_participation(&head.body))
+    }
+
+    fn peer_is_live_and_running(&self, peer: &str, peer_entry: &Value) -> bool {
+        peer_control_is_running(peer_entry)
+            && !self.is_stopped(peer)
+            && !self.is_persona_retired_or_missing(peer)
+    }
+
+    fn db_execution_keeps_peer_alive(&self, peer: &str, continuation_kind: &str) -> bool {
+        execution_keeps_peer_alive(
+            self.active_inference_actors.contains(peer),
+            self.active_outbox_actors.contains(peer),
+            Some(continuation_kind),
+        )
+    }
+
+    fn has_open_cross_activity_request(
+        &mut self,
+        db: &Connection,
+        work: &str,
+        actor: &str,
+    ) -> Result<bool> {
+        if self.open_cross_activity.is_none() {
+            let mut stmt = db.prepare_cached(
+                "SELECT CASE WHEN v.id = ?1 THEN '' ELSE i.actor END
+                 FROM versions v
+                 JOIN invocations i ON i.id = v.invocation
+                 JOIN heads h ON h.kind = 'work' AND h.id = v.id
+                 JOIN objects o ON o.digest = h.digest
+                 WHERE v.kind = 'work' AND v.revision = 1 AND i.state = 'accepted'
+                   AND json_valid(CAST(o.bytes AS TEXT))
+                   AND json_extract(CAST(o.bytes AS TEXT), '$.phase') = 'open'
+                   AND (v.id = ?1 OR i.work = ?1)",
+            )?;
+            let mut work_is_open_child = false;
+            let mut requesters_with_open_child = HashSet::new();
+            let mut rows = stmt.query([work])?;
+            while let Some(row) = rows.next()? {
+                let who: String = row.get(0)?;
+                if who.is_empty() {
+                    work_is_open_child = true;
+                } else {
+                    requesters_with_open_child.insert(who);
+                }
+            }
+            self.open_cross_activity = Some(OpenCrossActivity {
+                work_is_open_child,
+                requesters_with_open_child,
+            });
+        }
+        let state = self
+            .open_cross_activity
+            .as_ref()
+            .expect("open_cross_activity initialized above");
+        Ok(state.work_is_open_child || state.requesters_with_open_child.contains(actor))
+    }
+
+    fn is_open_human_request_handle(
+        &mut self,
+        db: &Connection,
+        work: &str,
+        trigger: &str,
+    ) -> Result<bool> {
+        let Some((id, _rev)) = trigger
+            .strip_prefix("human_request:")
+            .and_then(|rest| rest.rsplit_once('@'))
+            .filter(|(id, rev)| !id.is_empty() && rev.parse::<i64>().is_ok_and(|r| r > 0))
+        else {
+            return Ok(false);
+        };
+        if let Some(&open) = self.human_request_open.get(id) {
+            return Ok(open);
+        }
+        let open = store::head(db, "human_request", id)?.is_some_and(|head| {
+            head.body["work"] == work
+                && matches!(head.body["state"].as_str(), Some("open" | "in_progress"))
+        });
+        self.human_request_open.insert(id.to_owned(), open);
+        Ok(open)
+    }
+}
+
+fn has_live_external_wait_event(
+    db: &Connection,
+    snapshot: &Snapshot,
+    ops: &[Operation],
+    who: &str,
+    on_events: &[String],
+    cache: &mut PeerCycleCache,
+) -> Result<bool> {
+    let is_actor = who == snapshot.actor;
+    for ev in on_events {
+        if is_unconditional_external_wait_event(ev) {
+            return Ok(true);
+        }
+        if let Some(alias) = ev.strip_prefix('$') {
+            if is_actor
+                && ops.iter().any(|op| {
+                    matches!(op.tool.as_str(), "human.request" | "human.issue_packet")
+                        && op.id == alias
+                })
+            {
+                return Ok(true);
+            }
+        } else if ev.starts_with("human_request:") {
+            if cache.is_open_human_request_handle(db, &snapshot.work, ev)? {
+                return Ok(true);
+            }
+        } else if is_cross_activity_request_event(ev) {
+            let actor_opens = is_actor
+                && ops
+                    .iter()
+                    .any(|op| matches!(op.tool.as_str(), "work.request" | "work.respond"));
+            if actor_opens || cache.has_open_cross_activity_request(db, &snapshot.work, who)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn resolve_active_event_peers<'a>(
+    ops: &[Operation],
+    cache: &'a mut PeerCycleCache,
+) -> &'a [String] {
+    if cache.active_event_peers.is_none() {
+        let mut peers = BTreeSet::<String>::new();
+        for (persona, record) in &cache.participations {
+            if !is_inactive_participation(&record.body) && !persona.is_empty() {
+                peers.insert(persona.clone());
+            }
+        }
+        for op in ops.iter().filter(|op| op.tool == "peer.invite") {
+            if let Some(invited) = op.input["persona"].as_str().filter(|who| !who.is_empty()) {
+                peers.insert(invited.to_owned());
+            }
+        }
+        cache.active_event_peers = Some(peers.into_iter().collect());
+    }
+    cache.active_event_peers.as_deref().unwrap_or(&[])
+}
+
+fn ensure_peer_cycle_node<'a>(
     db: &Connection,
     snapshot: &Snapshot,
     ops: &[Operation],
     peer: &str,
-    visiting: &mut BTreeSet<String>,
-) -> Result<CycleState> {
-    if peer == snapshot.actor {
-        return Ok(CycleState::Blocked {
-            reaches_actor: true,
-        });
+    cache: &'a mut PeerCycleCache,
+) -> Result<&'a PeerCycleNode> {
+    if !cache.nodes.contains_key(peer) {
+        let node = classify_peer_cycle_node(db, snapshot, ops, peer, cache)?;
+        cache.nodes.insert(peer.to_owned(), node);
     }
-    if !visiting.insert(peer.to_owned()) {
-        return Ok(CycleState::Blocked {
-            reaches_actor: false,
-        });
+    Ok(&cache.nodes[peer])
+}
+
+fn classify_peer_cycle_node(
+    db: &Connection,
+    snapshot: &Snapshot,
+    ops: &[Operation],
+    peer: &str,
+    cache: &mut PeerCycleCache,
+) -> Result<PeerCycleNode> {
+    cache.ensure_work_loaded(db, &snapshot.work)?;
+    if cache.is_stopped(peer) || cache.is_persona_retired_or_missing(peer) {
+        return Ok(PeerCycleNode::BlockedDeadEnd);
     }
-    let result = (|| -> Result<CycleState> {
-        if store::stopped(db, &snapshot.work, peer)?.is_some()
-            || is_persona_retired_or_missing(db, peer)?
+    let Some(head) = cache.participations.get(peer) else {
+        return Ok(
+            if ops
+                .iter()
+                .any(|op| op.tool == "peer.invite" && op.input["persona"] == peer)
+            {
+                PeerCycleNode::Alive
+            } else {
+                PeerCycleNode::BlockedDeadEnd
+            },
+        );
+    };
+    if is_inactive_participation(&head.body) {
+        return Ok(
+            if ops
+                .iter()
+                .any(|op| op.tool == "peer.invite" && op.input["persona"] == peer)
+            {
+                PeerCycleNode::Alive
+            } else {
+                PeerCycleNode::BlockedDeadEnd
+            },
+        );
+    }
+    let head_body = head.body.clone();
+    let part: Participation = serde_json::from_value(head_body.clone())?;
+    if part.pending_resume.is_some() {
+        return Ok(PeerCycleNode::Alive);
+    }
+    let Continuation::Wait {
+        wake_at_unix,
+        on_events,
+        on_peer_settled,
+        on_peer_publication,
+        ..
+    } = &part.continuation
+    else {
+        if matches!(part.continuation, Continuation::Stop { .. })
+            && !cache.db_execution_keeps_peer_alive(peer, "stop")
         {
-            return Ok(CycleState::Blocked {
-                reaches_actor: false,
-            });
+            return Ok(PeerCycleNode::BlockedDeadEnd);
         }
-        let key = format!("{}/{peer}", snapshot.work);
-        let Some(head) = store::head(db, "participation", &key)? else {
-            if ops
-                .iter()
-                .any(|op| op.tool == "peer.invite" && op.input["persona"] == peer)
-            {
-                return Ok(CycleState::Alive);
-            }
-            return Ok(CycleState::Blocked {
-                reaches_actor: false,
-            });
-        };
-        if is_inactive_participation(&head.body) {
-            if ops
-                .iter()
-                .any(|op| op.tool == "peer.invite" && op.input["persona"] == peer)
-            {
-                return Ok(CycleState::Alive);
-            }
-            return Ok(CycleState::Blocked {
-                reaches_actor: false,
-            });
-        }
-        let part: Participation = serde_json::from_value(head.body.clone())?;
-        if part.pending_resume.is_some() {
-            return Ok(CycleState::Alive);
-        }
-        let Continuation::Wait {
-            wake_at_unix,
-            on_events,
-            on_peer_settled,
-            on_peer_publication,
-            ..
-        } = &part.continuation
-        else {
-            if matches!(part.continuation, Continuation::Stop { .. })
-                && !has_live_invocation_or_outbox(db, &snapshot.work, peer)?
-            {
-                return Ok(CycleState::Blocked {
-                    reaches_actor: false,
-                });
-            }
-            return Ok(CycleState::Alive);
-        };
-        if wake_at_unix.is_some() {
-            return Ok(CycleState::Alive);
-        }
-        if has_live_invocation_or_outbox(db, &snapshot.work, peer)? {
-            return Ok(CycleState::Alive);
-        }
-        if store::wait_signal(db, &part)?.is_some() {
-            return Ok(CycleState::Alive);
-        }
-        if wakes_peer(
+        return Ok(PeerCycleNode::Alive);
+    };
+    if wake_at_unix.is_some()
+        || cache.db_execution_keeps_peer_alive(peer, "wait")
+        || store::wait_signal(db, &part)?.is_some()
+        || wakes_peer(
             db,
             ops,
             snapshot,
             peer,
-            &head.body["continuation"],
+            &head_body["continuation"],
             part.accepted,
-        ) {
-            return Ok(CycleState::Alive);
+        )
+        || has_live_external_wait_event(db, snapshot, ops, peer, on_events, cache)?
+    {
+        return Ok(PeerCycleNode::Alive);
+    }
+    let mut deps = BTreeSet::<String>::new();
+    for watch in on_peer_publication {
+        if !watch.peer.is_empty() && watch.peer != peer {
+            deps.insert(watch.peer.clone());
         }
-        if on_events.iter().any(|ev| is_external_wait_event(ev)) {
-            return Ok(CycleState::Alive);
-        }
-        let mut deps = BTreeSet::<String>::new();
-        for watch in on_peer_publication {
-            if !watch.peer.is_empty() && watch.peer != peer {
-                deps.insert(watch.peer.clone());
+    }
+    for basis in on_peer_settled {
+        if let Some(target) = parse_settled_peer(&snapshot.work, basis) {
+            if target != peer {
+                deps.insert(target.to_owned());
             }
         }
-        for basis in on_peer_settled {
-            if let Some(target) = parse_settled_peer(&snapshot.work, basis) {
-                if target != peer {
-                    deps.insert(target.to_owned());
-                }
+    }
+    if !on_events.is_empty() {
+        for other in resolve_active_event_peers(ops, cache) {
+            if other != peer {
+                deps.insert(other.clone());
             }
         }
-        if !on_events.is_empty() {
-            for record in store::in_work(db, "participation", &snapshot.work)? {
-                if record.body["declined"] == true
-                    || !record.body["departure"].is_null()
-                    || !record.body["closed_by_activity"].is_null()
-                {
-                    continue;
-                }
-                if let Some(other) = record.body["persona"]
-                    .as_str()
-                    .filter(|who| !who.is_empty() && *who != peer)
-                {
-                    deps.insert(other.to_owned());
-                }
-            }
-            for op in ops.iter().filter(|op| op.tool == "peer.invite") {
-                if let Some(invited) = op.input["persona"]
-                    .as_str()
-                    .filter(|who| !who.is_empty() && *who != peer)
-                {
-                    deps.insert(invited.to_owned());
-                }
-            }
-        }
-        let genuinely_unfiltered =
-            on_events.is_empty() && on_peer_settled.is_empty() && on_peer_publication.is_empty();
-        if deps.is_empty() {
-            return Ok(if genuinely_unfiltered {
-                CycleState::Alive
-            } else {
-                CycleState::Blocked {
-                    reaches_actor: false,
-                }
-            });
-        }
-        let mut reaches_actor = false;
-        for dep in deps {
-            match check_peer_cycle_state(db, snapshot, ops, &dep, visiting)? {
-                CycleState::Alive => return Ok(CycleState::Alive),
-                CycleState::Blocked {
-                    reaches_actor: dep_reaches,
-                } => {
-                    reaches_actor |= dep_reaches;
-                }
-            }
-        }
-        Ok(CycleState::Blocked { reaches_actor })
-    })();
-    visiting.remove(peer);
-    result
+    }
+    let genuinely_unfiltered =
+        on_events.is_empty() && on_peer_settled.is_empty() && on_peer_publication.is_empty();
+    if deps.is_empty() {
+        return Ok(if genuinely_unfiltered {
+            PeerCycleNode::Alive
+        } else {
+            PeerCycleNode::BlockedDeadEnd
+        });
+    }
+    Ok(PeerCycleNode::Waiting {
+        deps: deps.into_iter().collect(),
+    })
 }
 
-fn has_open_cross_activity_request(db: &Connection, work: &str, actor: &str) -> Result<bool> {
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM versions v
-            JOIN invocations i ON i.id = v.invocation
-            JOIN heads h ON h.kind = 'work' AND h.id = v.id
-            JOIN objects o ON o.digest = h.digest
-            WHERE v.kind = 'work' AND v.revision = 1 AND i.state = 'accepted'
-              AND json_extract(CAST(o.bytes AS TEXT), '$.phase') = 'open'
-              AND (v.id = ?1 OR (i.work = ?1 AND i.actor = ?2))
-        )",
-        params![work, actor],
-        |r| r.get(0),
-    )?;
-    Ok(exists)
+fn check_peers_cycle_state<'a>(
+    db: &Connection,
+    snapshot: &Snapshot,
+    ops: &[Operation],
+    roots: impl IntoIterator<Item = &'a str>,
+    cache: &mut PeerCycleCache,
+) -> Result<CycleState> {
+    let mut visited = HashSet::<String>::new();
+    let mut initial: Vec<String> = roots
+        .into_iter()
+        .filter(|p| visited.insert((*p).to_owned()))
+        .map(str::to_owned)
+        .collect();
+    initial.reverse(); // preserve lexicographical DFS pop order
+    let mut stack = initial;
+    let mut reaches_actor = false;
+    while let Some(peer) = stack.pop() {
+        if peer == snapshot.actor {
+            reaches_actor = true;
+            continue;
+        }
+        match ensure_peer_cycle_node(db, snapshot, ops, &peer, cache)? {
+            PeerCycleNode::Alive => return Ok(CycleState::Alive),
+            PeerCycleNode::BlockedDeadEnd => {}
+            PeerCycleNode::Waiting { deps } => {
+                for dep in deps.iter().rev() {
+                    if visited.insert(dep.clone()) {
+                        stack.push(dep.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(CycleState::Blocked { reaches_actor })
 }
 
 /// Bind choices to the roster in the input, not the roster at adoption.
@@ -618,7 +799,7 @@ fn has_open_cross_activity_request(db: &Connection, work: &str, actor: &str) -> 
 /// come from that edition, and rejects live circular or deadlocked peer-only
 /// waits where watched/active peers are blocked with no active outbox/timer and
 /// no operation in this turn waking them (unless this wait itself sets
-/// `wake_at_unix` or a non-peer event wake in `on_events`).
+/// `wake_at_unix` or a live non-peer event wake in `on_events`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_with_ops_at(
     db: &Connection,
@@ -630,22 +811,47 @@ pub(super) fn validate_with_ops_at(
     operations: &[Operation],
     adopt_now: i64,
 ) -> Result<()> {
+    if let Some(t) = wake_at_unix {
+        if !is_future_wake(t, snapshot, adopt_now) {
+            let snapshot_now = snapshot.data["now_unix"].as_i64().unwrap_or(adopt_now);
+            return Err(failure(format!(
+                "continuation.wake_at_unix must be omitted or null (to wait for peer/user events), or a future Unix timestamp strictly after both now_unix + {MIN_FUTURE_WAKE_SECS} and current time ({adopt_now}) so timers do not immediately spin-wake (got wake_at_unix={t}, now_unix={snapshot_now})"
+            )));
+        }
+    }
+    for kind in on_events {
+        if kind.trim().is_empty() {
+            return Err(failure("Use nonblank event kinds for wait.on_events"));
+        }
+        if kind.starts_with("human_request:") || kind.starts_with('$') {
+            continue;
+        }
+        if !store::is_known_wait_event_filter(kind) {
+            return Err(failure(format!(
+                "Unknown wait.on_events filter {kind:?}. Use known event filters such as \"user_message\", \"peer_message\", \"room_update\", \"delivery\", \"package_review\", \"result_review\", \"outcome_changed\", \"agreement\", \"tool_result\", \"human_request_progress\", \"request_return\", \"request_status\", or a human_request:<id>@<rev> handle (for peer publications use continuation.on_peer_publication; for peer settlement use continuation.on_peer_settled)."
+            )));
+        }
+    }
+
+    let mut cycle_cache = PeerCycleCache::default();
+    let mut actor_already_accepted = false;
     if !on_peer_publication.is_empty() {
-        let actor_accepted = store::head(
-            db,
-            "participation",
-            &format!("{}/{}", snapshot.work, snapshot.actor),
-        )?
-        .is_some_and(|r| r.body["accepted"] == true)
+        cycle_cache.ensure_work_loaded(db, &snapshot.work)?;
+        actor_already_accepted = cycle_cache
+            .participations
+            .get(&snapshot.actor)
+            .is_some_and(|r| r.body["accepted"] == true);
+        let actor_accepted = actor_already_accepted
             || operations
                 .iter()
                 .any(|op| op.tool == "peer.respond" && op.input["accept"] == true);
         if !actor_accepted {
             return Err(failure(
-                "Cannot wait on on_peer_publication before accepting your invitation (accepted: false). Call peer.respond({\"accept\": true, ...}) first, or wait on [\"user_message\", \"peer_message\"] if awaiting clarification.",
+                "Cannot wait on on_peer_publication before accepting your invitation (accepted: false). Call peer.respond({\"accept\": true, ...}) first, or claim a distinct work.outcome slice and launch provisional work.",
             ));
         }
     }
+
     let active_peers = || {
         tray::peers_or_participants(&snapshot.data)
             .iter()
@@ -655,85 +861,134 @@ pub(super) fn validate_with_ops_at(
                         .as_str()
                         .is_some_and(|who| !who.is_empty() && who != snapshot.actor)
                     && p["participating"] != false
-                    && p["declined"] == false
+                    && p["declined"].as_bool() != Some(true)
                     && p["departure"].is_null()
                     && p["closed_by_activity"].is_null()
             })
     };
     let accepted_peers = || active_peers().filter(|p| p["accepted"] == true);
-    for basis in on_peer_settled {
-        let mut matched = false;
-        for p in accepted_peers() {
-            let Some(peer) = p["persona"].as_str() else {
-                continue;
-            };
-            if tray::peer_participation_ref(p) != Some(basis.as_str()) {
-                continue;
-            }
-            if !peer_is_live_and_running(db, &snapshot.work, peer, p)? {
-                continue;
-            }
-            let peer_accepted = p["accepted"] == true;
-            if p["continuation"]["kind"] == "ready"
-                || p["resume_requested"] == true
-                || (p["continuation"]["kind"] == "wait"
-                    && (has_active_execution(
-                        &p["execution"],
-                        &snapshot.work,
-                        peer,
-                        &p["continuation"],
-                        peer_accepted,
-                    ) || wakes_peer(
-                        db,
-                        operations,
-                        snapshot,
-                        peer,
-                        &p["continuation"],
-                        peer_accepted,
-                    )))
-            {
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
-            return Err(failure("Use the exact participation reference of a running (non-paused, non-canceled, non-retired) accepted peer who is ready, has resume_requested=true, or is waiting with active execution in this activity or a state-mutating/peer-visible operation in this decision that actually matches that peer's wait filters (on_events / on_peer_publication / on_peer_settled). An unresumed stopped, paused, canceled, or retired peer, or a waiting peer whose wait filter will not wake on your operations, has not undertaken another decision."));
-        }
-    }
-    for publication in on_peer_publication {
-        let invited_same_turn = !publication.peer.is_empty()
-            && publication.peer != snapshot.actor
-            && operations
-                .iter()
-                .any(|op| op.tool == "peer.invite" && op.input["persona"] == publication.peer)
-            && can_freshly_invite_peer(db, &snapshot.work, &publication.peer)?;
-        let mut viable = invited_same_turn;
-        if !viable {
-            for p in active_peers() {
+
+    if !on_peer_settled.is_empty() {
+        cycle_cache.ensure_work_loaded(db, &snapshot.work)?;
+        for basis in on_peer_settled {
+            let mut matched = false;
+            for p in accepted_peers() {
                 let Some(peer) = p["persona"].as_str() else {
                     continue;
                 };
-                if peer != publication.peer {
+                if tray::peer_participation_ref(p) != Some(basis.as_str()) {
                     continue;
                 }
-                if !peer_is_live_and_running(db, &snapshot.work, peer, p)? {
+                if !cycle_cache.peer_is_live_and_running(peer, p) {
                     continue;
                 }
-                if p["continuation"]["kind"] != "stop"
+                let peer_accepted = p["accepted"] == true;
+                if p["continuation"]["kind"] == "ready"
                     || p["resume_requested"] == true
-                    || has_active_inference_or_outbox(&p["execution"], &snapshot.work)
+                    || (p["continuation"]["kind"] == "wait"
+                        && (snapshot_execution_keeps_peer_alive(
+                            &p["execution"],
+                            &snapshot.work,
+                            &p["continuation"],
+                        ) || wakes_peer(
+                            db,
+                            operations,
+                            snapshot,
+                            peer,
+                            &p["continuation"],
+                            peer_accepted,
+                        )))
                 {
-                    viable = true;
+                    matched = true;
                     break;
                 }
             }
-        }
-        if !viable {
-            return Err(failure("For on_peer_publication, name a running (non-paused, non-canceled, non-retired) accepted or invited peer from this activity who is ready, waiting, has resume_requested=true, or has active execution (or invite them in this decision). A publication watch does not resume an unresumed stopped, paused, canceled, or retired peer."));
+            if !matched {
+                return Err(failure("Use the exact participation reference of a running (non-paused, non-canceled, non-retired) accepted peer who is ready, has resume_requested=true, or is waiting with active execution in this activity or a state-mutating/peer-visible operation in this decision that actually matches that peer's wait filters (on_events / on_peer_publication / on_peer_settled). An unresumed stopped, paused, canceled, or retired peer, or a waiting peer whose wait filter will not wake on your operations, has not undertaken another decision."));
+            }
         }
     }
+
+    if !on_peer_publication.is_empty() {
+        cycle_cache.ensure_work_loaded(db, &snapshot.work)?;
+        for publication in on_peer_publication {
+            let invited_same_turn = !publication.peer.is_empty()
+                && publication.peer != snapshot.actor
+                && operations
+                    .iter()
+                    .any(|op| op.tool == "peer.invite" && op.input["persona"] == publication.peer)
+                && cycle_cache.can_freshly_invite_peer(&publication.peer);
+            let mut viable = invited_same_turn;
+            if !viable {
+                for p in active_peers() {
+                    let Some(peer) = p["persona"].as_str() else {
+                        continue;
+                    };
+                    if peer != publication.peer {
+                        continue;
+                    }
+                    if !cycle_cache.peer_is_live_and_running(peer, p) {
+                        continue;
+                    }
+                    if matches!(p["continuation"]["kind"].as_str(), Some("ready" | "wait"))
+                        || p["resume_requested"] == true
+                        || snapshot_execution_keeps_peer_alive(
+                            &p["execution"],
+                            &snapshot.work,
+                            &p["continuation"],
+                        )
+                    {
+                        viable = true;
+                        break;
+                    }
+                }
+            }
+            if !viable {
+                return Err(failure("For on_peer_publication, name a running (non-paused, non-canceled, non-retired) accepted or invited peer from this activity who is ready, waiting, has resume_requested=true, or has active execution (or invite them in this decision). A publication watch does not resume an unresumed stopped, paused, canceled, or retired peer."));
+            }
+        }
+    }
+
     let has_external_wake = wake_at_unix.is_some_and(|t| is_future_wake(t, snapshot, adopt_now))
-        || on_events.iter().any(|ev| is_external_wait_event(ev));
+        || has_live_external_wait_event(
+            db,
+            snapshot,
+            operations,
+            &snapshot.actor,
+            on_events,
+            &mut cycle_cache,
+        )?;
+
+    let mut cached_hp_arrival: Option<bool> = None;
+    let mut cached_events_arrival: Option<bool> = None;
+    let mut get_hp_arrival = || -> Result<bool> {
+        if let Some(v) = cached_hp_arrival {
+            return Ok(v);
+        }
+        let v = store::has_high_priority_arrival(
+            db,
+            &snapshot.work,
+            &snapshot.actor,
+            snapshot.cursor,
+        )?;
+        cached_hp_arrival = Some(v);
+        Ok(v)
+    };
+    let mut get_events_arrival = || -> Result<bool> {
+        if let Some(v) = cached_events_arrival {
+            return Ok(v);
+        }
+        let v = store::has_arrival(
+            db,
+            &snapshot.work,
+            &snapshot.actor,
+            snapshot.cursor,
+            on_events,
+        )?;
+        cached_events_arrival = Some(v);
+        Ok(v)
+    };
+
     if !on_peer_publication.is_empty() && !has_external_wake {
         let watched: BTreeSet<&str> = on_peer_publication
             .iter()
@@ -741,69 +996,65 @@ pub(super) fn validate_with_ops_at(
             .filter(|&peer| !peer.is_empty() && peer != snapshot.actor)
             .collect();
         if !watched.is_empty() {
-            let mut all_blocked_in_cycle = true;
-            let mut any_reaches_actor = false;
-            for peer in &watched {
-                let mut visiting = BTreeSet::new();
-                match check_peer_cycle_state(db, snapshot, operations, peer, &mut visiting)? {
-                    CycleState::Alive => {
-                        all_blocked_in_cycle = false;
-                        break;
-                    }
-                    CycleState::Blocked { reaches_actor } => {
-                        any_reaches_actor |= reaches_actor;
-                    }
+            let already_has_arrival = publication_event_for(
+                db,
+                &snapshot.work,
+                &snapshot.actor,
+                actor_already_accepted,
+                snapshot.cursor,
+                on_peer_publication,
+            )?
+            .is_some()
+                || get_hp_arrival()?
+                || (!on_events.is_empty() && get_events_arrival()?);
+            if !already_has_arrival {
+                if let CycleState::Blocked {
+                    reaches_actor: any_reaches_actor,
+                } = check_peers_cycle_state(
+                    db,
+                    snapshot,
+                    operations,
+                    watched.iter().copied(),
+                    &mut cycle_cache,
+                )? {
+                    let names: Vec<&str> = watched.into_iter().collect();
+                    let detail = if any_reaches_actor {
+                        format!(
+                            "watched peer(s) [{}] are already waiting in a live dependency cycle reaching {} with no active outbox/timer and no operation in this turn waking them",
+                            names.join(", "),
+                            snapshot.actor
+                        )
+                    } else {
+                        format!(
+                            "watched peer(s) [{}] are all blocked, stopped, paused, or retired with no active outbox/timer and no operation in this turn waking them",
+                            names.join(", ")
+                        )
+                    };
+                    return Err(failure(format!(
+                        "Peer publication wait rejected (deadlock): {detail}. Advance your own work, emit an operation that wakes a peer, add \"user_message\" to on_events, set wake_at_unix, or stop instead."
+                    )));
                 }
-            }
-            if all_blocked_in_cycle {
-                let names: Vec<&str> = watched.into_iter().collect();
-                let detail = if any_reaches_actor {
-                    format!(
-                        "watched peer(s) [{}] are already waiting in a live dependency cycle reaching {} with no active outbox/timer and no operation in this turn waking them",
-                        names.join(", "),
-                        snapshot.actor
-                    )
-                } else {
-                    format!(
-                        "watched peer(s) [{}] are all blocked, stopped, paused, or retired with no active outbox/timer and no operation in this turn waking them",
-                        names.join(", ")
-                    )
-                };
-                return Err(failure(format!(
-                    "Peer publication wait rejected (deadlock): {detail}. Advance your own work, emit an operation that wakes a peer, add \"user_message\" to on_events, set wake_at_unix, or stop instead."
-                )));
             }
         }
     }
+
     if !on_events.is_empty() && !has_external_wake {
         let cross_activity = operations
             .iter()
             .any(|op| matches!(op.tool.as_str(), "work.request" | "work.respond"))
-            || has_open_cross_activity_request(db, &snapshot.work, &snapshot.actor)?;
-        let already_has_arrival = store::has_arrival(
-            db,
-            &snapshot.work,
-            &snapshot.actor,
-            snapshot.cursor,
-            on_events,
-        )? || store::has_high_priority_arrival(
-            db,
-            &snapshot.work,
-            &snapshot.actor,
-            snapshot.cursor,
-        )?;
+            || cycle_cache.has_open_cross_activity_request(db, &snapshot.work, &snapshot.actor)?;
+        let already_has_arrival = get_events_arrival()? || get_hp_arrival()?;
         if !cross_activity && !already_has_arrival {
+            cycle_cache.ensure_work_loaded(db, &snapshot.work)?;
             let mut candidates = BTreeSet::<String>::new();
-            for record in store::in_work(db, "participation", &snapshot.work)? {
-                if is_inactive_participation(&record.body) {
+            for (other, record) in &cycle_cache.participations {
+                if is_inactive_participation(&record.body)
+                    || other.is_empty()
+                    || *other == snapshot.actor
+                {
                     continue;
                 }
-                if let Some(other) = record.body["persona"]
-                    .as_str()
-                    .filter(|who| !who.is_empty() && *who != snapshot.actor)
-                {
-                    candidates.insert(other.to_owned());
-                }
+                candidates.insert(other.clone());
             }
             for op in operations.iter().filter(|op| op.tool == "peer.invite") {
                 if let Some(invited) = op.input["persona"]
@@ -813,21 +1064,15 @@ pub(super) fn validate_with_ops_at(
                     candidates.insert(invited.to_owned());
                 }
             }
-            let mut any_alive = false;
-            let mut any_reaches_actor = false;
-            for peer in &candidates {
-                let mut visiting = BTreeSet::new();
-                match check_peer_cycle_state(db, snapshot, operations, peer, &mut visiting)? {
-                    CycleState::Alive => {
-                        any_alive = true;
-                        break;
-                    }
-                    CycleState::Blocked { reaches_actor } => {
-                        any_reaches_actor |= reaches_actor;
-                    }
-                }
-            }
-            if !any_alive {
+            if let CycleState::Blocked {
+                reaches_actor: any_reaches_actor,
+            } = check_peers_cycle_state(
+                db,
+                snapshot,
+                operations,
+                candidates.iter().map(String::as_str),
+                &mut cycle_cache,
+            )? {
                 let detail = if candidates.is_empty() {
                     "no other active or invited peer exists in this activity".to_owned()
                 } else {
@@ -894,18 +1139,18 @@ fn matches_issue(
     Ok(own && notice == watch.kind.notice(reference, b))
 }
 
-/// Match the unread public notice, not the current delivery library, a private
-/// copy, or a promise in a message. Use the chooser's inbox cursor, so issues
-/// committed while it was thinking are neither missed nor consumed here.
-pub(super) fn publication_event(
+fn publication_event_for(
     db: &Connection,
-    part: &Participation,
+    work: &str,
+    persona: &str,
+    accepted: bool,
+    cursor: i64,
     publications: &[PeerPublication],
 ) -> Result<Option<i64>> {
-    if !part.accepted || publications.is_empty() {
+    if !accepted || publications.is_empty() {
         return Ok(None);
     }
-    let Some(acceptance_seq) = store::latest_acceptance_seq(db, &part.work, &part.persona)? else {
+    let Some(acceptance_seq) = store::latest_acceptance_seq(db, work, persona)? else {
         return Ok(None);
     };
     let mut query = db.prepare_cached(
@@ -914,20 +1159,18 @@ pub(super) fn publication_event(
           AND i.work=e.work AND i.actor=e.actor AND i.state='accepted'
           AND EXISTS(SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?5
                      AND j.kind='invitation' AND j.seq<=e.seq)
-          AND NOT EXISTS(SELECT 1 FROM events old WHERE old.work=e.work AND old.target='*'
-                     AND old.seq<e.seq AND old.kind=e.kind AND old.digest=e.digest
-                     AND old.actor=e.actor AND old.invocation=e.invocation)",
+        ORDER BY e.seq ASC",
     )?;
     for trigger in publications {
-        if trigger.peer == part.persona {
+        if trigger.peer == persona {
             continue;
         }
         let mut rows = query.query(params![
-            part.work,
-            part.cursor,
+            work,
+            cursor,
             trigger.peer,
             trigger.kind.event(),
-            part.persona,
+            persona,
             acceptance_seq
         ])?;
         while let Some(row) = rows.next()? {
@@ -936,7 +1179,7 @@ pub(super) fn publication_event(
             if matches_issue(
                 db,
                 trigger,
-                &part.work,
+                work,
                 row.get_ref(1)?.as_str()?,
                 row.get_ref(0)?.as_str()?,
             )
@@ -949,9 +1192,109 @@ pub(super) fn publication_event(
     Ok(None)
 }
 
+/// Match the unread public notice, not the current delivery library, a private
+/// copy, or a promise in a message. Use the chooser's inbox cursor, so issues
+/// committed while it was thinking are neither missed nor consumed here.
+pub(super) fn publication_event(
+    db: &Connection,
+    part: &Participation,
+    publications: &[PeerPublication],
+) -> Result<Option<i64>> {
+    publication_event_for(
+        db,
+        &part.work,
+        &part.persona,
+        part.accepted,
+        part.cursor,
+        publications,
+    )
+}
+
+/// Record each watched peer's observed participation revision from `snapshot`
+/// so `publication_peer_stopped_ref` avoids deserializing `Snapshot` during
+/// wait-signal polling. Freshly invited peers absent from `snapshot` are omitted
+/// so `publication_peer_stopped_ref` falls back cleanly to the wait write rowid.
+pub(super) fn publication_basis_revisions(
+    snapshot: &Snapshot,
+    on_peer_publication: &[PeerPublication],
+) -> BTreeMap<String, i64> {
+    let watched: BTreeSet<&str> = on_peer_publication
+        .iter()
+        .map(|w| w.peer.as_str())
+        .filter(|&p| !p.is_empty() && p != snapshot.actor)
+        .collect();
+    let mut bases = BTreeMap::new();
+    if watched.is_empty() {
+        return bases;
+    }
+    for entry in tray::peers_or_participants(&snapshot.data) {
+        let Some(peer) = entry["persona"].as_str() else {
+            continue;
+        };
+        if !watched.contains(peer) {
+            continue;
+        }
+        let rev = tray::peer_participation_ref(entry)
+            .and_then(|r| r.rsplit_once('@'))
+            .and_then(|(_, rev)| rev.parse::<i64>().ok())
+            .or_else(|| entry["participation_revision"].as_i64())
+            .filter(|&rev| rev > 0);
+        if let Some(rev) = rev {
+            bases.insert(peer.to_owned(), rev);
+        }
+    }
+    bases
+}
+
+#[derive(Clone, Copy)]
+struct StopFlags {
+    stopped: bool,
+    closed: bool,
+    departed: bool,
+}
+
+impl StopFlags {
+    fn from_body(body: &Value) -> Self {
+        Self {
+            stopped: is_stopped_participation(body),
+            closed: !body["closed_by_activity"].is_null(),
+            departed: !body["departure"].is_null(),
+        }
+    }
+
+    fn initial() -> Self {
+        Self {
+            stopped: false,
+            closed: false,
+            departed: false,
+        }
+    }
+}
+
+fn load_stop_flags_at_revision(
+    db: &Connection,
+    peer_id: &str,
+    revision: i64,
+) -> Result<StopFlags> {
+    if revision < 1 {
+        return Ok(StopFlags::initial());
+    }
+    let digest: Option<String> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT digest FROM versions WHERE kind = 'participation' AND id = ?1 AND revision = ?2",
+        )?;
+        stmt.query_row(params![peer_id, revision], |r| r.get(0))
+            .optional()?
+    };
+    Ok(digest
+        .and_then(|d| store::object::<Value>(db, &d).ok())
+        .map(|b| StopFlags::from_body(&b))
+        .unwrap_or_else(StopFlags::initial))
+}
+
 /// Wake a peer-publication wait cleanly if any watched peer has moved to stop,
-/// departed, declined, or been closed at a participation revision strictly newer
-/// than this wait's basis.
+/// departed, declined, been closed, or had its own `persona:{peer}` control paused/canceled
+/// (never triggering falsely on `global` or `work:{work}` pauses).
 pub(super) fn publication_peer_stopped_ref(
     db: &Connection,
     part: &Participation,
@@ -965,111 +1308,111 @@ pub(super) fn publication_peer_stopped_ref(
     if on_peer_publication.is_empty() {
         return Ok(None);
     }
-    let self_id = format!("{}/{}", part.work, part.persona);
-    let wait_origin: Option<(i64, String)> = db
-        .query_row(
-            "SELECT v.rowid, i.snapshot FROM versions v JOIN invocations i ON i.id = v.invocation
-             WHERE v.kind = 'participation' AND v.id = ?1 AND i.work = ?2 AND i.actor = ?3 AND i.state = 'accepted'
-             ORDER BY v.revision DESC LIMIT 1",
-            params![self_id, part.work, part.persona],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let (wait_rowid, snapshot_peers) = match wait_origin {
-        Some((rowid, digest)) => {
-            let peers = store::object::<Value>(db, &digest)
-                .ok()
-                .map(|snap| tray::peers_or_participants(&snap["data"]).to_vec());
-            (Some(rowid), peers)
-        }
-        None => {
-            let rowid: Option<i64> = db
-                .query_row(
-                    "SELECT rowid FROM versions WHERE kind = 'participation' AND id = ?1 ORDER BY revision DESC LIMIT 1",
-                    [&self_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            (rowid, None)
-        }
-    };
     let mut watched_peers = BTreeSet::new();
     for watch in on_peer_publication {
-        if watch.peer != part.persona {
+        if !watch.peer.is_empty() && watch.peer != part.persona {
             watched_peers.insert(watch.peer.as_str());
         }
     }
+    if watched_peers.is_empty() {
+        return Ok(None);
+    }
+    let mut fallback_origin: Option<(Option<i64>, Option<BTreeMap<String, i64>>)> = None;
     for peer in watched_peers {
         let peer_id = format!("{}/{peer}", part.work);
         let Some(head) = store::head(db, "participation", &peer_id)? else {
             continue;
         };
-        let peer_paused = store::stopped(db, &part.work, peer)?.is_some();
-        let stopped = peer_paused || is_stopped_participation(&head.body);
-        if !stopped {
+        if persona_control_stopped(db, peer)?.is_some() {
+            return Ok(Some(head.reference.handle()));
+        }
+        if !is_stopped_participation(&head.body) {
             continue;
         }
-        let basis_rev: Option<i64> = snapshot_peers
-            .as_deref()
-            .and_then(|arr| arr.iter().find(|p| p["persona"] == peer))
-            .and_then(tray::peer_participation_ref)
-            .and_then(|r| r.rsplit_once('@'))
-            .and_then(|(_, rev)| rev.parse::<i64>().ok());
-        let newer = if peer_paused {
-            true
-        } else {
-            let candidates: Vec<(i64, String)> = {
-                let mut stmt = db.prepare_cached(
-                    "SELECT v.revision, v.digest
-                     FROM versions v
-                     LEFT JOIN invocations i ON i.id = v.invocation
-                     WHERE v.kind = 'participation' AND v.id = ?1
-                       AND ((?2 IS NOT NULL AND v.revision > ?2)
-                            OR (?2 IS NULL AND ?3 IS NOT NULL AND v.rowid > ?3))
-                       AND (v.invocation IS NULL OR (i.work = ?4 AND i.state = 'accepted'))
-                     ORDER BY v.revision ASC",
-                )?;
-                let collected = stmt
-                    .query_map(params![peer_id, basis_rev, wait_rowid, part.work], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                collected
-            };
-            let mut transitioned = false;
-            for (rev, digest) in candidates {
-                let Ok(body) = store::object::<Value>(db, &digest) else {
-                    continue;
-                };
-                if !is_stopped_participation(&body) {
-                    continue;
+        let (basis_rev, wait_rowid) =
+            if let Some(rev) = part.peer_publication_bases.get(peer).copied() {
+                (Some(rev), None)
+            } else {
+                if fallback_origin.is_none() {
+                    let self_id = format!("{}/{}", part.work, part.persona);
+                    let mut origin_stmt = db.prepare_cached(
+                        "SELECT v.rowid, i.snapshot FROM versions v JOIN invocations i ON i.id = v.invocation
+                         WHERE v.kind = 'participation' AND v.id = ?1 AND i.work = ?2 AND i.actor = ?3 AND i.state = 'accepted'
+                         ORDER BY v.revision DESC LIMIT 1",
+                    )?;
+                    let wait_origin: Option<(i64, String)> = origin_stmt
+                        .query_row(params![self_id, part.work, part.persona], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .optional()?;
+                    let loaded = match wait_origin {
+                        Some((rowid, digest)) => {
+                            (Some(rowid), store::snapshot_peer_revisions(db, &digest).ok())
+                        }
+                        None => {
+                            let mut rowid_stmt = db.prepare_cached(
+                                "SELECT rowid FROM versions WHERE kind = 'participation' AND id = ?1 ORDER BY revision DESC LIMIT 1",
+                            )?;
+                            let rowid: Option<i64> = rowid_stmt
+                                .query_row([&self_id], |r| r.get(0))
+                                .optional()?;
+                            (rowid, None)
+                        }
+                    };
+                    fallback_origin = Some(loaded);
                 }
-                let prev = if rev > 1 {
-                    db.query_row(
-                        "SELECT digest FROM versions WHERE kind = 'participation' AND id = ?1 AND revision = ?2",
-                        params![peer_id, rev - 1],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .and_then(|d| store::object::<Value>(db, &d).ok())
-                } else {
-                    None
-                };
-                let prev_stopped = prev.as_ref().is_some_and(is_stopped_participation);
-                let newly_closed = !body["closed_by_activity"].is_null()
-                    && prev
-                        .as_ref()
-                        .is_none_or(|p| p["closed_by_activity"].is_null());
-                let newly_departed = !body["departure"].is_null()
-                    && prev.as_ref().is_none_or(|p| p["departure"].is_null());
-                if !prev_stopped || newly_closed || newly_departed {
+                let (wait_rowid, snapshot_revs) = fallback_origin
+                    .as_ref()
+                    .expect("fallback_origin initialized above");
+                let basis_rev = snapshot_revs.as_ref().and_then(|map| map.get(peer).copied());
+                (basis_rev, *wait_rowid)
+            };
+        let candidates: Vec<(i64, String)> = {
+            let mut stmt = db.prepare_cached(
+                "SELECT v.revision, v.digest
+                 FROM versions v
+                 LEFT JOIN invocations i ON i.id = v.invocation
+                 WHERE v.kind = 'participation' AND v.id = ?1
+                   AND ((?2 IS NOT NULL AND v.revision > ?2)
+                        OR (?2 IS NULL AND ?3 IS NOT NULL AND v.rowid > ?3))
+                   AND (v.invocation IS NULL OR (i.work = ?4 AND i.state = 'accepted'))
+                 ORDER BY v.revision ASC",
+            )?;
+            let collected = stmt
+                .query_map(params![peer_id, basis_rev, wait_rowid, part.work], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            collected
+        };
+        let Some(&(first_rev, _)) = candidates.first() else {
+            continue;
+        };
+        let mut prev_flags = load_stop_flags_at_revision(db, &peer_id, first_rev - 1)?;
+        let mut prev_rev = first_rev - 1;
+        let mut transitioned = false;
+        for (rev, digest) in candidates {
+            if rev > prev_rev + 1 {
+                prev_flags = load_stop_flags_at_revision(db, &peer_id, rev - 1)?;
+            }
+            let Ok(body) = store::object::<Value>(db, &digest) else {
+                prev_flags = StopFlags::initial();
+                prev_rev = rev;
+                continue;
+            };
+            let cur = StopFlags::from_body(&body);
+            if cur.stopped {
+                let newly_closed = cur.closed && !prev_flags.closed;
+                let newly_departed = cur.departed && !prev_flags.departed;
+                if !prev_flags.stopped || newly_closed || newly_departed {
                     transitioned = true;
                     break;
                 }
             }
-            transitioned
-        };
-        if newer {
+            prev_flags = cur;
+            prev_rev = rev;
+        }
+        if transitioned {
             return Ok(Some(head.reference.handle()));
         }
     }
@@ -1086,6 +1429,17 @@ pub(super) fn changes(db: &Connection, part: &Participation) -> Result<Vec<Value
     else {
         return Ok(vec![]);
     };
+    if on_peer_settled.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut next_stmt = db.prepare_cached(
+        "SELECT v.revision,v.digest FROM versions v JOIN invocations i ON i.id=v.invocation
+         JOIN objects o ON o.digest=v.digest WHERE v.kind='participation' AND v.id=?1 AND v.revision>?2
+         AND i.work=?3 AND i.actor=?4 AND i.state='accepted'
+         AND json_extract(CAST(o.bytes AS TEXT),'$.pending_resume') IS NULL
+         AND json_extract(CAST(o.bytes AS TEXT),'$.continuation.kind') IN ('wait','stop')
+         ORDER BY v.revision LIMIT 1",
+    )?;
     let mut rows = Vec::new();
     for trigger in on_peer_settled.iter().collect::<BTreeSet<_>>() {
         let basis = store::exact(db, trigger)?;
@@ -1110,15 +1464,12 @@ pub(super) fn changes(db: &Connection, part: &Participation) -> Result<Vec<Value
                 "Invalid ready, waiting, or explicitly resumed participation for the selected peer wake",
             ));
         }
-        let next: Option<(i64, String)> = db.query_row(
-            "SELECT v.revision,v.digest FROM versions v JOIN invocations i ON i.id=v.invocation
-             JOIN objects o ON o.digest=v.digest WHERE v.kind='participation' AND v.id=?1 AND v.revision>?2
-             AND i.work=?3 AND i.actor=?4 AND i.state='accepted'
-             AND json_extract(CAST(o.bytes AS TEXT),'$.pending_resume') IS NULL
-             AND json_extract(CAST(o.bytes AS TEXT),'$.continuation.kind') IN ('wait','stop')
-             ORDER BY v.revision LIMIT 1", params![basis.reference.id, basis.reference.revision, part.work, peer],
-             |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional()?;
+        let next: Option<(i64, String)> = next_stmt
+            .query_row(
+                params![basis.reference.id, basis.reference.revision, part.work, peer],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
         if let Some((revision, digest)) = next {
             let b: Value = store::object(db, &digest)?;
             if b["work"] != part.work
@@ -1130,7 +1481,7 @@ pub(super) fn changes(db: &Connection, part: &Participation) -> Result<Vec<Value
                 ));
             }
             rows.push(json!({"peer":peer,"after":trigger,"choice_edition":format!("participation:{}@{revision}",basis.reference.id),"choice":b["continuation"]["kind"]}));
-        } else if let Some(stopped) = store::stopped(db, &part.work, peer)? {
+        } else if let Some(stopped) = persona_control_stopped(db, peer)? {
             let head_ref = store::head(db, "participation", &basis.reference.id)?
                 .map(|r| r.reference.handle())
                 .unwrap_or_else(|| trigger.clone());

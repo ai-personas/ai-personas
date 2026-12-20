@@ -494,7 +494,7 @@ impl Monitor {
             .filter_map(|c| {
                 let id = c["id"].as_str()?;
                 let mut progress = neural::live::read(root, id)?;
-                if progress.reply_draft.is_some() || progress.live_preview.is_some() {
+                if progress.has_live_text() {
                     let worker_active = c["work"]
                         .as_str()
                         .zip(c["actor"].as_str())
@@ -512,10 +512,10 @@ impl Monitor {
                     {
                         progress.reply_draft = None;
                     }
-                    // Preserve `live_preview` across all active live stages
+                    // Preserve live preview telemetry across all active live stages
                     // (appraisal, ordinary, probe/assessment, initialization, context_recovery).
-                    if progress.live_preview.is_some() && !worker_active {
-                        progress.live_preview = None;
+                    if progress.has_live_preview_fields() && !worker_active {
+                        progress.clear_live_preview_fields();
                     }
                 }
                 Some((id.to_owned(), progress))

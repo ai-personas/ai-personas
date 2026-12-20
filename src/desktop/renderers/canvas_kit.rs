@@ -161,6 +161,76 @@ pub fn glass_hud_divider(ui: &mut Ui, border: Color32) {
     }
 }
 
+/// Unified visual tokens for translucent floating canvas glass HUD capsules
+/// across Visual (SVG/raster), PDF, 3D Mesh, and fallback Image previewers.
+#[derive(Clone, Copy, Debug)]
+pub struct GlassHudPalette {
+    pub bg: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    pub active_bg: Color32,
+    pub hover_bg: Color32,
+}
+
+/// Build unified glass HUD colors keyed strictly to dark vs light glass polarity
+/// (`dark == true` renders dark-glass in dark mode regardless of specimen paper mat).
+pub fn floating_glass_hud_palette(dark: bool, p: Palette) -> GlassHudPalette {
+    if dark {
+        GlassHudPalette {
+            bg: Color32::from_rgba_unmultiplied(22, 24, 28, 226),
+            border: Color32::from_rgba_unmultiplied(92, 96, 106, 180),
+            text: Color32::from_rgb(238, 236, 230),
+            muted: Color32::from_rgb(164, 166, 172),
+            accent: p.accent,
+            active_bg: Color32::from_rgba_unmultiplied(
+                p.accent.r(),
+                p.accent.g(),
+                p.accent.b(),
+                36,
+            ),
+            hover_bg: Color32::from_rgba_unmultiplied(255, 252, 246, 24),
+        }
+    } else {
+        GlassHudPalette {
+            bg: Color32::from_rgba_unmultiplied(250, 248, 242, 236),
+            border: Color32::from_rgba_unmultiplied(166, 162, 152, 195),
+            text: Color32::from_rgb(34, 35, 32),
+            muted: Color32::from_rgb(96, 97, 90),
+            accent: p.accent,
+            active_bg: Color32::from_rgba_unmultiplied(
+                p.accent.r(),
+                p.accent.g(),
+                p.accent.b(),
+                28,
+            ),
+            hover_bg: Color32::from_rgba_unmultiplied(34, 32, 28, 18),
+        }
+    }
+}
+
+/// Unified floating glass HUD capsule frame (`CornerRadius::same(8)`, dark-glass in dark mode).
+pub fn floating_glass_hud_frame(dark: bool, p: Palette) -> egui::Frame {
+    let g = floating_glass_hud_palette(dark, p);
+    egui::Frame::new()
+        .fill(g.bg)
+        .stroke(Stroke::new(1.0_f32, g.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(8, 3))
+}
+
+/// Apply borderless glass hover/active fills inside a floating HUD scope.
+pub fn apply_glass_hud_widget_visuals(ui: &mut Ui, g: &GlassHudPalette) {
+    let w = &mut ui.visuals_mut().widgets;
+    w.hovered.weak_bg_fill = g.hover_bg;
+    w.hovered.bg_fill = g.hover_bg;
+    w.hovered.bg_stroke = Stroke::NONE;
+    w.active.weak_bg_fill = g.active_bg;
+    w.active.bg_fill = g.active_bg;
+    w.active.bg_stroke = Stroke::NONE;
+}
+
 /// Fetch or lazily upload the shared 2×2 repeating checkerboard backdrop texture.
 fn checkerboard_texture_id(ctx: &egui::Context) -> egui::TextureId {
     let id = egui::Id::new("visual-checkerboard-2x2-tex");

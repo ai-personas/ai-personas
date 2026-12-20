@@ -970,6 +970,15 @@ fn scan_num_lit(bytes: &[u8], start: usize) -> usize {
     i
 }
 
+/// True when a numeric token begins immediately after a `.` following an
+/// identifier or path byte (`[A-Za-z0-9_/]`), e.g. `build/load_5.76` or
+/// `build/.5`, so path/version suffixes render as plain text instead of numbers.
+fn is_preceded_by_path_dot(bytes: &[u8], start: usize) -> bool {
+    start >= 2
+        && bytes[start - 1] == b'.'
+        && (bytes[start - 2].is_ascii_alphanumeric() || matches!(bytes[start - 2], b'_' | b'/'))
+}
+
 fn tokenize_syntax_spans(
     line: &str,
     syntax: DiffSyntaxKind,
@@ -1115,7 +1124,12 @@ fn tokenize_syntax_spans(
                         i += 1;
                     }
                     let end = scan_num_lit(bytes, i);
-                    push_syntax_span(&mut out, start, end, number, false, false);
+                    let col = if is_preceded_by_path_dot(bytes, start) {
+                        plain
+                    } else {
+                        number
+                    };
+                    push_syntax_span(&mut out, start, end, col, false, false);
                     i = end;
                     continue;
                 }
@@ -1187,7 +1201,12 @@ fn tokenize_syntax_spans(
                         i += 1;
                     }
                     let end = scan_num_lit(bytes, i);
-                    push_syntax_span(&mut out, start, end, number, false, false);
+                    let col = if is_preceded_by_path_dot(bytes, start) {
+                        plain
+                    } else {
+                        number
+                    };
+                    push_syntax_span(&mut out, start, end, col, false, false);
                     i = end;
                     at_start = false;
                     continue;
@@ -1327,7 +1346,12 @@ fn tokenize_syntax_spans(
                 }
                 if b.is_ascii_digit() {
                     let end = scan_num_lit(bytes, i);
-                    push_syntax_span(&mut out, i, end, number, false, false);
+                    let col = if is_preceded_by_path_dot(bytes, i) {
+                        plain
+                    } else {
+                        number
+                    };
+                    push_syntax_span(&mut out, i, end, col, false, false);
                     i = end;
                     continue;
                 }
@@ -1420,7 +1444,12 @@ fn tokenize_syntax_spans(
                 }
                 if b.is_ascii_digit() {
                     let end = scan_num_lit(bytes, i);
-                    push_syntax_span(&mut out, i, end, number, false, false);
+                    let col = if is_preceded_by_path_dot(bytes, i) {
+                        plain
+                    } else {
+                        number
+                    };
+                    push_syntax_span(&mut out, i, end, col, false, false);
                     i = end;
                     continue;
                 }
@@ -1545,7 +1574,12 @@ fn tokenize_syntax_spans(
                 }
                 if b.is_ascii_digit() {
                     let end = scan_num_lit(bytes, i);
-                    push_syntax_span(&mut out, i, end, number, false, false);
+                    let col = if is_preceded_by_path_dot(bytes, i) {
+                        plain
+                    } else {
+                        number
+                    };
+                    push_syntax_span(&mut out, i, end, col, false, false);
                     i = end;
                     at_start = false;
                     continue;

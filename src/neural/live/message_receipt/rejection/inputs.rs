@@ -37,17 +37,33 @@ pub(super) fn roster_selections(db: &rusqlite::Connection, input: &Snapshot, res
         let Ok(selection) = serde_json::from_value::<ContextResource>(item.clone()) else { continue };
         if matches!(selection, ContextResource::Considered { .. }) { continue; }
         let reference = selection.reference();
-        if !reference.starts_with("object:")
-            || !tray::peers_or_participants(&input.data).iter().any(|p| {
-                p["persona"] != input.actor && p["latest_user_communication"]["reference"] == reference
-            })
-        {
+        if !reference.starts_with("object:") {
+            continue;
+        }
+        let on_peer_roster = tray::peers_or_participants(&input.data).iter().any(|p| {
+            p["persona"] != input.actor && p["latest_user_communication"]["reference"] == reference
+        });
+        let on_open_user_comms = !on_peer_roster
+            && tray::commission_field(&input.data, "open_user_communications")
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|entry| {
+                        entry["peer_author"] != input.actor && entry["reference"] == reference
+                    })
+                });
+        if !on_peer_roster && !on_open_user_comms {
             continue;
         }
         let mut row = json!({"selection":item});
         if let Some((basis, body)) = roster::shown(db, input, reference) {
             row["shown_on_work_roster"] = basis;
-            row["text"] = body["text"].clone();
+            row["text"] = body
+                .get("text")
+                .filter(|v| !v.is_null())
+                .or_else(|| body.get("preview"))
+                .cloned()
+                .unwrap_or(Value::Null);
         } else {
             row["unavailable"] = json!("Could not match the roster entry to the original outgoing update.");
         }

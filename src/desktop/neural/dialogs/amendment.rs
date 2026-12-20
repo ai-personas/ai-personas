@@ -123,7 +123,7 @@ impl Form {
         s(&self.basis["reference"], "id")
     }
 
-    pub(super) fn show_body(&mut self, ui: &mut Ui, app: &mut App) -> BodyState {
+    pub(super) fn show_body(&mut self, ui: &mut Ui, app: &mut App, fresh: bool) -> BodyState {
         let work_id = s(&self.basis["reference"], "id");
         let body = &self.basis["body"];
         let Some(n) = self.basis_view.revision else {
@@ -268,7 +268,11 @@ impl Form {
         let can_submit_before =
             ready && !self.sources.picker.busy() && !self.text.trim().is_empty();
         let shortcut_submit = consume_submit_shortcut(ui, app, can_submit_before);
-        multiline(ui, &mut self.text, "What should change?").labelled_by(amend_label.id);
+        let amend_resp = multiline(ui, &mut self.text, "What should change?")
+            .labelled_by(amend_label.id);
+        if fresh && ready {
+            amend_resp.request_focus();
+        }
         self.sources.picker.show(ui, &mut self.sources.files);
         ui.add_space(2.0_f32);
         ui.add(

@@ -13,12 +13,12 @@ fn pairs() -> String {
         CROSS JOIN json_each({}) cite
         JOIN events e ON e.seq=CAST(substr(cite.value,length('experience:event-')+1) AS INTEGER)
             AND cite.value='experience:event-'||e.seq||'@1'
-        JOIN objects envelope ON envelope.digest=e.digest
         JOIN heads u ON u.kind='character_use' AND u.id=i.id JOIN objects binding ON binding.digest=u.digest
         WHERE i.actor=?1 AND i.state='accepted' AND {VISIBLE}
-            AND json_extract(CAST(binding.bytes AS TEXT),'$.response')='object:'||i.response
-            AND json_extract(CAST(binding.bytes AS TEXT),'$.snapshot')='object:'||i.snapshot
-            AND json_extract(CAST(binding.bytes AS TEXT),'$.owner')=?1",
+            AND json_valid(CAST(binding.bytes AS TEXT))
+            AND CASE WHEN json_valid(CAST(binding.bytes AS TEXT)) THEN json_extract(CAST(binding.bytes AS TEXT),'$.response') END='object:'||i.response
+            AND CASE WHEN json_valid(CAST(binding.bytes AS TEXT)) THEN json_extract(CAST(binding.bytes AS TEXT),'$.snapshot') END='object:'||i.snapshot
+            AND CASE WHEN json_valid(CAST(binding.bytes AS TEXT)) THEN json_extract(CAST(binding.bytes AS TEXT),'$.owner') END=?1",
         tray::SQL_DECISION_CONSIDERED_EXPERIENCE_JSON
     )
 }

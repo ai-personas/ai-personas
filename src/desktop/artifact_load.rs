@@ -1642,9 +1642,32 @@ fn decode_with_depth(
             return Ok(decoded);
         }
     };
+    let is_static_visual_format = ext == "svg"
+        || (!meta.probe.is_animated
+            && matches!(
+                ext,
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "webp"
+                    | "bmp"
+                    | "tif"
+                    | "tiff"
+                    | "ico"
+                    | "pgm"
+                    | "ppm"
+                    | "pbm"
+                    | "pnm"
+                    | "qoi"
+                    | "tga"
+                    | "hdr"
+                    | "dds"
+                    | "ff"
+            ));
     let prefer_registry_over_structured = allow_rich_registry
         && !is_native_derived_hdf5_json(source, ext)
-        && matches!(ext, "csv" | "tsv" | "json" | "html" | "htm" | "xhtml");
+        && (matches!(ext, "csv" | "tsv" | "json" | "html" | "htm" | "xhtml")
+            || is_static_visual_format);
     let mut registry_attempted = false;
     if prefer_registry_over_structured {
         registry_attempted = true;

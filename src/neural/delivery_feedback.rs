@@ -72,10 +72,10 @@ pub(crate) fn issued(db: &Connection, reference: &str) -> Result<Issued> {
     // notice. Equally, publication alone does not prove anyone received it.
     let mut published = db.prepare_cached(
         "SELECT e.seq,e.digest,e.actor,e.work,e.invocation FROM events e JOIN objects o USING(digest)
-         WHERE e.kind='delivery' AND e.target='*'
+         WHERE e.kind='delivery' AND e.target='*' AND e.work=?2 AND e.invocation=?3
          AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.reference') END=?1",
     )?;
-    let mut rows = published.query([reference])?;
+    let mut rows = published.query(params![reference, work, &invocation])?;
     let row = rows
         .next()?
         .ok_or_else(|| failure("Missing public issue notice"))?;
@@ -94,10 +94,10 @@ pub(crate) fn issued(db: &Connection, reference: &str) -> Result<Issued> {
     // contradictory terms. This does not verify a recipient read anything.
     let mut copies = db.prepare_cached(
         "SELECT e.seq,e.digest,e.work,e.actor,e.invocation,e.target FROM events e JOIN objects o USING(digest)
-         WHERE e.kind='delivery' AND e.target<>'*'
+         WHERE e.kind='delivery' AND e.target<>'*' AND e.work=?2 AND e.invocation=?3
          AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.reference') END=?1",
     )?;
-    let mut copies = copies.query([reference])?;
+    let mut copies = copies.query(params![reference, work, &invocation])?;
     let addressed_sequence = if let Some(row) = copies.next()? {
         let seq = row.get::<_, i64>(0)?;
         let copy: Value = store::object(db, row.get_ref(1)?.as_str()?)?;

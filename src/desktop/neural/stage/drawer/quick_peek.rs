@@ -9,7 +9,7 @@ use super::super::super::{data, widgets::palette_is_dark};
 use crate::desktop::{
     delta::{
         service::{DeltaService, Priority},
-        ui::{paint_delta_inspector, DeltaInspectorState, InspectMode},
+        ui::{paint_delta_inspector, paint_delta_mini_thumb, DeltaInspectorState, InspectMode},
         DefaultInspectMode, DeltaResult, DeltaVisual, FileRevisionLedger,
     },
     design, document,
@@ -675,9 +675,6 @@ pub(super) fn paint_quick_peek_card(
         Vec::new()
     };
 
-    let merge_into_inspector_bar =
-        matched_rev.is_some() && has_headerless_toggle_row(matched_delta.as_deref());
-
     // Crisp hairline-framed tonal shelf with nested left spine accent
     let shelf_resp = egui::Frame::new()
         .fill(p.field)
@@ -692,8 +689,20 @@ pub(super) fn paint_quick_peek_card(
         .show(ui, |ui| {
             let inner_w = ui.available_width().max(120.0_f32);
             ui.set_width(inner_w);
+            let narrow = inner_w < 320.0_f32;
+            let compact_image = if narrow {
+                matched_delta.as_deref().and_then(|d| match &d.visual {
+                    DeltaVisual::Image(img) => Some(img),
+                    _ => None,
+                })
+            } else {
+                None
+            };
+            let merge_into_inspector_bar = compact_image.is_none()
+                && matched_rev.is_some()
+                && has_headerless_toggle_row(matched_delta.as_deref());
 
-            if !merge_into_inspector_bar {
+            if !merge_into_inspector_bar && !narrow {
                 // Single top relative-path + `+N -M` delta badges bar (when inspector has no toggle row)
                 egui::Sides::new()
                     .height(18.0_f32)
@@ -726,113 +735,166 @@ pub(super) fn paint_quick_peek_card(
             }
 
             if let Some(rev) = matched_rev {
-                let inspector_h = quick_peek_inspector_height(matched_delta.as_deref());
-                let (_, viewport_rect) = ui.allocate_space(vec2(inner_w, inspector_h));
-                {
-                    let mut inspector_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .id_salt(("drawer-quick-peek-delta", rev.id))
-                            .max_rect(viewport_rect)
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                    );
-                    inspector_ui.set_clip_rect(viewport_rect.intersect(inspector_ui.clip_rect()));
-                    inspector_ui.set_width(inner_w);
-                    paint_delta_inspector(
-                        &mut inspector_ui,
+                if let Some(img) = compact_image {
+                    let aspect =
+                        (img.after_size[1].max(1) as f32) / (img.after_size[0].max(1) as f32);
+                    let thumb_h = (inner_w * aspect).clamp(96.0_f32, 122.0_f32);
+                    let (thumb_rect, thumb_resp) =
+                        ui.allocate_exact_size(vec2(inner_w, thumb_h), egui::Sense::click());
+                    paint_delta_mini_thumb(
+                        ui,
+                        thumb_rect,
                         rev,
                         matched_delta.as_deref(),
                         delta_service,
-                        &mut state.delta_inspector,
-                        inspector_h,
-                        crate::desktop::delta::ui::DeltaChromeMode::Headerless,
+                        spine_tone,
                         p,
                         dark,
                     );
-                }
-
-                // Merge path + `+N −M` delta chips onto the left side of the same 22px shelf bar
-                // where Headerless paints `[After|Before]` and `[Preview|Diff]` on the right.
-                if merge_into_inspector_bar {
-                    let (can_toggle_mode, show_side_now) =
-                        headerless_toggles_active(matched_delta.as_deref(), &state.delta_inspector);
-                    let headerless_compact = inner_w < 220.0_f32;
-                    let mut toggles_w = 0.0_f32;
-                    if can_toggle_mode {
-                        toggles_w +=
-                            measure_segmented_toggle_w(ui, "Preview", "Diff", headerless_compact);
-                    }
-                    if show_side_now {
-                        if toggles_w > 0.0_f32 {
-                            toggles_w += 5.0_f32;
-                        }
-                        toggles_w +=
-                            measure_segmented_toggle_w(ui, "After", "Before", headerless_compact);
-                    }
-                    let left_w = (inner_w - toggles_w - 6.0_f32).max(0.0_f32);
-                    if left_w >= 26.0_f32 {
-                        let left_rect =
-                            egui::Rect::from_min_size(viewport_rect.min, vec2(left_w, 22.0_f32));
-                        let mut left_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .id_salt(("drawer-quick-peek-merged-hdr", rev.id))
-                                .max_rect(left_rect)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    if thumb_resp.hovered() {
+                        ui.painter().rect_stroke(
+                            thumb_rect,
+                            egui::CornerRadius::same(4),
+                            Stroke::new(1.0_f32, p.border_for(spine_tone)),
+                            egui::StrokeKind::Inside,
                         );
-                        left_ui.set_clip_rect(left_rect.intersect(left_ui.clip_rect()));
-                        left_ui.spacing_mut().item_spacing.x = 4.0_f32;
+                    }
+                    if thumb_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_ui(|ui| {
+                            ui.label(format!("{path_str}\nClick to inspect on Stage"));
+                        })
+                        .clicked()
+                    {
+                        delta_view.open_revision(rev.id, Some(rev.persona_id.clone()), true);
+                    }
+                } else {
+                    let inspector_h = quick_peek_inspector_height(matched_delta.as_deref());
+                    let (_, viewport_rect) = ui.allocate_space(vec2(inner_w, inspector_h));
+                    {
+                        let mut inspector_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt(("drawer-quick-peek-delta", rev.id))
+                                .max_rect(viewport_rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        inspector_ui
+                            .set_clip_rect(viewport_rect.intersect(inspector_ui.clip_rect()));
+                        inspector_ui.set_width(inner_w);
+                        paint_delta_inspector(
+                            &mut inspector_ui,
+                            rev,
+                            matched_delta.as_deref(),
+                            delta_service,
+                            &mut state.delta_inspector,
+                            inspector_h,
+                            crate::desktop::delta::ui::DeltaChromeMode::Headerless,
+                            p,
+                            dark,
+                        );
+                    }
 
-                        let chips_w: f32 = delta_chips
-                            .iter()
-                            .map(|(txt, _)| measure_micro_tag_w(&left_ui, txt))
-                            .sum::<f32>()
-                            + (delta_chips.len().saturating_sub(1) as f32) * 4.0_f32;
-                        let show_path =
-                            delta_chips.is_empty() || left_w - chips_w - 6.0_f32 >= 42.0_f32;
-
-                        if show_path {
-                            let path_cap = if delta_chips.is_empty() {
-                                left_w
-                            } else {
-                                (left_w - chips_w - 6.0_f32).max(24.0_f32)
-                            };
-                            left_ui.allocate_ui_with_layout(
-                                vec2(path_cap, 18.0_f32),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.set_max_width(path_cap);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(path_str)
-                                                .monospace()
-                                                .size(10.0_f32)
-                                                .color(p.muted),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_ui(|ui| {
-                                        ui.label(format!("{path_str}\n{}", artifact.reference));
-                                    });
-                                },
+                    // Merge path + `+N −M` delta chips onto the left side of the same 22px shelf bar
+                    // where Headerless paints `[After|Before]` and `[Preview|Diff]` on the right.
+                    if merge_into_inspector_bar {
+                        let (can_toggle_mode, show_side_now) = headerless_toggles_active(
+                            matched_delta.as_deref(),
+                            &state.delta_inspector,
+                        );
+                        let headerless_compact = inner_w < 220.0_f32;
+                        let mut toggles_w = 0.0_f32;
+                        if can_toggle_mode {
+                            toggles_w += measure_segmented_toggle_w(
+                                ui,
+                                "Preview",
+                                "Diff",
+                                headerless_compact,
                             );
                         }
-                        let mut used_chips_w = 0.0_f32;
-                        for (txt, col) in &delta_chips {
-                            let tw = measure_micro_tag_w(&left_ui, txt);
-                            let needed = if used_chips_w > 0.0_f32 { tw + 4.0_f32 } else { tw };
-                            if left_ui.available_width() + 0.5_f32 >= needed {
-                                micro_source_tag(&mut left_ui, txt, *col);
-                                used_chips_w += needed;
+                        if show_side_now {
+                            if toggles_w > 0.0_f32 {
+                                toggles_w += 5.0_f32;
                             }
-                        }
-                        if !show_path {
-                            let hover_resp = left_ui.interact(
-                                left_rect,
-                                left_ui.make_persistent_id(("qp-merged-tip", rev.id)),
-                                egui::Sense::hover(),
+                            toggles_w += measure_segmented_toggle_w(
+                                ui,
+                                "After",
+                                "Before",
+                                headerless_compact,
                             );
-                            hover_resp.on_hover_ui(|ui| {
-                                ui.label(format!("{path_str}\n{}", artifact.reference));
-                            });
+                        }
+                        let left_w = (inner_w - toggles_w - 6.0_f32).max(0.0_f32);
+                        if left_w >= 26.0_f32 {
+                            let left_rect = egui::Rect::from_min_size(
+                                viewport_rect.min,
+                                vec2(left_w, 22.0_f32),
+                            );
+                            let mut left_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt(("drawer-quick-peek-merged-hdr", rev.id))
+                                    .max_rect(left_rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            left_ui.set_clip_rect(left_rect.intersect(left_ui.clip_rect()));
+                            left_ui.spacing_mut().item_spacing.x = 4.0_f32;
+
+                            let chips_w: f32 = delta_chips
+                                .iter()
+                                .map(|(txt, _)| measure_micro_tag_w(&left_ui, txt))
+                                .sum::<f32>()
+                                + (delta_chips.len().saturating_sub(1) as f32) * 4.0_f32;
+                            let show_path = !narrow
+                                && (delta_chips.is_empty()
+                                    || left_w - chips_w - 6.0_f32 >= 42.0_f32);
+
+                            if show_path {
+                                let path_cap = if delta_chips.is_empty() {
+                                    left_w
+                                } else {
+                                    (left_w - chips_w - 6.0_f32).max(24.0_f32)
+                                };
+                                left_ui.allocate_ui_with_layout(
+                                    vec2(path_cap, 18.0_f32),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(path_cap);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(path_str)
+                                                    .monospace()
+                                                    .size(10.0_f32)
+                                                    .color(p.muted),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_ui(|ui| {
+                                            ui.label(format!("{path_str}\n{}", artifact.reference));
+                                        });
+                                    },
+                                );
+                            }
+                            let mut used_chips_w = 0.0_f32;
+                            for (txt, col) in &delta_chips {
+                                let tw = measure_micro_tag_w(&left_ui, txt);
+                                let needed = if used_chips_w > 0.0_f32 {
+                                    tw + 4.0_f32
+                                } else {
+                                    tw
+                                };
+                                if left_ui.available_width() + 0.5_f32 >= needed {
+                                    micro_source_tag(&mut left_ui, txt, *col);
+                                    used_chips_w += needed;
+                                }
+                            }
+                            if !show_path {
+                                let hover_resp = left_ui.interact(
+                                    left_rect,
+                                    left_ui.make_persistent_id(("qp-merged-tip", rev.id)),
+                                    egui::Sense::hover(),
+                                );
+                                hover_resp.on_hover_ui(|ui| {
+                                    ui.label(format!("{path_str}\n{}", artifact.reference));
+                                });
+                            }
                         }
                     }
                 }
@@ -943,29 +1005,69 @@ pub(super) fn paint_quick_peek_card(
             }
 
             // Minimal footer: parent row already provides `▾` (hide) and `↗` (open viewer),
-            // so keep ONLY `Stage ↗` when a visual delta revision is matched.
+            // so keep ONLY `Stage ↗` when a visual delta revision is matched (plus compact
+            // delta chips on the left in narrow shelves where the top path bar is omitted).
             if let Some(rev) = matched_rev {
                 let extra_gap = (5.0_f32 - ui.spacing().item_spacing.y).max(0.0_f32);
                 if extra_gap > 0.0_f32 {
                     ui.add_space(extra_gap);
                 }
-                let expand_lbl = if inner_w < 280.0_f32 {
+                let expand_lbl = if narrow {
                     "Stage ↗"
                 } else {
                     "Expand on Stage ↗"
                 };
-                ui.allocate_ui_with_layout(
-                    vec2(inner_w, 20.0_f32),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if delta_pill_button(ui, expand_lbl, TEAL, false, true)
-                            .on_hover_text("Expand visual diff on Stage Canvas")
-                            .clicked()
-                        {
-                            delta_view.open_revision(rev.id, Some(rev.persona_id.clone()), true);
-                        }
-                    },
-                );
+                if narrow && !merge_into_inspector_bar && !delta_chips.is_empty() {
+                    egui::Sides::new()
+                        .height(20.0_f32)
+                        .spacing(6.0_f32)
+                        .shrink_left()
+                        .show(
+                            ui,
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                let mut used_w = 0.0_f32;
+                                for (txt, col) in &delta_chips {
+                                    let tw = measure_micro_tag_w(ui, txt);
+                                    let needed =
+                                        if used_w > 0.0_f32 { tw + 4.0_f32 } else { tw };
+                                    if ui.available_width() + 0.5_f32 >= needed {
+                                        micro_source_tag(ui, txt, *col);
+                                        used_w += needed;
+                                    }
+                                }
+                            },
+                            |ui| {
+                                if delta_pill_button(ui, expand_lbl, TEAL, false, true)
+                                    .on_hover_text("Expand visual diff on Stage Canvas")
+                                    .clicked()
+                                {
+                                    delta_view.open_revision(
+                                        rev.id,
+                                        Some(rev.persona_id.clone()),
+                                        true,
+                                    );
+                                }
+                            },
+                        );
+                } else {
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, 20.0_f32),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if delta_pill_button(ui, expand_lbl, TEAL, false, true)
+                                .on_hover_text("Expand visual diff on Stage Canvas")
+                                .clicked()
+                            {
+                                delta_view.open_revision(
+                                    rev.id,
+                                    Some(rev.persona_id.clone()),
+                                    true,
+                                );
+                            }
+                        },
+                    );
+                }
             }
         })
         .response;

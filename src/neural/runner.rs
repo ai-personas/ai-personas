@@ -19,7 +19,7 @@ use std::{
 };
 mod pdf;
 mod returned_file;
-use returned_file::ReturnedFile;
+use returned_file::{PreparedReturnedFile, ReturnedFile};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, clap::Args)]
 #[serde(deny_unknown_fields)]
@@ -559,18 +559,282 @@ const ENDPOINT_HEALTH_PROBE_TTL: std::time::Duration = std::time::Duration::from
 const CONTROL_STOP_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
 const DISPATCH_WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
+const DISPATCH_TIER_DIRECT_OPERATOR: u8 = 0;
+const DISPATCH_TIER_URGENT_OR_BROADCAST: u8 = 1;
+const DISPATCH_TIER_READY: u8 = 2;
+const DISPATCH_TIER_BACKGROUND: u8 = 3;
+
+struct PriorityWaiter {
+    actor: Option<String>,
+    current_tier: std::sync::atomic::AtomicU8,
+    notify: tokio::sync::Notify,
+    granted: std::sync::atomic::AtomicBool,
+    canceled: std::sync::atomic::AtomicBool,
+}
+
+struct PrioritySemState {
+    available: usize,
+    in_flight: usize,
+    max_permits: usize,
+    next_seq: u64,
+    waiters: std::collections::BTreeMap<(u8, u64), Arc<PriorityWaiter>>,
+    tier1_streak: u8,
+}
+
+impl PrioritySemState {
+    fn pop_next_waiter(&mut self) -> Option<Arc<PriorityWaiter>> {
+        let (&(min_tier, _), _) = self.waiters.first_key_value()?;
+        if min_tier == DISPATCH_TIER_DIRECT_OPERATOR {
+            return self.waiters.pop_first().map(|(_, w)| w);
+        }
+        if min_tier == DISPATCH_TIER_URGENT_OR_BROADCAST {
+            let tier2_key = self
+                .waiters
+                .range((DISPATCH_TIER_READY, 0u64)..=(DISPATCH_TIER_READY, u64::MAX))
+                .next()
+                .map(|(&k, _)| k);
+            if self.tier1_streak >= 2 {
+                if let Some(k2) = tier2_key {
+                    self.tier1_streak = 0;
+                    return self.waiters.remove(&k2);
+                }
+            }
+            self.tier1_streak = self.tier1_streak.saturating_add(1);
+            return self.waiters.pop_first().map(|(_, w)| w);
+        }
+        self.tier1_streak = 0;
+        self.waiters.pop_first().map(|(_, w)| w)
+    }
+
+    fn release_one(&mut self) -> Option<Arc<PriorityWaiter>> {
+        debug_assert!(self.in_flight > 0);
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if self.in_flight < self.max_permits {
+            self.available = self.max_permits - self.in_flight;
+            while self.available > 0 {
+                let Some(waiter) = self.pop_next_waiter() else {
+                    break;
+                };
+                if waiter.canceled.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                self.available -= 1;
+                self.in_flight += 1;
+                waiter
+                    .granted
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Some(waiter);
+            }
+        } else {
+            self.available = 0;
+        }
+        None
+    }
+}
+
+struct PrioritySemaphore {
+    state: std::sync::Mutex<PrioritySemState>,
+}
+
+struct PriorityPermit<'a> {
+    sem: &'a PrioritySemaphore,
+}
+
+impl Drop for PriorityPermit<'_> {
+    fn drop(&mut self) {
+        let to_wake = {
+            let mut state = self
+                .sem
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.release_one()
+        };
+        if let Some(waiter) = to_wake {
+            waiter.notify.notify_one();
+        }
+    }
+}
+
+struct PriorityWaiterGuard<'a> {
+    sem: &'a PrioritySemaphore,
+    seq: u64,
+    waiter: Arc<PriorityWaiter>,
+    consumed: bool,
+}
+
+impl Drop for PriorityWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
+        let to_wake = {
+            let mut state = self
+                .sem
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.waiter
+                .canceled
+                .store(true, std::sync::atomic::Ordering::Release);
+            let cur_key = (
+                self.waiter
+                    .current_tier
+                    .load(std::sync::atomic::Ordering::Acquire),
+                self.seq,
+            );
+            if state.waiters.remove(&cur_key).is_some() {
+                None
+            } else if self
+                .waiter
+                .granted
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                state.release_one()
+            } else {
+                None
+            }
+        };
+        if let Some(waiter) = to_wake {
+            waiter.notify.notify_one();
+        }
+    }
+}
+
+impl PrioritySemaphore {
+    fn new(permits: usize) -> Self {
+        let max_permits = permits.clamp(1, 16);
+        Self {
+            state: std::sync::Mutex::new(PrioritySemState {
+                available: max_permits,
+                in_flight: 0,
+                max_permits,
+                next_seq: 0,
+                waiters: std::collections::BTreeMap::new(),
+                tier1_streak: 0,
+            }),
+        }
+    }
+
+    fn sync_permits(&self, new_max: usize) {
+        let new_max = new_max.clamp(1, 16);
+        let mut to_wake = Vec::new();
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.max_permits = new_max;
+            state.available = state.max_permits.saturating_sub(state.in_flight);
+            while state.available > 0 {
+                let Some(waiter) = state.pop_next_waiter() else {
+                    break;
+                };
+                if waiter.canceled.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                state.available -= 1;
+                state.in_flight += 1;
+                waiter
+                    .granted
+                    .store(true, std::sync::atomic::Ordering::Release);
+                to_wake.push(waiter);
+            }
+        }
+        for waiter in to_wake {
+            waiter.notify.notify_one();
+        }
+    }
+
+    fn promote_actor(&self, actor: &str, new_tier: u8) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let to_promote: Vec<(u8, u64)> = state
+            .waiters
+            .iter()
+            .filter_map(|(&k, w)| {
+                (k.0 > new_tier && w.actor.as_deref() == Some(actor)).then_some(k)
+            })
+            .collect();
+        for old_key in to_promote {
+            if let Some(waiter) = state.waiters.remove(&old_key) {
+                waiter
+                    .current_tier
+                    .store(new_tier, std::sync::atomic::Ordering::Release);
+                state.waiters.insert((new_tier, old_key.1), waiter);
+            }
+        }
+    }
+
+    async fn acquire(&self, tier: u8, actor: Option<&str>) -> PriorityPermit<'_> {
+        let registered = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.available > 0 && state.waiters.is_empty() {
+                state.available -= 1;
+                state.in_flight += 1;
+                if tier >= DISPATCH_TIER_READY {
+                    state.tier1_streak = 0;
+                }
+                None
+            } else {
+                let seq = state.next_seq;
+                state.next_seq = state.next_seq.wrapping_add(1);
+                let key = (tier, seq);
+                let waiter = Arc::new(PriorityWaiter {
+                    actor: actor.map(ToOwned::to_owned),
+                    current_tier: std::sync::atomic::AtomicU8::new(tier),
+                    notify: tokio::sync::Notify::new(),
+                    granted: std::sync::atomic::AtomicBool::new(false),
+                    canceled: std::sync::atomic::AtomicBool::new(false),
+                });
+                state.waiters.insert(key, Arc::clone(&waiter));
+                Some((seq, waiter))
+            }
+        };
+        let Some((seq, waiter)) = registered else {
+            return PriorityPermit { sem: self };
+        };
+        let mut guard = PriorityWaiterGuard {
+            sem: self,
+            seq,
+            waiter,
+            consumed: false,
+        };
+        loop {
+            let notified = guard.waiter.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if guard
+                .waiter
+                .granted
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                guard.consumed = true;
+                return PriorityPermit { sem: self };
+            }
+            notified.await;
+        }
+    }
+}
+
 struct LocalLlmDispatchGate {
     heavy_dispatch: tokio::sync::Mutex<()>,
-    semaphore: tokio::sync::Semaphore,
-    configured_permits: std::sync::Mutex<usize>,
+    semaphore: PrioritySemaphore,
     startup: tokio::sync::Mutex<()>,
     lifecycle: tokio::sync::RwLock<()>,
 }
 
 struct LocalLlmDispatchGuard {
-    _lifecycle: tokio::sync::RwLockReadGuard<'static, ()>,
-    _permit: tokio::sync::SemaphorePermit<'static>,
     heavy: Option<tokio::sync::MutexGuard<'static, ()>>,
+    _lifecycle: tokio::sync::RwLockReadGuard<'static, ()>,
+    _permit: PriorityPermit<'static>,
+    endpoint_key: Option<String>,
+    model_id: String,
 }
 
 impl LocalLlmDispatchGuard {
@@ -706,8 +970,7 @@ impl LocalLlmDispatchGate {
             let permits = desired_local_llm_permits(endpoint_base);
             Self {
                 heavy_dispatch: tokio::sync::Mutex::new(()),
-                semaphore: tokio::sync::Semaphore::new(permits),
-                configured_permits: std::sync::Mutex::new(permits),
+                semaphore: PrioritySemaphore::new(permits),
                 startup: tokio::sync::Mutex::new(()),
                 lifecycle: tokio::sync::RwLock::new(()),
             }
@@ -715,26 +978,7 @@ impl LocalLlmDispatchGate {
     }
 
     fn sync_permits(&self, desired: usize) {
-        let desired = desired.clamp(1, 16);
-        let mut current = self
-            .configured_permits
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if desired > *current {
-            self.semaphore.add_permits(desired - *current);
-            *current = desired;
-        } else if desired < *current {
-            let mut removed = 0;
-            for _ in 0..(*current - desired) {
-                if let Ok(permit) = self.semaphore.try_acquire() {
-                    permit.forget();
-                    removed += 1;
-                } else {
-                    break;
-                }
-            }
-            *current -= removed;
-        }
+        self.semaphore.sync_permits(desired);
     }
 }
 
@@ -788,20 +1032,62 @@ fn is_transient_sqlite_busy(err: &super::Error) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+enum DispatchWaitCancel<'a> {
+    StoppedOnly,
+    PrePrepare { session: Option<&'a str> },
+}
+
 #[derive(Clone)]
 struct CachedWorkspaceStopState {
     refreshed_at: std::time::Instant,
     global_stopped: bool,
+    admission_paused: bool,
     dissolved_works: std::collections::HashSet<String>,
-    stopped_scopes: std::collections::HashSet<String>,
+    stopped_works: std::collections::HashSet<String>,
+    stopped_personas: std::collections::HashSet<String>,
+    finish_sessions: std::collections::HashSet<String>,
+    global_control_rev: i64,
+    work_control_revs: std::collections::HashMap<String, i64>,
+    persona_control_revs: std::collections::HashMap<String, i64>,
 }
 
 impl CachedWorkspaceStopState {
     fn is_stopped(&self, work: &str, actor: &str) -> bool {
         self.global_stopped
             || self.dissolved_works.contains(work)
-            || self.stopped_scopes.contains(&format!("work:{work}"))
-            || self.stopped_scopes.contains(&format!("persona:{actor}"))
+            || self.stopped_works.contains(work)
+            || self.stopped_personas.contains(actor)
+    }
+
+    fn control_versions_changed(
+        &self,
+        work: &str,
+        actor: &str,
+        anchor: &DecisionFreshnessAnchor,
+    ) -> bool {
+        match anchor.expected_control_revs {
+            Some(expected) => {
+                self.global_control_rev != expected.global
+                    || self.work_control_revs.get(work).copied().unwrap_or(0) != expected.work
+                    || self.persona_control_revs.get(actor).copied().unwrap_or(0)
+                        != expected.persona
+            }
+            None => anchor.control_versions.is_object(),
+        }
+    }
+
+    fn matches_cancel(&self, work: &str, actor: &str, policy: DispatchWaitCancel<'_>) -> bool {
+        if self.is_stopped(work, actor) {
+            return true;
+        }
+        match policy {
+            DispatchWaitCancel::StoppedOnly => false,
+            DispatchWaitCancel::PrePrepare { session } => {
+                self.admission_paused
+                    || session.is_some_and(|s| self.finish_sessions.contains(s))
+            }
+        }
     }
 }
 
@@ -824,15 +1110,21 @@ static WORKSPACE_CONTROL_CACHES: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 fn workspace_control_cache(root: &Path) -> Arc<WorkspaceControlCache> {
-    let key = canonical_state_root(root);
     let map = WORKSPACE_CONTROL_CACHES
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(root) {
+            return Arc::clone(existing);
+        }
+    }
+    let key = canonical_state_root(root);
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.get(&key) {
         return Arc::clone(existing);
     }
     if guard.len() > 64 {
-        guard.clear();
+        guard.retain(|_, v| Arc::strong_count(v) > 1);
     }
     let entry = Arc::new(WorkspaceControlCache::new());
     guard.insert(key, Arc::clone(&entry));
@@ -841,16 +1133,39 @@ fn workspace_control_cache(root: &Path) -> Arc<WorkspaceControlCache> {
 
 fn snapshot_workspace_controls(db: &rusqlite::Connection) -> Result<CachedWorkspaceStopState> {
     let mut global_stopped = false;
-    let mut stopped_scopes = std::collections::HashSet::new();
+    let mut admission_paused = false;
+    let mut stopped_works = std::collections::HashSet::new();
+    let mut stopped_personas = std::collections::HashSet::new();
+    let mut global_control_rev = 0_i64;
+    let mut work_control_revs = std::collections::HashMap::new();
+    let mut persona_control_revs = std::collections::HashMap::new();
     {
-        let mut stmt = db.prepare_cached("SELECT scope FROM controls WHERE state != 'running'")?;
+        let mut stmt = db.prepare_cached("SELECT scope, state, revision FROM controls")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let scope: String = row.get(0)?;
+            let state: String = row.get(1)?;
+            let revision: i64 = row.get(2)?;
+            let stopped = state != "running";
             if scope == "global" {
-                global_stopped = true;
-            } else {
-                stopped_scopes.insert(scope);
+                global_stopped = stopped;
+                global_control_rev = revision;
+            } else if scope == "admission" {
+                admission_paused = stopped;
+            } else if let Some(work_id) = scope.strip_prefix("work:") {
+                if revision != 0 {
+                    work_control_revs.insert(work_id.to_owned(), revision);
+                }
+                if stopped {
+                    stopped_works.insert(work_id.to_owned());
+                }
+            } else if let Some(persona_id) = scope.strip_prefix("persona:") {
+                if revision != 0 {
+                    persona_control_revs.insert(persona_id.to_owned(), revision);
+                }
+                if stopped {
+                    stopped_personas.insert(persona_id.to_owned());
+                }
             }
         }
     }
@@ -859,6 +1174,7 @@ fn snapshot_workspace_controls(db: &rusqlite::Connection) -> Result<CachedWorksp
         let mut stmt = db.prepare_cached(
             "SELECT h.id FROM heads h JOIN objects o ON o.digest = h.digest
              WHERE h.kind = 'work'
+               AND json_valid(CAST(o.bytes AS TEXT))
                AND json_extract(CAST(o.bytes AS TEXT), '$.phase') = 'dissolved'",
         )?;
         let mut rows = stmt.query([])?;
@@ -866,20 +1182,32 @@ fn snapshot_workspace_controls(db: &rusqlite::Connection) -> Result<CachedWorksp
             dissolved_works.insert(row.get::<_, String>(0)?);
         }
     }
+    let mut finish_sessions = std::collections::HashSet::new();
+    {
+        let mut stmt = db.prepare_cached("SELECT id FROM heads WHERE kind = 'run_finish'")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            finish_sessions.insert(row.get::<_, String>(0)?);
+        }
+    }
     Ok(CachedWorkspaceStopState {
         refreshed_at: std::time::Instant::now(),
         global_stopped,
+        admission_paused,
         dissolved_works,
-        stopped_scopes,
+        stopped_works,
+        stopped_personas,
+        finish_sessions,
+        global_control_rev,
+        work_control_revs,
+        persona_control_revs,
     })
 }
 
-fn refresh_workspace_control_cache_from_db(root: &Path, db: &rusqlite::Connection) {
-    if let Ok(snapshot) = snapshot_workspace_controls(db) {
-        let cache = workspace_control_cache(root);
-        let mut guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(snapshot);
-    }
+fn update_workspace_control_cache(root: &Path, snapshot: CachedWorkspaceStopState) {
+    let cache = workspace_control_cache(root);
+    let mut guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(snapshot);
 }
 
 fn invalidate_workspace_control_cache(root: &Path) {
@@ -888,31 +1216,45 @@ fn invalidate_workspace_control_cache(root: &Path) {
     *guard = None;
 }
 
-pub(super) fn notify_control_change(root: &Path) {
+pub(crate) fn notify_control_change(root: &Path) {
     invalidate_workspace_control_cache(root);
     notify_workspace_wakeup(root);
 }
 
-async fn control_stopped_async(root: &Path, work: &str, actor: &str) -> bool {
-    if crate::process_control::signal().is_some() {
-        return true;
+async fn wait_shutdown_signal(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match rx {
+        Some(rx) => {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            loop {
+                if rx.changed().await.is_err() || *rx.borrow_and_update() {
+                    return;
+                }
+            }
+        }
+        None => std::future::pending::<()>().await,
     }
+}
+
+async fn cached_workspace_controls(root: &Path) -> Option<CachedWorkspaceStopState> {
     let cache = workspace_control_cache(root);
     {
         let guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref cached) = *guard {
             if cached.refreshed_at.elapsed() < CONTROL_STOP_CACHE_TTL {
-                return cached.is_stopped(work, actor);
+                return Some(cached.clone());
             }
         }
     }
-    // Singleflight refresh per workspace so concurrent waiting personas share one read per TTL.
+    // Singleflight refresh per workspace so concurrent waiting/streaming personas
+    // share one inspection read per TTL instead of issuing 20x duplicate SQL queries.
     let _refresh_guard = cache.refresh_lock.lock().await;
     {
         let guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref cached) = *guard {
             if cached.refreshed_at.elapsed() < CONTROL_STOP_CACHE_TTL {
-                return cached.is_stopped(work, actor);
+                return Some(cached.clone());
             }
         }
     }
@@ -939,78 +1281,84 @@ async fn control_stopped_async(root: &Path, work: &str, actor: &str) -> bool {
     .await;
     match refreshed {
         Ok(Ok(Some(snapshot))) => {
-            let stopped = snapshot.is_stopped(work, actor);
             let mut guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(snapshot);
-            stopped
+            *guard = Some(snapshot.clone());
+            Some(snapshot)
         }
         Ok(Ok(None)) => {
-            // Busy: fall back to last known cached stop status (or false if none).
+            // Busy: fall back to last known cached stop status (or None if none).
             let guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().is_some_and(|c| c.is_stopped(work, actor))
+            guard.clone()
         }
-        Ok(Err(())) => true,
-        Err(_) => false,
+        Ok(Err(())) => None,
+        Err(_) => None,
     }
 }
 
-async fn acquire_local_llm_guard(
+async fn dispatch_wait_canceled_async(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    policy: DispatchWaitCancel<'_>,
+) -> bool {
+    if crate::process_control::signal().is_some() {
+        return true;
+    }
+    cached_workspace_controls(root)
+        .await
+        .is_some_and(|c| c.matches_cancel(work, actor, policy))
+}
+
+async fn control_stopped_async(root: &Path, work: &str, actor: &str) -> bool {
+    dispatch_wait_canceled_async(root, work, actor, DispatchWaitCancel::StoppedOnly).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn acquire_local_llm_guard_base(
     root: &Path,
     work: &str,
     actor: &str,
     invocation: Option<&str>,
     cfg: &Config,
     settings: &provider::DirectSettings,
-    prompt_bytes: usize,
-    is_background_assessment: bool,
+    urgency_tier: u8,
+    cancel_policy: DispatchWaitCancel<'_>,
+    mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<LocalLlmDispatchGuard> {
-    if control_stopped_async(root, work, actor).await {
-        return Err(failure("control stopped before provider dispatch"));
+    if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+        || dispatch_wait_canceled_async(root, work, actor, cancel_policy).await
+    {
+        return Err(Box::new(InvocationCanceled(
+            "control stopped before provider dispatch".into(),
+        )));
     }
     let endpoint_for_init = resolve_local_endpoint_for_gate(cfg, settings);
-    let (gate, needs_heavy_pacing) = tokio::task::spawn_blocking(move || {
+    let ep_for_guard = endpoint_for_init.clone();
+    let gate = tokio::task::spawn_blocking(move || {
         let ep = endpoint_for_init.as_deref();
         let gate = LocalLlmDispatchGate::global(ep);
         gate.sync_permits(desired_local_llm_permits(ep));
-        let heavy = prompt_bytes >= CONSTRAINED_GPU_HEAVY_PROMPT_BYTES
-            && local_llm_is_constrained_gpu(ep);
-        (gate, heavy)
+        gate
     })
     .await
     .map_err(|e| failure(format!("local LLM semaphore init failed: {e}")))?;
 
-    if is_background_assessment && gate.semaphore.available_permits() == 0 {
-        // Yield briefly before acquiring locks so live persona decisions enter the queue ahead of shadow assessments.
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-    }
-
-    let heavy_guard = if needs_heavy_pacing {
-        let heavy_fut = gate.heavy_dispatch.lock();
-        tokio::pin!(heavy_fut);
-        let guard = loop {
-            tokio::select! {
-                g = &mut heavy_fut => break g,
-                _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                    if control_stopped_async(root, work, actor).await {
-                        return Err(failure("control stopped before provider dispatch"));
-                    }
-                }
-            }
-        };
-        Some(guard)
-    } else {
-        None
-    };
-    let acquire = gate.semaphore.acquire();
+    // Strict lock ordering: semaphore -> startup -> lifecycle -> heavy_dispatch.
+    let acquire = gate.semaphore.acquire(urgency_tier, Some(actor));
     tokio::pin!(acquire);
     let permit = loop {
         tokio::select! {
-            p = &mut acquire => {
-                break p.map_err(|_| failure("local LLM dispatch semaphore closed"))?;
+            p = &mut acquire => break p,
+            _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                return Err(Box::new(InvocationCanceled(
+                    "control stopped before provider dispatch".into(),
+                )));
             }
             _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                if control_stopped_async(root, work, actor).await {
-                    return Err(failure("control stopped before provider dispatch"));
+                if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
+                    return Err(Box::new(InvocationCanceled(
+                        "control stopped before provider dispatch".into(),
+                    )));
                 }
             }
         }
@@ -1021,9 +1369,16 @@ async fn acquire_local_llm_guard(
     let read_guard = loop {
         tokio::select! {
             g = &mut read_fut => break g,
+            _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                return Err(Box::new(InvocationCanceled(
+                    "control stopped before provider dispatch".into(),
+                )));
+            }
             _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                if control_stopped_async(root, work, actor).await {
-                    return Err(failure("control stopped before provider dispatch"));
+                if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
+                    return Err(Box::new(InvocationCanceled(
+                        "control stopped before provider dispatch".into(),
+                    )));
                 }
             }
         }
@@ -1035,9 +1390,16 @@ async fn acquire_local_llm_guard(
         loop {
             tokio::select! {
                 res = &mut probe_fut => break res?,
+                _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                    return Err(Box::new(InvocationCanceled(
+                        "control stopped before provider dispatch".into(),
+                    )));
+                }
                 _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                    if control_stopped_async(root, work, actor).await {
-                        return Err(failure("control stopped before provider dispatch"));
+                    if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
+                        return Err(Box::new(InvocationCanceled(
+                            "control stopped before provider dispatch".into(),
+                        )));
                     }
                 }
             }
@@ -1045,9 +1407,11 @@ async fn acquire_local_llm_guard(
     };
     if !needs_start {
         return Ok(LocalLlmDispatchGuard {
+            heavy: None,
             _lifecycle: read_guard,
             _permit: permit,
-            heavy: heavy_guard,
+            endpoint_key: ep_for_guard,
+            model_id: settings.model.clone(),
         });
     }
 
@@ -1060,9 +1424,16 @@ async fn acquire_local_llm_guard(
     let startup_guard = loop {
         tokio::select! {
             g = &mut startup_fut => break g,
+            _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                return Err(Box::new(InvocationCanceled(
+                    "control stopped before provider dispatch".into(),
+                )));
+            }
             _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                if control_stopped_async(root, work, actor).await {
-                    return Err(failure("control stopped before provider dispatch"));
+                if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
+                    return Err(Box::new(InvocationCanceled(
+                        "control stopped before provider dispatch".into(),
+                    )));
                 }
             }
         }
@@ -1074,9 +1445,16 @@ async fn acquire_local_llm_guard(
         loop {
             tokio::select! {
                 res = &mut probe_fut => break res?,
+                _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                    return Err(Box::new(InvocationCanceled(
+                        "control stopped before provider dispatch".into(),
+                    )));
+                }
                 _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                    if control_stopped_async(root, work, actor).await {
-                        return Err(failure("control stopped before provider dispatch"));
+                    if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
+                        return Err(Box::new(InvocationCanceled(
+                            "control stopped before provider dispatch".into(),
+                        )));
                     }
                 }
             }
@@ -1086,9 +1464,11 @@ async fn acquire_local_llm_guard(
         let read_guard = gate.lifecycle.read().await;
         drop(startup_guard);
         return Ok(LocalLlmDispatchGuard {
+            heavy: None,
             _lifecycle: read_guard,
             _permit: permit,
-            heavy: heavy_guard,
+            endpoint_key: ep_for_guard,
+            model_id: settings.model.clone(),
         });
     }
 
@@ -1099,16 +1479,33 @@ async fn acquire_local_llm_guard(
     let write_guard = loop {
         tokio::select! {
             g = &mut write_fut => break g,
+            _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                return Err(Box::new(InvocationCanceled(
+                    "control stopped before provider dispatch".into(),
+                )));
+            }
             _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                if control_stopped_async(root, work, actor).await {
-                    return Err(failure("control stopped before provider dispatch"));
+                if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
+                    return Err(Box::new(InvocationCanceled(
+                        "control stopped before provider dispatch".into(),
+                    )));
                 }
             }
         }
     };
 
     invalidate_endpoint_probed_healthy("local:");
-    ensure_local_llm_ready(root, work, actor, invocation, cfg, settings).await?;
+    ensure_local_llm_ready(
+        root,
+        work,
+        actor,
+        invocation,
+        cfg,
+        settings,
+        cancel_policy,
+        shutdown_rx.clone(),
+    )
+    .await?;
 
     let ep_after = resolve_local_endpoint_for_gate(cfg, settings);
     let _ = tokio::task::spawn_blocking(move || {
@@ -1123,10 +1520,53 @@ async fn acquire_local_llm_guard(
     drop(startup_guard);
 
     Ok(LocalLlmDispatchGuard {
+        heavy: None,
         _lifecycle: read_guard,
         _permit: permit,
-        heavy: heavy_guard,
+        endpoint_key: ep_for_guard,
+        model_id: settings.model.clone(),
     })
+}
+
+async fn attach_local_llm_heavy_guard(
+    guard: &mut LocalLlmDispatchGuard,
+    root: &Path,
+    work: &str,
+    actor: &str,
+    cfg: &Config,
+    settings: &provider::DirectSettings,
+    prompt_bytes: usize,
+) -> Result<()> {
+    if guard.heavy.is_some() || prompt_bytes < CONSTRAINED_GPU_HEAVY_PROMPT_BYTES {
+        return Ok(());
+    }
+    let ep = resolve_local_endpoint_for_gate(cfg, settings);
+    let (gate, needs_heavy) = tokio::task::spawn_blocking(move || {
+        let ep_ref = ep.as_deref();
+        let gate = LocalLlmDispatchGate::global(ep_ref);
+        (gate, local_llm_is_constrained_gpu(ep_ref))
+    })
+    .await
+    .map_err(|e| failure(format!("local LLM heavy gate init failed: {e}")))?;
+    if !needs_heavy {
+        return Ok(());
+    }
+    let heavy_fut = gate.heavy_dispatch.lock();
+    tokio::pin!(heavy_fut);
+    let heavy_guard = loop {
+        tokio::select! {
+            g = &mut heavy_fut => break g,
+            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
+                if control_stopped_async(root, work, actor).await {
+                    return Err(Box::new(InvocationCanceled(
+                        "control stopped before provider dispatch".into(),
+                    )));
+                }
+            }
+        }
+    };
+    guard.heavy = Some(heavy_guard);
+    Ok(())
 }
 
 struct CancelBridgeGuard(Arc<std::sync::atomic::AtomicBool>);
@@ -1136,6 +1576,7 @@ impl Drop for CancelBridgeGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ensure_local_llm_ready(
     root: &Path,
     work: &str,
@@ -1143,6 +1584,8 @@ async fn ensure_local_llm_ready(
     invocation: Option<&str>,
     cfg: &Config,
     settings: &provider::DirectSettings,
+    cancel_policy: DispatchWaitCancel<'_>,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
     if settings.mode != provider::AccessMode::LocalLlm {
         return Ok(());
@@ -1209,13 +1652,24 @@ async fn ensure_local_llm_ready(
     let watch_root = root.to_owned();
     let watch_work = work.to_owned();
     let watch_actor = actor.to_owned();
+    let watch_pre_prepare = matches!(cancel_policy, DispatchWaitCancel::PrePrepare { .. });
+    let watch_session = match cancel_policy {
+        DispatchWaitCancel::PrePrepare { session } => session.map(str::to_owned),
+        DispatchWaitCancel::StoppedOnly => None,
+    };
+    let watch_shutdown = shutdown_rx;
     let watcher = tokio::task::spawn_blocking(move || {
         let watch_store = Store::open(&watch_root).ok();
         while !done_watch.load(std::sync::atomic::Ordering::Acquire) {
             if crate::process_control::signal().is_some()
-                || watch_store
-                    .as_ref()
-                    .is_some_and(|s| control_observation(s, &watch_work, &watch_actor).is_some())
+                || watch_shutdown.as_ref().is_some_and(|rx| *rx.borrow())
+                || watch_store.as_ref().is_some_and(|s| {
+                    control_observation(s, &watch_work, &watch_actor).is_some()
+                        || (watch_pre_prepare
+                            && (admission_paused(&s.db).unwrap_or(false)
+                                || super::live::finish_requested(&s.db, watch_session.as_deref())
+                                    .unwrap_or(false)))
+                })
             {
                 cancel_watch.store(true, std::sync::atomic::Ordering::Release);
                 break;
@@ -1239,32 +1693,69 @@ async fn ensure_local_llm_ready(
             }
             emit_runner_jsonl(payload);
         },
-        Some(cancel),
+        Some(cancel.clone()),
     )
     .await;
     done.store(true, std::sync::atomic::Ordering::Release);
     let _ = watcher.await;
-    result.map_err(failure)?;
+    if let Err(err_msg) = result {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Box::new(InvocationCanceled(err_msg)));
+        }
+        return Err(failure(err_msg));
+    }
     Ok(())
 }
 
 struct ColabCliDispatchGate {
     heavy_dispatch: tokio::sync::Mutex<()>,
-    semaphore: tokio::sync::Semaphore,
-    configured_permits: std::sync::Mutex<usize>,
+    semaphore: PrioritySemaphore,
     startup: tokio::sync::Mutex<()>,
     lifecycle: tokio::sync::RwLock<()>,
 }
 
 struct ColabCliDispatchGuard {
-    _lifecycle: tokio::sync::RwLockReadGuard<'static, ()>,
-    _permit: tokio::sync::SemaphorePermit<'static>,
     heavy: Option<tokio::sync::MutexGuard<'static, ()>>,
+    _lifecycle: tokio::sync::RwLockReadGuard<'static, ()>,
+    _permit: PriorityPermit<'static>,
+    target_key: Option<(String, String)>,
 }
 
 impl ColabCliDispatchGuard {
     fn release_heavy(&mut self) {
         self.heavy = None;
+    }
+}
+
+enum PreDispatchGuard {
+    None,
+    LocalLlm(LocalLlmDispatchGuard),
+    ColabCli(ColabCliDispatchGuard),
+}
+
+impl PreDispatchGuard {
+    fn matches(&self, cfg: &Config, settings: &provider::DirectSettings) -> bool {
+        match self {
+            Self::None => !matches!(
+                settings.mode,
+                provider::AccessMode::LocalLlm | provider::AccessMode::ColabCli
+            ),
+            Self::LocalLlm(g) => {
+                settings.mode == provider::AccessMode::LocalLlm
+                    && g.model_id == settings.model
+                    && g.endpoint_key == resolve_local_endpoint_for_gate(cfg, settings)
+            }
+            Self::ColabCli(g) => {
+                if settings.mode != provider::AccessMode::ColabCli {
+                    return false;
+                }
+                let cur_key = resolve_colab_target(cfg, settings)
+                    .ok()
+                    .flatten()
+                    .map(|(base, req)| (base, req.model_id));
+                g.target_key == cur_key
+            }
+        }
     }
 }
 
@@ -1390,8 +1881,7 @@ impl ColabCliDispatchGate {
             let permits = desired_colab_cli_permits(colab);
             Self {
                 heavy_dispatch: tokio::sync::Mutex::new(()),
-                semaphore: tokio::sync::Semaphore::new(permits),
-                configured_permits: std::sync::Mutex::new(permits),
+                semaphore: PrioritySemaphore::new(permits),
                 startup: tokio::sync::Mutex::new(()),
                 lifecycle: tokio::sync::RwLock::new(()),
             }
@@ -1399,26 +1889,7 @@ impl ColabCliDispatchGate {
     }
 
     fn sync_permits(&self, desired: usize) {
-        let desired = desired.clamp(1, 16);
-        let mut current = self
-            .configured_permits
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if desired > *current {
-            self.semaphore.add_permits(desired - *current);
-            *current = desired;
-        } else if desired < *current {
-            let mut removed = 0;
-            for _ in 0..(*current - desired) {
-                if let Ok(permit) = self.semaphore.try_acquire() {
-                    permit.forget();
-                    removed += 1;
-                } else {
-                    break;
-                }
-            }
-            *current -= removed;
-        }
+        self.semaphore.sync_permits(desired);
     }
 }
 
@@ -1454,6 +1925,7 @@ fn build_colab_start_request(
         port,
         auto_stop_on_exit: colab_norm.auto_stop_on_exit,
         allow_low_tier_fallback: colab_norm.allow_low_tier_fallback,
+        allow_fallback_model_reselect: false,
     }
 }
 
@@ -1988,52 +2460,29 @@ fn extract_colab_http_status(msg: &str) -> Option<u16> {
     }
 }
 
-fn apply_colab_recovery_jitter(
-    base_delay: i64,
-    actor: &str,
-    invocation: &str,
-    failures: u64,
-) -> i64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    mix(actor.as_bytes());
-    mix(invocation.as_bytes());
-    mix(&failures.to_le_bytes());
-    let max_extra = base_delay.saturating_mul(20) / 100;
-    let extra = if max_extra > 0 {
-        let span = u64::try_from(max_extra).unwrap_or(0).saturating_add(1);
-        i64::try_from(hash % span).unwrap_or(0)
-    } else {
-        0
-    };
-    base_delay.saturating_add(extra)
-}
-
 enum ColabRecoveryOutcome {
     Scheduled,
     Exhausted,
     NotEligible,
 }
 
-fn schedule_colab_pre_dispatch_recovery(
-    store: &mut Store,
+async fn schedule_colab_pre_dispatch_recovery_async(
+    store: &mut AsyncStore,
     work: &str,
     actor: &str,
-    call_id: &str,
+    call_id: Option<&str>,
     raw_error: &str,
-    clean_error: &str,
     cooldown_remaining: std::time::Duration,
     probe: bool,
-) -> Result<ColabRecoveryOutcome> {
+) -> Result<(ColabRecoveryOutcome, String)> {
+    let clean_error = {
+        let raw = raw_error.to_owned();
+        store
+            .run(move |s| Ok(sanitize_user_facing_error_for_db(&s.db, &raw)))
+            .await?
+    };
     if probe || !is_transient_colab_setup_error(raw_error) {
-        return Ok(ColabRecoveryOutcome::NotEligible);
+        return Ok((ColabRecoveryOutcome::NotEligible, clean_error));
     }
     let http_status = extract_colab_http_status(raw_error);
     let min_cooldown_wait = if cooldown_remaining.is_zero() {
@@ -2043,116 +2492,229 @@ fn schedule_colab_pre_dispatch_recovery(
             .unwrap_or(60)
             .saturating_add(1)
     };
-    let scheduled_meta = retry_busy_transaction(store, |db| {
-        if crate::process_control::signal().is_some()
-            || store::stopped(db, work, actor)?.is_some()
-        {
-            return Ok(None);
-        }
-        let untouched: bool = db.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM invocations
-                WHERE id=?1 AND work=?2 AND actor=?3 AND state='prepared' AND response IS NULL
-             )
-             AND NOT EXISTS(SELECT 1 FROM versions WHERE invocation=?1)
-             AND NOT EXISTS(SELECT 1 FROM outbox WHERE invocation=?1)",
-            params![call_id, work, actor],
-            |row| row.get(0),
-        )?;
-        if !untouched {
-            return Ok(None);
-        }
+    let work_owned = work.to_owned();
+    let actor_owned = actor.to_owned();
+    let call_owned = call_id.map(str::to_owned);
+    let clean_for_tx = clean_error.clone();
+    let scheduled_meta = store
+        .retry_busy_tx(move |db| {
+            if crate::process_control::signal().is_some()
+                || store::stopped(db, &work_owned, &actor_owned)?.is_some()
+            {
+                return Ok(None);
+            }
+            let (latest_inv_rowid, cutoff_rowid): (i64, i64) = if let Some(cid) = call_owned.as_deref() {
+                let untouched: bool = db.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM invocations
+                        WHERE id=?1 AND work=?2 AND actor=?3 AND state='prepared' AND response IS NULL
+                     )
+                     AND NOT EXISTS(SELECT 1 FROM versions WHERE invocation=?1)
+                     AND NOT EXISTS(SELECT 1 FROM outbox WHERE invocation=?1)",
+                    params![cid, &work_owned, &actor_owned],
+                    |row| row.get(0),
+                )?;
+                if !untouched {
+                    return Ok(None);
+                }
+                let cur_rowid: i64 = db.query_row(
+                    "SELECT COALESCE((SELECT rowid FROM invocations WHERE id=?1), 0)",
+                    [cid],
+                    |r| r.get(0),
+                )?;
+                let prev_actor_rowid: i64 = db.query_row(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM invocations
+                     WHERE actor=?1
+                       AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+                       AND state NOT GLOB 'probe_*'
+                       AND state NOT IN ('abandoned_preparation', 'canceled_response')
+                       AND rowid < ?2",
+                    params![&actor_owned, cur_rowid],
+                    |r| r.get(0),
+                )?;
+                (cur_rowid, prev_actor_rowid)
+            } else {
+                let has_inflight: bool = db.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM invocations
+                        WHERE actor=?1 AND state IN ('prepared','dispatched','responded')
+                     )",
+                    [&actor_owned],
+                    |r| r.get(0),
+                )?;
+                if has_inflight {
+                    return Ok(None);
+                }
+                let latest: i64 = db.query_row(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM invocations
+                     WHERE actor=?1
+                       AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+                       AND state NOT GLOB 'probe_*'
+                       AND state NOT IN ('abandoned_preparation', 'canceled_response')",
+                    [&actor_owned],
+                    |r| r.get(0),
+                )?;
+                (latest, latest)
+            };
 
-        let previous_inv: Option<(String, String)> = db
-            .query_row(
-                "SELECT id, work FROM invocations
-                 WHERE actor=?1
-                   AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
-                   AND state NOT GLOB 'probe_*'
-                   AND state NOT IN ('abandoned_preparation', 'canceled_response')
-                   AND rowid < (SELECT rowid FROM invocations WHERE id=?2)
-                 ORDER BY rowid DESC LIMIT 1",
-                params![actor, call_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let (prev_consecutive, prev_pre_dispatch) = match previous_inv {
-            Some((prev_id, prev_work)) => {
-                let previous_recovery: Option<(i64, Value)> = db
+            // Determine prior consecutive & pre-dispatch failure counts from either a
+            // standalone pre-prepare event or the previous non-abandoned invocation.
+            let (prev_consecutive, prev_pre_dispatch) = {
+                let standalone: Option<(i64, String, String)> = db
                     .query_row(
-                        "SELECT seq, digest FROM events
-                         WHERE invocation=?1 AND kind='inference_recovery_scheduled'
+                        "SELECT seq, work, digest FROM events
+                         WHERE actor='runtime' AND target=?1
+                           AND kind='inference_recovery_scheduled' AND invocation IS NULL
                          ORDER BY seq DESC LIMIT 1",
-                        [&prev_id],
-                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                        [&actor_owned],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
-                    .optional()?
-                    .map(|(seq, digest)| {
-                        Ok::<_, super::Error>((seq, store::object::<Value>(db, &digest)?))
-                    })
-                    .transpose()?;
-                match previous_recovery {
-                    Some((seq, value)) => {
-                        let reset_prev = recovery::operator_reset_seq(db, &prev_work, actor)?;
-                        let reset_cur = if prev_work == work {
-                            reset_prev
+                    .optional()?;
+                let standalone_counts = match standalone {
+                    Some((seq, prev_work, digest)) => {
+                        let val: Value = store::object(db, &digest)?;
+                        let anchored = val["after_invocation_rowid"].as_i64().unwrap_or(-1);
+                        if anchored >= cutoff_rowid {
+                            let reset_prev =
+                                recovery::operator_reset_seq(db, &prev_work, &actor_owned)?;
+                            let reset_cur = if prev_work == work_owned {
+                                reset_prev
+                            } else {
+                                recovery::operator_reset_seq(db, &work_owned, &actor_owned)?
+                            };
+                            if seq > reset_prev.max(reset_cur) {
+                                Some((
+                                    val["consecutive_failures"].as_u64().unwrap_or(0),
+                                    val["pre_dispatch_failures"].as_u64().unwrap_or(0),
+                                ))
+                            } else {
+                                None
+                            }
                         } else {
-                            recovery::operator_reset_seq(db, work, actor)?
-                        };
-                        if seq > reset_prev.max(reset_cur) {
-                            (
-                                value["consecutive_failures"].as_u64().unwrap_or(0),
-                                value["pre_dispatch_failures"].as_u64().unwrap_or(0),
-                            )
-                        } else {
-                            (0, 0)
+                            None
                         }
                     }
-                    None => (0, 0),
+                    None => None,
+                };
+                if let Some(counts) = standalone_counts {
+                    counts
+                } else {
+                    let prev_inv: Option<(String, String)> =
+                        if let Some(cid) = call_owned.as_deref() {
+                            db.query_row(
+                                "SELECT id, work FROM invocations
+                                 WHERE actor=?1
+                                   AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+                                   AND state NOT GLOB 'probe_*'
+                                   AND state NOT IN ('abandoned_preparation', 'canceled_response')
+                                   AND rowid < (SELECT rowid FROM invocations WHERE id=?2)
+                                 ORDER BY rowid DESC LIMIT 1",
+                                params![&actor_owned, cid],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )
+                            .optional()?
+                        } else {
+                            db.query_row(
+                                "SELECT id, work FROM invocations
+                                 WHERE actor=?1
+                                   AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+                                   AND state NOT GLOB 'probe_*'
+                                   AND state NOT IN ('abandoned_preparation', 'canceled_response')
+                                 ORDER BY rowid DESC LIMIT 1",
+                                [&actor_owned],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )
+                            .optional()?
+                        };
+                    match prev_inv {
+                        Some((prev_id, prev_work)) => {
+                            let previous_recovery: Option<(i64, Value)> = db
+                                .query_row(
+                                    "SELECT seq, digest FROM events
+                                     WHERE invocation=?1 AND kind='inference_recovery_scheduled'
+                                     ORDER BY seq DESC LIMIT 1",
+                                    [&prev_id],
+                                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                                )
+                                .optional()?
+                                .map(|(seq, digest)| {
+                                    Ok::<_, super::Error>((seq, store::object::<Value>(db, &digest)?))
+                                })
+                                .transpose()?;
+                            match previous_recovery {
+                                Some((seq, value)) => {
+                                    let reset_prev = recovery::operator_reset_seq(
+                                        db,
+                                        &prev_work,
+                                        &actor_owned,
+                                    )?;
+                                    let reset_cur = if prev_work == work_owned {
+                                        reset_prev
+                                    } else {
+                                        recovery::operator_reset_seq(
+                                            db,
+                                            &work_owned,
+                                            &actor_owned,
+                                        )?
+                                    };
+                                    if seq > reset_prev.max(reset_cur) {
+                                        (
+                                            value["consecutive_failures"].as_u64().unwrap_or(0),
+                                            value["pre_dispatch_failures"].as_u64().unwrap_or(0),
+                                        )
+                                    } else {
+                                        (0, 0)
+                                    }
+                                }
+                                None => (0, 0),
+                            }
+                        }
+                        None => (0, 0),
+                    }
+                }
+            };
+
+            let pre_dispatch_failures = prev_pre_dispatch.saturating_add(1);
+            if pre_dispatch_failures > MAX_COLAB_PRE_DISPATCH_RETRIES {
+                return Ok(Some(Err(ColabRecoveryOutcome::Exhausted)));
+            }
+            let consecutive_failures = prev_consecutive.saturating_add(1);
+            let idx = usize::try_from(consecutive_failures - 1)
+                .unwrap_or(COLAB_PRE_DISPATCH_BACKOFF_SECONDS.len() - 1)
+                .min(COLAB_PRE_DISPATCH_BACKOFF_SECONDS.len() - 1);
+            let base_delay = COLAB_PRE_DISPATCH_BACKOFF_SECONDS[idx].max(min_cooldown_wait);
+            let seed_id = call_owned.as_deref().unwrap_or("pre_prepare");
+            let delay_seconds = super::recovery::apply_deterministic_jitter(
+                base_delay,
+                &actor_owned,
+                seed_id,
+                consecutive_failures,
+            );
+            let current_unix = now();
+            let not_before_unix = current_unix
+                .checked_add(delay_seconds)
+                .ok_or_else(|| failure("inference recovery time overflow"))?;
+
+            let receipt = store::put(
+                db,
+                &json!({
+                    "error": clean_for_tx,
+                    "dispatch_observation": "Colab bridge setup failed before provider dispatch; fresh inference scheduled after backoff",
+                    "http_status": http_status,
+                }),
+            )?;
+            if let Some(cid) = call_owned.as_deref() {
+                let changed = db.execute(
+                    "UPDATE invocations SET state='provider_failed', receipt=?2, updated=?3
+                     WHERE id=?1 AND state='prepared'",
+                    params![cid, receipt, current_unix],
+                )?;
+                if changed != 1 {
+                    return Ok(None);
                 }
             }
-            None => (0, 0),
-        };
-        let pre_dispatch_failures = prev_pre_dispatch.saturating_add(1);
-        if pre_dispatch_failures > MAX_COLAB_PRE_DISPATCH_RETRIES {
-            return Ok(Some(Err(ColabRecoveryOutcome::Exhausted)));
-        }
-        let consecutive_failures = prev_consecutive.saturating_add(1);
-        let idx = usize::try_from(consecutive_failures - 1)
-            .unwrap_or(COLAB_PRE_DISPATCH_BACKOFF_SECONDS.len() - 1)
-            .min(COLAB_PRE_DISPATCH_BACKOFF_SECONDS.len() - 1);
-        let base_delay = COLAB_PRE_DISPATCH_BACKOFF_SECONDS[idx].max(min_cooldown_wait);
-        let delay_seconds =
-            apply_colab_recovery_jitter(base_delay, actor, call_id, consecutive_failures);
-        let current_unix = now();
-        let not_before_unix = current_unix
-            .checked_add(delay_seconds)
-            .ok_or_else(|| failure("inference recovery time overflow"))?;
-
-        let receipt = store::put(
-            db,
-            &json!({
-                "error": clean_error,
-                "dispatch_observation": "Colab bridge setup failed before provider dispatch; fresh inference scheduled after backoff",
-                "http_status": http_status,
-            }),
-        )?;
-        let changed = db.execute(
-            "UPDATE invocations SET state='provider_failed', receipt=?2, updated=?3
-             WHERE id=?1 AND state='prepared'",
-            params![call_id, receipt, current_unix],
-        )?;
-        if changed != 1 {
-            return Ok(None);
-        }
-        store::event(
-            db,
-            work,
-            "runtime",
-            actor,
-            "inference_recovery_scheduled",
-            &json!({
-                "failed_invocation": call_id,
+            let mut recovery_body = json!({
+                "failed_invocation": call_owned,
                 "failed_receipt": format!("object:{receipt}"),
                 "cause": "colab_bridge_setup",
                 "http_status": http_status,
@@ -2167,35 +2729,46 @@ fn schedule_colab_pre_dispatch_recovery(
                 "remote_stop_confirmed": true,
                 "remote_effects_and_charges_may_remain": false,
                 "meaning": "A transient Google Colab bridge or runtime setup failure occurred before provider dispatch and adopted no state or operations. Fresh inference may be scheduled after this time using current state and selected context. All controls, explicit stops and current authority still apply."
-            }),
-            Some(call_id),
-        )?;
-        store::event(
-            db,
-            work,
-            "runtime",
-            actor,
-            "provider_failure",
-            &json!({
-                "invocation": call_id,
-                "error": clean_error,
-                "receipt": format!("object:{receipt}"),
-                "automatic_retry": true,
-                "fresh_inference_scheduled": true,
-                "stage": "colab_pre_dispatch",
-            }),
-            Some(call_id),
-        )?;
-        Ok(Some(Ok((pre_dispatch_failures, delay_seconds, not_before_unix))))
-    })?;
+            });
+            if call_owned.is_none() {
+                recovery_body["after_invocation_rowid"] = json!(latest_inv_rowid);
+            }
+            store::event(
+                db,
+                &work_owned,
+                "runtime",
+                &actor_owned,
+                "inference_recovery_scheduled",
+                &recovery_body,
+                call_owned.as_deref(),
+            )?;
+            store::event(
+                db,
+                &work_owned,
+                "runtime",
+                &actor_owned,
+                "provider_failure",
+                &json!({
+                    "invocation": call_owned,
+                    "error": clean_for_tx,
+                    "receipt": format!("object:{receipt}"),
+                    "automatic_retry": true,
+                    "fresh_inference_scheduled": true,
+                    "stage": "colab_pre_dispatch",
+                }),
+                call_owned.as_deref(),
+            )?;
+            Ok(Some(Ok((pre_dispatch_failures, delay_seconds, not_before_unix))))
+        })
+        .await?;
+
     match scheduled_meta {
-        None => Ok(ColabRecoveryOutcome::NotEligible),
-        Some(Err(outcome)) => Ok(outcome),
+        None => Ok((ColabRecoveryOutcome::NotEligible, clean_error)),
+        Some(Err(outcome)) => Ok((outcome, clean_error)),
         Some(Ok((pre_dispatch_failures, delay_seconds, not_before_unix))) => {
-            emit_runner_jsonl(json!({
+            let mut payload = json!({
                 "event": "colab_cli_setup",
                 "actor": actor,
-                "invocation": call_id,
                 "stage": "retry_scheduled",
                 "message": format!(
                     "Transient Colab setup failure (attempt {pre_dispatch_failures}/{MAX_COLAB_PRE_DISPATCH_RETRIES}); retrying in {delay_seconds}s: {clean_error}"
@@ -2205,28 +2778,39 @@ fn schedule_colab_pre_dispatch_recovery(
                 "max_attempts": MAX_COLAB_PRE_DISPATCH_RETRIES,
                 "delay_seconds": delay_seconds,
                 "not_before_unix": not_before_unix,
-            }));
-            Ok(ColabRecoveryOutcome::Scheduled)
+            });
+            if let Some(cid) = call_id {
+                payload["invocation"] = json!(cid);
+            }
+            emit_runner_jsonl(payload);
+            Ok((ColabRecoveryOutcome::Scheduled, clean_error))
         }
     }
 }
 
-async fn acquire_colab_cli_guard(
+#[allow(clippy::too_many_arguments)]
+async fn acquire_colab_cli_guard_base(
     root: &Path,
     work: &str,
     actor: &str,
     invocation: Option<&str>,
     cfg: &Config,
     settings: &provider::DirectSettings,
-    prompt_bytes: usize,
-    is_background_assessment: bool,
+    urgency_tier: u8,
+    cancel_policy: DispatchWaitCancel<'_>,
+    mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> std::result::Result<ColabCliDispatchGuard, ColabSetupFailure> {
-    if control_stopped_async(root, work, actor).await {
+    if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+        || dispatch_wait_canceled_async(root, work, actor, cancel_policy).await
+    {
         return Err(ColabSetupFailure::plain(
             "control stopped before provider dispatch",
         ));
     }
     let colab_target = resolve_colab_target(cfg, settings)?;
+    let target_key = colab_target
+        .as_ref()
+        .map(|(b, r)| (b.clone(), r.model_id.clone()));
     if let Some((base, req)) = colab_target.as_ref() {
         if let Some((cached_error, remaining)) = active_colab_setup_failure(base, req) {
             emit_colab_cooldown_event(actor, invocation, remaining);
@@ -2237,61 +2821,29 @@ async fn acquire_colab_cli_guard(
         }
     }
     let colab_cfg = cfg.colab_cli.clone();
-    let (gate, needs_heavy_pacing) = tokio::task::spawn_blocking(move || {
+    let gate = tokio::task::spawn_blocking(move || {
         let gate = ColabCliDispatchGate::global(colab_cfg.as_ref());
         gate.sync_permits(desired_colab_cli_permits(colab_cfg.as_ref()));
-        let heavy = prompt_bytes >= CONSTRAINED_GPU_HEAVY_PROMPT_BYTES
-            && colab_is_constrained_gpu(colab_cfg.as_ref());
-        (gate, heavy)
+        gate
     })
     .await
     .map_err(|e| {
         ColabSetupFailure::plain(format!("Google Colab CLI semaphore init failed: {e}"))
     })?;
 
-    if is_background_assessment && gate.semaphore.available_permits() == 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-    }
-
-    // Strict lock ordering: heavy_dispatch -> semaphore -> lifecycle.
-    // On constrained single-GPU backends (e.g. T4 16GB), serialize heavy prompts
-    // (>= 64 KiB / ~16K+ tokens) so multiple 30K-token prefills never collide and
-    // trigger bridge/proxy 502s, while allowing normal prompts & appraisals to batch.
-    let heavy_guard = if needs_heavy_pacing {
-        let heavy_fut = gate.heavy_dispatch.lock();
-        tokio::pin!(heavy_fut);
-        let guard = loop {
-            tokio::select! {
-                g = &mut heavy_fut => break g,
-                _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                    if control_stopped_async(root, work, actor).await {
-                        return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
-                    }
-                }
-            }
-        };
-        if let Some((base, req)) = colab_target.as_ref() {
-            if let Some((cached_error, remaining)) = active_colab_setup_failure(base, req) {
-                emit_colab_cooldown_event(actor, invocation, remaining);
-                return Err(ColabSetupFailure {
-                    raw_error: cached_error,
-                    cooldown_remaining: remaining,
-                });
-            }
-        }
-        Some(guard)
-    } else {
-        None
-    };
-    let acquire = gate.semaphore.acquire();
+    // Strict lock ordering: semaphore -> startup -> lifecycle -> heavy_dispatch.
+    let acquire = gate.semaphore.acquire(urgency_tier, Some(actor));
     tokio::pin!(acquire);
     let permit = loop {
         tokio::select! {
-            p = &mut acquire => {
-                break p.map_err(|_| ColabSetupFailure::plain("Google Colab CLI dispatch semaphore closed"))?;
+            p = &mut acquire => break p,
+            _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                return Err(ColabSetupFailure::plain(
+                    "control stopped before provider dispatch",
+                ));
             }
             _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                if control_stopped_async(root, work, actor).await {
+                if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
                     return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                 }
             }
@@ -2312,8 +2864,13 @@ async fn acquire_colab_cli_guard(
     let read_guard = loop {
         tokio::select! {
             g = &mut read_fut => break g,
+            _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                return Err(ColabSetupFailure::plain(
+                    "control stopped before provider dispatch",
+                ));
+            }
             _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                if control_stopped_async(root, work, actor).await {
+                if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
                     return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                 }
             }
@@ -2337,8 +2894,13 @@ async fn acquire_colab_cli_guard(
                 res = &mut probe_fut => {
                     break res.map_err(|e| ColabSetupFailure::plain(e.to_string()))?;
                 }
+                _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                    return Err(ColabSetupFailure::plain(
+                        "control stopped before provider dispatch",
+                    ));
+                }
                 _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                    if control_stopped_async(root, work, actor).await {
+                    if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
                         return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                     }
                 }
@@ -2348,9 +2910,10 @@ async fn acquire_colab_cli_guard(
     if !needs_start {
         clear_colab_setup_failure();
         return Ok(ColabCliDispatchGuard {
+            heavy: None,
             _lifecycle: read_guard,
             _permit: permit,
-            heavy: heavy_guard,
+            target_key,
         });
     }
 
@@ -2363,8 +2926,13 @@ async fn acquire_colab_cli_guard(
     let startup_guard = loop {
         tokio::select! {
             g = &mut startup_fut => break g,
+            _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                return Err(ColabSetupFailure::plain(
+                    "control stopped before provider dispatch",
+                ));
+            }
             _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                if control_stopped_async(root, work, actor).await {
+                if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
                     return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                 }
             }
@@ -2388,8 +2956,13 @@ async fn acquire_colab_cli_guard(
                 res = &mut probe_fut => {
                     break res.map_err(|e| ColabSetupFailure::plain(e.to_string()))?;
                 }
+                _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                    return Err(ColabSetupFailure::plain(
+                        "control stopped before provider dispatch",
+                    ));
+                }
                 _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                    if control_stopped_async(root, work, actor).await {
+                    if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
                         return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                     }
                 }
@@ -2401,9 +2974,10 @@ async fn acquire_colab_cli_guard(
         let read_guard = gate.lifecycle.read().await;
         drop(startup_guard);
         return Ok(ColabCliDispatchGuard {
+            heavy: None,
             _lifecycle: read_guard,
             _permit: permit,
-            heavy: heavy_guard,
+            target_key,
         });
     }
 
@@ -2415,8 +2989,13 @@ async fn acquire_colab_cli_guard(
     let write_guard = loop {
         tokio::select! {
             g = &mut write_fut => break g,
+            _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                return Err(ColabSetupFailure::plain(
+                    "control stopped before provider dispatch",
+                ));
+            }
             _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                if control_stopped_async(root, work, actor).await {
+                if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
                     return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                 }
             }
@@ -2424,7 +3003,17 @@ async fn acquire_colab_cli_guard(
     };
 
     invalidate_endpoint_probed_healthy("colab:");
-    ensure_colab_cli_ready(root, work, actor, invocation, cfg, settings).await?;
+    ensure_colab_cli_ready(
+        root,
+        work,
+        actor,
+        invocation,
+        cfg,
+        settings,
+        cancel_policy,
+        shutdown_rx.clone(),
+    )
+    .await?;
     clear_colab_setup_failure();
 
     let colab_cfg_after = cfg.colab_cli.clone();
@@ -2440,12 +3029,69 @@ async fn acquire_colab_cli_guard(
     drop(startup_guard);
 
     Ok(ColabCliDispatchGuard {
+        heavy: None,
         _lifecycle: read_guard,
         _permit: permit,
-        heavy: heavy_guard,
+        target_key,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn attach_colab_cli_heavy_guard(
+    guard: &mut ColabCliDispatchGuard,
+    root: &Path,
+    work: &str,
+    actor: &str,
+    invocation: Option<&str>,
+    cfg: &Config,
+    settings: &provider::DirectSettings,
+    prompt_bytes: usize,
+) -> std::result::Result<(), ColabSetupFailure> {
+    if guard.heavy.is_some() || prompt_bytes < CONSTRAINED_GPU_HEAVY_PROMPT_BYTES {
+        return Ok(());
+    }
+    let colab_target = resolve_colab_target(cfg, settings)?;
+    let colab_cfg = cfg.colab_cli.clone();
+    let (gate, needs_heavy) = tokio::task::spawn_blocking(move || {
+        let gate = ColabCliDispatchGate::global(colab_cfg.as_ref());
+        (gate, colab_is_constrained_gpu(colab_cfg.as_ref()))
+    })
+    .await
+    .map_err(|e| {
+        ColabSetupFailure::plain(format!("Google Colab CLI heavy gate init failed: {e}"))
+    })?;
+    if !needs_heavy {
+        return Ok(());
+    }
+    // On constrained single-GPU backends (e.g. T4 16GB), serialize heavy prompts
+    // (>= 64 KiB / ~16K+ tokens) during initial prefill so multiple 30K-token
+    // prefills never collide and trigger bridge/proxy 502s.
+    let heavy_fut = gate.heavy_dispatch.lock();
+    tokio::pin!(heavy_fut);
+    let heavy_guard = loop {
+        tokio::select! {
+            g = &mut heavy_fut => break g,
+            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
+                if control_stopped_async(root, work, actor).await {
+                    return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
+                }
+            }
+        }
+    };
+    if let Some((base, req)) = colab_target.as_ref() {
+        if let Some((cached_error, remaining)) = active_colab_setup_failure(base, req) {
+            emit_colab_cooldown_event(actor, invocation, remaining);
+            return Err(ColabSetupFailure {
+                raw_error: cached_error,
+                cooldown_remaining: remaining,
+            });
+        }
+    }
+    guard.heavy = Some(heavy_guard);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn ensure_colab_cli_ready(
     root: &Path,
     work: &str,
@@ -2453,6 +3099,8 @@ async fn ensure_colab_cli_ready(
     invocation: Option<&str>,
     cfg: &Config,
     settings: &provider::DirectSettings,
+    cancel_policy: DispatchWaitCancel<'_>,
+    mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> std::result::Result<(), ColabSetupFailure> {
     let Some((base, req)) = resolve_colab_target(cfg, settings)? else {
         return Ok(());
@@ -2486,8 +3134,11 @@ async fn ensure_colab_cli_ready(
         loop {
             tokio::select! {
                 s = &mut probe_fut => break s,
+                _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                    return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
+                }
                 _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                    if control_stopped_async(root, work, actor).await {
+                    if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
                         return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                     }
                 }
@@ -2514,13 +3165,24 @@ async fn ensure_colab_cli_ready(
     let watch_root = root.to_owned();
     let watch_work = work.to_owned();
     let watch_actor = actor.to_owned();
+    let watch_pre_prepare = matches!(cancel_policy, DispatchWaitCancel::PrePrepare { .. });
+    let watch_session = match cancel_policy {
+        DispatchWaitCancel::PrePrepare { session } => session.map(str::to_owned),
+        DispatchWaitCancel::StoppedOnly => None,
+    };
+    let watch_shutdown = shutdown_rx;
     let watcher = tokio::task::spawn_blocking(move || {
         let watch_store = Store::open(&watch_root).ok();
         while !done_watch.load(std::sync::atomic::Ordering::Acquire) {
             if crate::process_control::signal().is_some()
-                || watch_store
-                    .as_ref()
-                    .is_some_and(|s| control_observation(s, &watch_work, &watch_actor).is_some())
+                || watch_shutdown.as_ref().is_some_and(|rx| *rx.borrow())
+                || watch_store.as_ref().is_some_and(|s| {
+                    control_observation(s, &watch_work, &watch_actor).is_some()
+                        || (watch_pre_prepare
+                            && (admission_paused(&s.db).unwrap_or(false)
+                                || super::live::finish_requested(&s.db, watch_session.as_deref())
+                                    .unwrap_or(false)))
+                })
             {
                 cancel_watch.store(true, std::sync::atomic::Ordering::Release);
                 break;
@@ -2578,8 +3240,13 @@ async fn ensure_colab_cli_ready(
             let cancelled = cancel.load(std::sync::atomic::Ordering::Acquire)
                 || is_colab_setup_cancelled(&raw_error);
             if cancelled {
+                let cancel_msg = if is_colab_setup_cancelled(&raw_error) {
+                    raw_error
+                } else {
+                    format!("cancelled waiting for colab: {raw_error}")
+                };
                 return Err(ColabSetupFailure {
-                    raw_error,
+                    raw_error: cancel_msg,
                     cooldown_remaining: std::time::Duration::ZERO,
                 });
             }
@@ -2934,24 +3601,6 @@ fn control_observation(store: &Store, work: &str, actor: &str) -> Option<Value> 
     None
 }
 
-enum ControlPoll {
-    Running,
-    Stopped,
-    Busy,
-}
-
-fn poll_control_stopped(db: &rusqlite::Connection, work: &str, actor: &str) -> ControlPoll {
-    if crate::process_control::signal().is_some() {
-        return ControlPoll::Stopped;
-    }
-    match store::stopped(db, work, actor) {
-        Ok(Some(_)) => ControlPoll::Stopped,
-        Ok(None) => ControlPoll::Running,
-        Err(ref err) if is_transient_sqlite_busy(err) => ControlPoll::Busy,
-        Err(_) => ControlPoll::Stopped,
-    }
-}
-
 fn sqlite_busy_backoff_duration(attempt: usize, min_ms: u64, max_ms: u64) -> std::time::Duration {
     static JITTER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = JITTER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2990,26 +3639,6 @@ fn retry_busy_store<T>(
     unreachable!("MAX_ATTEMPTS >= 1")
 }
 
-async fn retry_busy_store_async<T>(
-    store: &mut Store,
-    mut f: impl FnMut(&mut Store) -> Result<T>,
-) -> Result<T> {
-    const MAX_ATTEMPTS: usize = 8;
-    for attempt in 1..=MAX_ATTEMPTS {
-        let err = match f(store) {
-            Ok(value) => return Ok(value),
-            Err(err) => err,
-        };
-        if is_transient_sqlite_busy(&err) && attempt < MAX_ATTEMPTS {
-            drop(err);
-            tokio::time::sleep(sqlite_busy_backoff_duration(attempt, 40, 250)).await;
-            continue;
-        }
-        return Err(err);
-    }
-    unreachable!("MAX_ATTEMPTS >= 1")
-}
-
 fn retry_busy_transaction<T>(
     store: &mut Store,
     mut f: impl FnMut(&rusqlite::Transaction<'_>) -> Result<T>,
@@ -3027,52 +3656,311 @@ fn retry_busy_transaction<T>(
     unreachable!("MAX_ATTEMPTS >= 1")
 }
 
-async fn retry_busy_transaction_async<T>(
-    store: &mut Store,
-    mut f: impl FnMut(&rusqlite::Transaction<'_>) -> Result<T>,
-) -> Result<T> {
-    const MAX_ATTEMPTS: usize = 8;
-    for attempt in 1..=MAX_ATTEMPTS {
-        let err = match store.transaction(|db| f(db)) {
-            Ok(value) => return Ok(value),
-            Err(err) => err,
-        };
-        if is_transient_sqlite_busy(&err) && attempt < MAX_ATTEMPTS {
-            drop(err);
-            tokio::time::sleep(sqlite_busy_backoff_duration(attempt, 40, 250)).await;
-            continue;
+static WORKSPACE_DB_WRITE_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+fn workspace_db_write_lock(root: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let map = WORKSPACE_DB_WRITE_LOCKS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(root) {
+            return Arc::clone(existing);
         }
-        return Err(err);
     }
-    unreachable!("MAX_ATTEMPTS >= 1")
+    let key = canonical_state_root(root);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key) {
+        return Arc::clone(existing);
+    }
+    if guard.len() > 64 {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::clone(&lock));
+    lock
 }
 
-async fn retry_busy_transaction_once_async<T>(
-    store: &mut Store,
-    f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
-) -> Result<T> {
-    const MAX_ATTEMPTS: usize = 8;
-    let mut f = Some(f);
-    for attempt in 1..=MAX_ATTEMPTS {
-        let boxed: super::Error = match store
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        {
-            Ok(tx) => {
-                let value = (f.take().expect("transaction closure called once"))(&tx)?;
-                tx.commit()?;
-                return Ok(value);
-            }
-            Err(err) => err.into(),
-        };
-        if is_transient_sqlite_busy(&boxed) && attempt < MAX_ATTEMPTS {
-            drop(boxed);
-            tokio::time::sleep(sqlite_busy_backoff_duration(attempt, 40, 250)).await;
-            continue;
-        }
-        return Err(boxed);
+/// Owns a `Store` across `.await` points and offloads every blocking SQLite call
+/// onto Tokio's blocking pool (`spawn_blocking`). Write transactions serialize
+/// in-process via a per-workspace FIFO async mutex before claiming a blocking thread.
+pub(super) struct AsyncStore {
+    root: PathBuf,
+    inner: Option<Store>,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl AsyncStore {
+    async fn open(root: &Path) -> Result<Self> {
+        let root_owned = root.to_path_buf();
+        let (store, write_lock) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let store = Store::open(&root_owned)?;
+            let write_lock = workspace_db_write_lock(&store.root);
+            Ok((store, write_lock))
+        })
+        .await
+        .map_err(|e| failure(format!("blocking Store::open task failed: {e}")))??;
+        let canonical_root = store.root.clone();
+        Ok(Self {
+            root: canonical_root,
+            inner: Some(store),
+            write_lock,
+        })
     }
-    unreachable!("MAX_ATTEMPTS >= 1")
+
+    fn take_for_blocking(&mut self) -> Option<Store> {
+        self.inner.take()
+    }
+
+    fn restore_from_blocking(&mut self, store: Store) {
+        self.inner = Some(store);
+    }
+
+    async fn ensure_open(&mut self) -> Result<()> {
+        if self.inner.is_none() {
+            let root_owned = self.root.clone();
+            let store = tokio::task::spawn_blocking(move || Store::open(&root_owned))
+                .await
+                .map_err(|e| failure(format!("blocking Store::open task failed: {e}")))??;
+            self.inner = Some(store);
+        }
+        Ok(())
+    }
+
+    /// Run a read-only or mixed `Store` closure on the blocking pool (no write mutex).
+    async fn run<T, F>(&mut self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Store) -> Result<T> + Send + 'static,
+    {
+        self.ensure_open().await?;
+        let mut store = self.inner.take().expect("ensure_open populated inner");
+        let (store, res) = tokio::task::spawn_blocking(move || {
+            let res = f(&mut store);
+            (store, res)
+        })
+        .await
+        .map_err(|e| failure(format!("blocking store task panicked: {e}")))?;
+        self.inner = Some(store);
+        res
+    }
+
+    /// Retry a read-only or lock-free Phase-1 `Store` operation off the Tokio worker thread.
+    async fn retry_busy<T, F>(&mut self, mut f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnMut(&mut Store) -> Result<T> + Send + 'static,
+    {
+        const MAX_ATTEMPTS: usize = 8;
+        for attempt in 1..=MAX_ATTEMPTS {
+            self.ensure_open().await?;
+            let mut store = self.inner.take().expect("ensure_open populated inner");
+            let (store, f_back, res) = tokio::task::spawn_blocking(move || {
+                let res = f(&mut store);
+                (store, f, res)
+            })
+            .await
+            .map_err(|e| failure(format!("blocking store task panicked: {e}")))?;
+            self.inner = Some(store);
+            f = f_back;
+            match res {
+                Ok(value) => return Ok(value),
+                Err(err) if is_transient_sqlite_busy(&err) && attempt < MAX_ATTEMPTS => {
+                    drop(err);
+                    tokio::time::sleep(sqlite_busy_backoff_duration(attempt, 40, 250)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("MAX_ATTEMPTS >= 1")
+    }
+
+    /// Run any `Store` write operation off the Tokio worker thread, FIFO-serialized
+    /// in-process via `self.write_lock` (dropped before backoff sleep on transient busy).
+    pub(super) async fn retry_busy_write<T, F>(&mut self, mut f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnMut(&mut Store) -> Result<T> + Send + 'static,
+    {
+        const MAX_ATTEMPTS: usize = 8;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let res = {
+                let write_lock = self.write_lock.clone();
+                let _write_guard = write_lock.lock().await;
+                self.ensure_open().await?;
+                let mut store = self.inner.take().expect("ensure_open populated inner");
+                let (store, f_back, res) = tokio::task::spawn_blocking(move || {
+                    let res = f(&mut store);
+                    (store, f, res)
+                })
+                .await
+                .map_err(|e| failure(format!("blocking write task panicked: {e}")))?;
+                self.inner = Some(store);
+                f = f_back;
+                res
+            };
+            match res {
+                Ok(value) => return Ok(value),
+                Err(err) if is_transient_sqlite_busy(&err) && attempt < MAX_ATTEMPTS => {
+                    drop(err);
+                    tokio::time::sleep(sqlite_busy_backoff_duration(attempt, 40, 250)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("MAX_ATTEMPTS >= 1")
+    }
+
+    /// Run an exclusive `BEGIN IMMEDIATE` write transaction serialized via `retry_busy_write`.
+    async fn retry_busy_tx<T, F>(&mut self, mut f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnMut(&rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
+    {
+        self.retry_busy_write(move |store| store.transaction(|db| f(db)))
+            .await
+    }
+
+    /// Like `retry_busy_tx`, carrying caller-owned `state` across retries and returning
+    /// it on commit without cloning or requiring `Sync`.
+    async fn retry_busy_tx_with<S, T, F>(&mut self, state: S, mut f: F) -> Result<(S, T)>
+    where
+        S: Send + 'static,
+        T: Send + 'static,
+        F: FnMut(&rusqlite::Transaction<'_>, &mut S) -> Result<T> + Send + 'static,
+    {
+        let mut state = Some(state);
+        self.retry_busy_write(move |store| {
+            let value = store.transaction(|db| {
+                f(db, state.as_mut().expect("state retained across retries"))
+            })?;
+            Ok((state.take().expect("state present on commit"), value))
+        })
+        .await
+    }
+
+    /// Like `retry_busy_tx` for move-only `FnOnce` payloads (such as `PreparedCommit`);
+    /// retries `BEGIN IMMEDIATE` safely without panicking if `tx.commit()` returns busy.
+    async fn retry_busy_tx_once<T, F>(&mut self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
+    {
+        const MAX_ATTEMPTS: usize = 8;
+        let mut f_opt = Some(f);
+        for attempt in 1..=MAX_ATTEMPTS {
+            let res = {
+                let write_lock = self.write_lock.clone();
+                let _write_guard = write_lock.lock().await;
+                self.ensure_open().await?;
+                let mut store = self.inner.take().expect("ensure_open populated inner");
+                let (store, f_back, res) = tokio::task::spawn_blocking(move || {
+                    let res = match store
+                        .db
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    {
+                        Ok(tx) => {
+                            let closure = f_opt.take().expect("transaction closure called once");
+                            match closure(&tx) {
+                                Ok(value) => match tx.commit() {
+                                    Ok(()) => Ok(value),
+                                    Err(err) => Err(err.into()),
+                                },
+                                Err(err) => Err(err),
+                            }
+                        }
+                        Err(err) => Err(err.into()),
+                    };
+                    (store, f_opt, res)
+                })
+                .await
+                .map_err(|e| failure(format!("blocking transaction task panicked: {e}")))?;
+                self.inner = Some(store);
+                f_opt = f_back;
+                res
+            };
+            match res {
+                Ok(value) => return Ok(value),
+                Err(err)
+                    if is_transient_sqlite_busy(&err)
+                        && f_opt.is_some()
+                        && attempt < MAX_ATTEMPTS =>
+                {
+                    drop(err);
+                    tokio::time::sleep(sqlite_busy_backoff_duration(attempt, 40, 250)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("MAX_ATTEMPTS >= 1")
+    }
+}
+
+/// Async decision preparation: Phase 1 (disk hashing + `BEGIN DEFERRED` + snapshot chunking)
+/// runs in parallel across all personas on `spawn_blocking` with ZERO write lock;
+/// Phase 2 (`BEGIN IMMEDIATE`, ~1-3ms) queues cleanly behind `store.write_lock`.
+async fn prepare_decision_snapshot_async(
+    store: &mut AsyncStore,
+    work: &str,
+    actor: &str,
+    session: Option<&str>,
+) -> Result<Option<Snapshot>> {
+    const MAX_PREPARE_OCC_RETRIES: usize = 4;
+    for attempt in 0..MAX_PREPARE_OCC_RETRIES {
+        let work_owned = work.to_owned();
+        let actor_owned = actor.to_owned();
+        let session_owned = session.map(str::to_owned);
+        let (mut disk_cache, phase1_opt) = store
+            .retry_busy(move |s| {
+                let mut cache = super::workspace::open::DiskProbeCache::new();
+                let mut admit = |db: &rusqlite::Connection| -> Result<bool> {
+                    Ok(crate::process_control::signal().is_none()
+                        && !admission_paused(db)?
+                        && !super::live::finish_requested(db, session_owned.as_deref())?
+                        && store::stopped(db, &work_owned, &actor_owned)?.is_none()
+                        && continuation_admissible(db, &work_owned, &actor_owned)?)
+                };
+                let commit =
+                    context::prepare_phase1(s, &work_owned, &actor_owned, &mut admit, &mut cache)?;
+                Ok((cache, commit))
+            })
+            .await?;
+        let Some(commit) = phase1_opt else {
+            return Ok(None);
+        };
+
+        let is_final = attempt + 1 == MAX_PREPARE_OCC_RETRIES;
+        let work_owned = work.to_owned();
+        let actor_owned = actor.to_owned();
+        let session_owned = session.map(str::to_owned);
+        let outcome = store
+            .retry_busy_tx_once(move |db| {
+                let mut admit = |db: &rusqlite::Connection| -> Result<bool> {
+                    Ok(crate::process_control::signal().is_none()
+                        && !admission_paused(db)?
+                        && !super::live::finish_requested(db, session_owned.as_deref())?
+                        && store::stopped(db, &work_owned, &actor_owned)?.is_none()
+                        && continuation_admissible(db, &work_owned, &actor_owned)?)
+                };
+                context::prepare_phase2_commit(
+                    db,
+                    &work_owned,
+                    &actor_owned,
+                    &mut admit,
+                    commit,
+                    is_final,
+                    &mut disk_cache,
+                )
+            })
+            .await?;
+        match outcome {
+            context::Phase2CommitOutcome::Committed(snapshot) => return Ok(Some(snapshot)),
+            context::Phase2CommitOutcome::Withheld => return Ok(None),
+            context::Phase2CommitOutcome::GuardMismatch => continue,
+        }
+    }
+    unreachable!("final attempt commits or errors")
 }
 
 fn retry_invocation_cleanup(
@@ -3081,89 +3969,77 @@ fn retry_invocation_cleanup(
     target_state: &'static str,
     sql: &str,
 ) -> Result<()> {
-    const MAX_ATTEMPTS: usize = 8;
-    let mut last_err = None;
-    let mut attempts = 0;
-    for attempt in 1..=MAX_ATTEMPTS {
-        attempts = attempt;
-        match store.transaction(|db| {
-            db.execute(sql, params![call_id, now()])?;
-            Ok(())
-        }) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                let busy = is_transient_sqlite_busy(&err);
-                let should_retry = attempt < MAX_ATTEMPTS && (busy || attempt < 3);
-                last_err = Some(err);
-                if should_retry {
-                    let delay = if busy {
-                        sqlite_busy_backoff_duration(attempt, 40, 250)
-                    } else {
-                        std::time::Duration::from_millis(50)
-                    };
-                    std::thread::sleep(delay);
-                } else {
-                    break;
-                }
-            }
+    let mut attempts = 0usize;
+    match retry_busy_transaction(store, |db| {
+        attempts += 1;
+        db.execute(sql, params![call_id, now()])?;
+        Ok(())
+    }) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            emit_runner_jsonl(json!({
+                "event": "invocation_cleanup_failed",
+                "invocation": call_id,
+                "target_state": target_state,
+                "attempts": attempts,
+                "error": sanitize_user_facing_error(&err.to_string()),
+            }));
+            Err(err)
         }
     }
-    let err = last_err.expect("MAX_ATTEMPTS >= 1");
-    emit_runner_jsonl(json!({
-        "event": "invocation_cleanup_failed",
-        "invocation": call_id,
-        "target_state": target_state,
-        "attempts": attempts,
-        "error": sanitize_user_facing_error(&err.to_string()),
-    }));
-    Err(err)
 }
 
 async fn retry_invocation_cleanup_async(
-    store: &mut Store,
+    store: &mut AsyncStore,
     call_id: &str,
     target_state: &'static str,
-    sql: &str,
+    sql: &'static str,
 ) -> Result<()> {
-    const MAX_ATTEMPTS: usize = 8;
-    let mut last_err = None;
-    let mut attempts = 0;
-    for attempt in 1..=MAX_ATTEMPTS {
-        attempts = attempt;
-        match store.transaction(|db| {
-            db.execute(sql, params![call_id, now()])?;
+    let call_owned = call_id.to_owned();
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts_tx = Arc::clone(&attempts);
+    match store
+        .retry_busy_tx(move |db| {
+            attempts_tx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            db.execute(sql, params![&call_owned, now()])?;
             Ok(())
-        }) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                let busy = is_transient_sqlite_busy(&err);
-                let should_retry = attempt < MAX_ATTEMPTS && (busy || attempt < 3);
-                last_err = Some(err);
-                if should_retry {
-                    let delay = if busy {
-                        sqlite_busy_backoff_duration(attempt, 40, 250)
-                    } else {
-                        std::time::Duration::from_millis(50)
-                    };
-                    tokio::time::sleep(delay).await;
-                } else {
-                    break;
-                }
-            }
+        })
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            emit_runner_jsonl(json!({
+                "event": "invocation_cleanup_failed",
+                "invocation": call_id,
+                "target_state": target_state,
+                "attempts": attempts.load(std::sync::atomic::Ordering::Relaxed),
+                "error": sanitize_user_facing_error(&err.to_string()),
+            }));
+            Err(err)
         }
     }
-    let err = last_err.expect("MAX_ATTEMPTS >= 1");
-    emit_runner_jsonl(json!({
-        "event": "invocation_cleanup_failed",
-        "invocation": call_id,
-        "target_state": target_state,
-        "attempts": attempts,
-        "error": sanitize_user_facing_error(&err.to_string()),
-    }));
-    Err(err)
 }
 
-async fn abandon_prepared_invocation_async(store: &mut Store, call_id: &str) -> Result<()> {
+async fn remove_live_progress_async(root: &Path, call_id: &str) {
+    let root = root.to_path_buf();
+    let call = call_id.to_owned();
+    let _ = tokio::task::spawn_blocking(move || super::live::remove(&root, &call)).await;
+}
+
+async fn remove_live_progress_batch_async(root: &Path, calls: Vec<String>) {
+    if calls.is_empty() {
+        return;
+    }
+    let root = root.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        for call in &calls {
+            super::live::remove(&root, call);
+        }
+    })
+    .await;
+}
+
+async fn abandon_prepared_invocation_async(store: &mut AsyncStore, call_id: &str) -> Result<()> {
     retry_invocation_cleanup_async(
         store,
         call_id,
@@ -3173,7 +4049,10 @@ async fn abandon_prepared_invocation_async(store: &mut Store, call_id: &str) -> 
     .await
 }
 
-async fn interrupt_dispatched_invocation_async(store: &mut Store, call_id: &str) -> Result<()> {
+async fn interrupt_dispatched_invocation_async(
+    store: &mut AsyncStore,
+    call_id: &str,
+) -> Result<()> {
     retry_invocation_cleanup_async(
         store,
         call_id,
@@ -3197,7 +4076,7 @@ const STOPPED_INVOCATION_CLEANUP_SQL: &str = "UPDATE invocations
            AND state IN ('prepared','probe_prepared','dispatched','probe_dispatched','responded')";
 
 async fn cleanup_stopped_invocation_async(
-    store: &mut Store,
+    store: &mut AsyncStore,
     root: &Path,
     call_id: &str,
 ) -> Result<()> {
@@ -3208,7 +4087,7 @@ async fn cleanup_stopped_invocation_async(
         STOPPED_INVOCATION_CLEANUP_SQL,
     )
     .await;
-    super::live::remove(root, call_id);
+    remove_live_progress_async(root, call_id).await;
     res
 }
 
@@ -3221,7 +4100,7 @@ fn cancel_responded_invocation(store: &mut Store, call_id: &str) -> Result<()> {
     )
 }
 
-async fn cancel_responded_invocation_async(store: &mut Store, call_id: &str) -> Result<()> {
+async fn cancel_responded_invocation_async(store: &mut AsyncStore, call_id: &str) -> Result<()> {
     retry_invocation_cleanup_async(
         store,
         call_id,
@@ -3295,9 +4174,10 @@ fn cleanup_worker_leftovers_tx(
     db: &rusqlite::Transaction<'_>,
     work: &str,
     actor: &str,
+    pause_on_uncertain: bool,
 ) -> Result<Vec<String>> {
-    let calls = cleanup_worker_invocations_tx(db, work, actor, true)?;
-    reconcile_dispatched_outbox(db, Some(work), Some(actor), true)?;
+    let calls = cleanup_worker_invocations_tx(db, work, actor, pause_on_uncertain)?;
+    reconcile_dispatched_outbox(db, Some(work), Some(actor), pause_on_uncertain)?;
     Ok(calls)
 }
 
@@ -3317,21 +4197,30 @@ fn has_worker_leftovers(store: &Store, work: &str, actor: &str) -> Result<bool> 
 }
 
 async fn cleanup_worker_leftovers_async(
-    store: &mut Store,
+    store: &mut AsyncStore,
     root: &Path,
     work: &str,
     actor: &str,
+    pause_on_uncertain: bool,
 ) -> Result<Vec<String>> {
-    if !has_worker_leftovers(store, work, actor)? {
+    let has_leftovers = {
+        let work_owned = work.to_owned();
+        let actor_owned = actor.to_owned();
+        store
+            .retry_busy(move |s| has_worker_leftovers(s, &work_owned, &actor_owned))
+            .await?
+    };
+    if !has_leftovers {
         return Ok(Vec::new());
     }
-    let cleaned_calls = retry_busy_transaction_async(store, |db| {
-        cleanup_worker_leftovers_tx(db, work, actor)
-    })
-    .await?;
-    for call in &cleaned_calls {
-        super::live::remove(root, call);
-    }
+    let work_owned = work.to_owned();
+    let actor_owned = actor.to_owned();
+    let cleaned_calls = store
+        .retry_busy_tx(move |db| {
+            cleanup_worker_leftovers_tx(db, &work_owned, &actor_owned, pause_on_uncertain)
+        })
+        .await?;
+    remove_live_progress_batch_async(root, cleaned_calls.clone()).await;
     Ok(cleaned_calls)
 }
 
@@ -3501,22 +4390,99 @@ fn boxed_error_is_provider_cancelled(error: &super::Error) -> bool {
         .is_some_and(provider_error_is_cancelled)
 }
 
+#[derive(Clone, Copy)]
+struct ExpectedControlRevs {
+    global: i64,
+    work: i64,
+    persona: i64,
+}
+
+#[derive(Clone)]
 struct DecisionFreshnessAnchor {
+    work_revision: Option<i64>,
     work_reference: Option<String>,
     persona_revision: i64,
     participation_revision: i64,
     control_versions: Value,
+    expected_control_revs: Option<ExpectedControlRevs>,
 }
 
 impl DecisionFreshnessAnchor {
     fn from_snapshot(snapshot: &Snapshot) -> Self {
+        let work_reference = snapshot_work_reference(&snapshot.data).map(str::to_owned);
+        let work_revision = work_reference
+            .as_deref()
+            .and_then(|r| r.strip_prefix("work:"))
+            .and_then(|rest| rest.strip_prefix(&snapshot.work))
+            .and_then(|rest| rest.strip_prefix('@'))
+            .and_then(|rev| rev.parse::<i64>().ok())
+            .filter(|rev| {
+                Some(format!("work:{}@{rev}", snapshot.work).as_str()) == work_reference.as_deref()
+            });
+        let control_versions = snapshot.data["control_versions"].clone();
+        let expected_control_revs = control_versions.as_object().and_then(|obj| {
+            if obj.len() != 3 {
+                return None;
+            }
+            let global = obj.get("global").and_then(Value::as_i64)?;
+            let work = obj
+                .get(&format!("work:{}", snapshot.work))
+                .and_then(Value::as_i64)?;
+            let persona = obj
+                .get(&format!("persona:{}", snapshot.actor))
+                .and_then(Value::as_i64)?;
+            Some(ExpectedControlRevs {
+                global,
+                work,
+                persona,
+            })
+        });
         Self {
-            work_reference: snapshot_work_reference(&snapshot.data).map(str::to_owned),
+            work_revision,
+            work_reference,
             persona_revision: snapshot.persona_revision,
             participation_revision: snapshot.participation_revision,
-            control_versions: snapshot.data["control_versions"].clone(),
+            control_versions,
+            expected_control_revs,
         }
     }
+}
+
+fn check_decision_heads_stale(
+    db: &rusqlite::Connection,
+    work: &str,
+    actor: &str,
+    anchor: &DecisionFreshnessAnchor,
+) -> Result<bool> {
+    let part_id = format!("{work}/{actor}");
+    let mut stmt = db.prepare_cached(
+        "SELECT
+            (SELECT revision FROM heads WHERE kind='work' AND id=?1),
+            (SELECT revision FROM heads WHERE kind='persona' AND id=?2),
+            (SELECT revision FROM heads WHERE kind='participation' AND id=?3)",
+    )?;
+    let (cur_work_rev, cur_persona_rev, cur_part_rev): (Option<i64>, Option<i64>, Option<i64>) =
+        stmt.query_row(params![work, actor, &part_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if let Some(expected_work_rev) = anchor.work_revision {
+        if cur_work_rev != Some(expected_work_rev) {
+            return Ok(true);
+        }
+    } else if let Some(expected_work_ref) = anchor.work_reference.as_deref() {
+        let Some(rev) = cur_work_rev else {
+            return Ok(true);
+        };
+        if format!("work:{work}@{rev}") != expected_work_ref {
+            return Ok(true);
+        }
+    }
+    if cur_persona_rev != Some(anchor.persona_revision)
+        || cur_part_rev != Some(anchor.participation_revision)
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn check_decision_anchor_stale(
@@ -3525,40 +4491,7 @@ fn check_decision_anchor_stale(
     actor: &str,
     anchor: &DecisionFreshnessAnchor,
 ) -> Result<bool> {
-    if let Some(expected_work_ref) = anchor.work_reference.as_deref() {
-        let cur_work_rev: Option<i64> = db
-            .query_row(
-                "SELECT revision FROM heads WHERE kind='work' AND id=?1",
-                [work],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(rev) = cur_work_rev else {
-            return Ok(true);
-        };
-        if format!("work:{work}@{rev}") != expected_work_ref {
-            return Ok(true);
-        }
-    }
-    let cur_persona_rev: Option<i64> = db
-        .query_row(
-            "SELECT revision FROM heads WHERE kind='persona' AND id=?1",
-            [actor],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if cur_persona_rev != Some(anchor.persona_revision) {
-        return Ok(true);
-    }
-    let part_id = format!("{work}/{actor}");
-    let cur_part_rev: Option<i64> = db
-        .query_row(
-            "SELECT revision FROM heads WHERE kind='participation' AND id=?1",
-            [&part_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if cur_part_rev != Some(anchor.participation_revision) {
+    if check_decision_heads_stale(db, work, actor, anchor)? {
         return Ok(true);
     }
     if anchor.control_versions.is_object()
@@ -3574,6 +4507,95 @@ fn snapshot_is_stale(db: &rusqlite::Connection, snapshot: &Snapshot) -> Result<b
     check_decision_anchor_stale(db, &snapshot.work, &snapshot.actor, &anchor)
 }
 
+enum StreamPollOutcome {
+    Running { data_version: Option<i64> },
+    Stopped,
+    Stale,
+    Busy,
+}
+
+fn poll_stream_heads_blocking(
+    db: &rusqlite::Connection,
+    work: &str,
+    actor: &str,
+    anchor: &DecisionFreshnessAnchor,
+    last_dv: Option<i64>,
+) -> StreamPollOutcome {
+    let cur_dv: Option<i64> = db.query_row("PRAGMA data_version", [], |r| r.get(0)).ok();
+    if cur_dv.is_some() && cur_dv == last_dv {
+        return StreamPollOutcome::Running {
+            data_version: cur_dv,
+        };
+    }
+    match check_decision_heads_stale(db, work, actor, anchor) {
+        Ok(true) => StreamPollOutcome::Stale,
+        Ok(false) => StreamPollOutcome::Running {
+            data_version: cur_dv,
+        },
+        Err(ref err) if is_transient_sqlite_busy(err) => StreamPollOutcome::Busy,
+        Err(_) => StreamPollOutcome::Running {
+            data_version: last_dv,
+        },
+    }
+}
+
+async fn handle_colab_setup_failure_for_invocation(
+    store: &mut AsyncStore,
+    work: &str,
+    actor: &str,
+    call_id: &str,
+    setup_err: ColabSetupFailure,
+    probe: bool,
+) -> Result<super::Error> {
+    let (clean_error, db_stopped) = {
+        let raw = setup_err.raw_error.clone();
+        let work_owned = work.to_owned();
+        let actor_owned = actor.to_owned();
+        store
+            .run(move |s| -> Result<_> {
+                let clean = sanitize_user_facing_error_for_db(&s.db, &raw);
+                let stopped = store::stopped(&s.db, &work_owned, &actor_owned)?.is_some();
+                Ok((clean, stopped))
+            })
+            .await?
+    };
+    if crate::process_control::signal().is_some()
+        || db_stopped
+        || is_colab_setup_cancelled(&setup_err.raw_error)
+    {
+        abandon_prepared_invocation_async(store, call_id).await?;
+        return Ok(Box::new(InvocationCanceled(clean_error)));
+    }
+    let (outcome, clean_error) = schedule_colab_pre_dispatch_recovery_async(
+        store,
+        work,
+        actor,
+        Some(call_id),
+        &setup_err.raw_error,
+        setup_err.cooldown_remaining,
+        probe,
+    )
+    .await?;
+    match outcome {
+        ColabRecoveryOutcome::Scheduled => Ok(failure(clean_error)),
+        ColabRecoveryOutcome::Exhausted => {
+            let _ = abandon_prepared_invocation_async(store, call_id).await;
+            Ok(failure(format!(
+                "Google Colab bridge setup failed after {MAX_COLAB_PRE_DISPATCH_RETRIES} automatic recovery attempts: {clean_error}"
+            )))
+        }
+        ColabRecoveryOutcome::NotEligible => {
+            let _ = abandon_prepared_invocation_async(store, call_id).await;
+            Ok(failure(clean_error))
+        }
+    }
+}
+
+struct DecisionInvokeMeta {
+    anchor: DecisionFreshnessAnchor,
+    ordinary: bool,
+}
+
 pub async fn invoke(
     root: &Path,
     work: &str,
@@ -3582,21 +4604,45 @@ pub async fn invoke(
     request: provider::ProviderRequest,
     probe: bool,
 ) -> Result<provider::ProviderOutput> {
-    let (output, _) = invoke_inner(root, work, actor, settings, request, probe, false).await?;
+    let mut store = AsyncStore::open(root).await?;
+    let cfg = store.retry_busy(|s| config(s)).await?;
+    let urgency_tier = if probe {
+        DISPATCH_TIER_BACKGROUND
+    } else {
+        DISPATCH_TIER_READY
+    };
+    let (output, _) = invoke_inner(
+        &mut store,
+        work,
+        actor,
+        cfg,
+        settings,
+        request,
+        probe,
+        false,
+        urgency_tier,
+        PreDispatchGuard::None,
+        None,
+    )
+    .await?;
     Ok(output)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn invoke_inner(
-    root: &Path,
+    store: &mut AsyncStore,
     work: &str,
     actor: &str,
+    cfg: Config,
     settings: provider::DirectSettings,
     request: provider::ProviderRequest,
     probe: bool,
     defer_benchmark: bool,
+    urgency_tier: u8,
+    pre_guard: PreDispatchGuard,
+    decision_meta: Option<DecisionInvokeMeta>,
 ) -> Result<(provider::ProviderOutput, Option<MeasuredSpeedSample>)> {
-    let mut store = Store::open(root)?;
-    let cfg = config(&store)?;
+    let root = store.root.clone();
     let call_id = request.invocation_id.clone();
     let is_local_llm = settings.mode == provider::AccessMode::LocalLlm;
     let is_colab_cli = settings.mode == provider::AccessMode::ColabCli;
@@ -3627,62 +4673,109 @@ async fn invoke_inner(
         })
         .flatten();
     let prompt_bytes = request.prompt.len();
-    let is_background_assessment = probe;
-    // Acquire the local LLM dispatch semaphore & lifecycle read lock BEFORE
-    // starting/switching llama-server so concurrent personas can never kill an
-    // active stream mid-flight.
-    let mut local_llm_guard = if is_local_llm {
-        match acquire_local_llm_guard(root, work, actor, Some(&call_id), &cfg, &settings, prompt_bytes, is_background_assessment).await {
-            Ok(guard) => Some(guard),
-            Err(err) => {
-                let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
-                return Err(err);
-            }
-        }
+    let dispatch_tier = if probe {
+        DISPATCH_TIER_BACKGROUND
     } else {
-        None
+        urgency_tier
     };
-    let mut colab_guard = if is_colab_cli {
-        match acquire_colab_cli_guard(root, work, actor, Some(&call_id), &cfg, &settings, prompt_bytes, is_background_assessment).await {
-            Ok(guard) => Some(guard),
-            Err(setup_err) => {
-                let clean_error = sanitize_user_facing_error_for_db(&store.db, &setup_err.raw_error);
-                if crate::process_control::signal().is_some()
-                    || store::stopped(&store.db, work, actor)?.is_some()
-                    || is_colab_setup_cancelled(&setup_err.raw_error)
-                {
-                    let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
-                    return Err(failure(clean_error));
-                }
-                match schedule_colab_pre_dispatch_recovery(
-                    &mut store,
+    // Reuse a matching pre-acquired dispatch slot (from `decision()`), or acquire
+    // the base semaphore/lifecycle guard now (`semaphore -> startup -> lifecycle`).
+    let (mut local_llm_guard, mut colab_guard) = match pre_guard {
+        PreDispatchGuard::LocalLlm(g) if is_local_llm => (Some(g), None),
+        PreDispatchGuard::ColabCli(g) if is_colab_cli => (None, Some(g)),
+        other => {
+            drop(other);
+            let local_g = if is_local_llm {
+                match acquire_local_llm_guard_base(
+                    &root,
                     work,
                     actor,
-                    &call_id,
-                    &setup_err.raw_error,
-                    &clean_error,
-                    setup_err.cooldown_remaining,
-                    probe,
-                )? {
-                    ColabRecoveryOutcome::Scheduled => {
-                        return Err(failure(clean_error));
-                    }
-                    ColabRecoveryOutcome::Exhausted => {
-                        let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
-                        return Err(failure(format!(
-                            "Google Colab bridge setup failed after {MAX_COLAB_PRE_DISPATCH_RETRIES} automatic recovery attempts: {clean_error}"
-                        )));
-                    }
-                    ColabRecoveryOutcome::NotEligible => {
-                        let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
-                        return Err(failure(clean_error));
+                    Some(&call_id),
+                    &cfg,
+                    &settings,
+                    dispatch_tier,
+                    DispatchWaitCancel::StoppedOnly,
+                    None,
+                )
+                .await
+                {
+                    Ok(guard) => Some(guard),
+                    Err(err) => {
+                        if let Err(cleanup_err) =
+                            abandon_prepared_invocation_async(store, &call_id).await
+                        {
+                            if err.downcast_ref::<InvocationCanceled>().is_some() {
+                                return Err(cleanup_err);
+                            }
+                        }
+                        return Err(err);
                     }
                 }
-            }
+            } else {
+                None
+            };
+            let colab_g = if is_colab_cli {
+                match acquire_colab_cli_guard_base(
+                    &root,
+                    work,
+                    actor,
+                    Some(&call_id),
+                    &cfg,
+                    &settings,
+                    dispatch_tier,
+                    DispatchWaitCancel::StoppedOnly,
+                    None,
+                )
+                .await
+                {
+                    Ok(guard) => Some(guard),
+                    Err(setup_err) => {
+                        let err = handle_colab_setup_failure_for_invocation(
+                            store, work, actor, &call_id, setup_err, probe,
+                        )
+                        .await?;
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+            (local_g, colab_g)
         }
-    } else {
-        None
     };
+    // Now `prompt_bytes` is known: attach prefill-only `heavy_dispatch` lock if constrained GPU.
+    if let Some(g) = local_llm_guard.as_mut() {
+        if let Err(err) =
+            attach_local_llm_heavy_guard(g, &root, work, actor, &cfg, &settings, prompt_bytes).await
+        {
+            if let Err(cleanup_err) = abandon_prepared_invocation_async(store, &call_id).await {
+                if err.downcast_ref::<InvocationCanceled>().is_some() {
+                    return Err(cleanup_err);
+                }
+            }
+            return Err(err);
+        }
+    }
+    if let Some(g) = colab_guard.as_mut() {
+        if let Err(setup_err) = attach_colab_cli_heavy_guard(
+            g,
+            &root,
+            work,
+            actor,
+            Some(&call_id),
+            &cfg,
+            &settings,
+            prompt_bytes,
+        )
+        .await
+        {
+            let err = handle_colab_setup_failure_for_invocation(
+                store, work, actor, &call_id, setup_err, probe,
+            )
+            .await?;
+            return Err(err);
+        }
+    }
     let (prepared, intent) = match tokio::time::timeout(
         std::time::Duration::from_secs(30),
         tokio::task::spawn_blocking(move || -> Result<_> {
@@ -3695,97 +4788,190 @@ async fn invoke_inner(
     {
         Ok(Ok(Ok(pair))) => pair,
         Ok(Ok(Err(err))) => {
-            let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
+            let _ = abandon_prepared_invocation_async(store, &call_id).await;
             return Err(err);
         }
         Ok(Err(err)) => {
-            let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
+            let _ = abandon_prepared_invocation_async(store, &call_id).await;
             return Err(err.into());
         }
         Err(_) => {
-            let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
+            let _ = abandon_prepared_invocation_async(store, &call_id).await;
             return Err(failure("provider credential/request preparation timed out"));
         }
     };
     let audit = prepared.audit().clone();
+    let audit_prepared = match store::prepare_put(&audit) {
+        Ok(prepared_put) => prepared_put,
+        Err(err) => {
+            let _ = abandon_prepared_invocation_async(store, &call_id).await;
+            return Err(err);
+        }
+    };
+    // Pre-load authority metadata OUTSIDE `BEGIN IMMEDIATE` when not passed by `decision()`
+    // so SQLite's write lock never stalls rehydrating a 500 KB `Snapshot`.
+    let probe_authority = if probe {
+        let call_owned = call_id.clone();
+        let work_owned = work.to_owned();
+        let actor_owned = actor.to_owned();
+        match store
+            .retry_busy(move |s| -> Result<Option<(String, String, i64, Option<String>)>> {
+                if store::stopped(&s.db, &work_owned, &actor_owned)?.is_some()
+                    || crate::process_control::signal().is_some()
+                {
+                    return Ok(None);
+                }
+                let object: String = s.db.query_row(
+                    "SELECT snapshot FROM invocations WHERE id=?1",
+                    [&call_owned],
+                    |r| r.get(0),
+                )?;
+                let prepared_val: Value = store::object(&s.db, &object)?;
+                let original = prepared_val["source_invocation"]
+                    .as_str()
+                    .ok_or_else(|| failure("Comparison lacks its authorizing decision"))?;
+                let src = source_snapshot(&s.db, original)?;
+                Ok(Some((
+                    src.actor,
+                    src.work,
+                    src.persona_revision,
+                    snapshot_work_reference(&src.data).map(str::to_owned),
+                )))
+            })
+            .await
+        {
+            Ok(Some(auth)) => Some(auth),
+            Ok(None) => {
+                abandon_prepared_invocation_async(store, &call_id).await?;
+                return Err(Box::new(InvocationCanceled(
+                    "control stopped before provider dispatch".into(),
+                )));
+            }
+            Err(err) => {
+                let _ = abandon_prepared_invocation_async(store, &call_id).await;
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+    let resolved_meta = if probe {
+        None
+    } else if let Some(meta) = decision_meta {
+        Some(meta)
+    } else {
+        let call_owned = call_id.clone();
+        let work_owned = work.to_owned();
+        let actor_owned = actor.to_owned();
+        match store
+            .retry_busy(move |s| -> Result<Option<DecisionInvokeMeta>> {
+                let Ok(snap) = source_snapshot(&s.db, &call_owned) else {
+                    return Ok(None);
+                };
+                let ordinary = snap.invocation == call_owned
+                    && snap.actor == actor_owned
+                    && snap.work == work_owned
+                    && snap.model.is_some()
+                    && !super::tray::has_context_recovery(&snap.data);
+                Ok(Some(DecisionInvokeMeta {
+                    anchor: DecisionFreshnessAnchor::from_snapshot(&snap),
+                    ordinary,
+                }))
+            })
+            .await
+        {
+            Ok(meta) => meta,
+            Err(err) => {
+                let _ = abandon_prepared_invocation_async(store, &call_id).await;
+                return Err(err);
+            }
+        }
+    };
+    let decision_anchor = resolved_meta.as_ref().map(|m| m.anchor.clone());
+    // Only ordinary active-character decisions can have a public draft. A
+    // missing or unreadable observation must not prevent provider dispatch.
+    let ordinary = !probe && resolved_meta.as_ref().is_some_and(|m| m.ordinary);
     enum PreDispatchOutcome {
         Dispatched,
         Stopped,
         Stale,
     }
-    let mut cached_snapshot: Option<Snapshot> = None;
-    let pre_dispatch = match retry_busy_transaction_async(&mut store, |db| {
-        if store::stopped(db, work, actor)?.is_some() || crate::process_control::signal().is_some()
-        {
-            db.execute(
-                "UPDATE invocations SET state='abandoned_preparation',updated=?2 WHERE id=?1 AND state IN ('prepared','probe_prepared')",
-                params![call_id, now()],
-            )?;
-            return Ok(PreDispatchOutcome::Stopped);
-        }
-        if probe {
-            let object: String = db.query_row(
-                "SELECT snapshot FROM invocations WHERE id=?1",
-                [&call_id],
-                |r| r.get(0),
-            )?;
-            let prepared: Value = store::object(db, &object)?;
-            let original = prepared["source_invocation"]
-                .as_str()
-                .ok_or_else(|| failure("Comparison lacks its authorizing decision"))?;
-            assessment_authority(db, &source_snapshot(db, original)?)?;
-        } else {
-            let current = store::required(db, "work", work)?;
-            if current.body["last_dissolution"].is_string() {
-                let source = match cached_snapshot.as_ref() {
-                    Some(snap) => snap,
-                    None => {
-                        cached_snapshot = Some(source_snapshot(db, &call_id)?);
-                        cached_snapshot.as_ref().expect("cached_snapshot just set")
-                    }
-                };
-                let prior = snapshot_work_reference(&source.data)
-                    .ok_or_else(|| failure("Missing prepared activity revision"))?;
-                if store::exact(db, prior)?.body["last_dissolution"]
-                    != current.body["last_dissolution"]
+    let pre_dispatch = {
+        let work_owned = work.to_owned();
+        let actor_owned = actor.to_owned();
+        let call_id_owned = call_id.clone();
+        let anchor_for_tx = decision_anchor.clone();
+        match store
+            .retry_busy_tx(move |db| {
+                if store::stopped(db, &work_owned, &actor_owned)?.is_some()
+                    || crate::process_control::signal().is_some()
                 {
-                    return Err(failure("The activity ended after this decision was prepared"));
-                }
-            } else if cached_snapshot.is_none() {
-                cached_snapshot = source_snapshot(db, &call_id).ok();
-            }
-            if let Some(snap) = cached_snapshot.as_ref() {
-                let anchor = DecisionFreshnessAnchor::from_snapshot(snap);
-                if check_decision_anchor_stale(db, work, actor, &anchor)? {
                     db.execute(
                         "UPDATE invocations SET state='abandoned_preparation',updated=?2 WHERE id=?1 AND state IN ('prepared','probe_prepared')",
-                        params![call_id, now()],
+                        params![&call_id_owned, now()],
                     )?;
-                    return Ok(PreDispatchOutcome::Stale);
+                    return Ok(PreDispatchOutcome::Stopped);
                 }
+                if probe {
+                    let (ref src_actor, ref src_work, src_persona_rev, ref src_work_ref) =
+                        probe_authority
+                            .as_ref()
+                            .ok_or_else(|| failure("Comparison lacks its authorizing decision"))?;
+                    check_assessment_authority_fields(
+                        db,
+                        src_actor,
+                        src_work,
+                        *src_persona_rev,
+                        src_work_ref.as_deref(),
+                    )?;
+                } else {
+                    let current = store::required(db, "work", &work_owned)?;
+                    if current.body["last_dissolution"].is_string() {
+                        let prior = anchor_for_tx
+                            .as_ref()
+                            .and_then(|a| a.work_reference.as_deref())
+                            .ok_or_else(|| failure("Missing prepared activity revision"))?;
+                        if prior != current.reference.handle()
+                            && store::exact(db, prior)?.body["last_dissolution"]
+                                != current.body["last_dissolution"]
+                        {
+                            return Err(failure(
+                                "The activity ended after this decision was prepared",
+                            ));
+                        }
+                    }
+                    if let Some(anchor) = anchor_for_tx.as_ref() {
+                        if check_decision_anchor_stale(db, &work_owned, &actor_owned, anchor)? {
+                            db.execute(
+                                "UPDATE invocations SET state='abandoned_preparation',updated=?2 WHERE id=?1 AND state IN ('prepared','probe_prepared')",
+                                params![&call_id_owned, now()],
+                            )?;
+                            return Ok(PreDispatchOutcome::Stale);
+                        }
+                    }
+                }
+                store::write_prepared_put(db, &audit_prepared)?;
+                let changed = db.execute(
+                    "UPDATE invocations SET state=?2,receipt=?3,updated=?4 WHERE id=?1 AND state IN ('prepared','probe_prepared')",
+                    params![
+                        &call_id_owned,
+                        if probe { "probe_dispatched" } else { "dispatched" },
+                        &audit_prepared.digest,
+                        now()
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(failure("provider dispatch no longer owned"));
+                }
+                Ok(PreDispatchOutcome::Dispatched)
+            })
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let _ = abandon_prepared_invocation_async(store, &call_id).await;
+                return Err(err);
             }
-        }
-        let digest = store::put(db, &audit)?;
-        let changed = db.execute(
-            "UPDATE invocations SET state=?2,receipt=?3,updated=?4 WHERE id=?1 AND state IN ('prepared','probe_prepared')",
-            params![
-                call_id,
-                if probe { "probe_dispatched" } else { "dispatched" },
-                digest,
-                now()
-            ],
-        )?;
-        if changed != 1 {
-            return Err(failure("provider dispatch no longer owned"));
-        }
-        Ok(PreDispatchOutcome::Dispatched)
-    })
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
-            return Err(err);
         }
     };
     match pre_dispatch {
@@ -3801,25 +4987,12 @@ async fn invoke_inner(
             )));
         }
     }
-    let decision_anchor = cached_snapshot
-        .as_ref()
-        .map(DecisionFreshnessAnchor::from_snapshot);
-    // Only ordinary active-character decisions can have a public draft. A
-    // missing or unreadable observation must not prevent provider dispatch.
-    let ordinary = !probe
-        && cached_snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.invocation == call_id
-                && snapshot.actor == actor
-                && snapshot.work == work
-                && snapshot.model.is_some()
-                && !super::tray::has_context_recovery(&snapshot.data)
-        });
     let cancellation = if ordinary {
         provider::Cancellation::with_public_reply(&call_id)
     } else {
         provider::Cancellation::default()
     };
-    let mut progress = super::live::Publisher::new(root, &call_id);
+    let mut progress = super::live::Publisher::new(&root, &call_id);
     let pending = prepared.dispatch(cancellation.clone());
     let dispatch_event = if probe {
         "assessment_dispatched"
@@ -3838,39 +5011,98 @@ async fn invoke_inner(
     let dispatch_started = std::time::Instant::now();
     let mut last_control_data_version: Option<i64> = None;
     let mut stale_during_stream = false;
+    let mut poll_in_flight: Option<
+        tokio::task::JoinHandle<(Option<Store>, StreamPollOutcome)>,
+    > = None;
+    let mut last_db_poll: Option<std::time::Instant> = None;
     tokio::pin!(pending);
     let response = loop {
         tokio::select! {
-            value=&mut pending=>break value.and_then(|value|value.bound_to(&audit,&intent)),
-            _=tokio::time::sleep(std::time::Duration::from_millis(100))=>{
-                if crate::process_control::signal().is_some() {
-                    cancellation.cancel();
-                } else {
-                    let cur_dv: Option<i64> = store
-                        .db
-                        .query_row("PRAGMA data_version", [], |r| r.get(0))
-                        .ok();
-                    if cur_dv.is_none() || cur_dv != last_control_data_version {
-                        match poll_control_stopped(&store.db, work, actor) {
-                            ControlPoll::Stopped => cancellation.cancel(),
-                            ControlPoll::Running => {
-                                if let Some(anchor) = decision_anchor.as_ref() {
-                                    match check_decision_anchor_stale(&store.db, work, actor, anchor) {
-                                        Ok(true) => {
-                                            stale_during_stream = true;
-                                            cancellation.cancel();
-                                        }
-                                        Ok(false) => last_control_data_version = cur_dv,
-                                        Err(ref err) if is_transient_sqlite_busy(err) => {}
-                                        Err(_) => {}
-                                    }
-                                } else {
-                                    last_control_data_version = cur_dv;
-                                }
+            value = &mut pending => break value.and_then(|value| value.bound_to(&audit, &intent)),
+            joined = async { poll_in_flight.as_mut().expect("guarded").await }, if poll_in_flight.is_some() => {
+                poll_in_flight = None;
+                match joined {
+                    Ok((maybe_store, outcome)) => {
+                        if let Some(raw_store) = maybe_store {
+                            store.restore_from_blocking(raw_store);
+                        } else if decision_anchor.is_some() {
+                            let _ = store.ensure_open().await;
+                        }
+                        match outcome {
+                            StreamPollOutcome::Running { data_version } => {
+                                last_control_data_version = data_version;
                             }
-                            ControlPoll::Busy => {}
+                            StreamPollOutcome::Stopped => cancellation.cancel(),
+                            StreamPollOutcome::Stale => {
+                                stale_during_stream = true;
+                                cancellation.cancel();
+                            }
+                            StreamPollOutcome::Busy => {}
                         }
                     }
+                    Err(_) => {
+                        let _ = store.ensure_open().await;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                if crate::process_control::signal().is_some() {
+                    cancellation.cancel();
+                } else if poll_in_flight.is_none()
+                    && last_db_poll.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(200))
+                {
+                    last_db_poll = Some(std::time::Instant::now());
+                    let raw_store = if decision_anchor.is_some() {
+                        if store.inner.is_none() {
+                            let _ = store.ensure_open().await;
+                        }
+                        store.take_for_blocking()
+                    } else {
+                        None
+                    };
+                    let poll_root = root.clone();
+                    let poll_work = work.to_owned();
+                    let poll_actor = actor.to_owned();
+                    let poll_anchor = decision_anchor.clone();
+                    let prev_dv = last_control_data_version;
+                    poll_in_flight = Some(tokio::spawn(async move {
+                        if let Some(controls) = cached_workspace_controls(&poll_root).await {
+                            if controls.is_stopped(&poll_work, &poll_actor) {
+                                return (raw_store, StreamPollOutcome::Stopped);
+                            }
+                            if poll_anchor.as_ref().is_some_and(|anchor| {
+                                controls.control_versions_changed(&poll_work, &poll_actor, anchor)
+                            }) {
+                                return (raw_store, StreamPollOutcome::Stale);
+                            }
+                        }
+                        let Some(anchor) = poll_anchor else {
+                            return (
+                                raw_store,
+                                StreamPollOutcome::Running {
+                                    data_version: prev_dv,
+                                },
+                            );
+                        };
+                        let Some(raw_store) = raw_store else {
+                            return (None, StreamPollOutcome::Busy);
+                        };
+                        match tokio::task::spawn_blocking(move || {
+                            let outcome = poll_stream_heads_blocking(
+                                &raw_store.db,
+                                &poll_work,
+                                &poll_actor,
+                                &anchor,
+                                prev_dv,
+                            );
+                            (raw_store, outcome)
+                        })
+                        .await
+                        {
+                            Ok((s, outcome)) => (Some(s), outcome),
+                            Err(_) => (None, StreamPollOutcome::Busy),
+                        }
+                    }));
                 }
                 progress.observe(&cancellation);
                 // Release prefill-only heavy_dispatch lock once streaming progress begins
@@ -3892,6 +5124,23 @@ async fn invoke_inner(
             }
         }
     };
+    if let Some(handle) = poll_in_flight.take() {
+        match handle.await {
+            Ok((maybe_store, outcome)) => {
+                if let Some(raw_store) = maybe_store {
+                    store.restore_from_blocking(raw_store);
+                } else if decision_anchor.is_some() {
+                    let _ = store.ensure_open().await;
+                }
+                if matches!(outcome, StreamPollOutcome::Stale) {
+                    stale_during_stream = true;
+                }
+            }
+            Err(_) => {
+                let _ = store.ensure_open().await;
+            }
+        }
+    }
     match &response {
         Ok(_) => {
             if let Some(key) = endpoint_probe_cache_key {
@@ -3906,7 +5155,7 @@ async fn invoke_inner(
             }
         }
     }
-    drop(progress);
+    progress.finish().await;
     drop(local_llm_guard);
     drop(colab_guard);
     match response {
@@ -3926,11 +5175,11 @@ async fn invoke_inner(
                         prepared
                     }
                     Ok(Err(prep_err)) => {
-                        let _ = interrupt_dispatched_invocation_async(&mut store, &call_id).await;
+                        let _ = interrupt_dispatched_invocation_async(store, &call_id).await;
                         return Err(prep_err);
                     }
                     Err(join_err) => {
-                        let _ = interrupt_dispatched_invocation_async(&mut store, &call_id).await;
+                        let _ = interrupt_dispatched_invocation_async(store, &call_id).await;
                         return Err(failure(format!(
                             "provider evidence preparation failed: {join_err}"
                         )));
@@ -3940,74 +5189,115 @@ async fn invoke_inner(
                 match prepare_attempt_evidence(&output.attempt) {
                     Ok(prepared) => prepared,
                     Err(prep_err) => {
-                        let _ = interrupt_dispatched_invocation_async(&mut store, &call_id).await;
+                        let _ = interrupt_dispatched_invocation_async(store, &call_id).await;
                         return Err(prep_err);
                     }
                 }
             };
-            let terminal = match retry_busy_transaction_async(&mut store, |db| {
-                store::put_prehashed_bytes(
-                    db,
-                    &response_digest,
-                    "application/json",
-                    output.response.as_bytes(),
-                )?;
-                let response = &response_digest;
-                let receipt =
-                    store_prepared_attempt_evidence(db, &output.attempt, &prepared_evidence)?;
-                let stale = !probe
-                    && (stale_during_stream
-                        || decision_anchor
-                            .as_ref()
-                            .map(|anchor| check_decision_anchor_stale(db, work, actor, anchor))
-                            .transpose()?
-                            .unwrap_or(false));
-                let stopped = output.disposition != provider::CompletionDisposition::Ready
-                    || stale
-                    || store::stopped(db, work, actor)?.is_some()
-                    || crate::process_control::signal().is_some();
-                let mut state = match (probe, stopped) {
-                    (true, false) => "probe_complete",
-                    (true, true) => "probe_canceled",
-                    (false, true) => "canceled_response",
-                    (false, false) => "responded",
-                };
-                if !probe {
-                    match super::character::verified_supply(db, &call_id, &receipt, response) {
-                        Ok(Some(body)) => { store::write(db,"character_use",&call_id,0,&body,Some(&call_id))?; }
-                        Ok(None) => {}
-                        Err(error) => {
-                            state="unverified_response";
-                            store::event(db,work,"runtime",actor,"character_input_unverified",
-                                &json!({"invocation":call_id,"receipt":format!("object:{receipt}"),"response":format!("object:{response}"),"reason":sanitize_user_facing_error_for_db(db,&error.to_string())}),Some(&call_id))?;
+            let work_owned = work.to_owned();
+            let actor_owned = actor.to_owned();
+            let call_id_owned = call_id.clone();
+            let anchor_for_tx = decision_anchor.clone();
+            let (output, terminal) = match store
+                .retry_busy_tx_with(output, move |db, output| {
+                    store::put_prehashed_bytes(
+                        db,
+                        &response_digest,
+                        "application/json",
+                        output.response.as_bytes(),
+                    )?;
+                    let response = &response_digest;
+                    let receipt =
+                        store_prepared_attempt_evidence(db, &output.attempt, &prepared_evidence)?;
+                    let stale = !probe
+                        && (stale_during_stream
+                            || anchor_for_tx
+                                .as_ref()
+                                .map(|anchor| {
+                                    check_decision_anchor_stale(db, &work_owned, &actor_owned, anchor)
+                                })
+                                .transpose()?
+                                .unwrap_or(false));
+                    let stopped = output.disposition != provider::CompletionDisposition::Ready
+                        || stale
+                        || store::stopped(db, &work_owned, &actor_owned)?.is_some()
+                        || crate::process_control::signal().is_some();
+                    let mut state = match (probe, stopped) {
+                        (true, false) => "probe_complete",
+                        (true, true) => "probe_canceled",
+                        (false, true) => "canceled_response",
+                        (false, false) => "responded",
+                    };
+                    if !probe {
+                        match super::character::verified_supply(db, &call_id_owned, &receipt, response) {
+                            Ok(Some(body)) => {
+                                store::write(
+                                    db,
+                                    "character_use",
+                                    &call_id_owned,
+                                    0,
+                                    &body,
+                                    Some(&call_id_owned),
+                                )?;
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                state = "unverified_response";
+                                store::event(
+                                    db,
+                                    &work_owned,
+                                    "runtime",
+                                    &actor_owned,
+                                    "character_input_unverified",
+                                    &json!({
+                                        "invocation": call_id_owned,
+                                        "receipt": format!("object:{receipt}"),
+                                        "response": format!("object:{response}"),
+                                        "reason": sanitize_user_facing_error_for_db(db, &error.to_string()),
+                                    }),
+                                    Some(&call_id_owned),
+                                )?;
+                            }
                         }
                     }
-                }
-                let snapshot:String=db.query_row("SELECT snapshot FROM invocations WHERE id=?1",[&call_id],|r|r.get(0))?;
-                store::write(db,"provider_completion",&call_id,0,&json!({"invocation":call_id,"work":work,"actor":actor,
-                    "snapshot":format!("object:{snapshot}"),"response":format!("object:{response}"),"receipt":format!("object:{receipt}"),
-                    "disposition":state,"model":output.reported_model,"prompt_sha256":output.attempt.audit.prompt_sha256,
-                    "wire_sha256":output.attempt.audit.request_sha256}),Some(&call_id))?;
-                let changed = db.execute(
-                    "UPDATE invocations SET state=?2,response=?3,receipt=?4,updated=?5 WHERE id=?1 AND state IN ('dispatched','probe_dispatched')",
-                    params![
-                        call_id,
-                        state,
-                        response,
-                        receipt,
-                        now()
-                    ],
-                )?;
-                if changed != 1 {
-                    return Err(failure("provider completion no longer owned"));
-                }
-                Ok(state)
-            })
-            .await
+                    let snapshot: String = db.query_row(
+                        "SELECT snapshot FROM invocations WHERE id=?1",
+                        [&call_id_owned],
+                        |r| r.get(0),
+                    )?;
+                    store::write(
+                        db,
+                        "provider_completion",
+                        &call_id_owned,
+                        0,
+                        &json!({
+                            "invocation": call_id_owned,
+                            "work": work_owned,
+                            "actor": actor_owned,
+                            "snapshot": format!("object:{snapshot}"),
+                            "response": format!("object:{response}"),
+                            "receipt": format!("object:{receipt}"),
+                            "disposition": state,
+                            "model": output.reported_model,
+                            "prompt_sha256": output.attempt.audit.prompt_sha256,
+                            "wire_sha256": output.attempt.audit.request_sha256,
+                        }),
+                        Some(&call_id_owned),
+                    )?;
+                    let changed = db.execute(
+                        "UPDATE invocations SET state=?2,response=?3,receipt=?4,updated=?5 WHERE id=?1 AND state IN ('dispatched','probe_dispatched')",
+                        params![&call_id_owned, state, response, receipt, now()],
+                    )?;
+                    if changed != 1 {
+                        return Err(failure("provider completion no longer owned"));
+                    }
+                    Ok(state)
+                })
+                .await
             {
-                Ok(state) => state,
+                Ok(pair) => pair,
                 Err(db_err) => {
-                    let _ = interrupt_dispatched_invocation_async(&mut store, &call_id).await;
+                    let _ = interrupt_dispatched_invocation_async(store, &call_id).await;
                     return Err(db_err);
                 }
             };
@@ -4046,7 +5336,13 @@ async fn invoke_inner(
             }
         }
         Err(error) => {
-            let clean_error = sanitize_user_facing_error_for_db(&store.db, &error.to_string());
+            let raw_err_str = error.to_string();
+            let clean_error = {
+                let raw = raw_err_str;
+                store
+                    .run(move |s| Ok(sanitize_user_facing_error_for_db(&s.db, &raw)))
+                    .await?
+            };
             let error_is_cancelled = provider_error_is_cancelled(&error);
             let prepared_err_evidence = if error_is_cancelled {
                 None
@@ -4057,7 +5353,7 @@ async fn invoke_inner(
                             Ok(prepared) => Some(prepared),
                             Err(prep_err) => {
                                 let _ =
-                                    interrupt_dispatched_invocation_async(&mut store, &call_id)
+                                    interrupt_dispatched_invocation_async(store, &call_id)
                                         .await;
                                 return Err(prep_err);
                             }
@@ -4066,73 +5362,118 @@ async fn invoke_inner(
                     _ => None,
                 }
             };
-            let was_cancelled = match retry_busy_transaction_async(&mut store, |db| {
-                let stale = !probe
-                    && (stale_during_stream
-                        || decision_anchor
-                            .as_ref()
-                            .map(|anchor| check_decision_anchor_stale(db, work, actor, anchor))
-                            .transpose()?
-                            .unwrap_or(false));
-                let cancelled = error_is_cancelled
-                    || stale
-                    || crate::process_control::signal().is_some()
-                    || store::stopped(db, work, actor)?.is_some();
-                if cancelled {
-                    // Keep the original dispatch RequestAudit digest in `receipt` so
-                    // accounting and usage verifiers accept `('interrupted', NULL)` cleanly.
-                    db.execute(
-                        "UPDATE invocations SET state='interrupted',updated=?2 WHERE id=?1 AND state IN ('dispatched','probe_dispatched')",
-                        params![call_id, now()],
-                    )?;
-                    return Ok(true);
-                }
-                let receipt = match (&error, prepared_err_evidence.as_ref()) {
-                    (provider::ProviderError::Attempt { receipt, .. }, Some(prepared)) => {
-                        store_prepared_attempt_evidence(db, receipt, prepared)?
+            let work_owned = work.to_owned();
+            let actor_owned = actor.to_owned();
+            let call_id_owned = call_id.clone();
+            let clean_for_tx = clean_error.clone();
+            let anchor_for_tx = decision_anchor.clone();
+            let (error, (was_cancelled, recovery_outcome)) = match store
+                .retry_busy_tx_with(error, move |db, error| {
+                    let stale = !probe
+                        && (stale_during_stream
+                            || anchor_for_tx
+                                .as_ref()
+                                .map(|anchor| {
+                                    check_decision_anchor_stale(
+                                        db,
+                                        &work_owned,
+                                        &actor_owned,
+                                        anchor,
+                                    )
+                                })
+                                .transpose()?
+                                .unwrap_or(false));
+                    let cancelled = error_is_cancelled
+                        || stale
+                        || crate::process_control::signal().is_some()
+                        || store::stopped(db, &work_owned, &actor_owned)?.is_some();
+                    if cancelled {
+                        // Keep the original dispatch RequestAudit digest in `receipt` so
+                        // accounting and usage verifiers accept `('interrupted', NULL)` cleanly.
+                        db.execute(
+                            "UPDATE invocations SET state='interrupted',updated=?2 WHERE id=?1 AND state IN ('dispatched','probe_dispatched')",
+                            params![&call_id_owned, now()],
+                        )?;
+                        return Ok((true, recovery::ScheduleOutcome::NotEligible));
                     }
-                    _ => store::put(
+                    let receipt = match (&*error, prepared_err_evidence.as_ref()) {
+                        (provider::ProviderError::Attempt { receipt, .. }, Some(prepared)) => {
+                            store_prepared_attempt_evidence(db, receipt, prepared)?
+                        }
+                        _ => store::put(
+                            db,
+                            &json!({"error":clean_for_tx,"dispatch_observation":"consult prepared receipt; no automatic retry"}),
+                        )?,
+                    };
+                    let changed = db.execute(
+                        "UPDATE invocations SET state='provider_failed',receipt=?2,updated=?3 WHERE id=?1 AND state IN ('dispatched','probe_dispatched')",
+                        params![&call_id_owned, receipt, now()],
+                    )?;
+                    if changed != 1 {
+                        return Ok((false, recovery::ScheduleOutcome::NotEligible));
+                    }
+                    let recovery_outcome = recovery::schedule(
                         db,
-                        &json!({"error":clean_error,"dispatch_observation":"consult prepared receipt; no automatic retry"}),
-                    )?,
-                };
-                let changed = db.execute(
-                    "UPDATE invocations SET state='provider_failed',receipt=?2,updated=?3 WHERE id=?1 AND state IN ('dispatched','probe_dispatched')",
-                    params![call_id, receipt, now()],
-                )?;
-                if changed != 1 {
-                    return Ok(false);
-                }
-                let fresh_inference_scheduled = recovery::schedule(
-                    db,
-                    work,
-                    actor,
-                    &call_id,
-                    &format!("object:{receipt}"),
-                    &error,
-                    probe,
-                )?;
-                store::event(
-                    db,
-                    work,
-                    "runtime",
-                    actor,
-                    "provider_failure",
-                    &json!({"invocation":call_id,"error":clean_error,"receipt":format!("object:{receipt}"),"automatic_retry":fresh_inference_scheduled,"fresh_inference_scheduled":fresh_inference_scheduled}),
-                    Some(&call_id),
-                )?;
-                Ok(false)
-            })
-            .await
+                        &work_owned,
+                        &actor_owned,
+                        &call_id_owned,
+                        &format!("object:{receipt}"),
+                        error,
+                        probe,
+                    )?;
+                    let fresh_inference_scheduled =
+                        matches!(recovery_outcome, recovery::ScheduleOutcome::Scheduled);
+                    let mut failure_body = json!({
+                        "invocation": call_id_owned,
+                        "error": clean_for_tx,
+                        "receipt": format!("object:{receipt}"),
+                        "automatic_retry": fresh_inference_scheduled,
+                        "fresh_inference_scheduled": fresh_inference_scheduled,
+                    });
+                    if let recovery::ScheduleOutcome::Exhausted {
+                        consecutive_failures,
+                        max_attempts,
+                        cause,
+                    } = recovery_outcome
+                    {
+                        failure_body["recovery_exhausted"] = json!(true);
+                        failure_body["recovery_cause"] = json!(cause);
+                        failure_body["consecutive_failures"] = json!(consecutive_failures);
+                        failure_body["max_recovery_attempts"] = json!(max_attempts);
+                    }
+                    store::event(
+                        db,
+                        &work_owned,
+                        "runtime",
+                        &actor_owned,
+                        "provider_failure",
+                        &failure_body,
+                        Some(&call_id_owned),
+                    )?;
+                    Ok((false, recovery_outcome))
+                })
+                .await
             {
-                Ok(cancelled) => cancelled,
+                Ok(pair) => pair,
                 Err(db_err) => {
-                    let _ = interrupt_dispatched_invocation_async(&mut store, &call_id).await;
+                    let _ = interrupt_dispatched_invocation_async(store, &call_id).await;
                     return Err(db_err);
                 }
             };
             if was_cancelled && !error_is_cancelled {
                 return Err(Box::new(InvocationCanceled(clean_error)));
+            }
+            if !was_cancelled {
+                if let recovery::ScheduleOutcome::Exhausted {
+                    consecutive_failures,
+                    max_attempts,
+                    cause,
+                } = recovery_outcome
+                {
+                    return Err(failure(format!(
+                        "Provider failed after {max_attempts} automatic recovery attempts ({cause}; {consecutive_failures} consecutive failures): {clean_error}"
+                    )));
+                }
             }
             Err(error.into())
         }
@@ -4140,6 +5481,46 @@ async fn invoke_inner(
 }
 
 const REJECTION_BACKOFF_SECONDS: &[i64] = &[0, 2, 5, 15, 30];
+const MAX_CONSECUTIVE_REJECTIONS: usize = 6;
+const MAX_SAME_REASON_REJECTION_STREAK: usize = 4;
+
+struct RejectOutcome {
+    safe_error: String,
+    consecutive_rejections: usize,
+    same_reason_streak: usize,
+    delay_seconds: i64,
+    auto_paused: bool,
+    pause_reason: Option<String>,
+    pause_applied: bool,
+}
+
+fn emit_rejection_jsonl(work: &str, actor: &str, invocation: &str, outcome: &RejectOutcome) {
+    emit_runner_jsonl(json!({
+        "event": "decision_rejected",
+        "work": work,
+        "actor": actor,
+        "invocation": invocation,
+        "reason": outcome.safe_error,
+        "consecutive_rejections": outcome.consecutive_rejections,
+        "same_reason_streak": outcome.same_reason_streak,
+        "delay_seconds": outcome.delay_seconds,
+        "auto_paused": outcome.auto_paused,
+    }));
+    if outcome.pause_applied {
+        if let Some(ref pause_reason) = outcome.pause_reason {
+            emit_runner_jsonl(json!({
+                "event": "persona_paused",
+                "work": work,
+                "actor": actor,
+                "invocation": invocation,
+                "reason": pause_reason,
+                "cause": "repeated_decision_rejection",
+                "consecutive_rejections": outcome.consecutive_rejections,
+                "same_reason_streak": outcome.same_reason_streak,
+            }));
+        }
+    }
+}
 
 pub(crate) fn normalize_rejection_reason(reason: &str) -> String {
     let mut collapsed = String::with_capacity(reason.len());
@@ -4236,7 +5617,7 @@ fn reject_tx(
     db: &rusqlite::Transaction<'_>,
     snapshot: &Snapshot,
     error: &str,
-) -> Result<bool> {
+) -> Result<Option<RejectOutcome>> {
     let rejected_at = now();
     let response: Option<String> = db.query_row(
         "SELECT response FROM invocations WHERE id=?1",
@@ -4248,7 +5629,7 @@ fn reject_tx(
         params![snapshot.invocation, rejected_at],
     )?;
     if changed == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     let latest_accepted: Option<(String, i64)> = db
         .query_row(
@@ -4319,38 +5700,96 @@ fn reject_tx(
         .count();
     let consecutive_rejections = prior_reasons.len() + 1;
     let same_reason_streak = prior_same_streak + 1;
-    let delay_seconds = REJECTION_BACKOFF_SECONDS
-        [(consecutive_rejections - 1).min(REJECTION_BACKOFF_SECONDS.len() - 1)];
+    let safe_error = sanitize_user_facing_error_for_db(db, error);
+    let pause_reason = if same_reason_streak >= MAX_SAME_REASON_REJECTION_STREAK {
+        Some(format!(
+            "Auto-paused after {same_reason_streak} consecutive identical decision rejections in {} (latest {}): {}",
+            snapshot.work,
+            snapshot.invocation,
+            clip_reason(&safe_error, 200),
+        ))
+    } else if consecutive_rejections >= MAX_CONSECUTIVE_REJECTIONS {
+        Some(format!(
+            "Auto-paused after {consecutive_rejections} consecutive decision rejections in {} (latest {}): {}",
+            snapshot.work,
+            snapshot.invocation,
+            clip_reason(&safe_error, 200),
+        ))
+    } else {
+        None
+    };
+    let auto_paused = pause_reason.is_some();
+    // Do NOT schedule not_before_unix when auto-pausing so pending_rejection returns None
+    // and never keeps !watch alive or delays an immediate operator resume.
+    let delay_seconds = if auto_paused {
+        0
+    } else {
+        REJECTION_BACKOFF_SECONDS
+            [(consecutive_rejections - 1).min(REJECTION_BACKOFF_SECONDS.len() - 1)]
+    };
     let not_before_unix = (delay_seconds > 0).then(|| rejected_at.saturating_add(delay_seconds));
 
-    let safe_error = sanitize_user_facing_error_for_db(db, error);
+    let mut event_body = json!({
+        "invocation": snapshot.invocation,
+        "reason": safe_error,
+        "rejected_response": response.map(|r| format!("object:{r}")),
+        "effects_adopted": false,
+        "consecutive_rejections": consecutive_rejections,
+        "same_reason_streak": same_reason_streak,
+        "delay_seconds": delay_seconds,
+        "not_before_unix": not_before_unix,
+        "automatic_retry": !auto_paused,
+        "auto_paused": auto_paused,
+        "max_consecutive_rejections": MAX_CONSECUTIVE_REJECTIONS,
+        "max_same_reason_streak": MAX_SAME_REASON_REJECTION_STREAK,
+    });
+    if let Some(ref reason) = pause_reason {
+        event_body["pause_reason"] = json!(reason);
+    }
     store::event(
         db,
         &snapshot.work,
         "runtime",
         &snapshot.actor,
         "decision_rejected",
-        &json!({
-            "invocation": snapshot.invocation,
-            "reason": safe_error,
-            "rejected_response": response.map(|r| format!("object:{r}")),
-            "effects_adopted": false,
-            "consecutive_rejections": consecutive_rejections,
-            "same_reason_streak": same_reason_streak,
-            "delay_seconds": delay_seconds,
-            "not_before_unix": not_before_unix,
-        }),
+        &event_body,
         Some(&snapshot.invocation),
     )?;
-    Ok(true)
+    let mut pause_applied = false;
+    if let Some(ref reason) = pause_reason {
+        let scope = format!("persona:{}", snapshot.actor);
+        pause_applied = !runtime_pause_blocked_by_existing_control(db, &scope)?;
+        if pause_applied {
+            // MUST pass `None` as invocation so `Refused::load` / `provider_evidence::unadopted_reply`
+            // never sees a `control` version or `control_changed` event tagged with `snapshot.invocation`.
+            pause(db, &snapshot.actor, reason, None)?;
+        }
+    }
+    Ok(Some(RejectOutcome {
+        safe_error,
+        consecutive_rejections,
+        same_reason_streak,
+        delay_seconds,
+        auto_paused,
+        pause_reason,
+        pause_applied,
+    }))
 }
 
-fn reject(store: &mut Store, snapshot: &Snapshot, error: &str) -> Result<bool> {
+fn reject(store: &mut Store, snapshot: &Snapshot, error: &str) -> Result<Option<RejectOutcome>> {
     retry_busy_transaction(store, |db| reject_tx(db, snapshot, error))
 }
 
-async fn reject_async(store: &mut Store, snapshot: &Snapshot, error: &str) -> Result<bool> {
-    retry_busy_transaction_async(store, |db| reject_tx(db, snapshot, error)).await
+async fn reject_async(
+    store: &mut AsyncStore,
+    snapshot: &Snapshot,
+    error: &str,
+) -> Result<Option<RejectOutcome>> {
+    let snap = snapshot.clone();
+    let err = error.to_owned();
+    store
+        .retry_busy_tx(move |db| reject_tx(db, &snap, &err))
+        .await
 }
 
 fn admission_paused(db: &rusqlite::Connection) -> Result<bool> {
@@ -4420,123 +5859,334 @@ fn continuation_admissible(db: &rusqlite::Connection, work: &str, actor: &str) -
     Ok(true)
 }
 
-async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -> Result<()> {
-    let mut store = Store::open(root)?;
-    let Some(snapshot) = retry_busy_store_async(&mut store, |store| {
-        context::prepare_when(store, work, actor, |db| {
-            Ok(crate::process_control::signal().is_none()
-                && !admission_paused(db)?
-                && !super::live::finish_requested(db, session)?
-                && store::stopped(db, work, actor)?.is_none()
-                && continuation_admissible(db, work, actor)?)
-        })
-    })
-    .await?
-    else {
-        return Ok(());
+async fn decision(
+    store: &mut AsyncStore,
+    work: &str,
+    actor: &str,
+    session: Option<&str>,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    urgency_tier: u8,
+) -> Result<bool> {
+    let root = store.root.clone();
+
+    // Step 1: Lightweight read-only admissibility + provider-mode pre-check (zero write lock).
+    let pre_flight = {
+        let work_owned = work.to_owned();
+        let actor_owned = actor.to_owned();
+        let session_owned = session.map(str::to_owned);
+        store
+            .retry_busy(move |s| -> Result<Option<(Config, provider::DirectSettings)>> {
+                let admissible = crate::process_control::signal().is_none()
+                    && !admission_paused(&s.db)?
+                    && !super::live::finish_requested(&s.db, session_owned.as_deref())?
+                    && store::stopped(&s.db, &work_owned, &actor_owned)?.is_none()
+                    && continuation_admissible(&s.db, &work_owned, &actor_owned)?;
+                if !admissible {
+                    return Ok(None);
+                }
+                let cfg = config(s)?;
+                let p = store::required(&s.db, "persona", &actor_owned)?;
+                let persona: Persona = serde_json::from_value(p.body)?;
+                Ok(Some((cfg, persona.provider)))
+            })
+            .await?
     };
-    let persona = source_persona(&store.db, &snapshot)?;
-    let request = context::request_for_mode(&store.db, &snapshot, Some(persona.provider.mode))?;
-    emit_runner_jsonl(json!({"event":"decision_prepared","actor":actor,"work":work,"invocation":snapshot.invocation,"model":persona.provider.model,"effort":persona.provider.effort,"character_model":persona.model,"prompt_bytes":request.prompt.len()}));
-    let (output, speed_sample) =
-        match invoke_inner(root, work, actor, persona.provider, request, false, true).await {
-            Ok(pair) => pair,
-            Err(error) => {
-                if crate::process_control::signal().is_some()
-                    || store::stopped(&store.db, work, actor)?.is_some()
-                    || boxed_error_is_provider_cancelled(&error)
-                    || error.downcast_ref::<InvocationCanceled>().is_some()
-                {
-                    cleanup_stopped_invocation_async(&mut store, root, &snapshot.invocation)
-                        .await?;
-                    return Ok(());
+    let Some((pre_cfg, pre_settings)) = pre_flight else {
+        return Ok(false);
+    };
+
+    // Step 2: Acquire dispatch slot & ensure Local/Colab backend is ready BEFORE preparing snapshot.
+    let cancel_policy = DispatchWaitCancel::PrePrepare { session };
+    let pre_guard = match pre_settings.mode {
+        provider::AccessMode::LocalLlm => {
+            match acquire_local_llm_guard_base(
+                &root,
+                work,
+                actor,
+                None,
+                &pre_cfg,
+                &pre_settings,
+                urgency_tier,
+                cancel_policy,
+                shutdown_rx.clone(),
+            )
+            .await
+            {
+                Ok(g) => PreDispatchGuard::LocalLlm(g),
+                Err(err) => {
+                    if err.downcast_ref::<InvocationCanceled>().is_some()
+                        || crate::process_control::signal().is_some()
+                        || shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+                        || dispatch_wait_canceled_async(&root, work, actor, cancel_policy).await
+                    {
+                        return Ok(false);
+                    }
+                    return Err(err);
                 }
-                if let Some(recovery) = recovery::scheduled(&store.db, &snapshot.invocation)? {
-                    emit_runner_jsonl(json!({"event":"inference_recovery_scheduled","work":work,"actor":actor,"invocation":snapshot.invocation,"recovery":recovery}));
-                    return Ok(());
+            }
+        }
+        provider::AccessMode::ColabCli => {
+            match acquire_colab_cli_guard_base(
+                &root,
+                work,
+                actor,
+                None,
+                &pre_cfg,
+                &pre_settings,
+                urgency_tier,
+                cancel_policy,
+                shutdown_rx.clone(),
+            )
+            .await
+            {
+                Ok(g) => PreDispatchGuard::ColabCli(g),
+                Err(setup_err) => {
+                    if crate::process_control::signal().is_some()
+                        || shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+                        || is_colab_setup_cancelled(&setup_err.raw_error)
+                        || dispatch_wait_canceled_async(&root, work, actor, cancel_policy).await
+                    {
+                        return Ok(false);
+                    }
+                    let (outcome, clean_error) = schedule_colab_pre_dispatch_recovery_async(
+                        store,
+                        work,
+                        actor,
+                        None,
+                        &setup_err.raw_error,
+                        setup_err.cooldown_remaining,
+                        false,
+                    )
+                    .await?;
+                    match outcome {
+                        ColabRecoveryOutcome::Scheduled => return Ok(false),
+                        ColabRecoveryOutcome::Exhausted => {
+                            return Err(failure(format!(
+                                "Google Colab bridge setup failed after {MAX_COLAB_PRE_DISPATCH_RETRIES} automatic recovery attempts: {clean_error}"
+                            )));
+                        }
+                        ColabRecoveryOutcome::NotEligible => return Err(failure(clean_error)),
+                    }
                 }
-                if let Some(recovery) = context::pending_context_recovery(&store.db, work, actor)? {
-                    if recovery["failed_invocation"] == snapshot.invocation {
-                        let event = if is_output_recovery_cause(recovery["cause"].as_str()) {
-                            "output_recovery_scheduled"
-                        } else {
-                            "context_recovery_scheduled"
-                        };
-                        retry_busy_transaction_async(&mut store, |db| {
+            }
+        }
+        _ => PreDispatchGuard::None,
+    };
+
+    // Step 3: With dispatch slot held, prepare the freshest possible snapshot.
+    let Some(snapshot) = prepare_decision_snapshot_async(store, work, actor, session).await?
+    else {
+        drop(pre_guard);
+        return Ok(false);
+    };
+
+    // Step 4: Decode persona/config and build ProviderRequest on blocking pool.
+    let (cfg_now, persona, request) = {
+        let snap = snapshot.clone();
+        store
+            .retry_busy(move |s| -> Result<_> {
+                let cfg_now = config(s)?;
+                let persona = source_persona(&s.db, &snap)?;
+                let request =
+                    context::request_for_mode(&s.db, &snap, Some(persona.provider.mode))?;
+                Ok((cfg_now, persona, request))
+            })
+            .await?
+    };
+    emit_runner_jsonl(json!({
+        "event": "decision_prepared",
+        "actor": actor,
+        "work": work,
+        "invocation": snapshot.invocation,
+        "model": persona.provider.model,
+        "effort": persona.provider.effort,
+        "character_model": persona.model,
+        "prompt_bytes": request.prompt.len(),
+    }));
+
+    // If operator switched persona/workspace provider while waiting for the slot,
+    // drop the old guard and let `invoke_inner` acquire the matching one.
+    let handoff_guard = if pre_guard.matches(&cfg_now, &persona.provider) {
+        pre_guard
+    } else {
+        drop(pre_guard);
+        PreDispatchGuard::None
+    };
+
+    let decision_meta = DecisionInvokeMeta {
+        anchor: DecisionFreshnessAnchor::from_snapshot(&snapshot),
+        ordinary: snapshot.actor == actor
+            && snapshot.work == work
+            && snapshot.model.is_some()
+            && !super::tray::has_context_recovery(&snapshot.data),
+    };
+
+    let (output, speed_sample) = match invoke_inner(
+        store,
+        work,
+        actor,
+        cfg_now,
+        persona.provider,
+        request,
+        false,
+        true,
+        urgency_tier,
+        handoff_guard,
+        Some(decision_meta),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(error) => {
+            if error.downcast_ref::<InvocationCanceled>().is_some()
+                || boxed_error_is_provider_cancelled(&error)
+            {
+                return Ok(false);
+            }
+            let (db_stopped, scheduled_rec, pending_ctx_rec) = {
+                let work_owned = work.to_owned();
+                let actor_owned = actor.to_owned();
+                let inv_id = snapshot.invocation.clone();
+                store
+                    .retry_busy(move |s| -> Result<_> {
+                        let stopped = store::stopped(&s.db, &work_owned, &actor_owned)?.is_some();
+                        let sched = recovery::scheduled(&s.db, &inv_id)?;
+                        let ctx_rec =
+                            context::pending_context_recovery(&s.db, &work_owned, &actor_owned)?;
+                        Ok((stopped, sched, ctx_rec))
+                    })
+                    .await?
+            };
+            if crate::process_control::signal().is_some() || db_stopped {
+                cleanup_stopped_invocation_async(store, &root, &snapshot.invocation).await?;
+                return Ok(false);
+            }
+            if let Some(recovery) = scheduled_rec {
+                emit_runner_jsonl(json!({"event":"inference_recovery_scheduled","work":work,"actor":actor,"invocation":snapshot.invocation,"recovery":recovery}));
+                return Ok(false);
+            }
+            if let Some(recovery) = pending_ctx_rec {
+                if recovery["failed_invocation"] == snapshot.invocation {
+                    let event = if is_output_recovery_cause(recovery["cause"].as_str()) {
+                        "output_recovery_scheduled"
+                    } else {
+                        "context_recovery_scheduled"
+                    };
+                    let work_owned = work.to_owned();
+                    let actor_owned = actor.to_owned();
+                    let inv_id = snapshot.invocation.clone();
+                    let rec_for_tx = recovery.clone();
+                    store
+                        .retry_busy_tx(move |db| {
                             store::event(
                                 db,
-                                work,
+                                &work_owned,
                                 "runtime",
-                                actor,
+                                &actor_owned,
                                 event,
-                                &recovery,
-                                Some(&snapshot.invocation),
+                                &rec_for_tx,
+                                Some(&inv_id),
                             )?;
                             Ok(())
                         })
                         .await?;
-                        let mut payload = json!({
-                            "event": event,
-                            "work": work,
-                            "actor": actor,
-                            "invocation": snapshot.invocation,
-                            "cause": recovery["cause"],
-                            "completed_operations_replayed": false,
-                        });
-                        if !recovery["limit_field"].is_null() {
-                            payload["limit_field"] = recovery["limit_field"].clone();
-                        }
-                        emit_runner_jsonl(payload);
-                        return Ok(());
+                    let mut payload = json!({
+                        "event": event,
+                        "work": work,
+                        "actor": actor,
+                        "invocation": snapshot.invocation,
+                        "cause": recovery["cause"],
+                        "completed_operations_replayed": false,
+                    });
+                    if !recovery["limit_field"].is_null() {
+                        payload["limit_field"] = recovery["limit_field"].clone();
                     }
+                    emit_runner_jsonl(payload);
+                    return Ok(false);
                 }
-                return Err(error);
             }
-        };
-    let accepted =
-        retry_busy_store_async(&mut store, |store| operations::adopt(store, &snapshot.invocation))
-            .await;
+            return Err(error);
+        }
+    };
+
+    // Step 5: Adopt response on blocking pool serialized via `WORKSPACE_DB_WRITE_LOCKS`.
+    let inv_for_adopt = snapshot.invocation.clone();
+    let accepted = store
+        .retry_busy_write(move |s| operations::adopt(s, &inv_for_adopt))
+        .await;
     if let Some(sample) = speed_sample {
         record_measured_speed_fire_and_forget(sample);
     }
     match accepted {
         Ok(value) => {
-            notify_workspace_wakeup(root);
-            emit_runner_jsonl(json!({"event":"decision_accepted","actor":actor,"invocation":snapshot.invocation,"work_status":value.work.status,"continuation":value.continuation,"operations":value.operations.iter().map(|o|&o.tool).collect::<Vec<_>>(),"usage":output.usage}));
+            let queued_external = value.operations.iter().any(|o| tools::is_external(&o.tool));
+            notify_workspace_wakeup(&root);
+            emit_runner_jsonl(json!({
+                "event": "decision_accepted",
+                "actor": actor,
+                "invocation": snapshot.invocation,
+                "work_status": value.work.status,
+                "continuation": value.continuation,
+                "operations": value.operations.iter().map(|o| &o.tool).collect::<Vec<_>>(),
+                "usage": output.usage,
+            }));
+            Ok(queued_external)
         }
-        Err(error) if is_transient_sqlite_busy(&error) => {
-            return Err(error);
-        }
+        Err(error) if is_transient_sqlite_busy(&error) => Err(error),
         Err(error) => {
-            if crate::process_control::signal().is_some()
-                || store::stopped(&store.db, work, actor)?.is_some()
-                || snapshot_is_stale(&store.db, &snapshot)?
-            {
-                cancel_responded_invocation_async(&mut store, &snapshot.invocation).await?;
-                return Ok(());
+            let concurrent_operator_event = error
+                .downcast_ref::<super::operations::ConcurrentOperatorEvent>()
+                .is_some();
+            if concurrent_operator_event {
+                cancel_responded_invocation_async(store, &snapshot.invocation).await?;
+                notify_workspace_wakeup(&root);
+                return Ok(false);
             }
-            if reject_async(&mut store, &snapshot, &error.to_string()).await? {
-                emit_runner_jsonl(json!({"event":"decision_rejected","work":work,"actor":actor,"invocation":snapshot.invocation,"reason":sanitize_user_facing_error_for_db(&store.db,&error.to_string())}));
+            let err_str = error.to_string();
+            let should_cancel = {
+                let work_owned = work.to_owned();
+                let actor_owned = actor.to_owned();
+                let snap = snapshot.clone();
+                store
+                    .retry_busy(move |s| -> Result<bool> {
+                        Ok(crate::process_control::signal().is_some()
+                            || store::stopped(&s.db, &work_owned, &actor_owned)?.is_some()
+                            || snapshot_is_stale(&s.db, &snap)?)
+                    })
+                    .await?
+            };
+            if should_cancel {
+                cancel_responded_invocation_async(store, &snapshot.invocation).await?;
+                return Ok(false);
             }
+            if let Some(outcome) = reject_async(store, &snapshot, &err_str).await? {
+                if outcome.pause_applied {
+                    invalidate_workspace_control_cache(&root);
+                }
+                emit_rejection_jsonl(work, actor, &snapshot.invocation, &outcome);
+            }
+            Ok(false)
         }
     }
-    Ok(())
 }
 
 async fn adopt_orphaned_responded(
-    root: &Path,
+    store: &mut AsyncStore,
     work: &str,
     actor: &str,
     call_id: &str,
     snapshot_digest: &str,
-) -> Result<()> {
-    let mut store = Store::open(root)?;
-    super::live::remove(root, call_id);
-    let accepted =
-        retry_busy_store_async(&mut store, |store| operations::adopt(store, call_id)).await;
+) -> Result<bool> {
+    let root = store.root.clone();
+    remove_live_progress_async(&root, call_id).await;
+    let call_for_adopt = call_id.to_owned();
+    let accepted = store
+        .retry_busy_write(move |s| operations::adopt(s, &call_for_adopt))
+        .await;
     match accepted {
         Ok(value) => {
-            notify_workspace_wakeup(root);
+            let queued_external = value.operations.iter().any(|o| tools::is_external(&o.tool));
+            notify_workspace_wakeup(&root);
             emit_runner_jsonl(json!({
                 "event": "decision_accepted",
                 "actor": actor,
@@ -4546,49 +6196,77 @@ async fn adopt_orphaned_responded(
                 "operations": value.operations.iter().map(|o| &o.tool).collect::<Vec<_>>(),
                 "recovered_orphan_responded": true,
             }));
+            Ok(queued_external)
         }
-        Err(error) if is_transient_sqlite_busy(&error) => {
-            return Err(error);
-        }
+        Err(error) if is_transient_sqlite_busy(&error) => Err(error),
         Err(error) => {
-            let snapshot: Snapshot = store::object(&store.db, snapshot_digest)?;
-            if crate::process_control::signal().is_some()
-                || store::stopped(&store.db, work, actor)?.is_some()
-                || snapshot_is_stale(&store.db, &snapshot)?
-            {
-                cancel_responded_invocation_async(&mut store, call_id).await?;
-                return Ok(());
+            let concurrent_operator_event = error
+                .downcast_ref::<super::operations::ConcurrentOperatorEvent>()
+                .is_some();
+            if concurrent_operator_event {
+                cancel_responded_invocation_async(store, call_id).await?;
+                notify_workspace_wakeup(&root);
+                return Ok(false);
             }
-            if reject_async(&mut store, &snapshot, &error.to_string()).await? {
-                emit_runner_jsonl(json!({
-                    "event": "decision_rejected",
-                    "work": work,
-                    "actor": actor,
-                    "invocation": call_id,
-                    "reason": sanitize_user_facing_error_for_db(&store.db, &error.to_string()),
-                }));
+            let err_str = error.to_string();
+            let (snapshot, should_cancel) = {
+                let digest_owned = snapshot_digest.to_owned();
+                let work_owned = work.to_owned();
+                let actor_owned = actor.to_owned();
+                store
+                    .retry_busy(move |s| -> Result<_> {
+                        let snapshot: Snapshot = store::object(&s.db, &digest_owned)?;
+                        let cancel = crate::process_control::signal().is_some()
+                            || store::stopped(&s.db, &work_owned, &actor_owned)?.is_some()
+                            || snapshot_is_stale(&s.db, &snapshot)?;
+                        Ok((snapshot, cancel))
+                    })
+                    .await?
+            };
+            if should_cancel {
+                cancel_responded_invocation_async(store, call_id).await?;
+                return Ok(false);
             }
+            if let Some(outcome) = reject_async(store, &snapshot, &err_str).await? {
+                if outcome.pause_applied {
+                    invalidate_workspace_control_cache(&root);
+                }
+                emit_rejection_jsonl(work, actor, call_id, &outcome);
+            }
+            Ok(false)
         }
+    }
+}
+
+fn check_assessment_authority_fields(
+    db: &rusqlite::Connection,
+    actor: &str,
+    work: &str,
+    persona_revision: i64,
+    work_reference: Option<&str>,
+) -> Result<()> {
+    let persona = store::required(db, "persona", actor)?;
+    let work_rec = store::required(db, "work", work)?;
+    let work_changed = work_reference != Some(work_rec.reference.handle().as_str());
+    if persona.reference.revision != persona_revision || work_changed {
+        return Err(failure(
+            "The activity or character configuration changed during this comparison",
+        ));
+    }
+    if store::stopped(db, work, actor)?.is_some() || crate::process_control::signal().is_some() {
+        return Err(failure("The comparison was stopped"));
     }
     Ok(())
 }
 
 fn assessment_authority(db: &rusqlite::Connection, source: &Snapshot) -> Result<()> {
-    let persona = store::required(db, "persona", &source.actor)?;
-    let work = store::required(db, "work", &source.work)?;
-    let work_changed =
-        snapshot_work_reference(&source.data) != Some(work.reference.handle().as_str());
-    if persona.reference.revision != source.persona_revision || work_changed {
-        return Err(failure(
-            "The activity or character configuration changed during this comparison",
-        ));
-    }
-    if store::stopped(db, &source.work, &source.actor)?.is_some()
-        || crate::process_control::signal().is_some()
-    {
-        return Err(failure("The comparison was stopped"));
-    }
-    Ok(())
+    check_assessment_authority_fields(
+        db,
+        &source.actor,
+        &source.work,
+        source.persona_revision,
+        snapshot_work_reference(&source.data),
+    )
 }
 
 const ASSESSMENT_SHARED_KEYS: &[&str] = &["output_meanings", "situation", "resources"];
@@ -4641,59 +6319,111 @@ async fn assess(
     invocation: &str,
     op: &Operation,
 ) -> Result<Value> {
-    let mut store = Store::open(root)?;
-    let source = super::assessment::dispatch_source(&store.db, actor, work, invocation, op)?;
+    let mut store = AsyncStore::open(root).await?;
     let input: tools::AssessModel = serde_json::from_value(op.input.clone())?;
     let operation = &op.id;
-    let persona = source_persona(&store.db, &source)?;
-    let subject = super::assessment::Subject::resolve(&store.db, &persona, &input)?;
-    let old = context::model(&store.db, &persona)?;
-    let new = subject.candidate().map(|record| {
-        let digest = record.body["model"].as_str().ok_or_else(|| failure("Candidate missing model"))?;
-        store::object::<ModelPackage>(&store.db, digest)
-    }).transpose()?;
-    let kind = subject.kind();
     let contract = FeatureContract::standard();
-    let control_params = super::assessment::control::matched_control_params(&persona)?;
     let assessment_id = super::id("assessment")?;
-    let cases = input
-        .probes
-        .iter()
-        .map(|probe| subject.prepare(&store.db, &persona, probe))
-        .collect::<Result<Vec<_>>>()?;
     let schema = super::assessment::schema();
-    let schema_digest = store::put(&store.db, &schema)?;
+    let (source, persona, subject, old, new, kind, control_params, cases) = {
+        let actor_owned = actor.to_owned();
+        let work_owned = work.to_owned();
+        let inv_owned = invocation.to_owned();
+        let op_owned = op.clone();
+        let input_for_setup = input.clone();
+        store
+            .retry_busy(move |s| -> Result<_> {
+                let source = super::assessment::dispatch_source(
+                    &s.db,
+                    &actor_owned,
+                    &work_owned,
+                    &inv_owned,
+                    &op_owned,
+                )?;
+                let persona = source_persona(&s.db, &source)?;
+                let subject =
+                    super::assessment::Subject::resolve(&s.db, &persona, &input_for_setup)?;
+                let old = context::model(&s.db, &persona)?;
+                let new = subject
+                    .candidate()
+                    .map(|record| {
+                        let digest = record.body["model"]
+                            .as_str()
+                            .ok_or_else(|| failure("Candidate missing model"))?;
+                        store::object::<ModelPackage>(&s.db, digest)
+                    })
+                    .transpose()?;
+                let kind = subject.kind();
+                let control_params = super::assessment::control::matched_control_params(&persona)?;
+                let cases = input_for_setup
+                    .probes
+                    .iter()
+                    .map(|probe| subject.prepare(&s.db, &persona, probe))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((
+                    source,
+                    persona,
+                    subject,
+                    old,
+                    new,
+                    kind,
+                    control_params,
+                    cases,
+                ))
+            })
+            .await?
+    };
+    let schema_digest = {
+        let schema_for_tx = schema.clone();
+        store
+            .retry_busy_tx(move |db| store::put(db, &schema_for_tx))
+            .await?
+    };
     let mut observations = Vec::new();
     let mut interrupted = None;
     struct PreparedArmMeta {
         call: String,
         expected_prompt: String,
-        snapshot_body: Value,
         arm: Value,
     }
     for (case_index, (probe, case)) in input.probes.iter().zip(cases).enumerate() {
-        let images = context::retained_images(&store.db, &case.images)?;
+        let images = {
+            let case_images = case.images.clone();
+            store
+                .retry_busy(move |s| context::retained_images(&s.db, &case_images))
+                .await?
+        };
         let image_audit: Vec<_> = images.iter().map(provider::ImageInput::audit).collect();
         let fixed = json!({"situation":case.scenario,"resources":case.resources,"output_meanings":contract.outputs});
-        let matched = store::put(
-            &store.db,
-            &json!({
-                "data": fixed,
-                "instructions": super::assessment::INSTRUCTIONS,
-                "appraisal": case.appraisal,
-                "replay_projection": super::assessment::REPLAY_PROJECTION,
-                "output_schema": format!("object:{schema_digest}"),
-                "image_blobs": case.images,
-                "image_audit": image_audit,
-                "provider_model": persona.provider.model,
-                "reasoning_effort": persona.provider.effort,
-                "tool_specs": control_params["tool_specs"],
-                "tool_specs_digest": control_params["tool_specs_digest"],
-                "temperature": control_params["temperature"],
-                "seed": control_params["seed"],
-                "configuration_sha256": control_params["configuration_sha256"],
-            }),
-        )?;
+        let matched_body = json!({
+            "data": fixed,
+            "instructions": super::assessment::INSTRUCTIONS,
+            "appraisal": case.appraisal,
+            "replay_projection": super::assessment::REPLAY_PROJECTION,
+            "output_schema": format!("object:{schema_digest}"),
+            "image_blobs": case.images,
+            "image_audit": image_audit,
+            "provider_model": persona.provider.model,
+            "reasoning_effort": persona.provider.effort,
+            "tool_specs": control_params["tool_specs"],
+            "tool_specs_digest": control_params["tool_specs_digest"],
+            "temperature": control_params["temperature"],
+            "presence_penalty": control_params["presence_penalty"],
+            "seed": control_params["seed"],
+            "configuration_sha256": control_params["configuration_sha256"],
+        });
+        let (matched, auth_err) = {
+            let source_for_tx = source.clone();
+            store
+                .retry_busy_tx(move |db| {
+                    let matched = store::put(db, &matched_body)?;
+                    let auth_err = assessment_authority(db, &source_for_tx)
+                        .err()
+                        .map(|e| sanitize_user_facing_error_for_db(db, &e.to_string()));
+                    Ok((matched, auth_err))
+                })
+                .await?
+        };
         let conditions = subject.arms(probe.include_no_character)?;
         let (assignments, unblinding) = super::assessment::control::blind_arm_presentation(
             &assessment_id,
@@ -4701,11 +6431,8 @@ async fn assess(
             conditions,
         );
         let mut arms = Vec::new();
-        if let Err(error) = assessment_authority(&store.db, &source) {
-            interrupted = Some(sanitize_user_facing_error_for_db(
-                &store.db,
-                &error.to_string(),
-            ));
+        if let Some(err_msg) = auth_err {
+            interrupted = Some(err_msg);
             observations.push(json!({
                 "probe": probe,
                 "origin": case.origin,
@@ -4717,6 +6444,7 @@ async fn assess(
             break;
         }
         let mut prepared_metas = Vec::with_capacity(assignments.len());
+        let mut arm_snapshots = Vec::with_capacity(assignments.len());
         let mut arm_requests = Vec::with_capacity(assignments.len());
         for assignment in assignments {
             let condition = assignment.condition;
@@ -4752,6 +6480,7 @@ async fn assess(
                 images: images.clone(),
                 output_schema: schema.clone(),
                 invocation_id: call.clone(),
+                max_output_tokens_cap: Some(2_048),
             };
             let arm = json!({
                 "blind_label": blind_label,
@@ -4760,26 +6489,31 @@ async fn assess(
                 "evaluation": numbers.evaluation,
                 "invocation": call,
             });
+            arm_snapshots.push((call.clone(), snapshot_body));
             prepared_metas.push(PreparedArmMeta {
                 call,
                 expected_prompt,
-                snapshot_body,
                 arm,
             });
             arm_requests.push(request);
         }
-        retry_busy_transaction_async(&mut store, |db| {
-            let ts = now();
-            for meta in &prepared_metas {
-                let snapshot = store::put(db, &meta.snapshot_body)?;
-                db.execute(
-                    "INSERT INTO invocations VALUES(?1,?2,?3,'probe_prepared',?4,NULL,NULL,?5,?5)",
-                    params![meta.call, work, actor, snapshot, ts],
-                )?;
-            }
-            Ok(())
-        })
-        .await?;
+        {
+            let work_owned = work.to_owned();
+            let actor_owned = actor.to_owned();
+            store
+                .retry_busy_tx(move |db| {
+                    let ts = now();
+                    for (call, snapshot_body) in &arm_snapshots {
+                        let snapshot = store::put(db, snapshot_body)?;
+                        db.execute(
+                            "INSERT INTO invocations VALUES(?1,?2,?3,'probe_prepared',?4,NULL,NULL,?5,?5)",
+                            params![call, &work_owned, &actor_owned, snapshot, ts],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
         // Run independent comparison arms concurrently so multi-arm assessments
         // pipeline and reuse the shared KV/prompt-cache prefix across arms.
         let mut arm_tasks = tokio::task::JoinSet::new();
@@ -4851,40 +6585,46 @@ async fn assess(
             };
             arm_results.push((meta.call, meta.arm, error));
         }
-        retry_busy_transaction_async(&mut store, |db| {
-            let ts = now();
-            for (call, arm, error) in &mut arm_results {
-                if let Some(reason) = error.as_deref() {
-                    let safe_reason = sanitize_user_facing_error_for_db(db, reason);
-                    db.execute("UPDATE invocations SET state=CASE state WHEN 'probe_complete' THEN 'probe_invalid'
-                        WHEN 'probe_prepared' THEN 'abandoned_preparation'
-                        WHEN 'probe_dispatched' THEN 'uncertain' ELSE state END, updated=?2 WHERE id=?1",
-                        params![call.as_str(), ts])?;
-                    arm["error"] = json!(&safe_reason);
-                    *error = Some(safe_reason);
+        let arm_results = store
+            .retry_busy_tx(move |db| {
+                let mut results = arm_results.clone();
+                let ts = now();
+                for (call, arm, error) in &mut results {
+                    if let Some(reason) = error.as_deref() {
+                        let safe_reason = sanitize_user_facing_error_for_db(db, reason);
+                        db.execute(
+                            "UPDATE invocations SET state=CASE state WHEN 'probe_complete' THEN 'probe_invalid'
+                             WHEN 'probe_prepared' THEN 'abandoned_preparation'
+                             WHEN 'probe_dispatched' THEN 'uncertain' ELSE state END, updated=?2 WHERE id=?1",
+                            params![call.as_str(), ts],
+                        )?;
+                        arm["error"] = json!(&safe_reason);
+                        *error = Some(safe_reason);
+                    }
+                    let (state, receipt, response): (String, Option<String>, Option<String>) =
+                        db.query_row(
+                            "SELECT state,receipt,response FROM invocations WHERE id=?1",
+                            [call.as_str()],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )?;
+                    arm["state"] = json!(state);
+                    arm["receipt"] = json!(receipt.map(|v| format!("object:{v}")));
+                    arm["returned_bytes"] = json!(response.map(|v| format!("object:{v}")));
                 }
-                let (state, receipt, response): (String, Option<String>, Option<String>) =
-                    db.query_row(
-                        "SELECT state,receipt,response FROM invocations WHERE id=?1",
-                        [call.as_str()],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )?;
-                arm["state"] = json!(state);
-                arm["receipt"] = json!(receipt.map(|v| format!("object:{v}")));
-                arm["returned_bytes"] = json!(response.map(|v| format!("object:{v}")));
-            }
-            Ok(())
-        })
-        .await?;
+                Ok(results)
+            })
+            .await?;
+        let mut errored_calls = Vec::new();
         for (call, arm, error) in arm_results {
             if error.is_some() {
-                super::live::remove(root, &call);
+                errored_calls.push(call);
                 if interrupted.is_none() {
                     interrupted = error;
                 }
             }
             arms.push(arm);
         }
+        remove_live_progress_batch_async(&store.root, errored_calls).await;
         observations.push(json!({
             "probe": probe,
             "origin": case.origin,
@@ -4897,21 +6637,37 @@ async fn assess(
             break;
         }
     }
-    retry_busy_transaction_async(&mut store, |db| {
-        let final_interrupted = interrupted.clone().or_else(|| {
-            assessment_authority(db, &source)
-                .err()
-                .map(|e| sanitize_user_facing_error_for_db(db, &e.to_string()))
-        });
-        let completed=final_interrupted.is_none() && observations.len()==input.probes.len();
-        let body=json!({"owner":actor,"candidate":input.candidate,"predecessor":persona.model,"completed":completed,
-            "format":"matched-behavior-v3","source_operation":operation,"comparison_kind":kind,"active_model":persona.model,
-            "interruption":final_interrupted,"observations":observations,
-            "meaning":"Isolated hypothetical choices under matched inputs. A live outcome and its interpretation require their own evidence."});
-        let r=store::write(db,"assessment",&assessment_id,0,&body,Some(invocation))?;
-        Ok(json!({"assessment":r.handle(),"success":completed,"result":body}))
-    })
-    .await
+    let actor_owned = actor.to_owned();
+    let inv_owned = invocation.to_owned();
+    let operation_owned = operation.clone();
+    let candidate = input.candidate;
+    let probes_len = input.probes.len();
+    let active_model = persona.model;
+    store
+        .retry_busy_tx(move |db| {
+            let final_interrupted = interrupted.clone().or_else(|| {
+                assessment_authority(db, &source)
+                    .err()
+                    .map(|e| sanitize_user_facing_error_for_db(db, &e.to_string()))
+            });
+            let completed = final_interrupted.is_none() && observations.len() == probes_len;
+            let body = json!({
+                "owner": actor_owned,
+                "candidate": candidate,
+                "predecessor": active_model,
+                "completed": completed,
+                "format": "matched-behavior-v3",
+                "source_operation": operation_owned,
+                "comparison_kind": kind,
+                "active_model": active_model,
+                "interruption": final_interrupted,
+                "observations": observations,
+                "meaning": "Isolated hypothetical choices under matched inputs. A live outcome and its interpretation require their own evidence.",
+            });
+            let r = store::write(db, "assessment", &assessment_id, 0, &body, Some(&inv_owned))?;
+            Ok(json!({"assessment":r.handle(),"success":completed,"result":body}))
+        })
+        .await
 }
 
 async fn external(
@@ -4921,58 +6677,122 @@ async fn external(
     invocation: &str,
     op: &Operation,
 ) -> Result<Value> {
-    let mut store = Store::open(root)?;
-    let cfg = config(&store)?;
+    if op.tool == "persona.assess" {
+        return assess(root, work, actor, invocation, op).await;
+    }
+    let mut store = AsyncStore::open(root).await?;
+    let cfg = store.retry_busy(|s| config(s)).await?;
     match op.tool.as_str() {
         "command.install" => {
-            let input=serde_json::from_value(op.input.clone())?;
-            super::commands::install(root,actor,Some(invocation),&input,None,move ||control_observation(&store,work,actor).is_some()).await
+            let input = serde_json::from_value(op.input.clone())?;
+            store.ensure_open().await?;
+            let raw_store = store.take_for_blocking().expect("ensure_open populated inner");
+            super::commands::install(
+                root,
+                actor,
+                Some(invocation),
+                &input,
+                None,
+                move || control_observation(&raw_store, work, actor).is_some(),
+            )
+            .await
         }
         "command.run" => {
-            let input=serde_json::from_value(op.input.clone())?;
-            let origin=super::commands::Origin{actor,work:Some(work),invocation:Some(invocation),operation:Some(&op.id)};
-            super::commands::run(root,origin,&input,move ||control_observation(&store,work,actor).is_some()).await
+            let input = serde_json::from_value(op.input.clone())?;
+            let origin = super::commands::Origin {
+                actor,
+                work: Some(work),
+                invocation: Some(invocation),
+                operation: Some(&op.id),
+            };
+            store.ensure_open().await?;
+            let raw_store = store.take_for_blocking().expect("ensure_open populated inner");
+            super::commands::run(root, origin, &input, move || {
+                control_observation(&raw_store, work, actor).is_some()
+            })
+            .await
         }
         "command.local" => {
             let input: super::commands::local::Run = serde_json::from_value(op.input.clone())?;
-            let directory = if input.effective_directory() == super::commands::local::Directory::Workspace {
-                let source = source_snapshot(&store.db, invocation)?;
-                PathBuf::from(source.data["host_working_directory"].as_str()
-                    .ok_or_else(|| failure("The admitted decision did not name a shared working directory"))?)
-            } else { cfg.working_directory };
-            let (root, work, actor, call, operation) = (root.to_owned(), work.to_owned(), actor.to_owned(), invocation.to_owned(), op.id.clone());
+            store.ensure_open().await?;
+            let raw_store = store.take_for_blocking().expect("ensure_open populated inner");
+            let (root, work, actor, call, operation) = (
+                root.to_owned(),
+                work.to_owned(),
+                actor.to_owned(),
+                invocation.to_owned(),
+                op.id.clone(),
+            );
             tokio::task::spawn_blocking(move || {
-                let origin = super::commands::Origin {actor:&actor, work:Some(&work), invocation:Some(&call), operation:Some(&operation)};
-                super::commands::local::run(&root, &directory, origin, input, || control_observation(&store, &work, &actor).is_some())
-            }).await?
+                let directory = if input.effective_directory()
+                    == super::commands::local::Directory::Workspace
+                {
+                    let source = source_snapshot(&raw_store.db, &call)?;
+                    PathBuf::from(source.data["host_working_directory"].as_str().ok_or_else(
+                        || failure("The admitted decision did not name a shared working directory"),
+                    )?)
+                } else {
+                    cfg.working_directory
+                };
+                let origin = super::commands::Origin {
+                    actor: &actor,
+                    work: Some(&work),
+                    invocation: Some(&call),
+                    operation: Some(&operation),
+                };
+                super::commands::local::run(&root, &directory, origin, input, || {
+                    control_observation(&raw_store, &work, &actor).is_some()
+                })
+            })
+            .await?
         }
         "geometry.install" => {
             let input = serde_json::from_value(op.input.clone())?;
-            super::geometry::install(root,actor,Some(invocation),&input,move ||control_observation(&store,work,actor).is_some()).await
+            store.ensure_open().await?;
+            let raw_store = store.take_for_blocking().expect("ensure_open populated inner");
+            super::geometry::install(root, actor, Some(invocation), &input, move || {
+                control_observation(&raw_store, work, actor).is_some()
+            })
+            .await
         }
         "geometry.render" => {
             let input = serde_json::from_value(op.input.clone())?;
-            match super::geometry::render_for(root, Some(actor), &input, move || control_observation(&store, work, actor).is_some()).await {
-                Ok(result)=>Ok(result),
-                Err(error)=>Ok(json!({"success":false,"source":input.reference,"companions":input.companions,"parameters":input.parameters,"error":sanitize_user_facing_error(&error.to_string())})),
+            store.ensure_open().await?;
+            let raw_store = store.take_for_blocking().expect("ensure_open populated inner");
+            match super::geometry::render_for(root, Some(actor), &input, move || {
+                control_observation(&raw_store, work, actor).is_some()
+            })
+            .await
+            {
+                Ok(result) => Ok(result),
+                Err(error) => Ok(json!({
+                    "success": false,
+                    "source": input.reference,
+                    "companions": input.companions,
+                    "parameters": input.parameters,
+                    "error": sanitize_user_facing_error(&error.to_string()),
+                })),
             }
         }
         "geometry.profile_stl" => {
-            let input=serde_json::from_value(op.input.clone())?;
-            super::geometry::profile::run(root,input,actor,Some(work),Some(invocation)).await
+            let input = serde_json::from_value(op.input.clone())?;
+            super::geometry::profile::run(root, input, actor, Some(work), Some(invocation)).await
         }
         "geometry.inspect_stl" => {
-            let input:super::geometry::Inspect=serde_json::from_value(op.input.clone())?;
+            let input: super::geometry::Inspect = serde_json::from_value(op.input.clone())?;
             super::geometry::inspect_for(root, Some(actor), input).await
         }
         "workspace.list" => {
             let page: tools::ListDirectory = serde_json::from_value(op.input.clone())?;
-            let source = source_snapshot(&store.db, invocation)?;
-            let directory = source.data["host_working_directory"]
-                .as_str()
-                .map(PathBuf::from)
-                .unwrap_or(cfg.working_directory);
+            store.ensure_open().await?;
+            let raw_store = store.take_for_blocking().expect("ensure_open populated inner");
+            let call = invocation.to_owned();
             tokio::task::spawn_blocking(move || {
+                let source = source_snapshot(&raw_store.db, &call)?;
+                let directory = source.data["host_working_directory"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or(cfg.working_directory);
                 super::workspace::list(
                     &directory,
                     &page.directory,
@@ -4988,14 +6808,17 @@ async fn external(
         "workspace.write" => {
             let input: tools::WorkspaceWrite = serde_json::from_value(op.input.clone())?;
             let path = super::workspace::normalize_relative_path(&input.path)?;
-            let source = source_snapshot(&store.db, invocation)?;
-            let directory = source.data["host_working_directory"]
-                .as_str()
-                .map(PathBuf::from)
-                .unwrap_or(cfg.working_directory);
+            store.ensure_open().await?;
+            let raw_store = store.take_for_blocking().expect("ensure_open populated inner");
+            let call = invocation.to_owned();
             tokio::task::spawn_blocking(move || {
+                let source = source_snapshot(&raw_store.db, &call)?;
+                let directory = source.data["host_working_directory"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or(cfg.working_directory);
                 super::workspace::write_file(
-                    &store.db,
+                    &raw_store.db,
                     &directory,
                     &path,
                     &input.text,
@@ -5008,14 +6831,17 @@ async fn external(
         "workspace.edit" => {
             let input: tools::WorkspaceEdit = serde_json::from_value(op.input.clone())?;
             let path = super::workspace::normalize_relative_path(&input.path)?;
-            let source = source_snapshot(&store.db, invocation)?;
-            let directory = source.data["host_working_directory"]
-                .as_str()
-                .map(PathBuf::from)
-                .unwrap_or(cfg.working_directory);
+            store.ensure_open().await?;
+            let raw_store = store.take_for_blocking().expect("ensure_open populated inner");
+            let call = invocation.to_owned();
             tokio::task::spawn_blocking(move || {
+                let source = source_snapshot(&raw_store.db, &call)?;
+                let directory = source.data["host_working_directory"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or(cfg.working_directory);
                 super::workspace::edit_file(
-                    &store.db,
+                    &raw_store.db,
                     &directory,
                     &path,
                     &input.old_text,
@@ -5028,12 +6854,15 @@ async fn external(
         }
         "workspace.find" => {
             let input: tools::WorkspaceFind = serde_json::from_value(op.input.clone())?;
-            let source = source_snapshot(&store.db, invocation)?;
-            let directory = source.data["host_working_directory"]
-                .as_str()
-                .map(PathBuf::from)
-                .unwrap_or(cfg.working_directory);
+            store.ensure_open().await?;
+            let raw_store = store.take_for_blocking().expect("ensure_open populated inner");
+            let call = invocation.to_owned();
             tokio::task::spawn_blocking(move || {
+                let source = source_snapshot(&raw_store.db, &call)?;
+                let directory = source.data["host_working_directory"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or(cfg.working_directory);
                 super::workspace::find_text(
                     &directory,
                     &input.query,
@@ -5046,84 +6875,136 @@ async fn external(
             .await?
         }
         "workspace.open" => {
-            let source = source_snapshot(&store.db, invocation)?;
-            let directory = PathBuf::from(
-                source.data["host_working_directory"]
-                    .as_str()
-                    .ok_or_else(|| {
-                        failure("The admitted decision did not name a shared working directory")
-                    })?,
-            );
-            let input: super::workspace::open::Open = serde_json::from_value(op.input.clone())?;
-            let (work, actor, call, operation) = (
+            let _: super::workspace::open::Open = serde_json::from_value(op.input.clone())?;
+            let call_for_dir = invocation.to_owned();
+            let directory = store
+                .retry_busy(move |s| -> Result<PathBuf> {
+                    let source = source_snapshot(&s.db, &call_for_dir)?;
+                    Ok(PathBuf::from(
+                        source.data["host_working_directory"]
+                            .as_str()
+                            .ok_or_else(|| {
+                                failure(
+                                    "The admitted decision did not name a shared working directory",
+                                )
+                            })?,
+                    ))
+                })
+                .await?;
+            let input_json = op.input.clone();
+            let (work_owned, actor_owned, call_owned, operation_owned) = (
                 work.to_owned(),
                 actor.to_owned(),
                 invocation.to_owned(),
                 op.id.clone(),
             );
-            tokio::task::spawn_blocking(move || {
-                super::workspace::open::capture(
-                    &mut store,
-                    &directory,
-                    &work,
-                    &actor,
-                    &call,
-                    &operation,
-                    input,
-                )
-            })
-            .await?
+            store
+                .retry_busy_write(move |s| {
+                    let input: super::workspace::open::Open =
+                        serde_json::from_value(input_json.clone())?;
+                    super::workspace::open::capture(
+                        s,
+                        &directory,
+                        &work_owned,
+                        &actor_owned,
+                        &call_owned,
+                        &operation_owned,
+                        input,
+                    )
+                })
+                .await
         }
         "compute.inspect" => {
             let input: tools::InspectProgram = serde_json::from_value(op.input.clone())?;
-            let program = super::workspace::program(&store.db,&input.program)?;
-            let format=program.format();
-            let size=program.bytes.len();
-            let interface=tokio::task::spawn_blocking(move || crate::computation::module_interface(&program.bytes)).await?.map_err(failure)?;
-            Ok(json!({"program":input.program,"source":program.source,"format":format,"bytes":size,
-                "engine":crate::computation::engine_revision(),"imports":interface.imports,"exports":interface.exports,
-                "declares_compute_interface":interface.compute_exports && interface.imports.is_empty(),"executed":false}))
+            let prog_ref = input.program.clone();
+            let program = store
+                .retry_busy(move |s| super::workspace::program(&s.db, &prog_ref))
+                .await?;
+            let format = program.format();
+            let size = program.bytes.len();
+            let interface = tokio::task::spawn_blocking(move || {
+                crate::computation::module_interface(&program.bytes)
+            })
+            .await?
+            .map_err(failure)?;
+            Ok(json!({
+                "program": input.program,
+                "source": program.source,
+                "format": format,
+                "bytes": size,
+                "engine": crate::computation::engine_revision(),
+                "imports": interface.imports,
+                "exports": interface.exports,
+                "declares_compute_interface": interface.compute_exports && interface.imports.is_empty(),
+                "executed": false,
+            }))
         }
         "compute.run" => {
             let input: tools::Compute = serde_json::from_value(op.input.clone())?;
-            let program = super::workspace::program(&store.db, &input.program)?;
-            let evidence=json!({"format":program.format(),"source":program.source,"bytes":program.bytes.len(),
-                "profile":crate::computation::PROFILE,"arch":std::env::consts::ARCH,"os":std::env::consts::OS,
-                "input_sha256":crate::store::sha256_bytes(input.input.as_bytes()),"input_bytes":input.input.len()});
+            let prog_ref = input.program.clone();
+            let program = store
+                .retry_busy(move |s| super::workspace::program(&s.db, &prog_ref))
+                .await?;
+            let evidence = json!({
+                "format": program.format(),
+                "source": program.source,
+                "bytes": program.bytes.len(),
+                "profile": crate::computation::PROFILE,
+                "arch": std::env::consts::ARCH,
+                "os": std::env::consts::OS,
+                "input_sha256": crate::store::sha256_bytes(input.input.as_bytes()),
+                "input_bytes": input.input.len(),
+            });
+            store.ensure_open().await?;
+            let raw_store = store.take_for_blocking().expect("ensure_open populated inner");
             let outcome = super::workspace::compute(program, input.input, move || {
-                control_observation(&store, work, actor).is_some()
-            }).await?;
-            Ok(json!({"program":input.program,"engine":crate::computation::engine_revision(),"execution":evidence,"outcome":outcome}))
+                control_observation(&raw_store, work, actor).is_some()
+            })
+            .await?;
+            Ok(json!({
+                "program": input.program,
+                "engine": crate::computation::engine_revision(),
+                "execution": evidence,
+                "outcome": outcome,
+            }))
         }
         "asset.import" => {
             let input: tools::Import = serde_json::from_value(op.input.clone())?;
-            let source = source_snapshot(&store.db, invocation)?;
-            let directory = source.data["host_working_directory"]
-                .as_str()
-                .map(PathBuf::from)
-                .unwrap_or(cfg.working_directory);
-            let (actor, call, operation) =
+            let call_for_read = invocation.to_owned();
+            let host_path = input.host_path.clone();
+            let (path, bytes, blob) = store
+                .retry_busy(move |s| -> Result<_> {
+                    let source = source_snapshot(&s.db, &call_for_read)?;
+                    let directory = source.data["host_working_directory"]
+                        .as_str()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| cfg.working_directory.clone());
+                    let (path, bytes) = super::workspace::read_file(&directory, &host_path)?;
+                    let live_secrets =
+                        crate::secret_hygiene::collect_live_secrets_for_db(&s.db, &[]);
+                    let scan =
+                        crate::secret_hygiene::scan_bytes(&host_path, &bytes, &live_secrets);
+                    if !scan.is_clean() {
+                        return Err(failure(scan.format_block_error(
+                            "asset.import",
+                            "Remove or redact credentials from the host file before importing into the shared asset vault.",
+                        )));
+                    }
+                    let blob = crate::store::sha256_bytes(&bytes);
+                    Ok((path, bytes, blob))
+                })
+                .await?;
+            let (actor_owned, call_owned, operation_owned) =
                 (actor.to_owned(), invocation.to_owned(), op.id.clone());
-            tokio::task::spawn_blocking(move || {
-                let (path, bytes) = super::workspace::read_file(&directory, &input.host_path)?;
-                let live_secrets =
-                    crate::secret_hygiene::collect_live_secrets_for_db(&store.db, &[]);
-                let scan =
-                    crate::secret_hygiene::scan_bytes(&input.host_path, &bytes, &live_secrets);
-                if !scan.is_clean() {
-                    return Err(failure(scan.format_block_error(
-                        "asset.import",
-                        "Remove or redact credentials from the host file before importing into the shared asset vault.",
-                    )));
-                }
-                retry_busy_transaction(&mut store, |db| {
-                    let blob = store::put_bytes(db, "application/octet-stream", &bytes)?;
+            store
+                .retry_busy_tx(move |db| {
+                    store::put_prehashed_bytes(db, &blob, "application/octet-stream", &bytes)?;
                     db.execute_batch("SAVEPOINT import_metadata")?;
                     let saved = operations::save_asset(
                         db,
-                        &actor,
-                        &call,
-                        &operation,
+                        &actor_owned,
+                        &call_owned,
+                        &operation_owned,
                         &input.path,
                         input.base.as_deref(),
                         &blob,
@@ -5150,31 +7031,47 @@ async fn external(
                         Err(error) => Ok(json!({"retained_blob":format!("object:{blob}"),"bytes":bytes.len(),"source":path,"asset_update_failed":sanitize_user_facing_error_for_db(db,&error.to_string())})),
                     }
                 })
-            })
-            .await?
+                .await
         }
         "image.render_svg" => {
             let x: tools::RenderSvg = serde_json::from_value(op.input.clone())?;
-            let asset = store::exact(&store.db, &x.reference)?;
-            let source = asset.body["blob"].as_str().ok_or_else(||failure("Missing SVG source bytes"))?;
-            let bytes = store::bytes(&store.db, source)?;
-            let (png, width, height, omitted, source_width, source_height, scale, downscaled) = tokio::task::spawn_blocking(move || -> Result<_> {
-                let image = crate::vector_preview::render(&bytes, 1.0, None).map_err(failure)?;
-                Ok((
-                    image.pixels.encode_png()?,
-                    image.pixels.width(),
-                    image.pixels.height(),
-                    image.omitted_external_images,
-                    image.source_width,
-                    image.source_height,
-                    image.scale,
-                    image.downscaled,
-                ))
-            }).await??;
-            let blob = retry_busy_transaction_async(&mut store, |db| {
-                store::put_bytes(db, "image/png", &png)
-            })
-            .await?;
+            let ref_owned = x.reference.clone();
+            let (source, bytes) = store
+                .retry_busy(move |s| -> Result<_> {
+                    let asset = store::exact(&s.db, &ref_owned)?;
+                    let source = asset.body["blob"]
+                        .as_str()
+                        .ok_or_else(|| failure("Missing SVG source bytes"))?
+                        .to_owned();
+                    let bytes = store::bytes(&s.db, &source)?;
+                    Ok((source, bytes))
+                })
+                .await?;
+            let (png, blob, width, height, omitted, source_width, source_height, scale, downscaled) =
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let image = crate::vector_preview::render(&bytes, 1.0, None).map_err(failure)?;
+                    let png = image.pixels.encode_png()?;
+                    let blob = crate::store::sha256_bytes(&png);
+                    Ok((
+                        png,
+                        blob,
+                        image.pixels.width(),
+                        image.pixels.height(),
+                        image.omitted_external_images,
+                        image.source_width,
+                        image.source_height,
+                        image.scale,
+                        image.downscaled,
+                    ))
+                })
+                .await??;
+            let png_len = png.len();
+            let blob_for_tx = blob.clone();
+            store
+                .retry_busy_tx(move |db| {
+                    store::put_prehashed_bytes(db, &blob_for_tx, "image/png", &png)
+                })
+                .await?;
             Ok(json!({
                 "reference": format!("object:{blob}"),
                 "source": x.reference,
@@ -5189,59 +7086,93 @@ async fn external(
                 "omitted_external_images": omitted,
                 "image_blob": blob,
                 "mime": "image/png",
-                "bytes": png.len(),
+                "bytes": png_len,
             }))
         }
         "image.read" => {
             let input: tools::ImageRead = serde_json::from_value(op.input.clone())?;
-            let source = source_snapshot(&store.db, invocation)?;
-            let directory = source.data["host_working_directory"]
-                .as_str()
-                .map(PathBuf::from)
-                .unwrap_or(cfg.working_directory);
-            tokio::task::spawn_blocking(move || {
-                let (path, bytes) = super::workspace::read_file(&directory, &input.path)?;
-                let mime = context::image_media(&bytes).ok_or_else(|| {
-                    failure("unsupported image bytes: PNG, JPEG, GIF or WebP required")
-                })?;
-                let blob = retry_busy_transaction(&mut store, |db| {
-                    store::put_bytes(db, mime, &bytes)
-                })?;
-                Ok(
-                    json!({"path":path,"reference":format!("object:{blob}"),"image_blob":blob,"mime":mime,"bytes":bytes.len(),"next_context":"Exact captured bytes are supplied as image input. Select reference in next_context.references to keep this image in later decisions without recapturing its host file."}),
-                )
-            })
-            .await?
+            let call_for_read = invocation.to_owned();
+            let read_path = input.path.clone();
+            let (path, bytes, mime, blob) = store
+                .retry_busy(move |s| -> Result<_> {
+                    let source = source_snapshot(&s.db, &call_for_read)?;
+                    let directory = source.data["host_working_directory"]
+                        .as_str()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| cfg.working_directory.clone());
+                    let (path, bytes) = super::workspace::read_file(&directory, &read_path)?;
+                    let mime = context::image_media(&bytes).ok_or_else(|| {
+                        failure("unsupported image bytes: PNG, JPEG, GIF or WebP required")
+                    })?;
+                    let blob = crate::store::sha256_bytes(&bytes);
+                    Ok((path, bytes, mime, blob))
+                })
+                .await?;
+            let byte_len = bytes.len();
+            let blob_for_tx = blob.clone();
+            store
+                .retry_busy_tx(move |db| store::put_prehashed_bytes(db, &blob_for_tx, mime, &bytes))
+                .await?;
+            Ok(
+                json!({"path":path,"reference":format!("object:{blob}"),"image_blob":blob,"mime":mime,"bytes":byte_len,"next_context":"Exact captured bytes are supplied as image input. Select reference in next_context.references to keep this image in later decisions without recapturing its host file."}),
+            )
         }
-        "persona.assess" => assess(root, work, actor, invocation, op).await,
         _ => Err(failure("unrecognized external effect")),
     }
 }
 
-async fn bundle_project(root: &Path, work: &str, actor: &str, call: &str, input: Value) -> Result<(Value, Option<ReturnedFile>)> {
-    let store = Store::open(root)?;
-    let source = source_snapshot(&store.db, call)?;
-    let directory = PathBuf::from(source.data["host_working_directory"].as_str()
-        .ok_or_else(|| failure("The admitted decision did not name a shared working directory"))?);
+async fn bundle_project(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    call: &str,
+    input: Value,
+) -> Result<(Value, Option<ReturnedFile>)> {
     let selection = serde_json::from_value(input)?;
-    let (work, actor) = (work.to_owned(), actor.to_owned());
-    let capture = tokio::task::spawn_blocking(move || {
+    let root = root.to_owned();
+    let work = work.to_owned();
+    let actor = actor.to_owned();
+    let call = call.to_owned();
+    let capture = tokio::task::spawn_blocking(move || -> Result<_> {
+        let store = Store::open(&root)?;
+        let source = source_snapshot(&store.db, &call)?;
+        let directory = PathBuf::from(
+            source.data["host_working_directory"]
+                .as_str()
+                .ok_or_else(|| {
+                    failure("The admitted decision did not name a shared working directory")
+                })?,
+        );
         let mut polled = None::<std::time::Instant>;
         super::workspace::bundle::capture(&directory, selection, || {
-            if polled.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(100)) { return false; }
+            if polled.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(100)) {
+                return false;
+            }
             polled = Some(std::time::Instant::now());
             control_observation(&store, &work, &actor).is_some()
         })
-    }).await??;
+    })
+    .await??;
     let receipt = capture.receipt();
     Ok((receipt, Some(ReturnedFile::ProjectZip(capture))))
 }
 
 const WEB_CACHE_TTL_SECONDS: i64 = 900;
 
+#[derive(Clone)]
+enum SingleflightOutcome {
+    Cached,
+    FailureReceipt {
+        receipt: Value,
+        actor: String,
+        observed_at: i64,
+    },
+    Aborted,
+}
+
 struct SingleflightSlot {
     notify: Arc<tokio::sync::Notify>,
-    done: std::sync::atomic::AtomicBool,
+    outcome: std::sync::Mutex<Option<SingleflightOutcome>>,
 }
 
 type WebSingleflightKey = (PathBuf, String, String, String);
@@ -5255,6 +7186,17 @@ struct SingleflightLeaderGuard {
     slot: Arc<SingleflightSlot>,
 }
 
+impl SingleflightLeaderGuard {
+    fn finish(self, outcome: SingleflightOutcome) {
+        {
+            let mut guard = self.slot.outcome.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(outcome);
+            }
+        }
+    }
+}
+
 impl Drop for SingleflightLeaderGuard {
     fn drop(&mut self) {
         if let Some(map) = WEB_SINGLEFLIGHT.get() {
@@ -5266,9 +7208,12 @@ impl Drop for SingleflightLeaderGuard {
                 guard.remove(&self.key);
             }
         }
-        self.slot
-            .done
-            .store(true, std::sync::atomic::Ordering::Release);
+        {
+            let mut guard = self.slot.outcome.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(SingleflightOutcome::Aborted);
+            }
+        }
         self.slot.notify.notify_waiters();
     }
 }
@@ -5287,10 +7232,18 @@ fn claim_web_singleflight(key: WebSingleflightKey) -> SingleflightClaim {
     }
     let slot = Arc::new(SingleflightSlot {
         notify: Arc::new(tokio::sync::Notify::new()),
-        done: std::sync::atomic::AtomicBool::new(false),
+        outcome: std::sync::Mutex::new(None),
     });
     guard.insert(key.clone(), Arc::clone(&slot));
     SingleflightClaim::Leader(SingleflightLeaderGuard { key, slot })
+}
+
+fn should_cache_web_receipt(tool: &str, receipt: &Value) -> bool {
+    match tool {
+        "web.search" => super::web_search::is_cacheable_receipt(receipt),
+        "web.fetch" | "web.browse" => receipt["success"] == true,
+        _ => receipt["success"] == true,
+    }
 }
 
 fn lookup_cached_web_receipt(
@@ -5306,6 +7259,9 @@ fn lookup_cached_web_receipt(
     let Ok(mut cached) = store::object::<Value>(db, &entry.receipt_digest) else {
         return Ok(None);
     };
+    if !should_cache_web_receipt(tool, &cached) {
+        return Ok(None);
+    }
     if let Some(obj) = cached.as_object_mut() {
         obj.insert("cached".into(), json!(true));
         obj.insert("cached_from_actor".into(), json!(entry.actor));
@@ -5314,12 +7270,105 @@ fn lookup_cached_web_receipt(
     Ok(Some(cached))
 }
 
+async fn lookup_web_cache_async(
+    root: &Path,
+    work: &str,
+    tool: &str,
+    cache_key: &str,
+) -> Result<Option<Value>> {
+    const MAX_ATTEMPTS: usize = 8;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let root_owned = root.to_path_buf();
+        let work_owned = work.to_owned();
+        let tool_owned = tool.to_owned();
+        let key_owned = cache_key.to_owned();
+        let res = tokio::task::spawn_blocking(move || {
+            let db = store::open_inspection(&root_owned)?;
+            lookup_cached_web_receipt(&db, &work_owned, &tool_owned, &key_owned)
+        })
+        .await
+        .map_err(|e| failure(format!("blocking web cache lookup task panicked: {e}")))?;
+        match res {
+            Ok(val) => return Ok(val),
+            Err(err) if is_transient_sqlite_busy(&err) && attempt < MAX_ATTEMPTS => {
+                drop(err);
+                tokio::time::sleep(sqlite_busy_backoff_duration(attempt, 40, 250)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("MAX_ATTEMPTS >= 1")
+}
+
+async fn persist_web_cache_entry(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    tool: &str,
+    cache_key: &str,
+    receipt: Value,
+    file: Option<ReturnedFile>,
+) -> Result<Value> {
+    let prepared_file = match file {
+        Some(returned) => {
+            let prepared = tokio::task::spawn_blocking(move || returned.prepare())
+                .await
+                .map_err(|e| failure(format!("blocking returned file hash task panicked: {e}")))??;
+            Some(prepared)
+        }
+        None => None,
+    };
+    let mut store = AsyncStore::open(root).await?;
+    let work_owned = work.to_owned();
+    let tool_owned = tool.to_owned();
+    let key_owned = cache_key.to_owned();
+    let actor_owned = actor.to_owned();
+    store
+        .retry_busy_tx(move |db| {
+            let mut attempt_receipt = receipt.clone();
+            if let Some(returned) = prepared_file.as_ref() {
+                returned.retain(db, &mut attempt_receipt)?;
+            }
+            let receipt_digest = store::put(db, &attempt_receipt)?;
+            store::put_web_cache(
+                db,
+                &work_owned,
+                &tool_owned,
+                &key_owned,
+                &receipt_digest,
+                &actor_owned,
+                now(),
+            )?;
+            Ok(attempt_receipt)
+        })
+        .await
+}
+
+async fn persist_returned_file_for_receipt(
+    root: &Path,
+    receipt: Value,
+    file: ReturnedFile,
+) -> Result<Value> {
+    let prepared = tokio::task::spawn_blocking(move || file.prepare())
+        .await
+        .map_err(|e| failure(format!("blocking returned file hash task panicked: {e}")))??;
+    let mut store = AsyncStore::open(root).await?;
+    store
+        .retry_busy_tx(move |db| {
+            let mut attempt_receipt = receipt.clone();
+            prepared.retain(db, &mut attempt_receipt)?;
+            Ok(attempt_receipt)
+        })
+        .await
+}
+
 async fn run_cached_web_effect<F, Fut>(
     root: &Path,
     work: &str,
     actor: &str,
     tool: &str,
     cache_key: Option<String>,
+    bypass_read: bool,
     execute: F,
 ) -> Result<(Value, Option<ReturnedFile>)>
 where
@@ -5329,8 +7378,17 @@ where
     let Some(key) = cache_key else {
         return execute().await;
     };
+    if bypass_read {
+        let (receipt, file) = execute().await?;
+        if should_cache_web_receipt(tool, &receipt) {
+            let retained =
+                persist_web_cache_entry(root, work, actor, tool, &key, receipt, file).await?;
+            return Ok((retained, None));
+        }
+        return Ok((receipt, file));
+    }
     let sf_key = (
-        canonical_state_root(root),
+        root.to_path_buf(),
         work.to_owned(),
         tool.to_owned(),
         key.clone(),
@@ -5340,73 +7398,96 @@ where
         if control_stopped_async(root, work, actor).await {
             return Err(failure("Operation interrupted by workspace control"));
         }
-        {
-            let store = Store::open(root)?;
-            if let Some(cached) = lookup_cached_web_receipt(&store.db, work, tool, &key)? {
-                return Ok((cached, None));
-            }
+        if let Some(cached) = lookup_web_cache_async(root, work, tool, &key).await? {
+            return Ok((cached, None));
         }
         match claim_web_singleflight(sf_key.clone()) {
-            SingleflightClaim::Leader(_leader_guard) => {
-                {
-                    let store = Store::open(root)?;
-                    if let Some(cached) = lookup_cached_web_receipt(&store.db, work, tool, &key)? {
-                        return Ok((cached, None));
-                    }
+            SingleflightClaim::Leader(leader_guard) => {
+                if let Some(cached) = lookup_web_cache_async(root, work, tool, &key).await? {
+                    leader_guard.finish(SingleflightOutcome::Cached);
+                    return Ok((cached, None));
                 }
                 let run = execute.take().expect("web effect executes once");
-                let (mut receipt, file) = run().await?;
-                if receipt["success"] == true {
-                    let mut store = Store::open(root)?;
-                    let work_owned = work.to_owned();
-                    let tool_owned = tool.to_owned();
-                    let key_owned = key.clone();
-                    let actor_owned = actor.to_owned();
+                // Do NOT hold any SQLite connection across 30-90s network/browser I/O.
+                let (receipt, file) = run().await?;
+                if should_cache_web_receipt(tool, &receipt) {
                     let retained_receipt =
-                        retry_busy_transaction_once_async(&mut store, move |db| {
-                            if let Some(returned) = file {
-                                returned.retain(db, &mut receipt)?;
-                            }
-                            let receipt_digest = store::put(db, &receipt)?;
-                            store::put_web_cache(
-                                db,
-                                &work_owned,
-                                &tool_owned,
-                                &key_owned,
-                                &receipt_digest,
-                                &actor_owned,
-                                now(),
-                            )?;
-                            Ok(receipt)
-                        })
-                        .await?;
+                        persist_web_cache_entry(root, work, actor, tool, &key, receipt, file)
+                            .await?;
+                    leader_guard.finish(SingleflightOutcome::Cached);
                     return Ok((retained_receipt, None));
                 }
-                return Ok((receipt, file));
+                if receipt["failure"].as_str() == Some("cancelled") {
+                    leader_guard.finish(SingleflightOutcome::Aborted);
+                    return Ok((receipt, file));
+                }
+                let final_receipt = match file {
+                    Some(returned) => {
+                        persist_returned_file_for_receipt(root, receipt, returned).await?
+                    }
+                    None => receipt,
+                };
+                leader_guard.finish(SingleflightOutcome::FailureReceipt {
+                    receipt: final_receipt.clone(),
+                    actor: actor.to_owned(),
+                    observed_at: now(),
+                });
+                return Ok((final_receipt, None));
             }
             SingleflightClaim::Wait(slot) => {
-                let notified = slot.notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if slot.done.load(std::sync::atomic::Ordering::Acquire) {
-                    continue;
-                }
-                loop {
+                let outcome = loop {
+                    let notified = slot.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if let Some(outcome) = slot
+                        .outcome
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                    {
+                        break outcome;
+                    }
                     tokio::select! {
-                        _ = &mut notified => break,
+                        _ = &mut notified => {}
                         _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                            if slot.done.load(std::sync::atomic::Ordering::Acquire) {
-                                break;
-                            }
                             if control_stopped_async(root, work, actor).await {
                                 return Err(failure("Operation interrupted by workspace control"));
                             }
                         }
                     }
+                };
+                match outcome {
+                    SingleflightOutcome::Cached | SingleflightOutcome::Aborted => continue,
+                    SingleflightOutcome::FailureReceipt {
+                        mut receipt,
+                        actor: from_actor,
+                        observed_at,
+                    } => {
+                        if let Some(obj) = receipt.as_object_mut() {
+                            obj.insert("coalesced".into(), json!(true));
+                            obj.insert("coalesced_from_actor".into(), json!(from_actor));
+                            obj.insert("original_observed_at".into(), json!(observed_at));
+                        }
+                        return Ok((receipt, None));
+                    }
                 }
             }
         }
     }
+}
+
+async fn working_directory_async(root: &Path) -> Option<PathBuf> {
+    let root_owned = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        store::open_inspection(&root_owned)
+            .ok()
+            .and_then(|db| store::required(&db, "config", "runtime").ok())
+            .and_then(|record| serde_json::from_value::<Config>(record.body).ok())
+            .map(|c| c.working_directory)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn fetch_source(
@@ -5415,16 +7496,24 @@ async fn fetch_source(
     actor: &str,
     input: Value,
 ) -> Result<(Value, Option<ReturnedFile>)> {
-    let parsed: super::web::Fetch = serde_json::from_value(input)?;
+    let mut parsed: super::web::Fetch = serde_json::from_value(input)?;
+    let bypass_read = parsed.fresh;
+    parsed.fresh = false;
     let key = super::web::cache_key(&parsed);
-    run_cached_web_effect(root, work, actor, "web.fetch", key, || async move {
-        let controls = Store::open(root)?;
-        let (receipt, body) = super::web::fetch(parsed, move || {
-            control_observation(&controls, work, actor).is_some()
-        })
-        .await?;
-        Ok((receipt, body.map(ReturnedFile::Web)))
-    })
+    parsed.fresh = bypass_read;
+    run_cached_web_effect(
+        root,
+        work,
+        actor,
+        "web.fetch",
+        key,
+        bypass_read,
+        || async move {
+            let (receipt, body) =
+                super::web::fetch(parsed, || control_stopped_async(root, work, actor)).await?;
+            Ok((receipt, body.map(ReturnedFile::Web)))
+        },
+    )
     .await
 }
 
@@ -5434,19 +7523,27 @@ async fn search_web(
     actor: &str,
     input: Value,
 ) -> Result<(Value, Option<ReturnedFile>)> {
-    let parsed: super::web_search::Search = serde_json::from_value(input)?;
+    let mut parsed: super::web_search::Search = serde_json::from_value(input)?;
+    let bypass_read = parsed.fresh;
+    parsed.fresh = false;
     let key = super::web_search::cache_key(&parsed);
-    run_cached_web_effect(root, work, actor, "web.search", key, || async move {
-        let ws = Store::open(root)
-            .ok()
-            .and_then(|store| config(&store).ok())
-            .map(|c| c.working_directory);
-        let (receipt, output) = super::web_search::search(parsed, ws.as_deref(), || {
-            control_stopped_async(root, work, actor)
-        })
-        .await?;
-        Ok((receipt, output.map(ReturnedFile::WebSearch)))
-    })
+    parsed.fresh = bypass_read;
+    run_cached_web_effect(
+        root,
+        work,
+        actor,
+        "web.search",
+        key,
+        bypass_read,
+        || async move {
+            let ws = working_directory_async(root).await;
+            let (receipt, output) = super::web_search::search(parsed, ws.as_deref(), || {
+                control_stopped_async(root, work, actor)
+            })
+            .await?;
+            Ok((receipt, output.map(ReturnedFile::WebSearch)))
+        },
+    )
     .await
 }
 
@@ -5456,20 +7553,62 @@ async fn browse_web(
     actor: &str,
     input: Value,
 ) -> Result<(Value, Option<ReturnedFile>)> {
-    let parsed: super::web_browse::Browse = serde_json::from_value(input)?;
+    let mut parsed: super::web_browse::Browse = serde_json::from_value(input)?;
+    let bypass_read = parsed.fresh;
+    parsed.fresh = false;
     let key = super::web_browse::cache_key(&parsed);
-    run_cached_web_effect(root, work, actor, "web.browse", key, || async move {
-        let ws = Store::open(root)
-            .ok()
-            .and_then(|store| config(&store).ok())
-            .map(|c| c.working_directory);
-        let (receipt, output) = super::web_browse::browse_async(parsed, ws.as_deref(), || {
-            control_stopped_async(root, work, actor)
-        })
-        .await?;
-        Ok((receipt, output.map(ReturnedFile::WebBrowse)))
-    })
-    .await
+    parsed.fresh = bypass_read;
+    let query = parsed.query.clone();
+    let link_filter = parsed.link_filter.clone();
+    let (mut receipt, file) = run_cached_web_effect(
+        root,
+        work,
+        actor,
+        "web.browse",
+        key,
+        bypass_read,
+        || async move {
+            let ws = working_directory_async(root).await;
+            let (receipt, output) =
+                super::web_browse::browse_async(parsed, ws.as_deref(), || {
+                    control_stopped_async(root, work, actor)
+                })
+                .await?;
+            Ok((receipt, output.map(ReturnedFile::WebBrowse)))
+        },
+    )
+    .await?;
+    if receipt["cached"] == true {
+        let base_receipt = receipt.clone();
+        let reproject_res: Result<Value> = async {
+            let mut store = AsyncStore::open(root).await?;
+            store
+                .retry_busy(move |s| {
+                    let mut projected = base_receipt.clone();
+                    super::web_browse::reproject_cached_receipt(
+                        &s.db,
+                        &mut projected,
+                        query.as_deref(),
+                        link_filter.as_deref(),
+                    )?;
+                    Ok(projected)
+                })
+                .await
+        }
+        .await;
+        match reproject_res {
+            Ok(projected) => receipt = projected,
+            Err(err) => {
+                emit_runner_jsonl(json!({
+                    "event": "web_browse_reproject_error",
+                    "work": work,
+                    "actor": actor,
+                    "error": sanitize_user_facing_error(&err.to_string()),
+                }));
+            }
+        }
+    }
+    Ok((receipt, file))
 }
 
 const MAX_CONCURRENT_READ_WEB_EFFECTS: usize = 4;
@@ -5538,9 +7677,15 @@ static WORKSPACE_MUTATION_LOCKS: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 fn workspace_mutation_lock(root: &Path) -> Arc<tokio::sync::RwLock<()>> {
-    let key = canonical_state_root(root);
     let map = WORKSPACE_MUTATION_LOCKS
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(root) {
+            return Arc::clone(existing);
+        }
+    }
+    let key = canonical_state_root(root);
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.get(&key) {
         return Arc::clone(existing);
@@ -5695,80 +7840,95 @@ fn canceled_control_since(
     Ok(None)
 }
 
-async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
-    let mut store = Store::open(root)?;
+async fn effects_with_store(
+    store: &mut AsyncStore,
+    actor: &str,
+    selected_work: &str,
+) -> Result<()> {
+    let root = store.root.clone();
     loop {
-        let pending_rows: Vec<(String, String, String, String)> = {
-            let mut stmt = store.db.prepare_cached(
-                "SELECT id,work,invocation,operation FROM outbox
-                 WHERE actor=?1 AND work=?2 AND state='pending'
-                 ORDER BY rowid
-                 LIMIT ?3",
-            )?;
-            let rows = stmt
-                .query_map(
-                    params![actor, selected_work, MAX_CONCURRENT_READ_WEB_EFFECTS as i64],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows
+        let batch_plan = {
+            let actor_owned = actor.to_owned();
+            let selected_work_owned = selected_work.to_owned();
+            store
+                .retry_busy(
+                    move |s| -> Result<Option<(Vec<(String, String, String, Operation)>, WorkspaceLockMode)>> {
+                        let pending_rows: Vec<(String, String, String, String)> = {
+                            let mut stmt = s.db.prepare_cached(
+                                "SELECT id,work,invocation,operation FROM outbox
+                                 WHERE actor=?1 AND work=?2 AND state='pending'
+                                 ORDER BY rowid
+                                 LIMIT ?3",
+                            )?;
+                            let rows = stmt
+                                .query_map(
+                                    params![
+                                        &actor_owned,
+                                        &selected_work_owned,
+                                        MAX_CONCURRENT_READ_WEB_EFFECTS as i64
+                                    ],
+                                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                                )?
+                                .collect::<std::result::Result<Vec<_>, _>>()?;
+                            rows
+                        };
+                        if pending_rows.is_empty() {
+                            return Ok(None);
+                        }
+                        // Batch up to MAX_CONCURRENT_READ_WEB_EFFECTS contiguous parallel-safe
+                        // outbox effects that share the exact same `WorkspaceLockMode`, while
+                        // keeping mutating tools (`workspace.write`, `command.local`, etc.)
+                        // strictly ordered. Never batch `WorkspaceLockMode::Read` workspace ops
+                        // with slow lock-free ops (`web.browse`, `web.search`, `web.fetch`, etc.)
+                        // so `WORKSPACE_MUTATION_LOCKS.read()` is never held across network/browser I/O.
+                        let mut candidate_batch: Vec<(String, String, String, Operation)> =
+                            Vec::with_capacity(pending_rows.len());
+                        let mut batch_lock_mode = WorkspaceLockMode::None;
+                        for (effect, work, invocation, operation_digest) in pending_rows {
+                            let op: Operation = store::object(&s.db, &operation_digest)?;
+                            let op_lock_mode = workspace_lock_mode(&op);
+                            if candidate_batch.is_empty() {
+                                let parallel_safe = is_parallel_safe_outbox_tool(&op.tool);
+                                batch_lock_mode = op_lock_mode;
+                                candidate_batch.push((effect, work, invocation, op));
+                                if !parallel_safe {
+                                    break;
+                                }
+                            } else if is_parallel_safe_outbox_tool(&op.tool)
+                                && op_lock_mode == batch_lock_mode
+                            {
+                                candidate_batch.push((effect, work, invocation, op));
+                            } else {
+                                break;
+                            }
+                        }
+                        let first_work = &candidate_batch[0].1;
+                        if control_observation(s, first_work, &actor_owned).is_some() {
+                            return Ok(None);
+                        }
+                        Ok(Some((candidate_batch, batch_lock_mode)))
+                    },
+                )
+                .await?
         };
-        if pending_rows.is_empty() {
+        let Some((candidate_batch, batch_lock_mode)) = batch_plan else {
             return Ok(());
-        }
-        // Batch up to 4 contiguous parallel-safe read/web outbox effects while keeping
-        // mutating tools (`workspace.write`, `command.local`, etc.) strictly ordered.
-        let mut candidate_batch: Vec<(String, String, String, Operation)> =
-            Vec::with_capacity(pending_rows.len());
-        for (effect, work, invocation, operation_digest) in pending_rows {
-            let op: Operation = store::object(&store.db, &operation_digest)?;
-            if candidate_batch.is_empty() {
-                let parallel_safe = is_parallel_safe_outbox_tool(&op.tool);
-                candidate_batch.push((effect, work, invocation, op));
-                if !parallel_safe {
-                    break;
-                }
-            } else if is_parallel_safe_outbox_tool(&op.tool) {
-                candidate_batch.push((effect, work, invocation, op));
-            } else {
-                break;
-            }
-        }
+        };
         let first_work = candidate_batch[0].1.clone();
-        if control_observation(&store, &first_work, actor).is_some() {
-            return Ok(());
-        }
         // Operation-aware workspace RwLock BEFORE transitioning outbox state to
-        // `'dispatched'` so stop signals leave rows cleanly `'pending'`:
-        // scratch/receiving commands take no lock, read-only workspace tools and
-        // per-file `workspace.write`/`workspace.edit` (serialized per-path via
-        // `with_file_write_lock` in `workspace.rs` + DB OCC) share `.read()`,
-        // and workspace-wide commands / bulk mutations serialize via `.write()`.
-        let batch_lock_mode =
-            candidate_batch
-                .iter()
-                .fold(WorkspaceLockMode::None, |acc, (_, _, _, op)| {
-                    match (acc, workspace_lock_mode(op)) {
-                        (WorkspaceLockMode::Write, _) | (_, WorkspaceLockMode::Write) => {
-                            WorkspaceLockMode::Write
-                        }
-                        (WorkspaceLockMode::Read, _) | (_, WorkspaceLockMode::Read) => {
-                            WorkspaceLockMode::Read
-                        }
-                        _ => WorkspaceLockMode::None,
-                    }
-                });
+        // `'dispatched'` so stop signals leave rows cleanly `'pending'`.
+        // `batch_lock_mode` is uniform across `candidate_batch`.
         let _ws_mutation_guard = match batch_lock_mode {
             WorkspaceLockMode::None => None,
             WorkspaceLockMode::Read => {
-                let lock = workspace_mutation_lock(root);
+                let lock = workspace_mutation_lock(&root);
                 let acquire = lock.read_owned();
                 tokio::pin!(acquire);
                 let guard = loop {
                     tokio::select! {
                         g = &mut acquire => break g,
                         _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                            if control_stopped_async(root, &first_work, actor).await {
+                            if control_stopped_async(&root, &first_work, actor).await {
                                 return Ok(());
                             }
                         }
@@ -5777,14 +7937,14 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
                 Some(WorkspaceLockGuard::Read(guard))
             }
             WorkspaceLockMode::Write => {
-                let lock = workspace_mutation_lock(root);
+                let lock = workspace_mutation_lock(&root);
                 let acquire = lock.write_owned();
                 tokio::pin!(acquire);
                 let guard = loop {
                     tokio::select! {
                         g = &mut acquire => break g,
                         _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                            if control_stopped_async(root, &first_work, actor).await {
+                            if control_stopped_async(&root, &first_work, actor).await {
                                 return Ok(());
                             }
                         }
@@ -5793,105 +7953,136 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
                 Some(WorkspaceLockGuard::Write(guard))
             }
         };
-        let (dispatched_batch, any_superseded) = retry_busy_transaction_async(&mut store, |db| {
-            let mut dispatched = Vec::with_capacity(candidate_batch.len());
-            let mut superseded = false;
-            for (effect, work, invocation, op) in &candidate_batch {
-                if store::stopped(db, work, actor)?.is_some()
-                    || crate::process_control::signal().is_some()
-                {
-                    break;
-                }
-                let source = source_snapshot(db, invocation)?;
-                if let Some((scope, control_ref, cancel_reason)) =
-                    canceled_control_since(db, work, actor, &source.data["control_versions"])?
-                {
-                    let result = store::put(
-                        db,
-                        &json!({
-                            "dispatched": false,
-                            "success": false,
-                            "canceled": true,
-                            "automatic_retry": false,
-                            "control": control_ref,
-                            "scope": scope,
-                            "reason": cancel_reason,
-                        }),
-                    )?;
-                    let changed = db.execute(
-                        "UPDATE outbox SET state='superseded',result=?2 WHERE id=?1 AND state='pending'",
-                        params![effect, result],
-                    )?;
-                    if changed == 1 {
-                        store::clear_outbox_claims_for(db, effect)?;
-                        store::event(
+        let (dispatched_batch, any_superseded) = {
+            let actor_owned = actor.to_owned();
+            store
+                .retry_busy_tx(move |db| {
+                    let mut dispatched = Vec::with_capacity(candidate_batch.len());
+                    let mut superseded = false;
+                    for (effect, work, invocation, op) in &candidate_batch {
+                        if store::stopped(db, work, &actor_owned)?.is_some()
+                            || crate::process_control::signal().is_some()
+                        {
+                            break;
+                        }
+                        let source = source_snapshot(db, invocation)?;
+                        if let Some((scope, control_ref, cancel_reason)) = canceled_control_since(
                             db,
                             work,
-                            actor,
-                            actor,
-                            "tool_result",
-                            &json!({
-                                "operation": op.id,
-                                "tool": op.tool,
-                                "effect": effect,
-                                "result": format!("object:{result}"),
-                                "context": "complete",
-                                "canceled_by_control": control_ref,
-                            }),
-                            Some(invocation),
+                            &actor_owned,
+                            &source.data["control_versions"],
+                        )? {
+                            let result = store::put(
+                                db,
+                                &json!({
+                                    "dispatched": false,
+                                    "success": false,
+                                    "canceled": true,
+                                    "automatic_retry": false,
+                                    "control": control_ref,
+                                    "scope": scope,
+                                    "reason": cancel_reason,
+                                }),
+                            )?;
+                            let changed = db.execute(
+                                "UPDATE outbox SET state='superseded',result=?2 WHERE id=?1 AND state='pending'",
+                                params![effect, result],
+                            )?;
+                            if changed == 1 {
+                                store::clear_outbox_claims_for(db, effect)?;
+                                store::event(
+                                    db,
+                                    work,
+                                    &actor_owned,
+                                    &actor_owned,
+                                    "tool_result",
+                                    &json!({
+                                        "operation": op.id,
+                                        "tool": op.tool,
+                                        "effect": effect,
+                                        "result": format!("object:{result}"),
+                                        "context": "complete",
+                                        "canceled_by_control": control_ref,
+                                    }),
+                                    Some(invocation),
+                                )?;
+                            }
+                            superseded = true;
+                            continue;
+                        }
+                        let current = store::required(db, "persona", &actor_owned)?;
+                        let mandate = store::required(db, "work", work)?;
+                        let persona_changed = current.reference.revision != source.persona_revision
+                            && !(op.tool != "persona.assess"
+                                && source.persona_revision.checked_add(1)
+                                    == Some(current.reference.revision)
+                                && store::written_by(db, &current, invocation)?);
+                        let work_changed = snapshot_work_reference(&source.data)
+                            != Some(mandate.reference.handle().as_str());
+                        if persona_changed || work_changed {
+                            let result = store::put(
+                                db,
+                                &json!({
+                                    "dispatched": false,
+                                    "success": false,
+                                    "reason": "The mandate or the persona configuration changed before dispatch. Reconsider the effect in a fresh decision.",
+                                    "current_persona": current.reference.handle(),
+                                    "current_work": mandate.reference.handle(),
+                                }),
+                            )?;
+                            let changed = db.execute(
+                                "UPDATE outbox SET state='superseded',result=?2 WHERE id=?1 AND state='pending'",
+                                params![effect, result],
+                            )?;
+                            if changed > 0 {
+                                store::clear_outbox_claims_for(db, effect)?;
+                                store::event(
+                                    db,
+                                    work,
+                                    &actor_owned,
+                                    &actor_owned,
+                                    "tool_result",
+                                    &json!({
+                                        "operation": op.id,
+                                        "tool": op.tool,
+                                        "effect": effect,
+                                        "result": format!("object:{result}"),
+                                        "context": "complete",
+                                    }),
+                                    Some(invocation),
+                                )?;
+                                superseded = true;
+                            }
+                            continue;
+                        }
+                        let changed = db.execute(
+                            "UPDATE outbox SET state='dispatched' WHERE id=?1 AND state='pending'",
+                            [effect.as_str()],
                         )?;
+                        if changed != 1 {
+                            return Err(failure("effect dispatch lost ownership"));
+                        }
+                        dispatched.push((
+                            effect.clone(),
+                            work.clone(),
+                            invocation.clone(),
+                            op.clone(),
+                        ));
                     }
-                    superseded = true;
-                    continue;
-                }
-                let current = store::required(db, "persona", actor)?;
-                let mandate = store::required(db, "work", work)?;
-                let persona_changed = current.reference.revision != source.persona_revision
-                    && !(op.tool != "persona.assess"
-                        && source.persona_revision.checked_add(1)
-                            == Some(current.reference.revision)
-                        && store::written_by(db, &current, invocation)?);
-                let work_changed =
-                    snapshot_work_reference(&source.data) != Some(mandate.reference.handle().as_str());
-                if persona_changed || work_changed {
-                    let result = store::put(db, &json!({"dispatched":false,"success":false,
-                        "reason":"The mandate or the persona configuration changed before dispatch. Reconsider the effect in a fresh decision.",
-                        "current_persona":current.reference.handle(),"current_work":mandate.reference.handle()}))?;
-                    db.execute(
-                        "UPDATE outbox SET state='superseded',result=?2 WHERE id=?1 AND state='pending'",
-                        params![effect, result],
-                    )?;
-                    store::clear_outbox_claims_for(db, effect)?;
-                    store::event(
-                        db,
-                        work,
-                        actor,
-                        actor,
-                        "tool_result",
-                        &json!({"operation":op.id,"tool":op.tool,"effect":effect,
-                            "result":format!("object:{result}"),"context":"complete"}),
-                        Some(invocation),
-                    )?;
-                    superseded = true;
-                    continue;
-                }
-                let changed = db.execute(
-                    "UPDATE outbox SET state='dispatched' WHERE id=?1 AND state='pending'",
-                    [effect.as_str()],
-                )?;
-                if changed != 1 {
-                    return Err(failure("effect dispatch lost ownership"));
-                }
-                dispatched.push((effect.clone(), work.clone(), invocation.clone(), op.clone()));
-            }
-            Ok((dispatched, superseded))
-        })
-        .await?;
+                    Ok((dispatched, superseded))
+                })
+                .await?
+        };
         if any_superseded {
-            notify_workspace_wakeup(root);
+            notify_workspace_wakeup(&root);
         }
         if dispatched_batch.is_empty() {
-            if control_observation(&store, &first_work, actor).is_some() {
+            let fw = first_work;
+            let act = actor.to_owned();
+            if store
+                .run(move |s| Ok(control_observation(s, &fw, &act).is_some()))
+                .await?
+            {
                 return Ok(());
             }
             continue;
@@ -5899,7 +8090,8 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
         let completed_batch: Vec<(String, String, String, Operation, Value, Option<ReturnedFile>)> =
             if dispatched_batch.len() == 1 {
                 let (effect, work, invocation, op) = dispatched_batch.into_iter().next().unwrap();
-                let result = execute_outbox_effect(root, &work, actor, &invocation, op.clone()).await;
+                let result =
+                    execute_outbox_effect(&root, &work, actor, &invocation, op.clone()).await;
                 let (value, file) = match result {
                     Ok(pair) => pair,
                     Err(error) => (
@@ -5913,7 +8105,7 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
                 let mut task_indices: std::collections::HashMap<tokio::task::Id, usize> =
                     std::collections::HashMap::with_capacity(dispatched_batch.len());
                 for (idx, (_, work, invocation, op)) in dispatched_batch.iter().enumerate() {
-                    let root_owned = root.to_owned();
+                    let root_owned = root.clone();
                     let work_owned = work.clone();
                     let actor_owned = actor.to_owned();
                     let invocation_owned = invocation.clone();
@@ -5965,89 +8157,166 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
                     })
                     .collect()
             };
-        let completed_logs = retry_busy_transaction_once_async(&mut store, move |db| {
-            let mut logs = Vec::with_capacity(completed_batch.len());
-            for (effect, work, invocation, op, mut value, file) in completed_batch {
-                if let Some(file) = file {
-                    if let Err(retain_err) = file.retain(db, &mut value) {
-                        let prior = std::mem::take(&mut value);
-                        value = json!({
-                            "error": sanitize_user_facing_error_for_db(
-                                db,
-                                &format!("Host output retention failed after execution: {retain_err}"),
+        // Pre-hash ReturnedFile payloads completely outside SQLite's BEGIN IMMEDIATE lock.
+        let has_any_file = completed_batch.iter().any(|(_, _, _, _, _, f)| f.is_some());
+        let prepared_batch: Vec<(
+            String,
+            String,
+            String,
+            Operation,
+            Value,
+            Option<PreparedReturnedFile>,
+            Option<String>,
+        )> = if has_any_file {
+            tokio::task::spawn_blocking(move || {
+                completed_batch
+                    .into_iter()
+                    .map(|(effect, work, invocation, op, value, file)| match file {
+                        Some(returned) => match returned.prepare() {
+                            Ok(prepared) => {
+                                (effect, work, invocation, op, value, Some(prepared), None)
+                            }
+                            Err(err) => (
+                                effect,
+                                work,
+                                invocation,
+                                op,
+                                value,
+                                None,
+                                Some(err.to_string()),
                             ),
-                            "success": false,
-                            "automatic_retry": false,
-                            "execution_observed": prior,
-                        });
+                        },
+                        None => (effect, work, invocation, op, value, None, None),
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|e| failure(format!("blocking returned file hash task panicked: {e}")))?
+        } else {
+            completed_batch
+                .into_iter()
+                .map(|(effect, work, invocation, op, value, _)| {
+                    (effect, work, invocation, op, value, None, None)
+                })
+                .collect()
+        };
+        let completed_logs = {
+            let actor_owned = actor.to_owned();
+            store
+                .retry_busy_tx(move |db| {
+                    let mut logs = Vec::with_capacity(prepared_batch.len());
+                    for (effect, work, invocation, op, base_value, file, prep_err) in
+                        &prepared_batch
+                    {
+                        let mut value = base_value.clone();
+                        if let Some(prep_err_msg) = prep_err.as_deref() {
+                            let prior = std::mem::take(&mut value);
+                            value = json!({
+                                "error": sanitize_user_facing_error_for_db(
+                                    db,
+                                    &format!("Host output retention failed after execution: {prep_err_msg}"),
+                                ),
+                                "success": false,
+                                "automatic_retry": false,
+                                "execution_observed": prior,
+                            });
+                        } else if let Some(file) = file.as_ref() {
+                            if let Err(retain_err) = file.retain(db, &mut value) {
+                                if is_transient_sqlite_busy(&retain_err) {
+                                    return Err(retain_err);
+                                }
+                                let prior = std::mem::take(&mut value);
+                                value = json!({
+                                    "error": sanitize_user_facing_error_for_db(
+                                        db,
+                                        &format!("Host output retention failed after execution: {retain_err}"),
+                                    ),
+                                    "success": false,
+                                    "automatic_retry": false,
+                                    "execution_observed": prior,
+                                });
+                            }
+                        }
+                        let digest = store::put(db, &value)?;
+                        if db.execute(
+                            "UPDATE outbox SET state='completed',result=?2 WHERE id=?1 AND state='dispatched'",
+                            params![effect, digest],
+                        )? != 1
+                        {
+                            return Err(failure("Effect completion lost its dispatched outbox entry"));
+                        }
+                        if matches!(op.tool.as_str(), "workspace.write" | "workspace.edit") {
+                            let norm_path = op.input["path"]
+                                .as_str()
+                                .and_then(|p| super::workspace::normalize_relative_path(p).ok());
+                            let final_head = value["error"]
+                                .is_null()
+                                .then(|| {
+                                    value["sha256"].as_str().zip(
+                                        value["bytes"]
+                                            .as_u64()
+                                            .and_then(|b| usize::try_from(b).ok()),
+                                    )
+                                })
+                                .flatten();
+                            if let Some(path) = norm_path {
+                                store::clear_workspace_file_outbox(
+                                    db,
+                                    &path,
+                                    effect,
+                                    final_head,
+                                    now(),
+                                )?;
+                            } else {
+                                store::clear_outbox_claims_for(db, effect)?;
+                            }
+                        }
+                        let event_seq = store::event(
+                            db,
+                            work,
+                            &actor_owned,
+                            &actor_owned,
+                            "tool_result",
+                            &json!({"operation":op.id,"tool":op.tool,"effect":effect,"result":format!("object:{digest}"),"context":"complete"}),
+                            Some(invocation),
+                        )?;
+                        record_tool_result_provenance(
+                            db,
+                            work,
+                            &actor_owned,
+                            &op.tool,
+                            &digest,
+                            &value,
+                            event_seq,
+                        )?;
+                        if op.tool == "command.local" {
+                            if let Err(check_err) = super::commands::local::publish_receiving_check(
+                                db,
+                                &actor_owned,
+                                invocation,
+                                effect,
+                                &value,
+                                &digest,
+                            ) {
+                                if is_transient_sqlite_busy(&check_err) {
+                                    return Err(check_err);
+                                }
+                                emit_runner_jsonl(json!({
+                                    "event": "receiving_check_publish_error",
+                                    "work": work,
+                                    "actor": &actor_owned,
+                                    "effect": effect,
+                                    "error": sanitize_user_facing_error_for_db(db, &check_err.to_string()),
+                                }));
+                            }
+                        }
+                        logs.push((op.tool.clone(), effect.clone(), digest));
                     }
-                }
-                let digest = store::put(db, &value)?;
-                if db.execute(
-                    "UPDATE outbox SET state='completed',result=?2 WHERE id=?1 AND state='dispatched'",
-                    params![effect, digest],
-                )? != 1
-                {
-                    return Err(failure("Effect completion lost its dispatched outbox entry"));
-                }
-                if matches!(op.tool.as_str(), "workspace.write" | "workspace.edit") {
-                    let norm_path = op.input["path"]
-                        .as_str()
-                        .and_then(|p| super::workspace::normalize_relative_path(p).ok());
-                    let final_head = value["error"].is_null().then(|| {
-                        value["sha256"]
-                            .as_str()
-                            .zip(value["bytes"].as_u64().and_then(|b| usize::try_from(b).ok()))
-                    }).flatten();
-                    if let Some(path) = norm_path {
-                        store::clear_workspace_file_outbox(db, &path, &effect, final_head, now())?;
-                    } else {
-                        store::clear_outbox_claims_for(db, &effect)?;
-                    }
-                }
-                let event_seq = store::event(
-                    db,
-                    &work,
-                    actor,
-                    actor,
-                    "tool_result",
-                    &json!({"operation":op.id,"tool":op.tool,"effect":effect,"result":format!("object:{digest}"),"context":"complete"}),
-                    Some(&invocation),
-                )?;
-                record_tool_result_provenance(
-                    db,
-                    &work,
-                    actor,
-                    &op.tool,
-                    &digest,
-                    &value,
-                    event_seq,
-                )?;
-                if op.tool == "command.local" {
-                    if let Err(check_err) = super::commands::local::publish_receiving_check(
-                        db,
-                        actor,
-                        &invocation,
-                        &effect,
-                        &value,
-                        &digest,
-                    ) {
-                        emit_runner_jsonl(json!({
-                            "event": "receiving_check_publish_error",
-                            "work": work,
-                            "actor": actor,
-                            "effect": effect,
-                            "error": sanitize_user_facing_error_for_db(db, &check_err.to_string()),
-                        }));
-                    }
-                }
-                let result_digest = crate::store::sha256_bytes(&serde_json::to_vec(&value)?);
-                logs.push((op.tool, effect, result_digest));
-            }
-            Ok(logs)
-        })
-        .await?;
-        notify_workspace_wakeup(root);
+                    Ok(logs)
+                })
+                .await?
+        };
+        notify_workspace_wakeup(&root);
         for (tool, effect, result_digest) in completed_logs {
             emit_runner_jsonl(json!({"event":"effect_completed","actor":actor,"tool":tool,"effect":effect,"result_digest":result_digest}));
         }
@@ -6235,6 +8504,7 @@ fn reconcile_outbox_destination(
             Ok(None)
         }
         "web.fetch" | "web.search" | "web.browse" => {
+            let mut browse_projection: Option<(Option<String>, Option<String>)> = None;
             let cache_key = match op.tool.as_str() {
                 "web.fetch" => serde_json::from_value::<super::web::Fetch>(op.input.clone())
                     .ok()
@@ -6247,7 +8517,10 @@ fn reconcile_outbox_destination(
                 "web.browse" => {
                     serde_json::from_value::<super::web_browse::Browse>(op.input.clone())
                         .ok()
-                        .and_then(|p| super::web_browse::cache_key(&p))
+                        .and_then(|p| {
+                            browse_projection = Some((p.query.clone(), p.link_filter.clone()));
+                            super::web_browse::cache_key(&p)
+                        })
                 }
                 _ => None,
             };
@@ -6268,11 +8541,29 @@ fn reconcile_outbox_destination(
             let Ok(mut cached) = store::object::<Value>(db, &entry.receipt_digest) else {
                 return Ok(None);
             };
-            if cached["success"] != true {
+            if !should_cache_web_receipt(&op.tool, &cached) {
                 return Ok(None);
             }
             let min_ttl = now().saturating_sub(WEB_CACHE_TTL_SECONDS);
             if entry.actor == actor && entry.stored_at >= inv_created {
+                if let Some((query, link_filter)) = browse_projection.as_ref() {
+                    if let Err(err) = super::web_browse::reproject_cached_receipt(
+                        db,
+                        &mut cached,
+                        query.as_deref(),
+                        link_filter.as_deref(),
+                    ) {
+                        if is_transient_sqlite_busy(&err) {
+                            return Err(err);
+                        }
+                        emit_runner_jsonl(json!({
+                            "event": "web_browse_reproject_error",
+                            "work": work,
+                            "actor": actor,
+                            "error": sanitize_user_facing_error_for_db(db, &err.to_string()),
+                        }));
+                    }
+                }
                 return Ok(Some(ReconciledOutbox {
                     value: cached,
                     workspace_head: None,
@@ -6283,6 +8574,24 @@ fn reconcile_outbox_destination(
                     obj.insert("cached".into(), json!(true));
                     obj.insert("cached_from_actor".into(), json!(entry.actor));
                     obj.insert("original_observed_at".into(), json!(entry.stored_at));
+                }
+                if let Some((query, link_filter)) = browse_projection.as_ref() {
+                    if let Err(err) = super::web_browse::reproject_cached_receipt(
+                        db,
+                        &mut cached,
+                        query.as_deref(),
+                        link_filter.as_deref(),
+                    ) {
+                        if is_transient_sqlite_busy(&err) {
+                            return Err(err);
+                        }
+                        emit_runner_jsonl(json!({
+                            "event": "web_browse_reproject_error",
+                            "work": work,
+                            "actor": actor,
+                            "error": sanitize_user_facing_error_for_db(db, &err.to_string()),
+                        }));
+                    }
                 }
                 return Ok(Some(ReconciledOutbox {
                     value: cached,
@@ -6627,6 +8936,13 @@ fn recover(store: &mut Store,work:Option<&str>,actor:Option<&str>) -> Result<()>
             if is_transient_sqlite_busy(&error) {
                 return Err(error);
             }
+            if error
+                .downcast_ref::<super::operations::ConcurrentOperatorEvent>()
+                .is_some()
+            {
+                cancel_responded_invocation(store, &call)?;
+                continue;
+            }
             let snapshot: Snapshot = store::object(&store.db, &source)?;
             if crate::process_control::signal().is_some()
                 || store::stopped(&store.db, &snapshot.work, &snapshot.actor)?.is_some()
@@ -6635,14 +8951,16 @@ fn recover(store: &mut Store,work:Option<&str>,actor:Option<&str>) -> Result<()>
                 cancel_responded_invocation(store, &call)?;
                 continue;
             }
-            if reject(store, &snapshot, &error.to_string())? {
-                emit_runner_jsonl(json!({
-                    "event": "decision_rejected",
-                    "work": snapshot.work,
-                    "actor": snapshot.actor,
-                    "invocation": snapshot.invocation,
-                    "reason": sanitize_user_facing_error_for_db(&store.db, &error.to_string()),
-                }));
+            if let Some(outcome) = reject(store, &snapshot, &error.to_string())? {
+                if outcome.pause_applied {
+                    invalidate_workspace_control_cache(&store.root);
+                }
+                emit_rejection_jsonl(
+                    &snapshot.work,
+                    &snapshot.actor,
+                    &snapshot.invocation,
+                    &outcome,
+                );
             }
         }
     }
@@ -6730,18 +9048,19 @@ impl Drop for WorkspaceWakeupGuard {
     }
 }
 
-fn register_workspace_wakeup(root: &Path) -> (Arc<tokio::sync::Notify>, WorkspaceWakeupGuard) {
-    let key = canonical_state_root(root);
+fn register_workspace_wakeup(
+    canonical_root: PathBuf,
+) -> (Arc<tokio::sync::Notify>, WorkspaceWakeupGuard) {
     let notify = Arc::new(tokio::sync::Notify::new());
     let map = WORKSPACE_WAKEUPS
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     {
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, weak| weak.strong_count() > 0);
-        guard.insert(key.clone(), Arc::downgrade(&notify));
+        guard.insert(canonical_root.clone(), Arc::downgrade(&notify));
     }
     let guard = WorkspaceWakeupGuard {
-        key,
+        key: canonical_root,
         notify: Arc::clone(&notify),
     };
     (notify, guard)
@@ -6753,14 +9072,19 @@ pub(crate) fn notify_workspace_wakeup(root: &Path) {
     };
     let target = {
         let guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(root)
-            .and_then(std::sync::Weak::upgrade)
-            .or_else(|| {
-                let canon = canonical_state_root(root);
-                guard.get(&canon).and_then(std::sync::Weak::upgrade)
-            })
+        if guard.is_empty() {
+            return;
+        }
+        guard.get(root).and_then(std::sync::Weak::upgrade)
     };
+    let target = target.or_else(|| {
+        let canon = canonical_state_root(root);
+        if canon == root {
+            return None;
+        }
+        let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&canon).and_then(std::sync::Weak::upgrade)
+    });
     if let Some(notify) = target {
         notify.notify_one();
     }
@@ -6786,343 +9110,951 @@ impl Drop for BrowserWorkersShutdownGuard {
     }
 }
 
-async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_activity:Option<&str>,finish:Option<&std::sync::atomic::AtomicBool>)->Result<Value> {
-    let mut store = Store::open(root)?;
+/// Maximum future `wake_at_unix` horizon that a non-watch (`!watch`) run will
+/// wait out before exiting. Short timers (e.g. 15s-300s) execute cleanly;
+/// long-horizon timers (e.g. 24h) exit cleanly with a `runner_deferred_timers` notice.
+const NON_WATCH_MAX_TIMER_WAIT_SECS: i64 = 300;
+
+fn min_timestamp(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+struct EligibleWorkItem {
+    actor: String,
+    work: String,
+    ready_for_decision: bool,
+    has_pending_outbox: bool,
+    urgency_tier: u8,
+}
+
+fn promote_dispatch_waiter(actor: &str, tier: u8) {
+    if let Some(gate) = LOCAL_LLM_DISPATCH_GATE.get() {
+        gate.semaphore.promote_actor(actor, tier);
+    }
+    if let Some(gate) = COLAB_CLI_DISPATCH_GATE.get() {
+        gate.semaphore.promote_actor(actor, tier);
+    }
+}
+
+struct DriveScanData {
+    version: i64,
+    next_finish_requested: bool,
+    shutting_down: bool,
+    draining: bool,
+    scan_next_wake: Option<i64>,
+    scan_retry_wake: Option<i64>,
+    scan_short_timer_wake: Option<i64>,
+    scan_deferred_timer_wake: Option<i64>,
+    orphan_responded: Vec<(String, String, String, String, bool)>,
+    eligible: Vec<EligibleWorkItem>,
+    promotions: Vec<(String, u8)>,
+    work_closures: std::collections::HashMap<String, Value>,
+}
+
+enum DriveScanOutcome {
+    NewTreeChildren(Vec<String>),
+    Ready(DriveScanData),
+}
+
+const KV_COHORT_WAVE_TURNS: u64 = 2;
+
+async fn drive(
+    root: &Path,
+    watch: bool,
+    work: Option<&str>,
+    actor: Option<&str>,
+    from_activity: Option<&str>,
+    finish: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Value> {
+    let mut store = AsyncStore::open(root).await?;
     let _lock = RunnerLock::acquire(&store.root)?;
     let _browser_workers_guard = BrowserWorkersShutdownGuard::enter();
     if from_activity.is_some() && (work.is_some() || actor.is_some()) {
-        return Err(failure("Choose an activity tree or an exact work/persona filter"));
+        return Err(failure(
+            "Choose an activity tree or an exact work/persona filter",
+        ));
     }
-    if let Some(id)=work.or(from_activity){store::required(&store.db,"work",id)?;}
-    if let Some(id)=actor{store::required(&store.db,"persona",id)?;}
-    if let (Some(work),Some(actor))=(work,actor){store::required(&store.db,"participation",&format!("{work}/{actor}"))?;}
-    let scope=super::live::RunScope::selected(work,actor,from_activity);
+    {
+        let work_owned = work.map(str::to_owned);
+        let from_owned = from_activity.map(str::to_owned);
+        let actor_owned = actor.map(str::to_owned);
+        store
+            .run(move |s| -> Result<()> {
+                if let Some(id) = work_owned.as_deref().or(from_owned.as_deref()) {
+                    store::required(&s.db, "work", id)?;
+                }
+                if let Some(id) = actor_owned.as_deref() {
+                    store::required(&s.db, "persona", id)?;
+                }
+                if let (Some(w), Some(a)) = (work_owned.as_deref(), actor_owned.as_deref()) {
+                    store::required(&s.db, "participation", &format!("{w}/{a}"))?;
+                }
+                Ok(())
+            })
+            .await?;
+    }
+    let scope = super::live::RunScope::selected(work, actor, from_activity);
     // A failure to publish optional Studio observations cannot prevent work.
-    let mut owner=super::live::SessionOwner::publish(&store.root,scope,watch).map_err(|e| {
-        emit_runner_jsonl(json!({"event":"runner_observation_publish_failed","error":sanitize_user_facing_error(&e.to_string())}));
-        e
-    }).ok();
-    recover(&mut store,work.or(from_activity),actor)?;
+    let mut owner = super::live::SessionOwner::publish(&store.root, scope, watch)
+        .map_err(|e| {
+            emit_runner_jsonl(json!({
+                "event": "runner_observation_publish_failed",
+                "error": sanitize_user_facing_error(&e.to_string()),
+            }));
+            e
+        })
+        .ok();
+    {
+        let recover_work = work.or(from_activity).map(str::to_owned);
+        let recover_actor = actor.map(str::to_owned);
+        store
+            .retry_busy_write(move |s| {
+                recover(s, recover_work.as_deref(), recover_actor.as_deref())
+            })
+            .await?;
+    }
     let mut tree = from_activity.map(super::activity_tree::Tree::new);
     let root = store.root.clone();
-    let (wakeup, _wakeup_guard) = register_workspace_wakeup(&root);
+    let (wakeup, _wakeup_guard) = register_workspace_wakeup(root.clone());
+    let (finish_tx, finish_rx) = tokio::sync::watch::channel(false);
     let mut busy = std::collections::BTreeMap::new();
     let mut tasks = tokio::task::JoinSet::new();
     let mut task_owners: std::collections::HashMap<tokio::task::Id, (String, String, Value)> =
         std::collections::HashMap::new();
-    let mut served = std::collections::BTreeMap::new();
+    let mut served: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, (u64, u64)>,
+    > = std::collections::HashMap::new();
+    let mut actor_tier1_streak: std::collections::HashMap<String, u8> =
+        std::collections::HashMap::new();
     let mut scheduling_order = 0u64;
     let mut observed_signal = None;
     let mut finish_requested = false;
     let mut last_checkpoint = std::time::Instant::now();
     let mut last_data_version: Option<i64> = None;
+    let mut last_scan_unix = now();
     let mut next_wake = None::<i64>;
     let mut pending_child_recoveries: Vec<String> = Vec::new();
+    let mut pending_leftover_cleanups: std::collections::BTreeMap<(String, String), bool> =
+        std::collections::BTreeMap::new();
     loop {
+        let released_now =
+            finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+        if released_now || crate::process_control::signal().is_some() {
+            let _ = finish_tx.send(true);
+        }
         if let Some(signal) = crate::process_control::signal() {
             if observed_signal != Some(signal) {
-                retry_busy_transaction_async(&mut store, |db| {
-                    if !runtime_pause_blocked_by_existing_control(db, "global")? {
-                        super::controls::change(
-                            db,
-                            "global",
-                            "paused",
-                            signal,
-                            super::controls::Origin::Runtime,
-                            None,
-                        )?;
-                    }
-                    Ok(())
-                })
-                .await?;
+                let signal_str = signal.to_owned();
+                store
+                    .retry_busy_tx(move |db| {
+                        if !runtime_pause_blocked_by_existing_control(db, "global")? {
+                            super::controls::change(
+                                db,
+                                "global",
+                                "paused",
+                                &signal_str,
+                                super::controls::Origin::Runtime,
+                                None,
+                            )?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
                 invalidate_workspace_control_cache(&root);
                 observed_signal = Some(signal);
                 last_data_version = None;
             }
         }
-        let scan_outcome = (|| -> Result<_> {
-            let version = data_version(&store.db)?;
-            let skip_scan = !tasks.is_empty()
-                && last_data_version == Some(version)
-                && next_wake.is_none_or(|t| now() < t);
-            if skip_scan {
-                return Ok(None);
-            }
-            refresh_workspace_control_cache_from_db(&root, &store.db);
-            if let Some(tree) = &mut tree {
-                loop {
-                    while let Some(child) = pending_child_recoveries.first().cloned() {
-                        recover(&mut store, Some(&child), None)?;
-                        pending_child_recoveries.remove(0);
+        if !pending_leftover_cleanups.is_empty() {
+            let ready_keys: Vec<((String, String), bool)> = pending_leftover_cleanups
+                .iter()
+                .filter(|((_, actor), _)| !busy.contains_key(actor))
+                .map(|(k, &pause)| (k.clone(), pause))
+                .collect();
+            for ((cleanup_work, cleanup_actor), pause_on_uncertain) in ready_keys {
+                match cleanup_worker_leftovers_async(
+                    &mut store,
+                    &root,
+                    &cleanup_work,
+                    &cleanup_actor,
+                    pause_on_uncertain,
+                )
+                .await
+                {
+                    Ok(cleaned_calls) => {
+                        pending_leftover_cleanups
+                            .remove(&(cleanup_work.clone(), cleanup_actor.clone()));
+                        last_data_version = None;
+                        if !cleaned_calls.is_empty() {
+                            emit_runner_jsonl(json!({
+                                "event": "stale_invocation_cleaned",
+                                "work": cleanup_work,
+                                "actor": cleanup_actor,
+                                "invocations": cleaned_calls,
+                            }));
+                        }
                     }
-                    let added = tree.refresh(&store.db)?;
-                    if added.is_empty() {
+                    Err(err) if is_transient_sqlite_busy(&err) => {
+                        drop(err);
+                        last_data_version = None;
+                        tokio::time::sleep(sqlite_busy_backoff_duration(2, 80, 200)).await;
                         break;
                     }
-                    pending_child_recoveries.extend(added);
+                    Err(err) => return Err(err),
                 }
             }
-            let released =
+        }
+        if !pending_child_recoveries.is_empty() {
+            let mut busy_hit = false;
+            while let Some(child) = pending_child_recoveries.first().cloned() {
+                let child_owned = child.clone();
+                match store
+                    .retry_busy_write(move |s| recover(s, Some(&child_owned), None))
+                    .await
+                {
+                    Ok(()) => {
+                        pending_child_recoveries.remove(0);
+                        last_data_version = None;
+                    }
+                    Err(err) if is_transient_sqlite_busy(&err) => {
+                        drop(err);
+                        last_data_version = None;
+                        busy_hit = true;
+                        tokio::time::sleep(sqlite_busy_backoff_duration(2, 80, 200)).await;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if busy_hit {
+                continue;
+            }
+        }
+        let scan_now = now();
+        let clock_jumped_back = scan_now < last_scan_unix;
+        let skip_scan = if !tasks.is_empty()
+            && pending_leftover_cleanups.is_empty()
+            && pending_child_recoveries.is_empty()
+            && !released_now
+            && !finish_requested
+            && !clock_jumped_back
+            && last_data_version.is_some()
+            && next_wake.is_none_or(|t| scan_now < t)
+        {
+            match store.run(|s| data_version(&s.db)).await {
+                Ok(cur_dv) if Some(cur_dv) == last_data_version => {
+                    last_scan_unix = scan_now;
+                    true
+                }
+                Ok(_) => false,
+                Err(err) if is_transient_sqlite_busy(&err) => {
+                    drop(err);
+                    last_data_version = None;
+                    tokio::time::sleep(sqlite_busy_backoff_duration(2, 80, 200)).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            false
+        };
+        let scan_data = if skip_scan {
+            None
+        } else {
+            last_scan_unix = scan_now;
+            let root_owned = root.clone();
+            let session_owned = owner.as_ref().map(|o| o.id.clone());
+            let work_filter = work.map(str::to_owned);
+            let actor_filter = actor.map(str::to_owned);
+            let busy_actors: std::collections::HashSet<String> = busy.keys().cloned().collect();
+            let mut tree_in = tree.take();
+            let (tree_back, scan_outcome) = store
+                .run(move |s| -> Result<_> {
+                    let outcome = s.snapshot(|db| -> Result<DriveScanOutcome> {
+                        let controls = snapshot_workspace_controls(db)?;
+                        update_workspace_control_cache(&root_owned, controls.clone());
+                        let version = data_version(db)?;
+                        if let Some(tree) = &mut tree_in {
+                            let added = tree.refresh(db)?;
+                            if !added.is_empty() {
+                                return Ok(DriveScanOutcome::NewTreeChildren(added));
+                            }
+                        }
+                        let next_finish_requested = finish_requested
+                            || session_owned
+                                .as_deref()
+                                .is_some_and(|sid| controls.finish_sessions.contains(sid));
+                        let shutting_down = released_now
+                            || next_finish_requested
+                            || crate::process_control::signal().is_some();
+                        let draining = controls.admission_paused;
+                        let retired_personas: std::collections::HashSet<String> = {
+                            let mut stmt = db.prepare_cached(
+                                "SELECT h.id FROM heads h
+                                 JOIN objects o ON o.digest = h.digest
+                                 WHERE h.kind = 'persona'
+                                   AND json_valid(CAST(o.bytes AS TEXT))
+                                   AND json_extract(CAST(o.bytes AS TEXT), '$.lifecycle') = 'retired'",
+                            )?;
+                            let mut set = std::collections::HashSet::new();
+                            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                                set.insert(row?);
+                            }
+                            set
+                        };
+                        let pending_outbox: std::collections::HashMap<
+                            String,
+                            std::collections::HashMap<String, i64>,
+                        > = {
+                            let mut stmt = db.prepare_cached(
+                                "SELECT actor, work, COUNT(*) FROM outbox WHERE state = 'pending' GROUP BY actor, work",
+                            )?;
+                            let mut map: std::collections::HashMap<
+                                String,
+                                std::collections::HashMap<String, i64>,
+                            > = std::collections::HashMap::new();
+                            for row in stmt.query_map([], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                ))
+                            })? {
+                                let (a, w, cnt) = row?;
+                                map.entry(w).or_default().insert(a, cnt);
+                            }
+                            map
+                        };
+                        let mut orphan_responded: Vec<(String, String, String, String, bool)> =
+                            Vec::new();
+                        if !shutting_down {
+                            let mut q = db.prepare_cached(
+                                "SELECT id, work, actor, snapshot FROM invocations
+                                 WHERE state = 'responded'
+                                 ORDER BY created, rowid",
+                            )?;
+                            let rows: Vec<(String, String, String, String)> = q
+                                .query_map([], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, String>(2)?,
+                                        r.get::<_, String>(3)?,
+                                    ))
+                                })?
+                                .collect::<std::result::Result<Vec<_>, _>>()?;
+                            for (call_id, inv_work, inv_actor, snapshot_digest) in rows {
+                                if work_filter.as_deref().is_some_and(|w| w != inv_work)
+                                    || tree_in.as_ref().is_some_and(|t| !t.contains(&inv_work))
+                                    || actor_filter.as_deref().is_some_and(|a| a != inv_actor)
+                                    || retired_personas.contains(&inv_actor)
+                                    || busy_actors.contains(&inv_actor)
+                                    || controls.is_stopped(&inv_work, &inv_actor)
+                                {
+                                    continue;
+                                }
+                                let has_pending = pending_outbox
+                                    .get(&inv_work)
+                                    .and_then(|by_actor| by_actor.get(&inv_actor))
+                                    .copied()
+                                    .unwrap_or(0)
+                                    > 0;
+                                orphan_responded.push((
+                                    call_id,
+                                    inv_work,
+                                    inv_actor,
+                                    snapshot_digest,
+                                    has_pending,
+                                ));
+                            }
+                        }
+                        // A narrow run leaves other activities' interrupted dispatches and
+                        // retained responses intact. Those actors still have outstanding authority.
+                        let occupied: std::collections::HashSet<String> = {
+                            let mut q = db.prepare_cached(
+                                "SELECT actor FROM invocations WHERE state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched') UNION SELECT actor FROM outbox WHERE state='dispatched'",
+                            )?;
+                            let mut actors = std::collections::HashSet::new();
+                            for row in q.query_map([], |r| r.get::<_, String>(0))? {
+                                actors.insert(row?);
+                            }
+                            actors
+                        };
+                        let max_seq_by_work: std::collections::HashMap<String, i64> = {
+                            let mut map = std::collections::HashMap::new();
+                            if let Some(w) = work_filter.as_deref() {
+                                let mut stmt = db.prepare_cached(
+                                    "SELECT COALESCE(MAX(seq), 0) FROM events WHERE work = ?1",
+                                )?;
+                                let max_seq: i64 = stmt.query_row([w], |r| r.get(0))?;
+                                map.insert(w.to_owned(), max_seq);
+                            } else {
+                                let mut stmt = db.prepare_cached(
+                                    "SELECT work, MAX(seq) FROM events GROUP BY work",
+                                )?;
+                                for row in stmt.query_map([], |r| {
+                                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                                })? {
+                                    let (w, seq) = row?;
+                                    map.insert(w, seq);
+                                }
+                            }
+                            map
+                        };
+                        let part_records =
+                            match (work_filter.as_deref(), actor_filter.as_deref()) {
+                                (Some(w), Some(a)) => {
+                                    store::head(db, "participation", &format!("{w}/{a}"))?
+                                        .into_iter()
+                                        .collect::<Vec<_>>()
+                                }
+                                (Some(w), None) => store::in_work(db, "participation", w)?,
+                                (None, _) => store::list(db, "participation")?,
+                            };
+                        let all_parts: Vec<Participation> = part_records
+                            .into_iter()
+                            .map(|record| -> Result<Participation> {
+                                Ok(serde_json::from_value(record.body)?)
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let mut raw_eligible: Vec<(String, String, bool, bool, i64, bool)> =
+                            Vec::new();
+                        let mut busy_waiting_parts: Vec<(String, String, i64)> = Vec::new();
+                        let mut min_cursor: Option<i64> = None;
+                        let mut scan_next_wake = None::<i64>;
+                        let mut scan_retry_wake = None::<i64>;
+                        let mut scan_short_timer_wake = None::<i64>;
+                        let mut scan_deferred_timer_wake = None::<i64>;
+                        for part in all_parts {
+                            if part.declined
+                                || part.departure.is_some()
+                                || part.closed_by_activity.is_some()
+                                || retired_personas.contains(&part.persona)
+                                || work_filter.as_deref().is_some_and(|w| w != part.work)
+                                || tree_in.as_ref().is_some_and(|t| !t.contains(&part.work))
+                                || actor_filter.as_deref().is_some_and(|a| a != part.persona)
+                                || occupied.contains(&part.persona)
+                                || controls.is_stopped(&part.work, &part.persona)
+                            {
+                                continue;
+                            }
+                            if busy_actors.contains(&part.persona) {
+                                // Actor is spawned in Rust but not yet prepared/dispatched in SQLite:
+                                // likely parked on a dispatch gate PrioritySemaphore. Track its cursor
+                                // so any newly arrived operator event promotes its queued waiter immediately.
+                                let max_work_seq =
+                                    max_seq_by_work.get(&part.work).copied().unwrap_or(0);
+                                if part.cursor < max_work_seq {
+                                    min_cursor = Some(match min_cursor {
+                                        Some(cur) => cur.min(part.cursor),
+                                        None => part.cursor,
+                                    });
+                                    busy_waiting_parts.push((
+                                        part.persona,
+                                        part.work,
+                                        part.cursor,
+                                    ));
+                                }
+                                continue;
+                            }
+                            let pending: i64 = pending_outbox
+                                .get(&part.work)
+                                .and_then(|by_actor| by_actor.get(&part.persona))
+                                .copied()
+                                .unwrap_or(0);
+                            let mut ready = !draining
+                                && (part.pending_resume.is_some()
+                                    || match &part.continuation {
+                                        Continuation::Ready { .. } => true,
+                                        Continuation::Stop { .. } => false,
+                                        Continuation::Wait {
+                                            wake_at_unix,
+                                            on_peer_settled,
+                                            on_peer_publication,
+                                            ..
+                                        } => {
+                                            let wake_at_unix = *wake_at_unix;
+                                            let now_ts = now();
+                                            let timer_due =
+                                                wake_at_unix.is_some_and(|t| t <= now_ts);
+                                            let arrived = if timer_due {
+                                                true
+                                            } else {
+                                                let max_work_seq = max_seq_by_work
+                                                    .get(&part.work)
+                                                    .copied()
+                                                    .unwrap_or(0);
+                                                let can_fast_skip = part.cursor >= max_work_seq
+                                                    && on_peer_settled.is_empty()
+                                                    && on_peer_publication.is_empty()
+                                                    && part.peer_request_cursors.is_empty();
+                                                if can_fast_skip {
+                                                    false
+                                                } else {
+                                                    store::waiting_arrival(db, &part)?
+                                                }
+                                            };
+                                            if !arrived {
+                                                if let Some(t) =
+                                                    wake_at_unix.filter(|t| *t > now_ts)
+                                                {
+                                                    scan_next_wake =
+                                                        min_timestamp(scan_next_wake, Some(t));
+                                                    if t.saturating_sub(now_ts)
+                                                        <= NON_WATCH_MAX_TIMER_WAIT_SECS
+                                                    {
+                                                        scan_short_timer_wake = min_timestamp(
+                                                            scan_short_timer_wake,
+                                                            Some(t),
+                                                        );
+                                                    } else {
+                                                        scan_deferred_timer_wake = min_timestamp(
+                                                            scan_deferred_timer_wake,
+                                                            Some(t),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            arrived
+                                        }
+                                    });
+                            if ready {
+                                if let Some(recovery) = recovery::pending_for_work(
+                                    db,
+                                    Some(&part.work),
+                                    &part.persona,
+                                )? {
+                                    let not_before = recovery["not_before_unix"]
+                                        .as_i64()
+                                        .ok_or_else(|| {
+                                            failure("invalid retained inference recovery time")
+                                        })?;
+                                    if now() < not_before {
+                                        ready = false;
+                                        scan_next_wake =
+                                            min_timestamp(scan_next_wake, Some(not_before));
+                                        scan_retry_wake =
+                                            min_timestamp(scan_retry_wake, Some(not_before));
+                                    }
+                                }
+                            }
+                            if ready {
+                                if let Some(not_before) =
+                                    recovery::pending_rejection(db, &part.work, &part.persona)?
+                                {
+                                    ready = false;
+                                    scan_next_wake =
+                                        min_timestamp(scan_next_wake, Some(not_before));
+                                    scan_retry_wake =
+                                        min_timestamp(scan_retry_wake, Some(not_before));
+                                }
+                            }
+                            if !shutting_down && (pending > 0 || ready) {
+                                // Earlier accepted effects can take time and deliver new events.
+                                // Recheck continuation and admission after they settle.
+                                let woken_or_resumed = ready
+                                    && (part.pending_resume.is_some()
+                                        || matches!(part.continuation, Continuation::Wait { .. }));
+                                let max_work_seq =
+                                    max_seq_by_work.get(&part.work).copied().unwrap_or(0);
+                                if part.cursor < max_work_seq {
+                                    min_cursor = Some(match min_cursor {
+                                        Some(cur) => cur.min(part.cursor),
+                                        None => part.cursor,
+                                    });
+                                }
+                                raw_eligible.push((
+                                    part.persona,
+                                    part.work,
+                                    pending == 0 && ready,
+                                    pending > 0,
+                                    part.cursor,
+                                    woken_or_resumed,
+                                ));
+                            }
+                        }
+                        let mut max_direct_op_seq: std::collections::HashMap<
+                            (String, String),
+                            i64,
+                        > = std::collections::HashMap::new();
+                        let mut max_broadcast_op_seq: std::collections::HashMap<String, i64> =
+                            std::collections::HashMap::new();
+                        if let Some(min_c) = min_cursor {
+                            if let Some(w) = work_filter.as_deref() {
+                                let mut stmt = db.prepare_cached(
+                                    "SELECT target, seq FROM events
+                                     WHERE work = ?1
+                                       AND kind IN ('user_message','explicit_resume','human_request_progress','requirements_amended','user_acceptance','activity_reopened','human_role_changed')
+                                       AND seq > ?2
+                                       AND +invocation IS NULL",
+                                )?;
+                                let mut rows = stmt.query(params![w, min_c])?;
+                                while let Some(row) = rows.next()? {
+                                    let target: String = row.get(0)?;
+                                    let seq: i64 = row.get(1)?;
+                                    if target == "*" {
+                                        let entry =
+                                            max_broadcast_op_seq.entry(w.to_owned()).or_insert(seq);
+                                        if seq > *entry {
+                                            *entry = seq;
+                                        }
+                                    } else {
+                                        let entry = max_direct_op_seq
+                                            .entry((w.to_owned(), target))
+                                            .or_insert(seq);
+                                        if seq > *entry {
+                                            *entry = seq;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let mut stmt = db.prepare_cached(
+                                    "SELECT work, target, seq FROM events
+                                     WHERE invocation IS NULL
+                                       AND kind IN ('user_message','explicit_resume','human_request_progress','requirements_amended','user_acceptance','activity_reopened','human_role_changed')
+                                       AND seq > ?1",
+                                )?;
+                                let mut rows = stmt.query([min_c])?;
+                                while let Some(row) = rows.next()? {
+                                    let ev_work: String = row.get(0)?;
+                                    let target: String = row.get(1)?;
+                                    let seq: i64 = row.get(2)?;
+                                    if target == "*" {
+                                        let entry =
+                                            max_broadcast_op_seq.entry(ev_work).or_insert(seq);
+                                        if seq > *entry {
+                                            *entry = seq;
+                                        }
+                                    } else {
+                                        let entry = max_direct_op_seq
+                                            .entry((ev_work, target))
+                                            .or_insert(seq);
+                                        if seq > *entry {
+                                            *entry = seq;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut promotions: Vec<(String, u8)> = Vec::new();
+                        for (actor, work, cursor) in busy_waiting_parts {
+                            let has_direct_op = !max_direct_op_seq.is_empty()
+                                && max_direct_op_seq
+                                    .get(&(work.clone(), actor.clone()))
+                                    .is_some_and(|&s| s > cursor);
+                            if has_direct_op {
+                                promotions.push((actor, DISPATCH_TIER_DIRECT_OPERATOR));
+                            } else if max_broadcast_op_seq
+                                .get(&work)
+                                .is_some_and(|&s| s > cursor)
+                            {
+                                promotions.push((actor, DISPATCH_TIER_URGENT_OR_BROADCAST));
+                            }
+                        }
+                        let eligible: Vec<EligibleWorkItem> = raw_eligible
+                            .into_iter()
+                            .map(
+                                |(
+                                    actor,
+                                    work,
+                                    ready_for_decision,
+                                    has_pending_outbox,
+                                    cursor,
+                                    woken_or_resumed,
+                                )| {
+                                    let has_direct_op = !max_direct_op_seq.is_empty()
+                                        && max_direct_op_seq
+                                            .get(&(work.clone(), actor.clone()))
+                                            .is_some_and(|&s| s > cursor);
+                                    let urgency_tier = if has_direct_op {
+                                        DISPATCH_TIER_DIRECT_OPERATOR
+                                    } else if woken_or_resumed
+                                        || max_broadcast_op_seq
+                                            .get(&work)
+                                            .is_some_and(|&s| s > cursor)
+                                    {
+                                        DISPATCH_TIER_URGENT_OR_BROADCAST
+                                    } else {
+                                        DISPATCH_TIER_READY
+                                    };
+                                    EligibleWorkItem {
+                                        actor,
+                                        work,
+                                        ready_for_decision,
+                                        has_pending_outbox,
+                                        urgency_tier,
+                                    }
+                                },
+                            )
+                            .collect();
+                        let mut work_closures = std::collections::HashMap::<String, Value>::new();
+                        for (_, work_id, _, _, _) in &orphan_responded {
+                            if !work_closures.contains_key(work_id) {
+                                let closure = store::head(db, "work", work_id)?
+                                    .map(|w| w.body["last_dissolution"].clone())
+                                    .unwrap_or(Value::Null);
+                                work_closures.insert(work_id.clone(), closure);
+                            }
+                        }
+                        for item in &eligible {
+                            if !work_closures.contains_key(&item.work) {
+                                let closure = store::required(db, "work", &item.work)?.body
+                                    ["last_dissolution"]
+                                    .clone();
+                                work_closures.insert(item.work.clone(), closure);
+                            }
+                        }
+                        Ok(DriveScanOutcome::Ready(DriveScanData {
+                            version,
+                            next_finish_requested,
+                            shutting_down,
+                            draining,
+                            scan_next_wake,
+                            scan_retry_wake,
+                            scan_short_timer_wake,
+                            scan_deferred_timer_wake,
+                            orphan_responded,
+                            eligible,
+                            promotions,
+                            work_closures,
+                        }))
+                    });
+                    Ok((tree_in, outcome))
+                })
+                .await?;
+            tree = tree_back;
+            match scan_outcome {
+                Ok(DriveScanOutcome::NewTreeChildren(added)) => {
+                    pending_child_recoveries.extend(added);
+                    last_data_version = None;
+                    continue;
+                }
+                Ok(DriveScanOutcome::Ready(data)) => Some(data),
+                Err(err) if is_transient_sqlite_busy(&err) => {
+                    drop(err);
+                    last_data_version = None;
+                    tokio::time::sleep(sqlite_busy_backoff_duration(2, 80, 200)).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        if let Some(scan) = scan_data {
+            let version = scan.version;
+            finish_requested = scan.next_finish_requested;
+            let finish_now =
                 finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
-            let session = owner.as_ref().map(|o| o.id.as_str());
-            let next_finish_requested =
-                finish_requested || super::live::finish_requested(&store.db, session)?;
             let shutting_down =
-                released || next_finish_requested || crate::process_control::signal().is_some();
-            let draining = admission_paused(&store.db)?;
-            let retired_personas: BTreeSet<String> = store::list(&store.db, "persona")?
-                .into_iter()
-                .filter(|r| r.body["lifecycle"].as_str() == Some("retired"))
-                .map(|r| r.reference.id)
-                .collect();
-            let mut orphan_responded: Vec<(String, String, String, String)> = Vec::new();
-            if !shutting_down {
-                let mut q = store.db.prepare(
-                    "SELECT id, work, actor, snapshot FROM invocations
-                     WHERE state = 'responded'
-                     ORDER BY created, rowid",
-                )?;
-                let rows: Vec<(String, String, String, String)> = q
-                    .query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                drop(q);
-                for (call_id, inv_work, inv_actor, snapshot_digest) in rows {
-                    if work.is_some_and(|w| w != inv_work)
-                        || tree.as_ref().is_some_and(|t| !t.contains(&inv_work))
-                        || actor.is_some_and(|a| a != inv_actor)
-                        || retired_personas.contains(&inv_actor)
-                        || busy.contains_key(&inv_actor)
-                        || store::stopped(&store.db, &inv_work, &inv_actor)?.is_some()
+                scan.shutting_down || finish_now || crate::process_control::signal().is_some();
+            if shutting_down {
+                let _ = finish_tx.send(true);
+            }
+            let draining = scan.draining;
+            next_wake = scan.scan_next_wake;
+            let scan_retry_wake = scan.scan_retry_wake;
+            let scan_short_timer_wake = scan.scan_short_timer_wake;
+            let scan_deferred_timer_wake = scan.scan_deferred_timer_wake;
+            let work_closures = scan.work_closures;
+            for (actor, tier) in scan.promotions {
+                promote_dispatch_waiter(&actor, tier);
+            }
+            let mut eligible = scan.eligible;
+            let mut demoted_tier1_actors: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            if !actor_tier1_streak.is_empty() {
+                let mut flags: std::collections::HashMap<&str, (bool, bool)> =
+                    std::collections::HashMap::new();
+                for item in &eligible {
+                    if actor_tier1_streak
+                        .get(item.actor.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        < 2
                     {
                         continue;
                     }
-                    orphan_responded.push((call_id, inv_work, inv_actor, snapshot_digest));
+                    let entry = flags.entry(item.actor.as_str()).or_insert((false, false));
+                    if item.urgency_tier == DISPATCH_TIER_URGENT_OR_BROADCAST {
+                        entry.0 = true;
+                    } else if item.urgency_tier == DISPATCH_TIER_READY {
+                        entry.1 = true;
+                    }
+                }
+                for (actor_name, (has_t1, has_t2)) in flags {
+                    if has_t1 && has_t2 {
+                        demoted_tier1_actors.insert(actor_name.to_owned());
+                    }
                 }
             }
-            // A narrow run leaves other activities' interrupted dispatches and
-            // retained responses intact. Those actors still have outstanding authority.
-            let occupied: BTreeSet<String> = {
-                let mut q = store.db.prepare(
-                    "SELECT actor FROM invocations WHERE state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched') UNION SELECT actor FROM outbox WHERE state='dispatched'",
-                )?;
-                let mut actors = BTreeSet::new();
-                for row in q.query_map([], |r| r.get::<_, String>(0))? {
-                    actors.insert(row?);
-                }
-                actors
-            };
-            let all_parts: Vec<Participation> = store::list(&store.db, "participation")?
-                .into_iter()
-                .map(|record| -> Result<Participation> { Ok(serde_json::from_value(record.body)?) })
-                .collect::<Result<Vec<_>>>()?;
-            let mut eligible = Vec::new();
-            let mut scan_next_wake = None::<i64>;
-            let mut scan_retry_wake = None::<i64>;
-            for part in all_parts {
-                if part.declined
-                    || part.departure.is_some()
-                    || part.closed_by_activity.is_some()
-                    || retired_personas.contains(&part.persona)
-                    || work.is_some_and(|w| w != part.work)
-                    || tree.as_ref().is_some_and(|t| !t.contains(&part.work))
-                    || actor.is_some_and(|a| a != part.persona)
-                    || busy.contains_key(&part.persona)
-                    || occupied.contains(&part.persona)
-                    || store::stopped(&store.db, &part.work, &part.persona)?.is_some()
+            // Priority-aware KV-locality wave scheduling: incoming direct operator events
+            // (Tier 0) and woken waits / broadcast operator events (Tier 1, with per-actor
+            // anti-starvation against Tier 2) run ahead of ordinary Ready turns (Tier 2),
+            // while keeping an active cohort hot in VRAM within each tier for up to
+            // KV_COHORT_WAVE_TURNS (2) consecutive turns with zero comparator allocations.
+            eligible.sort_by_key(|item| {
+                let effective_tier = if item.urgency_tier == DISPATCH_TIER_URGENT_OR_BROADCAST
+                    && demoted_tier1_actors.contains(item.actor.as_str())
                 {
-                    continue;
-                }
-                let pending: i64 = store.db.query_row(
-                    "SELECT COUNT(*) FROM outbox WHERE actor=?1 AND work=?2 AND state='pending'",
-                    params![part.persona, part.work],
-                    |r| r.get(0),
-                )?;
-                let mut ready = !draining
-                    && (part.pending_resume.is_some()
-                        || match &part.continuation {
-                            Continuation::Ready { .. } => true,
-                            Continuation::Stop { .. } => false,
-                            Continuation::Wait { wake_at_unix, .. } => {
-                                let wake_at_unix = *wake_at_unix;
-                                let now_ts = now();
-                                if let Some(t) = wake_at_unix.filter(|t| *t > now_ts) {
-                                    scan_next_wake =
-                                        Some(scan_next_wake.map_or(t, |prior| prior.min(t)));
-                                }
-                                wake_at_unix.is_some_and(|t| t <= now_ts)
-                                    || store::waiting_arrival(&store.db, &part)?
-                            }
-                        });
-                if ready {
-                    if let Some(recovery) =
-                        recovery::pending_for_work(&store.db, Some(&part.work), &part.persona)?
-                    {
-                        let not_before = recovery["not_before_unix"]
-                            .as_i64()
-                            .ok_or_else(|| failure("invalid retained inference recovery time"))?;
-                        if now() < not_before {
-                            ready = false;
-                            scan_next_wake = Some(
-                                scan_next_wake.map_or(not_before, |prior| prior.min(not_before)),
-                            );
-                            scan_retry_wake = Some(
-                                scan_retry_wake.map_or(not_before, |prior| prior.min(not_before)),
-                            );
-                        }
-                    }
-                }
-                if ready {
-                    if let Some(not_before) =
-                        recovery::pending_rejection(&store.db, &part.work, &part.persona)?
-                    {
-                        ready = false;
-                        scan_next_wake = Some(
-                            scan_next_wake.map_or(not_before, |prior| prior.min(not_before)),
-                        );
-                        scan_retry_wake = Some(
-                            scan_retry_wake.map_or(not_before, |prior| prior.min(not_before)),
-                        );
-                    }
-                }
-                if !shutting_down && (pending > 0 || ready) {
-                    // Earlier accepted effects can take time and deliver new events.
-                    // Recheck continuation and admission after they settle.
-                    eligible.push((part.persona, part.work, pending == 0 && ready));
-                }
-            }
-            eligible.sort_by_key(|(actor, work, _)| {
-                served
-                    .get(&(actor.clone(), work.clone()))
+                    DISPATCH_TIER_READY + 1
+                } else {
+                    item.urgency_tier
+                };
+                let (turns, last_order) = served
+                    .get(item.actor.as_str())
+                    .and_then(|by_work| by_work.get(item.work.as_str()))
                     .copied()
-                    .unwrap_or(0)
+                    .unwrap_or((0, 0));
+                let wave = turns / KV_COHORT_WAVE_TURNS;
+                let mid_wave_priority = u8::from(turns % KV_COHORT_WAVE_TURNS == 0);
+                (effective_tier, wave, mid_wave_priority, last_order)
             });
-            let mut work_closures = std::collections::HashMap::<String, Value>::new();
-            for (_, work_id, _, _) in &orphan_responded {
-                if !work_closures.contains_key(work_id) {
-                    let closure = store::head(&store.db, "work", work_id)?
-                        .map(|w| w.body["last_dissolution"].clone())
+            if !shutting_down {
+                for (call_id, task_work, task_actor, snapshot_digest, has_pending) in
+                    scan.orphan_responded
+                {
+                    if finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                        let _ = finish_tx.send(true);
+                        break;
+                    }
+                    if busy.contains_key(&task_actor) {
+                        continue;
+                    }
+                    let prior_closure = work_closures
+                        .get(&task_work)
+                        .cloned()
                         .unwrap_or(Value::Null);
-                    work_closures.insert(work_id.clone(), closure);
-                }
-            }
-            for (_, work_id, _) in &eligible {
-                if !work_closures.contains_key(work_id) {
-                    let closure = store::required(&store.db, "work", work_id)?.body
-                        ["last_dissolution"]
-                        .clone();
-                    work_closures.insert(work_id.clone(), closure);
-                }
-            }
-            Ok(Some((
-                version,
-                next_finish_requested,
-                shutting_down,
-                draining,
-                scan_next_wake,
-                scan_retry_wake,
-                orphan_responded,
-                eligible,
-                work_closures,
-            )))
-        })();
-        let scan_data = match scan_outcome {
-            Ok(data) => data,
-            Err(err) if is_transient_sqlite_busy(&err) => {
-                drop(err);
-                last_data_version = None;
-                tokio::time::sleep(sqlite_busy_backoff_duration(2, 80, 200)).await;
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
-        if let Some((
-            version,
-            next_finish_requested,
-            shutting_down,
-            draining,
-            scan_next_wake,
-            scan_retry_wake,
-            orphan_responded,
-            eligible,
-            work_closures,
-        )) = scan_data
-        {
-            finish_requested = next_finish_requested;
-            next_wake = scan_next_wake;
-            for (call_id, work, actor, snapshot_digest) in orphan_responded {
-                if finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
-                    break;
-                }
-                if busy.contains_key(&actor) {
-                    continue;
-                }
-                let prior_closure = work_closures
-                    .get(&work)
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                busy.insert(actor.clone(), work.clone());
-                let owner_entry = (actor.clone(), work.clone(), prior_closure.clone());
-                let root = root.clone();
-                let handle = tasks.spawn(async move {
-                    let result = async {
-                        adopt_orphaned_responded(&root, &work, &actor, &call_id, &snapshot_digest)
+                    busy.insert(task_actor.clone(), task_work.clone());
+                    let owner_entry = (
+                        task_actor.clone(),
+                        task_work.clone(),
+                        prior_closure.clone(),
+                    );
+                    let root = root.clone();
+                    let handle = tasks.spawn(async move {
+                        let result = async {
+                            let mut worker_store = AsyncStore::open(&root).await?;
+                            let queued_external = adopt_orphaned_responded(
+                                &mut worker_store,
+                                &task_work,
+                                &task_actor,
+                                &call_id,
+                                &snapshot_digest,
+                            )
                             .await?;
-                        effects(&root, &actor, &work).await?;
-                        Ok::<(), super::Error>(())
-                    }
-                    .await;
-                    (actor, work, prior_closure, result)
-                });
-                task_owners.insert(handle.id(), owner_entry);
-            }
-            let session = owner.as_ref().map(|o| o.id.as_str());
-            for (actor, work, ready) in eligible {
-                if finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
-                    break;
-                }
-                if busy.contains_key(&actor) {
-                    continue;
-                }
-                let prior_closure = work_closures
-                    .get(&work)
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                busy.insert(actor.clone(), work.clone());
-                scheduling_order = scheduling_order
-                    .checked_add(1)
-                    .ok_or_else(|| failure("scheduler order overflow"))?;
-                served.insert((actor.clone(), work.clone()), scheduling_order);
-                let owner_entry = (actor.clone(), work.clone(), prior_closure.clone());
-                let root = root.clone();
-                let session = session.map(str::to_owned);
-                let handle = tasks.spawn(async move {
-                    let result = async {
-                        if ready {
-                            decision(&root, &work, &actor, session.as_deref()).await?;
+                            if has_pending || queued_external {
+                                effects_with_store(&mut worker_store, &task_actor, &task_work)
+                                    .await?;
+                            }
+                            Ok::<(), super::Error>(())
                         }
-                        effects(&root, &actor, &work).await?;
-                        Ok::<(), super::Error>(())
+                        .await;
+                        (task_actor, task_work, prior_closure, result)
+                    });
+                    task_owners.insert(handle.id(), owner_entry);
+                }
+                let session = owner.as_ref().map(|o| o.id.as_str());
+                for EligibleWorkItem {
+                    actor: task_actor,
+                    work: task_work,
+                    ready_for_decision: ready,
+                    has_pending_outbox: has_pending,
+                    urgency_tier,
+                } in eligible
+                {
+                    if finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                        let _ = finish_tx.send(true);
+                        break;
                     }
-                    .await;
-                    (actor, work, prior_closure, result)
-                });
-                task_owners.insert(handle.id(), owner_entry);
+                    if busy.contains_key(&task_actor) {
+                        continue;
+                    }
+                    let prior_closure = work_closures
+                        .get(&task_work)
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    busy.insert(task_actor.clone(), task_work.clone());
+                    match urgency_tier {
+                        DISPATCH_TIER_URGENT_OR_BROADCAST => {
+                            let streak = actor_tier1_streak
+                                .entry(task_actor.clone())
+                                .or_insert(0);
+                            *streak = streak.saturating_add(1);
+                        }
+                        DISPATCH_TIER_READY => {
+                            actor_tier1_streak.insert(task_actor.clone(), 0);
+                        }
+                        _ => {}
+                    }
+                    scheduling_order = scheduling_order
+                        .checked_add(1)
+                        .ok_or_else(|| failure("scheduler order overflow"))?;
+                    let served_entry = served
+                        .entry(task_actor.clone())
+                        .or_default()
+                        .entry(task_work.clone())
+                        .or_insert((0, 0));
+                    served_entry.0 = served_entry.0.saturating_add(1);
+                    served_entry.1 = scheduling_order;
+                    let owner_entry = (
+                        task_actor.clone(),
+                        task_work.clone(),
+                        prior_closure.clone(),
+                    );
+                    let root = root.clone();
+                    let session = session.map(str::to_owned);
+                    let task_shutdown_rx = finish_rx.clone();
+                    let handle = tasks.spawn(async move {
+                        let result = async {
+                            let mut worker_store = AsyncStore::open(&root).await?;
+                            let queued_external = if ready {
+                                decision(
+                                    &mut worker_store,
+                                    &task_work,
+                                    &task_actor,
+                                    session.as_deref(),
+                                    Some(task_shutdown_rx),
+                                    urgency_tier,
+                                )
+                                .await?
+                            } else {
+                                false
+                            };
+                            if has_pending || queued_external {
+                                effects_with_store(&mut worker_store, &task_actor, &task_work)
+                                    .await?;
+                            }
+                            Ok::<(), super::Error>(())
+                        }
+                        .await;
+                        (task_actor, task_work, prior_closure, result)
+                    });
+                    task_owners.insert(handle.id(), owner_entry);
+                }
             }
             if let Some(owner) = &mut owner {
-                owner.update_workers(&busy);
+                owner.update_workers_async(&busy).await;
             }
             let finish_now =
                 finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+            let shutting_down = shutting_down || finish_now;
+            if finish_now {
+                let _ = finish_tx.send(true);
+            }
             last_data_version = Some(version);
-            if tasks.is_empty() && !draining && !shutting_down && !finish_now && !watch && scan_retry_wake.is_none() {
-                match data_version(&store.db) {
+            let non_watch_wait_wake = min_timestamp(scan_retry_wake, scan_short_timer_wake);
+            if tasks.is_empty()
+                && pending_leftover_cleanups.is_empty()
+                && !draining
+                && !shutting_down
+                && !finish_now
+                && !watch
+                && non_watch_wait_wake.is_none()
+            {
+                match store.run(|s| data_version(&s.db)).await {
                     Ok(current_version) if current_version != version => {
                         last_data_version = None;
                         continue;
@@ -7138,19 +10070,43 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                 }
             }
             if tasks.is_empty()
-                && ((draining && !watch) || (!watch && scan_retry_wake.is_none()) || shutting_down)
+                && pending_leftover_cleanups.is_empty()
+                && ((draining && !watch)
+                    || (!watch && non_watch_wait_wake.is_none())
+                    || shutting_down)
             {
+                if !watch && !shutting_down && !draining {
+                    if let Some(earliest) = scan_deferred_timer_wake {
+                        let remaining_seconds = earliest.saturating_sub(now()).max(0);
+                        emit_runner_jsonl(json!({
+                            "event": "runner_deferred_timers",
+                            "earliest_wake_at_unix": earliest,
+                            "remaining_seconds": remaining_seconds,
+                            "non_watch_max_timer_wait_seconds": NON_WATCH_MAX_TIMER_WAIT_SECS,
+                        }));
+                    }
+                }
                 break;
             }
             // In a quiet workspace, wait for a commit or the earliest actual timer
             // without repeatedly decoding every participation, outcome and request.
             if tasks.is_empty() {
+                if !pending_leftover_cleanups.is_empty() {
+                    last_data_version = None;
+                    continue;
+                }
                 if last_checkpoint.elapsed() >= std::time::Duration::from_secs(30) {
-                    let _ = store.checkpoint_passive();
+                    let _ = store
+                        .run(|s| {
+                            let _ = s.checkpoint_passive();
+                            Ok(())
+                        })
+                        .await;
                     last_checkpoint = std::time::Instant::now();
                 }
+                let mut prev_poll_unix = now();
                 loop {
-                    match data_version(&store.db) {
+                    match store.run(|s| data_version(&s.db)).await {
                         Ok(current_version) if current_version != version => break,
                         Ok(_) => {}
                         Err(err) if is_transient_sqlite_busy(&err) => {
@@ -7160,15 +10116,23 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                         }
                         Err(err) => return Err(err),
                     }
-                    if !next_wake.is_none_or(|t| now() < t)
+                    let poll_now = now();
+                    if poll_now < prev_poll_unix
+                        || !next_wake.is_none_or(|t| poll_now < t)
                         || finish
                             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
                         || crate::process_control::signal().is_some()
                     {
                         break;
                     }
+                    prev_poll_unix = poll_now;
                     if last_checkpoint.elapsed() >= std::time::Duration::from_secs(30) {
-                        let _ = store.checkpoint_passive();
+                        let _ = store
+                            .run(|s| {
+                                let _ = s.checkpoint_passive();
+                                Ok(())
+                            })
+                            .await;
                         last_checkpoint = std::time::Instant::now();
                     }
                     tokio::select! {
@@ -7183,24 +10147,21 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
         tokio::select! {
             Some(joined)=tasks.join_next_with_id(),if !tasks.is_empty()=>{
                 last_data_version = None;
-                let (succeeded_worker, failed): (
-                    Option<(String, String)>,
-                    Option<(String, String, Value, String, bool)>,
-                ) = match joined {
+                let failed: Option<(String, String, Value, String, bool)> = match joined {
                     Ok((id, (actor, work, prior_closure, result))) => {
                         task_owners.remove(&id);
                         busy.remove(&actor);
                         match result {
-                            Ok(()) => (Some((actor, work)), None),
+                            Ok(()) => None,
                             Err(e) => {
                                 let is_busy = is_transient_sqlite_busy(&e);
-                                (None, Some((actor, work, prior_closure, e.to_string(), is_busy)))
+                                Some((actor, work, prior_closure, e.to_string(), is_busy))
                             }
                         }
                     }
                     Err(join_err) => {
                         let id = join_err.id();
-                        let failed = task_owners.remove(&id).map(|(actor, work, prior_closure)| {
+                        task_owners.remove(&id).map(|(actor, work, prior_closure)| {
                             busy.remove(&actor);
                             (
                                 actor,
@@ -7209,34 +10170,32 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                                 format!("worker task panicked or aborted: {join_err}"),
                                 false,
                             )
-                        });
-                        (None, failed)
+                        })
                     }
                 };
-                if let Some((actor, work)) = succeeded_worker {
-                    match cleanup_worker_leftovers_async(&mut store, &root, &work, &actor).await {
-                        Ok(cleaned_calls) => {
-                            if !cleaned_calls.is_empty() {
-                                emit_runner_jsonl(json!({
-                                    "event": "stale_invocation_cleaned",
-                                    "work": work,
-                                    "actor": actor,
-                                    "invocations": cleaned_calls,
-                                }));
-                            }
-                        }
-                        Err(err) if is_transient_sqlite_busy(&err) => {
-                            drop(err);
-                            last_data_version = None;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
                 if let Some((actor, work, prior_closure, raw_error_msg, is_busy)) = failed {
                     if is_busy {
                         // Never auto-pause a persona on transient SQLite lock contention;
-                        // clean non-responded leftovers best-effort and retry on the next scan.
-                        let _ = cleanup_worker_leftovers_async(&mut store, &root, &work, &actor).await;
+                        // clean non-responded leftovers without pausing and retry on the next scan.
+                        match cleanup_worker_leftovers_async(&mut store, &root, &work, &actor, false).await {
+                            Ok(cleaned_calls) => {
+                                if !cleaned_calls.is_empty() {
+                                    emit_runner_jsonl(json!({
+                                        "event": "stale_invocation_cleaned",
+                                        "work": work,
+                                        "actor": actor,
+                                        "invocations": cleaned_calls,
+                                    }));
+                                }
+                            }
+                            Err(err) if is_transient_sqlite_busy(&err) => {
+                                drop(err);
+                                pending_leftover_cleanups
+                                    .entry((work.clone(), actor.clone()))
+                                    .or_insert(false);
+                            }
+                            Err(err) => return Err(err),
+                        }
                         emit_runner_jsonl(json!({
                             "event": "worker_transient_sqlite_busy",
                             "work": work,
@@ -7247,57 +10206,74 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                         tokio::time::sleep(sqlite_busy_backoff_duration(2, 80, 200)).await;
                         continue;
                     }
-                    let error_msg = sanitize_user_facing_error_for_db(&store.db, &raw_error_msg);
-                    let (event, cleaned_calls): (Option<&'static str>, Vec<String>) = retry_busy_transaction_async(&mut store, |db| {
-                        let activity = store::required(db, "work", &work)?;
-                        let ended = activity.body["phase"] == "dissolved"
-                            || activity.body["last_dissolution"] != prior_closure;
-                        let externally_stopped = crate::process_control::signal().is_some()
-                            || store::stopped(db, &work, &actor)?.is_some();
-                        let cleaned_calls = cleanup_worker_invocations_tx(
-                            db,
-                            &work,
-                            &actor,
-                            !ended && externally_stopped,
-                        )?;
-                        reconcile_dispatched_outbox(
-                            db,
-                            Some(&work),
-                            Some(&actor),
-                            !ended && externally_stopped,
-                        )?;
-                        if ended {
+                    let error_msg = {
+                        let raw = raw_error_msg.clone();
+                        store
+                            .run(move |s| Ok(sanitize_user_facing_error_for_db(&s.db, &raw)))
+                            .await?
+                    };
+                    let work_tx = work.clone();
+                    let actor_tx = actor.clone();
+                    let prior_closure_tx = prior_closure.clone();
+                    let error_msg_tx = error_msg.clone();
+                    let (event, cleaned_calls): (Option<&'static str>, Vec<String>) = store
+                        .retry_busy_tx(move |db| {
+                            let activity = store::required(db, "work", &work_tx)?;
+                            let ended = activity.body["phase"] == "dissolved"
+                                || activity.body["last_dissolution"] != prior_closure_tx;
+                            let externally_stopped = crate::process_control::signal().is_some()
+                                || store::stopped(db, &work_tx, &actor_tx)?.is_some();
+                            let cleaned_calls = cleanup_worker_invocations_tx(
+                                db,
+                                &work_tx,
+                                &actor_tx,
+                                !ended && externally_stopped,
+                            )?;
+                            reconcile_dispatched_outbox(
+                                db,
+                                Some(&work_tx),
+                                Some(&actor_tx),
+                                !ended && externally_stopped,
+                            )?;
+                            if ended {
+                                store::event(
+                                    db,
+                                    &work_tx,
+                                    "runtime",
+                                    &actor_tx,
+                                    "activity_execution_ended",
+                                    &json!({"error":error_msg_tx,"automatic_retry":false,"dissolution":activity.body["last_dissolution"]}),
+                                    None,
+                                )?;
+                                return Ok((Some("activity_execution_ended"), cleaned_calls));
+                            }
+                            if externally_stopped {
+                                return Ok((None, cleaned_calls));
+                            }
+                            pause(db, &actor_tx, &error_msg_tx, None)?;
                             store::event(
                                 db,
-                                &work,
+                                &work_tx,
                                 "runtime",
-                                &actor,
-                                "activity_execution_ended",
-                                &json!({"error":error_msg,"automatic_retry":false,"dissolution":activity.body["last_dissolution"]}),
+                                &actor_tx,
+                                "runner_failure",
+                                &json!({"error":error_msg_tx,"automatic_retry":false,"dissolution":activity.body["last_dissolution"]}),
                                 None,
                             )?;
-                            return Ok((Some("activity_execution_ended"), cleaned_calls));
-                        }
-                        if externally_stopped {
-                            return Ok((None, cleaned_calls));
-                        }
-                        pause(db, &actor, &error_msg, None)?;
-                        store::event(
-                            db,
-                            &work,
-                            "runtime",
-                            &actor,
-                            "runner_failure",
-                            &json!({"error":error_msg,"automatic_retry":false,"dissolution":activity.body["last_dissolution"]}),
-                            None,
-                        )?;
-                        Ok((Some("runner_failure"), cleaned_calls))
-                    }).await?;
-                    for call in cleaned_calls {
-                        super::live::remove(&root, &call);
-                    }
+                            Ok((Some("runner_failure"), cleaned_calls))
+                        })
+                        .await?;
+                    remove_live_progress_batch_async(&root, cleaned_calls).await;
                     if let Some(event) = event {
-                        emit_runner_jsonl(json!({"event":if event=="runner_failure" {"persona_paused"} else {event},"work":work,"actor":actor,"reason":error_msg}));
+                        if event == "runner_failure" {
+                            invalidate_workspace_control_cache(&root);
+                        }
+                        emit_runner_jsonl(json!({
+                            "event": if event == "runner_failure" { "persona_paused" } else { event },
+                            "work": work,
+                            "actor": actor,
+                            "reason": error_msg,
+                        }));
                     }
                 }
             },
@@ -7307,6 +10283,10 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
             _=tokio::time::sleep(std::time::Duration::from_millis(200))=>{},
         }
     }
-    let _ = store.checkpoint_truncate();
-    store.status()
+    store
+        .run(|s| {
+            let _ = s.checkpoint_truncate();
+            s.status()
+        })
+        .await
 }

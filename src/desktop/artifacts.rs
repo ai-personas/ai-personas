@@ -1725,7 +1725,7 @@ impl Viewer {
                                     self.texture = Some(ctx.load_texture(
                                         "artifact-preview",
                                         image,
-                                        egui::TextureOptions::LINEAR,
+                                        page_view::SAMPLING,
                                     ));
                                     Body::UploadedImage(info)
                                 }
@@ -1878,17 +1878,11 @@ impl Viewer {
                         Ok(Decoded { body, note, .. }) => {
                             let body = match body {
                                 Body::Image(image, info) => {
-                                    let sampling = if self
-                                        .native_document
-                                        .as_ref()
-                                        .is_some_and(|doc| doc.pdf_count().is_some())
-                                    {
-                                        page_view::SAMPLING
-                                    } else {
-                                        egui::TextureOptions::LINEAR
-                                    };
-                                    self.texture =
-                                        Some(ctx.load_texture("native-page", image, sampling));
+                                    self.texture = Some(ctx.load_texture(
+                                        "native-page",
+                                        image,
+                                        page_view::SAMPLING,
+                                    ));
                                     self.native_info = info.clone();
                                     Body::UploadedImage(info)
                                 }
@@ -2219,6 +2213,7 @@ impl Viewer {
                 Some(
                     Body::Text(..)
                     | Body::Table(..)
+                    | Body::Database(_)
                     | Body::Archive(..)
                     | Body::Wasm(..)
                     | Body::Html(_)
@@ -2278,9 +2273,12 @@ impl Viewer {
                     false,
                     book.active_plain_text(&self.office).is_some(),
                 ),
-                Some(Body::Text(_, true) | Body::Table(..) | Body::Parameters(..)) => {
-                    (false, false, false, true)
-                }
+                Some(
+                    Body::Text(_, true)
+                        | Body::Table(..)
+                        | Body::Parameters(..)
+                        | Body::Mesh(_),
+                ) => (false, false, false, true),
                 _ => (false, false, false, false),
             },
         }
@@ -2379,6 +2377,7 @@ impl Viewer {
                 Some(Body::Book(book)) => book
                     .active_plain_text(&self.office)
                     .map(|text| (text, "Copied text")),
+                Some(Body::Mesh(mesh)) => Some((mesh.copy_summary(), "Copied model dimensions")),
                 _ => None,
             },
             _ => None,
@@ -2491,7 +2490,7 @@ impl Viewer {
 
         let bar = egui::Frame::new()
             .fill(p.header)
-            .inner_margin(egui::Margin::symmetric(8, 4))
+            .inner_margin(egui::Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width().max(1.0_f32));
                 ui.spacing_mut().interact_size.y = 22.0_f32;
@@ -3056,6 +3055,7 @@ impl Viewer {
         let table_status = (self.active_slot == ViewSlot::Primary)
             .then(|| match self.decoded.as_ref().map(|d| &d.body) {
                 Some(Body::Table(rows, _)) => self.table.filter_match_count(rows),
+                Some(Body::Database(page)) => self.table.filter_match_count(&page.rows),
                 _ => None,
             })
             .flatten();
@@ -3339,7 +3339,11 @@ impl Viewer {
         };
 
         let compact = bar_avail_w < 560.0_f32;
-        let pill_summary = format!("{} · {}", size_label(meta.size), meta.encoding);
+        let short_encoding = match meta.encoding {
+            "ASCII / UTF-8" => "UTF-8",
+            other => other,
+        };
+        let pill_summary = format!("{} · {}", size_label(meta.size), short_encoding);
         let pill_h = INFO_PILL_HEIGHT_PX;
         let alloc_pill_w = if compact {
             24.0_f32
@@ -3710,7 +3714,12 @@ impl Viewer {
 
     fn preview_inner(&mut self, ui: &mut egui::Ui, show_header: bool) {
         // Keyboard shortcut: Ctrl+F opens floating find when supported; Esc closes it.
-        if self.source.is_some()
+        let unoccluded = !ui.ctx().data(|d| {
+            d.get_temp::<bool>(egui::Id::new("studio_tool_sheet_occluded"))
+                .unwrap_or(false)
+        }) && ui.ctx().memory(|m| m.top_modal_layer().is_none());
+        if unoccluded
+            && self.source.is_some()
             && self.active_supports_find()
             && !ui.ctx().wants_keyboard_input()
             && !egui::Popup::is_any_open(ui.ctx())
@@ -3718,7 +3727,8 @@ impl Viewer {
         {
             self.focus_find();
         }
-        if self.find_open
+        if unoccluded
+            && self.find_open
             && !ui.ctx().wants_keyboard_input()
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -5550,6 +5560,15 @@ impl Viewer {
                     }
                 }
                 Body::Database(page) => {
+                    let desired = if self.find_open {
+                        self.find_query.as_str()
+                    } else {
+                        ""
+                    };
+                    if desired != self.last_dispatched_find {
+                        self.table.set_filter(desired.to_owned());
+                        self.last_dispatched_find = desired.to_owned();
+                    }
                     if let Some((table, index)) = page.ui(ui, &mut self.table) {
                         deferred_db = Some((page.db.clone(), table, index));
                     }
@@ -6494,32 +6513,25 @@ fn image_preview_mat(
             .is_some_and(|pos| prev_hud_rect.is_some_and(|hr| hr.contains(pos)));
 
     let painter = ui.painter().with_clip_rect(rect);
-    let light_stage = match *mat {
-        ImageMat::Paper => true,
-        ImageMat::Checker => !dark,
-        ImageMat::Dark => false,
-    };
-    let surface = match *mat {
-        ImageMat::Paper => egui::Color32::from_rgb(233, 230, 222),
-        ImageMat::Checker => {
-            if dark {
-                egui::Color32::from_rgb(44, 46, 50)
-            } else {
-                egui::Color32::from_rgb(210, 208, 202)
-            }
-        }
-        ImageMat::Dark => {
-            if dark {
-                egui::Color32::from_rgb(24, 26, 29)
-            } else {
-                egui::Color32::from_rgb(38, 40, 44)
-            }
-        }
-    };
-    painter.rect_filled(rect, 0, surface);
+    // Outer stage surround strictly uses `p.plinth` (no dark-mode Paper flashbang).
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, p.plinth);
 
-    let pad = (rect.width().min(rect.height()) * 0.035_f32).clamp(10.0_f32, 20.0_f32);
-    let stage = rect.shrink(pad);
+    let hud_visible = rect.width() >= 200.0_f32 && rect.height() >= 76.0_f32;
+    let pad = (rect.width().min(rect.height()) * 0.035_f32).clamp(12.0_f32, 20.0_f32);
+    let bottom_hud_pad = if hud_visible && rect.height() >= 160.0_f32 {
+        36.0_f32 + pad
+    } else {
+        pad
+    };
+    let stage = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + pad, rect.top() + pad),
+        egui::pos2(
+            (rect.right() - pad).max(rect.left() + pad + 1.0_f32),
+            (rect.bottom() - bottom_hud_pad).max(rect.top() + pad + 1.0_f32),
+        ),
+    );
+    let stage_center = stage.center();
+    let light_specimen = *mat == ImageMat::Paper;
     let actual_fit = oriented_size
         .map(|sz| {
             (stage.width() / sz.x.max(1.0_f32))
@@ -6539,7 +6551,7 @@ fn image_preview_mat(
                 let next_zoom =
                     (prev_zoom * (scroll_y * 0.003_f32).exp()).clamp(0.15_f32, 16.0_f32);
                 if let Some(cursor) = response.hover_pos() {
-                    let anchor = cursor - rect.center();
+                    let anchor = cursor - stage_center;
                     let ratio = next_zoom / prev_zoom.max(1e-4_f32);
                     *pan = anchor * (1.0_f32 - ratio) + *pan * ratio;
                 }
@@ -6578,10 +6590,37 @@ fn image_preview_mat(
     if let Some(texture) = texture {
         let size = orientation.size(texture.size_vec2());
         let factor = actual_fit * *zoom;
-        let target = egui::Rect::from_center_size(rect.center() + *pan, size * factor);
+        let target = egui::Rect::from_center_size(stage_center + *pan, size * factor);
         match *mat {
             ImageMat::Paper => {
-                painter.rect_filled(target, 0, egui::Color32::WHITE);
+                if dark {
+                    painter.rect_filled(
+                        target.translate(egui::vec2(0.0_f32, 4.0_f32)).expand(4.0_f32),
+                        egui::CornerRadius::same(2),
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 62),
+                    );
+                    painter.rect_filled(
+                        target.translate(egui::vec2(0.0_f32, 2.0_f32)).expand(1.5_f32),
+                        egui::CornerRadius::same(1),
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 88),
+                    );
+                } else {
+                    painter.rect_filled(
+                        target.translate(egui::vec2(0.0_f32, 3.0_f32)).expand(3.5_f32),
+                        egui::CornerRadius::same(2),
+                        egui::Color32::from_rgba_unmultiplied(40, 36, 28, 24),
+                    );
+                    painter.rect_filled(
+                        target.translate(egui::vec2(0.0_f32, 1.5_f32)).expand(1.0_f32),
+                        egui::CornerRadius::same(1),
+                        egui::Color32::from_rgba_unmultiplied(40, 36, 28, 42),
+                    );
+                }
+                painter.rect_filled(
+                    target,
+                    egui::CornerRadius::ZERO,
+                    egui::Color32::from_rgb(252, 250, 245),
+                );
             }
             ImageMat::Checker => {
                 let vis = target.intersect(rect);
@@ -6606,18 +6645,24 @@ fn image_preview_mat(
                     painter.image(tex.id(), vis, uv, egui::Color32::WHITE);
                 }
             }
-            ImageMat::Dark => {}
+            ImageMat::Dark => {
+                painter.rect_filled(
+                    target,
+                    egui::CornerRadius::ZERO,
+                    egui::Color32::from_rgb(22, 24, 28),
+                );
+            }
         }
         orientation.paint(&painter, texture.id(), target);
         painter.rect_stroke(
             target,
-            0,
+            egui::CornerRadius::ZERO,
             egui::Stroke::new(
-                0.75_f32,
-                if light_stage {
-                    egui::Color32::from_rgba_unmultiplied(120, 116, 108, 120)
+                0.85_f32,
+                if dark {
+                    egui::Color32::from_rgba_unmultiplied(245, 242, 236, 48)
                 } else {
-                    egui::Color32::from_rgba_unmultiplied(245, 240, 232, 42)
+                    egui::Color32::from_rgba_unmultiplied(112, 108, 100, 124)
                 },
             ),
             egui::StrokeKind::Outside,
@@ -6638,7 +6683,7 @@ fn image_preview_mat(
             let step_scr = (step_img * factor).max(16.0_f32);
             let minor = egui::Stroke::new(
                 0.65_f32,
-                if light_stage {
+                if light_specimen {
                     egui::Color32::from_rgba_unmultiplied(40, 56, 78, 40)
                 } else {
                     egui::Color32::from_rgba_unmultiplied(196, 214, 232, 30)
@@ -6646,7 +6691,7 @@ fn image_preview_mat(
             );
             let major = egui::Stroke::new(
                 0.95_f32,
-                if light_stage {
+                if light_specimen {
                     egui::Color32::from_rgba_unmultiplied(40, 56, 78, 82)
                 } else {
                     egui::Color32::from_rgba_unmultiplied(196, 214, 232, 62)
@@ -6712,7 +6757,7 @@ fn image_preview_mat(
     }
 
     // Subtle non-colliding corner HUD pills (grid pitch at bottom-left, live hover px at top-left).
-    let hud_fg = if light_stage {
+    let hud_fg = if !dark {
         egui::Color32::from_rgb(44, 43, 39)
     } else {
         egui::Color32::from_rgb(232, 230, 224)
@@ -6724,7 +6769,7 @@ fn image_preview_mat(
                 egui::pos2(rect.left() + 14.0_f32, rect.top() + 12.0_f32),
                 egui::Align2::LEFT_TOP,
                 &format!("X {px} · Y {py} px"),
-                light_stage,
+                !dark,
                 hud_fg,
             );
         }
@@ -6736,7 +6781,7 @@ fn image_preview_mat(
                 egui::pos2(rect.left() + 14.0_f32, rect.bottom() - 12.0_f32),
                 egui::Align2::LEFT_BOTTOM,
                 &format!("GRID {pitch} px"),
-                light_stage,
+                !dark,
                 hud_fg,
             );
         }
@@ -6744,33 +6789,16 @@ fn image_preview_mat(
 
     // Sleek 26px bottom-center translucent floating glass HUD:
     // `[− | 100% | + | Fit] · [Paper | Checker | Dark] · [Grid] · W×H`
-    if rect.width() >= 200.0_f32 && rect.height() >= 76.0_f32 {
+    if hud_visible {
         let effective_pct = (actual_fit * *zoom * 100.0_f32).round().max(1.0_f32) as i32;
         let is_fit = (*zoom - 1.0_f32).abs() < 0.02_f32 && pan.length_sq() < 4.0_f32;
         let is_actual = (actual_fit * *zoom - 1.0_f32).abs() < 0.02_f32;
         let show_dims = !dim_readout.is_empty() && rect.width() >= 560.0_f32;
         let show_mats = rect.width() >= 360.0_f32;
 
-        let (glass_bg, glass_border, glass_fg, glass_muted, glass_accent, active_fill) =
-            if light_stage {
-                (
-                    egui::Color32::from_rgba_unmultiplied(248, 246, 240, 230),
-                    egui::Color32::from_rgba_unmultiplied(154, 150, 140, 180),
-                    egui::Color32::from_rgb(34, 35, 32),
-                    egui::Color32::from_rgb(90, 91, 83),
-                    egui::Color32::from_rgb(144, 63, 41),
-                    egui::Color32::from_rgba_unmultiplied(144, 63, 41, 28),
-                )
-            } else {
-                (
-                    egui::Color32::from_rgba_unmultiplied(24, 26, 30, 224),
-                    egui::Color32::from_rgba_unmultiplied(88, 92, 98, 178),
-                    egui::Color32::from_rgb(240, 238, 232),
-                    egui::Color32::from_rgb(172, 175, 180),
-                    egui::Color32::from_rgb(244, 174, 139),
-                    egui::Color32::from_rgba_unmultiplied(244, 174, 139, 36),
-                )
-            };
+        let g = renderers::canvas_kit::floating_glass_hud_palette(dark, p);
+        let (glass_border, glass_fg, glass_muted, glass_accent, active_fill) =
+            (g.border, g.text, g.muted, g.accent, g.active_bg);
 
         let hud_h = 26.0_f32;
         let est_w = ui
@@ -6811,13 +6839,10 @@ fn image_preview_mat(
                 .max_rect(hud_bounds)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
-                egui::Frame::new()
-                    .fill(glass_bg)
-                    .stroke(egui::Stroke::new(0.85_f32, glass_border))
-                    .corner_radius(13)
-                    .inner_margin(egui::Margin::symmetric(8, 2))
+                renderers::canvas_kit::apply_glass_hud_widget_visuals(ui, &g);
+                renderers::canvas_kit::floating_glass_hud_frame(dark, p)
                     .show(ui, |ui| {
-                        ui.set_height((hud_h - 4.0_f32).max(18.0_f32));
+                        ui.set_height(20.0_f32);
                         ui.spacing_mut().item_spacing.x = 3.0_f32;
                         ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.0_f32);
 

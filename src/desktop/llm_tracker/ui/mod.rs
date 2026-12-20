@@ -16,14 +16,14 @@ mod fmt;
 mod observatory;
 
 pub use fmt::{
-    compact_tokens, fmt_duration_ms, fmt_hours_human, fmt_int, fmt_usd, fmt_usd_rate,
-    fmt_usd_short,
+    compact_tokens, fmt_bytes_compact, fmt_duration_ms, fmt_hours_human, fmt_int, fmt_usd,
+    fmt_usd_rate, fmt_usd_short,
 };
 
 use self::fmt::{
-    badge, clip_str, fmt_billed_usd, fmt_billed_usd_short, fmt_bytes_compact,
-    fmt_colab_cu_compact, fmt_market_equiv_usd, fmt_market_equiv_usd_short,
-    fmt_tokens_with_unknown, plural, segmented_tabs_tagged,
+    badge, clip_str, fmt_billed_usd, fmt_billed_usd_short, fmt_colab_cu_compact,
+    fmt_market_equiv_usd, fmt_market_equiv_usd_short, fmt_tokens_with_unknown, plural,
+    segmented_tabs_tagged,
 };
 use super::{
     pricing::now_unix,
@@ -220,12 +220,12 @@ pub fn paint_topbar_pill(
                 (Some(est), None) => {
                     format!("Colab · {tok_label} tok{cache_part} · ~{est} CU")
                 }
-                (None, None) => format!("Colab · {tok_label} tok{cache_part} · $0 API"),
+                (None, None) => format!("Colab · {tok_label} tok{cache_part}"),
             }
         } else if is_local_only && !has_unknown_cost {
-            format!("Local · {tok_label} tok{cache_part} · $0 API")
+            format!("Local · {tok_label} tok{cache_part}")
         } else if is_open_weight {
-            format!("Open-weight · {tok_label} tok{cache_part} · $0 API")
+            format!("Open-weight · {tok_label} tok{cache_part}")
         } else {
             let prefix = if global_label { "API · " } else { "" };
             let cost_part = if has_unknown_cost {
@@ -365,7 +365,7 @@ pub fn paint_topbar_pill(
                 if colab_est_cu > 0.005 {
                     format!("~{colab_est_cu:.2} CU (Colab compute)")
                 } else {
-                    "$0.00 (Colab compute)".to_owned()
+                    "Colab compute (no direct USD API charge)".to_owned()
                 }
             } else if summary.actual_usd <= 1e-9
                 && summary.measured_cost_calls == 0
@@ -375,14 +375,21 @@ pub fn paint_topbar_pill(
             } else {
                 fmt_billed_usd(summary.actual_usd, summary.unreported_cost_calls)
             };
+            let spend_detail = if summary.measured_cost_calls > 0 || summary.estimated_usd > 1e-9 {
+                format!(
+                    " (measured {} across {} {}, est. {})",
+                    fmt_usd(summary.measured_usd),
+                    fmt_int(summary.measured_cost_calls),
+                    plural(summary.measured_cost_calls, "call", "calls"),
+                    fmt_usd(summary.estimated_usd),
+                )
+            } else {
+                String::new()
+            };
             let mut tip = format!(
-                "{title} ({} {})\nTokens: {tokens_tip}\n{spend_label}: {actual_tip} (measured {} across {} {}, est. {})\nCommercial API market value (hypothetical): {}",
+                "{title} ({} {})\nTokens: {tokens_tip}\n{spend_label}: {actual_tip}{spend_detail}\nCommercial API market value (hypothetical): {}",
                 fmt_int(summary.calls),
                 plural(summary.calls, "call", "calls"),
-                fmt_usd(summary.measured_usd),
-                fmt_int(summary.measured_cost_calls),
-                plural(summary.measured_cost_calls, "call", "calls"),
-                fmt_usd(summary.estimated_usd),
                 fmt_market_equiv_usd(
                     summary.market_equiv_usd,
                     summary.total_tokens,
@@ -678,6 +685,7 @@ pub fn show_console(
                         ctrl,
                         &rollup,
                         has_workspace_context,
+                        has_audit_tab,
                         p,
                         &mut actions,
                     );

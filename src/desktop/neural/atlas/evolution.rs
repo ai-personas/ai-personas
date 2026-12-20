@@ -80,6 +80,7 @@ pub(super) struct EvolvedPersona<'a> {
 pub(super) fn collect_evolved<'a>(
     visible: &[&'a model::Entry],
     pinned_epochs: &BTreeMap<String, u64>,
+    cohort_colors: &BTreeMap<String, Color32>,
     contract: &'a FeatureContract,
 ) -> Vec<EvolvedPersona<'a>> {
     let mut evolved: Vec<EvolvedPersona<'a>> = visible
@@ -134,7 +135,10 @@ pub(super) fn collect_evolved<'a>(
                 .unwrap_or(0.0_f64);
             Some(EvolvedPersona {
                 name: profile.label.as_str(),
-                hue: persona_color(&entry.owner),
+                hue: cohort_colors
+                    .get(entry.owner.trim())
+                    .copied()
+                    .unwrap_or_else(|| persona_color(&entry.owner)),
                 first_epoch: first.epoch,
                 chosen_epoch: chosen.epoch,
                 same_package: first.package == chosen.package,

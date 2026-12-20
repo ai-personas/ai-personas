@@ -66,7 +66,7 @@ pub(super) struct Page {
     pub db: Arc<Database>,
     table: usize,
     index: usize,
-    rows: Vec<Vec<String>>,
+    pub(super) rows: Vec<Vec<String>>,
     rich_rows: Vec<Vec<RichCell>>,
     more: bool,
     query_error: Option<String>,
@@ -1615,7 +1615,7 @@ mod renderer_adapter {
                     }
                     Err(mpsc::TryRecvError::Empty) => {
                         ui.ctx()
-                            .request_repaint_after(design::calm_animation_interval(40));
+                            .request_repaint_after(design::calm_animation_interval(120));
                     }
                 }
             }
@@ -1630,12 +1630,38 @@ mod renderer_adapter {
                 ui.add_space(4.0_f32);
             }
             if self.pending.is_some() {
+                let time = ui.input(|i| i.time);
+                let phase = if time.is_finite() {
+                    ((time * 2.4_f64).sin() * 0.5_f64 + 0.5_f64) as f32
+                } else {
+                    0.5_f32
+                };
+                ui.ctx()
+                    .request_repaint_after(crate::desktop::design::calm_animation_interval(120));
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    let (dot_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(12.0_f32, 12.0_f32),
+                        egui::Sense::hover(),
+                    );
+                    if ui.is_rect_visible(dot_rect) {
+                        let center = dot_rect.center();
+                        let accent = p.ink(p.accent);
+                        ui.painter().circle_filled(
+                            center,
+                            4.5_f32,
+                            accent.gamma_multiply(0.14_f32 + 0.16_f32 * phase),
+                        );
+                        ui.painter().circle_filled(
+                            center,
+                            2.5_f32,
+                            accent.gamma_multiply(0.55_f32 + 0.45_f32 * phase),
+                        );
+                    }
+                    let text_col = p.muted.lerp_to_gamma(p.text, 0.28_f32 * phase);
                     ui.label(
                         RichText::new("Loading SQLite page…")
                             .size(theme::SMALL_TEXT)
-                            .color(p.muted),
+                            .color(text_col),
                     );
                 });
                 ui.add_space(4.0_f32);
@@ -1648,11 +1674,13 @@ mod renderer_adapter {
                     .is_some_and(|job| job.table == next_table && job.index == next_index);
                 if !already_pending {
                     let db = Arc::clone(&self.page.db);
+                    let repaint_ctx = ui.ctx().clone();
                     let (tx, rx) = mpsc::channel();
                     let spawned = std::thread::Builder::new()
                         .name("sqlite-page-load".into())
                         .spawn(move || {
                             let _ = tx.send(Page::read(db, next_table, next_index));
+                            repaint_ctx.request_repaint();
                         });
                     match spawned {
                         Ok(_) => {

@@ -20,20 +20,25 @@ pub(in crate::neural) struct BlindArmAssignment {
 
 /// Matched frozen control parameters shared identically across all blind twin arms:
 /// read-only `tool_specs` (empty; zero live tools execute), `tool_specs_digest`,
-/// wire `temperature`, `seed`, and `configuration_sha256`.
+/// wire `temperature`, `presence_penalty`, `seed`, and `configuration_sha256`.
 pub(in crate::neural) fn matched_control_params(persona: &Persona) -> Result<Value> {
     let tool_specs = json!([]);
     let tool_specs_digest = crate::store::sha256_bytes(b"[]");
-    let temperature = if crate::provider::is_chat_completions_mode(persona.provider.mode) {
-        json!(0.3)
-    } else {
-        Value::Null
-    };
+    let (temperature, presence_penalty) =
+        if crate::provider::is_chat_completions_mode(persona.provider.mode) {
+            (
+                json!(crate::provider::CHAT_COMPLETIONS_TEMPERATURE),
+                json!(crate::provider::CHAT_COMPLETIONS_PRESENCE_PENALTY),
+            )
+        } else {
+            (Value::Null, Value::Null)
+        };
     let configuration_sha256 = persona.provider.configuration_sha256()?;
     Ok(json!({
         "tool_specs": tool_specs,
         "tool_specs_digest": tool_specs_digest,
         "temperature": temperature,
+        "presence_penalty": presence_penalty,
         "seed": Value::Null,
         "configuration_sha256": configuration_sha256,
     }))
@@ -48,12 +53,13 @@ pub(super) fn opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
 }
 
 /// Verify the frozen control descriptor fields (`tool_specs`, `tool_specs_digest`,
-/// `temperature`, `seed`, `configuration_sha256`) recorded on `fixed`.
+/// `temperature`, `presence_penalty`, `seed`, `configuration_sha256`) recorded on `fixed`.
 pub(super) fn verify_fixed_control(fixed: &Value, persona: &Persona) -> Result<()> {
     for key in [
         "tool_specs",
         "tool_specs_digest",
         "temperature",
+        "presence_penalty",
         "seed",
         "configuration_sha256",
     ] {
@@ -87,6 +93,17 @@ pub(super) fn verify_fixed_control(fixed: &Value, persona: &Persona) -> Result<(
     if !opt_f64_eq(temp.as_f64(), expected["temperature"].as_f64()) {
         return Err(failure(
             "Matched comparison temperature differs from the frozen provider configuration",
+        ));
+    }
+    let penalty = &fixed["presence_penalty"];
+    if !penalty.is_null() && penalty.as_f64().is_none_or(|p| !p.is_finite()) {
+        return Err(failure(
+            "Matched comparison presence_penalty must be null or a finite number",
+        ));
+    }
+    if !opt_f64_eq(penalty.as_f64(), expected["presence_penalty"].as_f64()) {
+        return Err(failure(
+            "Matched comparison presence_penalty differs from the frozen provider configuration",
         ));
     }
     let seed = &fixed["seed"];
@@ -394,7 +411,7 @@ pub(super) fn sources(
         failure("This control requires the choice’s original character-use edition")
     })?;
     let package = character_paths::package(db, digest, &s.actor)?;
-    let contract = FeatureContract::standard();
+    let contract = FeatureContract::standard_ref();
 
     let compass = tray::compass(&s.data).ok_or_else(|| {
         failure("This choice did not receive both a verified contextual response and its own baseline")
@@ -412,7 +429,7 @@ pub(super) fn sources(
         .ok_or_else(|| failure("Invalid contextual compass reference"))?;
     let retained_ctx: Evaluation = store::object(db, ctx_digest)?;
     let expected_ctx = package
-        .evaluate(&contract, &retained_ctx.appraisal)
+        .evaluate(contract, &retained_ctx.appraisal)
         .map_err(failure)?;
     let expected_ctx_id = crate::persona_model::digest(&expected_ctx).map_err(failure)?;
     if expected_ctx_id != ctx_digest || retained_ctx != expected_ctx {
@@ -421,7 +438,7 @@ pub(super) fn sources(
         ));
     }
     let expected_base = package
-        .evaluate(&contract, &Appraisal::default())
+        .evaluate(contract, &Appraisal::default())
         .map_err(failure)?;
     let base_id = crate::persona_model::digest(&expected_base).map_err(failure)?;
     let base_ref = format!("object:{base_id}");
@@ -450,6 +467,6 @@ pub(super) fn sources(
         "configuration_sha256": config,
         "contextual": ctx_ref,
         "own_baseline": base_ref,
-        "scope": "common outputs only; option inclinations unchanged"
+        "scope": "common outputs"
     }))
 }

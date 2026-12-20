@@ -515,7 +515,7 @@ impl DiffView {
             .fill(p.canvas)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(6)
-            .inner_margin(0)
+            .inner_margin(1)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width().max(1.0_f32));
                 ui.spacing_mut().item_spacing.y = 0.0_f32;
@@ -2092,11 +2092,11 @@ impl DiffView {
                 let (outer_rect, _) =
                     ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::hover());
                 let card_rect = Rect::from_min_max(
-                    egui::pos2(outer_rect.left() + card_pad_x, outer_rect.top() + 1.0_f32),
+                    egui::pos2(outer_rect.left() + card_pad_x, outer_rect.top()),
                     egui::pos2(
                         (outer_rect.right() - card_pad_x)
                             .max(outer_rect.left() + card_pad_x + 40.0_f32),
-                        outer_rect.bottom() - 1.0_f32,
+                        outer_rect.bottom(),
                     ),
                 );
                 let cy = card_rect.center().y;
@@ -2169,13 +2169,30 @@ impl DiffView {
                 } else {
                     p.header
                 };
-                ui.painter().rect_filled(card_rect, CornerRadius::same(5), fill);
-                ui.painter().rect_stroke(
-                    card_rect,
-                    CornerRadius::same(5),
-                    Stroke::new(1.0_f32, p.border),
-                    egui::StrokeKind::Inside,
-                );
+                ui.painter().rect_filled(card_rect, CornerRadius::ZERO, fill);
+                let hdr_rule = Stroke::new(1.0_f32, p.hairline);
+                if *file_idx > 0 || !self.parsed.preamble.is_empty() {
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(card_rect.left(), card_rect.top() + 0.5_f32),
+                            egui::pos2(card_rect.right(), card_rect.top() + 0.5_f32),
+                        ],
+                        hdr_rule,
+                    );
+                }
+                if collapsed
+                    || in_preview
+                    || file.hunks.is_empty()
+                    || (!self.compact && !file.meta_lines.is_empty())
+                {
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(card_rect.left(), card_rect.bottom() - 0.5_f32),
+                            egui::pos2(card_rect.right(), card_rect.bottom() - 0.5_f32),
+                        ],
+                        hdr_rule,
+                    );
+                }
                 let collapse_resp =
                     collapse_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
@@ -2545,42 +2562,22 @@ impl DiffView {
                             egui::pos2(card_left, outer.top()),
                             egui::pos2(card_right, outer.bottom()),
                         );
-                        let top_corners = CornerRadius {
-                            nw: 6,
-                            ne: 6,
-                            sw: 0,
-                            se: 0,
-                        };
                         ui.painter()
-                            .rect_filled(card_rect, top_corners, m.hunk_bg);
-                        let b_stroke = Stroke::new(1.0_f32, p.border);
+                            .rect_filled(card_rect, CornerRadius::ZERO, m.hunk_bg);
+                        let hairline = Stroke::new(1.0_f32, p.hairline);
                         ui.painter().line_segment(
                             [
-                                egui::pos2(card_left + 4.0_f32, card_rect.top() + 0.5_f32),
-                                egui::pos2(card_right - 4.0_f32, card_rect.top() + 0.5_f32),
+                                egui::pos2(card_left, card_rect.top() + 0.5_f32),
+                                egui::pos2(card_right, card_rect.top() + 0.5_f32),
                             ],
-                            b_stroke,
-                        );
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(card_left + 0.5_f32, card_rect.top() + 4.0_f32),
-                                egui::pos2(card_left + 0.5_f32, card_rect.bottom()),
-                            ],
-                            b_stroke,
-                        );
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(card_right - 0.5_f32, card_rect.top() + 4.0_f32),
-                                egui::pos2(card_right - 0.5_f32, card_rect.bottom()),
-                            ],
-                            b_stroke,
+                            hairline,
                         );
                         ui.painter().line_segment(
                             [
                                 egui::pos2(card_left, card_rect.bottom() - 0.5_f32),
                                 egui::pos2(card_right, card_rect.bottom() - 0.5_f32),
                             ],
-                            Stroke::new(1.0_f32, p.hairline),
+                            hairline,
                         );
 
                         let gutter_right = card_left + marker_w;
@@ -2589,14 +2586,14 @@ impl DiffView {
                                 egui::pos2(gutter_right - 0.5_f32, card_rect.top()),
                                 egui::pos2(gutter_right - 0.5_f32, card_rect.bottom()),
                             ],
-                            Stroke::new(1.0_f32, p.hairline),
+                            hairline,
                         );
                         ui.painter().text(
                             egui::pos2(card_left + marker_w * 0.5_f32, card_rect.center().y),
                             egui::Align2::CENTER_CENTER,
-                            "@@",
-                            FontId::new(12.0_f32, theme::font_mono_bold()),
-                            m.hunk_hdr_ink,
+                            "↕",
+                            small_mono.clone(),
+                            m.hunk_ctx_ink,
                         );
 
                         ui.add_space(card_pad_x + marker_w + 8.0_f32);
@@ -2662,7 +2659,7 @@ impl DiffView {
                             ui.painter(),
                             card_rect,
                             *is_last_in_hunk,
-                            p.border,
+                            p.hairline,
                         );
                         ui.add_space(card_pad_x + marker_w + 8.0_f32);
                         ui.label(
@@ -2823,7 +2820,7 @@ impl DiffView {
                             ui.painter(),
                             card_rect,
                             *is_last_in_hunk,
-                            p.border,
+                            p.hairline,
                         );
 
                         ui.add_space(card_pad_x + m.gutter_total_w + 6.0_f32);
@@ -2961,7 +2958,7 @@ impl DiffView {
                     ui.painter(),
                     card_rect,
                     *is_last_in_hunk,
-                    p.border,
+                    p.hairline,
                 );
             }
         }
@@ -3230,7 +3227,7 @@ impl DiffRenderMetrics {
         let sign_col_w = 20.0_f32;
         let gutter_total_w = old_col_w + new_col_w + sign_col_w;
         let split_gutter_w = old_col_w.max(new_col_w) + sign_col_w;
-        let card_pad_x = 6.0_f32;
+        let card_pad_x = 0.0_f32;
 
         let wrap_cols = if wrap {
             if effective_split {
@@ -3596,10 +3593,11 @@ fn paint_split_h_scrollbar(
     let bar_w = ui.available_width().max(80.0_f32);
     let bar_h = 14.0_f32;
     let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, bar_h), egui::Sense::hover());
+    let h_pad = m.card_pad_x.max(6.0_f32);
     let track_rect = Rect::from_min_max(
-        egui::pos2(bar_rect.left() + m.card_pad_x, bar_rect.top() + 3.0_f32),
+        egui::pos2(bar_rect.left() + h_pad, bar_rect.top() + 3.0_f32),
         egui::pos2(
-            (bar_rect.right() - m.card_pad_x).max(bar_rect.left() + m.card_pad_x + 32.0_f32),
+            (bar_rect.right() - h_pad).max(bar_rect.left() + h_pad + 32.0_f32),
             bar_rect.bottom() - 2.0_f32,
         ),
     );
@@ -3681,28 +3679,13 @@ fn paint_hunk_card_edges(
     is_last_in_hunk: bool,
     border_color: Color32,
 ) {
-    let stroke = Stroke::new(1.0_f32, border_color);
-    painter.line_segment(
-        [
-            egui::pos2(card_rect.left() + 0.5_f32, card_rect.top()),
-            egui::pos2(card_rect.left() + 0.5_f32, card_rect.bottom()),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(card_rect.right() - 0.5_f32, card_rect.top()),
-            egui::pos2(card_rect.right() - 0.5_f32, card_rect.bottom()),
-        ],
-        stroke,
-    );
     if is_last_in_hunk {
         painter.line_segment(
             [
                 egui::pos2(card_rect.left(), card_rect.bottom() - 0.5_f32),
                 egui::pos2(card_rect.right(), card_rect.bottom() - 0.5_f32),
             ],
-            stroke,
+            Stroke::new(1.0_f32, border_color),
         );
     }
 }
@@ -3819,8 +3802,9 @@ fn render_markdown_diff_preview(
     dark: bool,
 ) {
     let avail_w = ui.available_width().max(180.0_f32);
-    let plate_w = (avail_w - card_pad_x * 2.0_f32).min(880.0_f32).max(160.0_f32);
-    let pad_x = ((avail_w - plate_w) * 0.5_f32).max(card_pad_x);
+    let margin_x = card_pad_x.max(6.0_f32);
+    let plate_w = (avail_w - margin_x * 2.0_f32).min(880.0_f32).max(160.0_f32);
+    let pad_x = ((avail_w - plate_w) * 0.5_f32).max(margin_x);
     let inner_w = (plate_w - 30.0_f32).max(120.0_f32);
     let default_item_spacing_x = ui.spacing().item_spacing.x;
 

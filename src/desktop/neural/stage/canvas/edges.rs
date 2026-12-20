@@ -1,5 +1,6 @@
 //! Stage Canvas Bézier graph edge renderer: self-iteration loops, peer arcs,
-//! persona-work & work-delivery strands, and junction anchor dots.
+//! persona-work, work-delivery & Evening Tea room-exchange strands, and machined
+//! burnished-brass terminal sockets.
 use super::super::super::{widgets, TEAL};
 use super::super::{
     model::{clip, NowState, PersonaNow, StageModel},
@@ -9,26 +10,188 @@ use super::{persona_card::format_handoff_tooltip, tooltips_allowed, LayoutMetric
 use crate::desktop::{
     design,
     flow::{HottestHandoff, RelayTarget},
-    neural::geom::{cubic_bezier_point, sample_bezier_into},
+    neural::geom::{cubic_bezier_point, cubic_bezier_tangent, sample_bezier_into},
     theme,
 };
+use ai_personas::neural::live::LivePreviewKind;
 use eframe::egui::{
-    self, pos2, vec2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Shape, Stroke,
-    StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
+    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Shape,
+    Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
 const PEER_PILL_MIN_DY: f32 = 20.0_f32;
-const MAX_PEER_PILLS: usize = 6;
+const MAX_LUMINOUS_PEER_ARCS: usize = 2;
 const PEER_GUTTER_LEFT_PAD: f32 = 10.0_f32;
 const PEER_GUTTER_CARD_PAD: f32 = 10.0_f32;
 const SLIM_RAIL_MIN_GUTTER_FOR_PILLS: f32 = 54.0_f32;
+const PEER_DOT_R: f32 = 2.0_f32;
+const PEER_DOT_DIAM: f32 = 4.0_f32;
+const PEER_PILL_CACHE_LIMIT: usize = 128;
+
+#[derive(Hash, PartialEq, Eq)]
+struct PeerPillCacheKey {
+    first_init: char,
+    second_init: char,
+    directional: bool,
+    count_label: String,
+    max_w_px: i32,
+    dark: bool,
+    galley_epoch: u64,
+}
+
+thread_local! {
+    static PEER_PILL_CACHE: RefCell<HashMap<PeerPillCacheKey, DualDotPill>> =
+        RefCell::new(HashMap::new());
+}
+
+struct LivePeerIntent<'a> {
+    from: &'a str,
+    to: &'a str,
+    work_id: Option<&'a str>,
+    snippet: Option<&'a str>,
+}
+
+/// Detect ALL live in-flight peer communication intents directly from active `PersonaNow`
+/// telemetry so every interacting pair lights up immediately with simultaneous comets.
+fn detect_live_peer_intents<'a>(
+    view: &View<'a>,
+    scoped_personas: &[&'a PersonaNow],
+    visible_ids: &HashSet<&str>,
+) -> Vec<LivePeerIntent<'a>> {
+    let model = view.model;
+    let mut out: Vec<LivePeerIntent<'a>> = Vec::new();
+    for &person in scoped_personas {
+        if !person.state.is_live() {
+            continue;
+        }
+        // Top-level `live_reply` takes precedence over preserved `live_peer_target` /
+        // `live_peer_text` (see `provider.rs::withdraw_live_preview_for_reply`); do NOT emit
+        // a stale live peer comet once a persona has transitioned from `peer.message` → `reply`.
+        if person
+            .live_reply
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
+        let pid = person.id.as_str();
+        let non_empty = |opt: &'a Option<String>| {
+            opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        };
+        let snippet = non_empty(&person.live_peer_text)
+            .or_else(|| non_empty(&person.live_draft))
+            .or_else(|| non_empty(&person.draft));
+        let work_hint = view.scope_work.or(person.work.as_deref());
+        let mut matched_to: Option<&'a str> = None;
+
+        // 0. Typed `live_peer_target` channel from in-flight peer message / invitation
+        if let Some(target) = person
+            .live_peer_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("user") && *s != "*")
+        {
+            if let Some(&peer) = scoped_personas.iter().find(|other| {
+                other.id.as_str() != pid
+                    && visible_ids.contains(other.id.as_str())
+                    && (other.id.eq_ignore_ascii_case(target)
+                        || other.label.eq_ignore_ascii_case(target))
+            }) {
+                matched_to = Some(peer.id.as_str());
+            }
+        }
+
+        // 1. Explicit peer message / reply tool target matching a visible peer
+        if matched_to.is_none() {
+            if let Some(target) = person
+                .tool_target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let tool_is_peer = person.tool.as_deref().is_some_and(|t| {
+                    let tl = t.to_ascii_lowercase();
+                    tl.contains("message") || tl.contains("peer") || tl.contains("reply")
+                });
+                if tool_is_peer {
+                    if let Some(&peer) = scoped_personas.iter().find(|other| {
+                        other.id.as_str() != pid
+                            && visible_ids.contains(other.id.as_str())
+                            && (other.id.eq_ignore_ascii_case(target)
+                                || other.label.eq_ignore_ascii_case(target))
+                    }) {
+                        matched_to = Some(peer.id.as_str());
+                    }
+                }
+            }
+        }
+
+        // 2. Present-tense `doing` explicitly addressing a visible peer (`→ Name` / `to Name`)
+        if matched_to.is_none() {
+            let doing_trimmed = person.doing.trim();
+            if !doing_trimmed.is_empty() {
+                let doing_lower = doing_trimmed.to_ascii_lowercase();
+                let looks_peer_directed = doing_trimmed.contains('→')
+                    || doing_lower.contains("message to ")
+                    || doing_lower.contains("replying to ")
+                    || doing_lower.contains("messaging ")
+                    || doing_lower.contains("asking ");
+                if looks_peer_directed {
+                    if let Some(&peer) = scoped_personas.iter().find(|other| {
+                        other.id.as_str() != pid
+                            && visible_ids.contains(other.id.as_str())
+                            && !other.label.trim().is_empty()
+                            && doing_lower.contains(&other.label.trim().to_ascii_lowercase())
+                    }) {
+                        matched_to = Some(peer.id.as_str());
+                    }
+                }
+            }
+        }
+
+        // 3. Streaming/composing response inside a 2-member visible social room -> the other member is the peer
+        if matched_to.is_none()
+            && (matches!(
+                person.active_phase_detail.as_deref(),
+                Some("Streaming response" | "Composing" | "To Peer")
+            ) || person.live_kind == Some(LivePreviewKind::PeerMessage))
+        {
+            if let Some(wid) = work_hint {
+                if let Some(work) = model.work(wid).filter(|w| w.is_social()) {
+                    let other_members: Vec<&'a str> = work
+                        .members
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|&m| m != pid && visible_ids.contains(m))
+                        .collect();
+                    if other_members.len() == 1 {
+                        matched_to = Some(other_members[0]);
+                    }
+                }
+            }
+        }
+
+        if let Some(to_id) = matched_to {
+            if !out.iter().any(|x| x.from == pid && x.to == to_id) {
+                out.push(LivePeerIntent {
+                    from: pid,
+                    to: to_id,
+                    work_id: work_hint,
+                    snippet,
+                });
+            }
+        }
+    }
+    out
+}
 
 /// Compute the left gutter width needed before Column 1 so peer collaboration arcs
-/// and their apex count pills (`L→K ×10`, etc.) sit cleanly between
+/// and their dual-dot apex pills (`●A ↔ ●B · N`, `●A → ●B · N`) sit cleanly between
 /// `canvas_rect.left() + 10.0` and `col1.left() - 6.0` with zero clipping or card overlap.
 pub(super) fn required_left_gutter_width(
     ui: &Ui,
@@ -67,19 +230,31 @@ pub(super) fn required_left_gutter_width(
                 }
             }
         }
+        if !detect_live_peer_intents(view, scoped_personas, &visible_ids).is_empty() {
+            has_peer_arc = true;
+            if max_count == 0 {
+                max_count = 1;
+            }
+        }
     }
 
     if has_peer_arc {
-        let sample = format!("W→W ×{}", max_count.max(1));
-        let max_pill_text_w = WidgetText::from(design::mono_bold(&sample, 9.0_f32))
+        // Measure spacious dual-dot pill: `[4px dot] W ↔ [4px dot] W · N`
+        let sample_l = "W ↔ ";
+        let sample_r = format!("W · {}", max_count.max(1));
+        let wl = WidgetText::from(design::mono_bold(sample_l, 8.8_f32))
             .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
             .size()
             .x
             .ceil();
-        // Pill interior width (`text + 9.0`) + `10.0px` left clearance + `14.0px` right clearance
-        // so pills and their 2px hover halos stay cleanly clear of `x=0` and `col1.left()`.
-        let max_pill_w_needed = max_pill_text_w + 9.0_f32;
-        return (PEER_GUTTER_LEFT_PAD + max_pill_w_needed + 14.0_f32).clamp(78.0_f32, 96.0_f32);
+        let wr = WidgetText::from(design::mono_bold(&sample_r, 8.8_f32))
+            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
+            .size()
+            .x
+            .ceil();
+        // 2 × (4px dot + 2.5px gap) + 10px interior pad + 10px left pad + 12px right clearance
+        let max_pill_w_needed = wl + wr + (PEER_DOT_DIAM + 2.5_f32) * 2.0_f32 + 11.0_f32;
+        return (PEER_GUTTER_LEFT_PAD + max_pill_w_needed + 13.0_f32).clamp(86.0_f32, 110.0_f32);
     }
 
     let has_self_loop = scoped_personas.iter().any(|person| {
@@ -124,7 +299,7 @@ fn place_peer_pill_rect(
     let collides = |cand: Rect| -> bool {
         placed_pills.iter().any(|r| {
             (r.center().y - cand.center().y).abs() < PEER_PILL_MIN_DY
-                || r.expand(2.0_f32).intersects(cand)
+                || r.expand(2.5_f32).intersects(cand)
         })
     };
 
@@ -207,6 +382,53 @@ struct PeerArc<'a> {
     dir_a_to_b: bool,
 }
 
+enum ActivePeerRelay<'a> {
+    LiveIntent {
+        from: &'a str,
+        to: &'a str,
+        forward: bool,
+        work_id: Option<&'a str>,
+        snippet: Option<&'a str>,
+    },
+    Hottest {
+        handoff: &'a HottestHandoff,
+        forward: bool,
+    },
+}
+
+impl<'a> ActivePeerRelay<'a> {
+    fn from_id(&self) -> &'a str {
+        match *self {
+            Self::LiveIntent { from, .. } => from,
+            Self::Hottest { handoff, .. } => handoff.from.as_str(),
+        }
+    }
+
+    fn to_id(&self) -> &'a str {
+        match *self {
+            Self::LiveIntent { to, .. } => to,
+            Self::Hottest { handoff, .. } => handoff.to.as_str(),
+        }
+    }
+
+    fn forward(&self) -> bool {
+        match *self {
+            Self::LiveIntent { forward, .. } | Self::Hottest { forward, .. } => forward,
+        }
+    }
+
+    fn work_hint(&self) -> Option<&'a str> {
+        match *self {
+            Self::LiveIntent { work_id, .. } => work_id,
+            Self::Hottest { handoff, .. } => (!handoff.work_id.is_empty()).then_some(handoff.work_id.as_str()),
+        }
+    }
+
+    fn is_live_intent(&self) -> bool {
+        matches!(self, Self::LiveIntent { .. })
+    }
+}
+
 fn peer_initial(model: &StageModel, id: &str) -> char {
     model
         .label(id)
@@ -217,40 +439,161 @@ fn peer_initial(model: &StageModel, id: &str) -> char {
         .unwrap_or('?')
 }
 
-fn shape_peer_pill(
-    ui: &Ui,
-    from_init: char,
-    to_init: char,
-    count: u32,
-    max_w: f32,
+/// Shaped dual-dot peer pill layout: `●A ↔ ●B · N` (resting) or `●A → ●B · N` (active relay).
+#[derive(Clone)]
+struct DualDotPill {
+    left_galley: Arc<egui::Galley>,
+    right_galley: Arc<egui::Galley>,
+    pill_w: f32,
+    pill_h: f32,
     pad_x: f32,
-) -> Arc<egui::Galley> {
-    let full = format!("{from_init}→{to_init} ×{count}");
-    let g_full = WidgetText::from(design::mono_bold(&full, 9.0_f32)).into_galley(
-        ui,
-        Some(TextWrapMode::Extend),
-        f32::INFINITY,
-        TextStyle::Small,
-    );
-    if g_full.size().x + pad_x <= max_w {
-        return g_full;
+    dot_gap: f32,
+    mid_gap: f32,
+}
+
+fn shape_dual_dot_pill(
+    ui: &Ui,
+    first_init: char,
+    second_init: char,
+    directional: bool,
+    count_label: &str,
+    max_w: f32,
+    dark: bool,
+) -> DualDotPill {
+    let key = PeerPillCacheKey {
+        first_init,
+        second_init,
+        directional,
+        count_label: count_label.to_owned(),
+        max_w_px: max_w.round() as i32,
+        dark,
+        galley_epoch: theme::galley_epoch(ui.ctx()),
+    };
+    if let Some(hit) = PEER_PILL_CACHE.with(|cell| cell.borrow().get(&key).cloned()) {
+        return hit;
     }
-    let tight = format!("{from_init}→{to_init}×{count}");
-    let g_tight = WidgetText::from(design::mono_bold(&tight, 8.6_f32)).into_galley(
-        ui,
-        Some(TextWrapMode::Extend),
-        f32::INFINITY,
-        TextStyle::Small,
-    );
-    if g_tight.size().x + pad_x <= max_w {
-        return g_tight;
+
+    let sym = if directional { "→" } else { "↔" };
+    let candidates: [(String, String, f32, f32, f32, f32); 3] = [
+        // Spacious: `●A ↔ ●B · N`
+        (
+            format!("{first_init} {sym}"),
+            format!("{second_init} · {count_label}"),
+            8.8_f32,
+            5.0_f32,
+            2.5_f32,
+            3.0_f32,
+        ),
+        // Tight: `●A↔●B·N`
+        (
+            format!("{first_init}{sym}"),
+            format!("{second_init}·{count_label}"),
+            8.4_f32,
+            4.0_f32,
+            2.0_f32,
+            2.0_f32,
+        ),
+        // Ultra-compact: `●↔●·N`
+        (
+            sym.to_owned(),
+            format!("·{count_label}"),
+            8.2_f32,
+            3.5_f32,
+            1.8_f32,
+            1.8_f32,
+        ),
+    ];
+
+    let mut shaped: Option<DualDotPill> = None;
+    for (idx, (l_txt, r_txt, font_sz, pad_x, dot_gap, mid_gap)) in candidates.iter().enumerate() {
+        let lg = WidgetText::from(design::mono_bold(l_txt, *font_sz)).into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Small,
+        );
+        let rg = WidgetText::from(design::mono_bold(r_txt, *font_sz)).into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Small,
+        );
+        let total_w = pad_x * 2.0_f32
+            + PEER_DOT_DIAM
+            + dot_gap
+            + lg.size().x
+            + mid_gap
+            + PEER_DOT_DIAM
+            + dot_gap
+            + rg.size().x;
+        let pill_h = (lg.size().y.max(rg.size().y) + 4.0_f32).clamp(15.5_f32, 18.0_f32);
+        if total_w <= max_w || idx == candidates.len() - 1 {
+            shaped = Some(DualDotPill {
+                left_galley: lg,
+                right_galley: rg,
+                pill_w: total_w.min(max_w).ceil(),
+                pill_h,
+                pad_x: *pad_x,
+                dot_gap: *dot_gap,
+                mid_gap: *mid_gap,
+            });
+            break;
+        }
     }
-    WidgetText::from(design::mono_bold(&tight, 8.6_f32)).into_galley(
-        ui,
-        Some(TextWrapMode::Truncate),
-        (max_w - pad_x).max(12.0_f32),
-        TextStyle::Small,
-    )
+    let result = shaped.expect("non-empty candidate list");
+    PEER_PILL_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= PEER_PILL_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
+    });
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_dual_dot_pill_contents(
+    painter: &egui::Painter,
+    pill_rect: Rect,
+    pill: &DualDotPill,
+    dot_a_col: Color32,
+    dot_b_col: Color32,
+    text_ink: Color32,
+) {
+    let cy = pill_rect.center().y;
+    let content_w = PEER_DOT_DIAM
+        + pill.dot_gap
+        + pill.left_galley.size().x
+        + pill.mid_gap
+        + PEER_DOT_DIAM
+        + pill.dot_gap
+        + pill.right_galley.size().x;
+    let mut x = (pill_rect.center().x - content_w * 0.5_f32).max(pill_rect.left() + pill.pad_x * 0.5_f32);
+
+    // Dot A (4px colored persona dot)
+    painter.circle_filled(pos2(x + PEER_DOT_R, cy), PEER_DOT_R, dot_a_col);
+    x += PEER_DOT_DIAM + pill.dot_gap;
+
+    // Left text (`A ↔` or `A →`)
+    let lsz = pill.left_galley.size();
+    painter.galley(
+        pos2(x, cy - lsz.y * 0.5_f32),
+        Arc::clone(&pill.left_galley),
+        text_ink,
+    );
+    x += lsz.x + pill.mid_gap;
+
+    // Dot B (4px colored persona dot)
+    painter.circle_filled(pos2(x + PEER_DOT_R, cy), PEER_DOT_R, dot_b_col);
+    x += PEER_DOT_DIAM + pill.dot_gap;
+
+    // Right text (`B · N`)
+    let rsz = pill.right_galley.size();
+    painter.galley(
+        pos2(x, cy - rsz.y * 0.5_f32),
+        Arc::clone(&pill.right_galley),
+        text_ink,
+    );
 }
 
 pub(super) fn paint_right_arrowhead(
@@ -268,6 +611,295 @@ pub(super) fn paint_right_arrowhead(
     painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
+/// Origin pearl painted at the sender's departure port on the active/latest peer relay.
+fn paint_origin_pearl(painter: &egui::Painter, center: Pos2, tone: Color32, alpha: f32, dark: bool) {
+    painter.circle_filled(center, 2.85_f32, tone.gamma_multiply(alpha));
+    let core = if dark {
+        Color32::from_rgba_unmultiplied(250, 246, 238, (220.0_f32 * alpha) as u8)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, (235.0_f32 * alpha) as u8)
+    };
+    painter.circle_filled(center, 1.15_f32, core);
+}
+
+/// Determine whether a peer collaboration arc belongs primarily to an Evening Tea social room.
+fn arc_is_social_tea(
+    view: &View,
+    id_a: &str,
+    id_b: &str,
+    last_seq: i64,
+    work_hint: Option<&str>,
+) -> bool {
+    let model = view.model;
+    if let Some(wid) = work_hint {
+        if let Some(w) = model.work(wid) {
+            return w.is_social();
+        }
+    }
+    if last_seq > 0 {
+        if let Some(entry) = model.entry(last_seq) {
+            if let Some(w) = model.work(&entry.work) {
+                return w.is_social();
+            }
+        }
+    }
+    if let Some(wid) = view.scope_work {
+        if let Some(w) = model.work(wid) {
+            return w.is_social();
+        }
+    }
+    let shares_open_social = model.works.iter().any(|w| {
+        w.is_open()
+            && w.is_social()
+            && (w.members.iter().any(|m| m == id_a) || w.invited_members.iter().any(|m| m == id_a))
+            && (w.members.iter().any(|m| m == id_b) || w.invited_members.iter().any(|m| m == id_b))
+    });
+    let shares_open_task = model.works.iter().any(|w| {
+        w.is_open()
+            && !w.is_social()
+            && (w.members.iter().any(|m| m == id_a) || w.invited_members.iter().any(|m| m == id_a))
+            && (w.members.iter().any(|m| m == id_b) || w.invited_members.iter().any(|m| m == id_b))
+    });
+    shares_open_social && !shares_open_task
+}
+
+/// Single-draw-call directional sender→recipient gradient Bézier ribbon `egui::Mesh`.
+/// Falls back cleanly to a single `CubicBezierShape` on `software_gl`.
+#[allow(clippy::too_many_arguments)]
+fn paint_gradient_bezier_ribbon(
+    painter: &egui::Painter,
+    ctrl: [Pos2; 4],
+    width: f32,
+    col_start: Color32,
+    col_end: Color32,
+    segments: usize,
+    soft_gl: bool,
+) {
+    if soft_gl {
+        paint_bezier_solid(
+            painter,
+            ctrl,
+            Stroke::new(width, col_start.lerp_to_gamma(col_end, 0.55_f32)),
+        );
+        return;
+    }
+    let steps = segments.max(10);
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve((steps + 1) * 2);
+    mesh.indices.reserve(steps * 6);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let pt = cubic_bezier_point(ctrl, t);
+        let tang = cubic_bezier_tangent(ctrl, t);
+        let len = tang.length();
+        let normal = if len > 1e-4_f32 {
+            vec2(-tang.y / len, tang.x / len)
+        } else {
+            vec2(0.0_f32, 1.0_f32)
+        };
+        let half_w = width * (0.44_f32 + 0.14_f32 * t);
+        let col = col_start.lerp_to_gamma(col_end, t);
+        mesh.colored_vertex(pt + normal * half_w, col);
+        mesh.colored_vertex(pt - normal * half_w, col);
+    }
+    for i in 0..steps as u32 {
+        let r0 = i * 2;
+        let r1 = r0 + 2;
+        mesh.add_triangle(r0, r0 + 1, r1 + 1);
+        mesh.add_triangle(r0, r1 + 1, r1);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Single-draw-call tapered comet packet + recipient rim-ripple flash on arrival.
+/// Eliminates the `rem_euclid` tail-wraparound teleport bug completely: `cycle_t` runs
+/// over `[0.0, 1.24)` and tail samples are strictly clamped to `[0.0, 1.0]`.
+#[allow(clippy::too_many_arguments)]
+fn paint_bezier_comet(
+    painter: &egui::Painter,
+    ctrl: [Pos2; 4],
+    col_start: Color32,
+    col_end: Color32,
+    cycle_t: f32,
+    forward: bool,
+    tail_len: f32,
+    intensity: f32,
+    soft_gl: bool,
+) {
+    let dst_pt = if forward { ctrl[3] } else { ctrl[0] };
+
+    // Arrival rim-ripple flash when head crosses destination (`1.0 <= cycle_t < 1.24`)
+    if cycle_t >= 1.0_f32 && !soft_gl {
+        let u = ((cycle_t - 1.0_f32) / 0.24_f32).clamp(0.0_f32, 1.0_f32);
+        let fade = (1.0_f32 - u) * (1.0_f32 - u) * intensity;
+        if fade > 0.02_f32 {
+            let r = 3.2_f32 + 10.5_f32 * u;
+            painter.circle_stroke(
+                dst_pt,
+                r,
+                Stroke::new(1.3_f32, col_end.gamma_multiply(0.72_f32 * fade)),
+            );
+        }
+    }
+
+    let head_u = cycle_t.min(1.0_f32);
+    let tail_u = (cycle_t - tail_len).max(0.0_f32);
+    if head_u <= tail_u + 0.005_f32 {
+        return;
+    }
+
+    let map_t = |u: f32| if forward { u } else { 1.0_f32 - u };
+    let head_pt = cubic_bezier_point(ctrl, map_t(head_u));
+
+    if soft_gl {
+        if cycle_t < 1.0_f32 {
+            let head_col = col_start.lerp_to_gamma(col_end, head_u);
+            painter.circle_filled(
+                head_pt,
+                2.6_f32,
+                head_col.gamma_multiply(0.92_f32 * intensity),
+            );
+        }
+        return;
+    }
+
+    // Build ONE tapered ribbon `egui::Mesh` over 10 segments (zero wraparound teleport)
+    const SEGS: usize = 10;
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve((SEGS + 1) * 2);
+    mesh.indices.reserve(SEGS * 6);
+    for i in 0..=SEGS {
+        let frac = i as f32 / SEGS as f32; // 0 = tail tip, 1 = comet head
+        let u = egui::lerp(tail_u..=head_u, frac);
+        let t = map_t(u);
+        let pt = cubic_bezier_point(ctrl, t);
+        let tang = cubic_bezier_tangent(ctrl, t);
+        let len = tang.length();
+        let normal = if len > 1e-4_f32 {
+            vec2(-tang.y / len, tang.x / len)
+        } else {
+            vec2(0.0_f32, 1.0_f32)
+        };
+        let half_w = 0.25_f32 + 2.45_f32 * frac * frac;
+        let alpha = (frac * frac) * 0.92_f32 * intensity;
+        let col = col_start.lerp_to_gamma(col_end, u).gamma_multiply(alpha);
+        mesh.colored_vertex(pt + normal * half_w, col);
+        mesh.colored_vertex(pt - normal * half_w, col);
+    }
+    for i in 0..SEGS as u32 {
+        let r0 = i * 2;
+        let r1 = r0 + 2;
+        mesh.add_triangle(r0, r0 + 1, r1 + 1);
+        mesh.add_triangle(r0, r1 + 1, r1);
+    }
+    painter.add(Shape::mesh(mesh));
+
+    // Crisp luminous core bead at head while in flight
+    if cycle_t < 1.0_f32 {
+        let env =
+            (cycle_t / 0.08_f32).min(1.0_f32) * ((1.0_f32 - cycle_t) / 0.08_f32).min(1.0_f32);
+        painter.circle_filled(
+            head_pt,
+            1.45_f32,
+            Color32::from_rgba_unmultiplied(255, 253, 245, (230.0_f32 * env * intensity) as u8),
+        );
+    }
+}
+
+/// Real-data-only constructive clash detector between two peers.
+fn detect_peer_clash(view: &View, id_a: &str, id_b: &str) -> Option<String> {
+    // 1. Direct dissent vs endorse on any active shared agreement
+    for work in view.model.works.iter().filter(|w| w.is_open()) {
+        for ag in work
+            .agreements
+            .iter()
+            .filter(|a| a.is_active() && a.dissented > 0)
+        {
+            let pos_a = ag
+                .member_positions
+                .iter()
+                .find(|(p, _)| p == id_a)
+                .map(|(_, s)| s.as_str());
+            let pos_b = ag
+                .member_positions
+                .iter()
+                .find(|(p, _)| p == id_b)
+                .map(|(_, s)| s.as_str());
+            if matches!(
+                (pos_a, pos_b),
+                (Some("dissent"), Some("endorse")) | (Some("endorse"), Some("dissent"))
+            ) {
+                return Some(format!("Dissented on agreement “{}”", clip(&ag.title, 48)));
+            }
+        }
+    }
+    // 2. Peer review concern or flow problem between the pair
+    let (ab, ba) = view.flow.pair_summary(id_a, id_b);
+    if ab.is_some_and(|e| e.problem_count > 0) || ba.is_some_and(|e| e.problem_count > 0) {
+        return Some("Constructive tension / review issue raised between peers".to_owned());
+    }
+    for d in view.model.deliveries.iter() {
+        let concern = (d.owner == id_a
+            && d.peer_review_items
+                .iter()
+                .any(|(r, v, _, _)| r == id_b && v.eq_ignore_ascii_case("concern")))
+            || (d.owner == id_b
+                && d.peer_review_items
+                    .iter()
+                    .any(|(r, v, _, _)| r == id_a && v.eq_ignore_ascii_case("concern")));
+        if concern {
+            return Some(format!("Peer review concern on “{}”", clip(&d.title, 44)));
+        }
+    }
+    // 3. Strong behavioral temperament opposition on live 12-axis inclinations
+    if let (Some(pa), Some(pb)) = (view.model.persona(id_a), view.model.persona(id_b)) {
+        let n = pa.radar_live.len().min(pb.radar_live.len());
+        if n >= 6 {
+            let mut sum_l1 = 0.0_f32;
+            let mut opposing = 0usize;
+            for i in 0..n {
+                let va = pa.radar_live[i].1;
+                let vb = pb.radar_live[i].1;
+                sum_l1 += (va - vb).abs();
+                if va * vb < -0.15_f32 {
+                    opposing += 1;
+                }
+            }
+            let mean_l1 = sum_l1 / n as f32;
+            if mean_l1 >= 0.65_f32 && opposing >= 3 {
+                return Some(format!(
+                    "Temperament divergence (mean Δ {mean_l1:.2}, {opposing} opposing axes)"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Brass/coral rotated `≠` constructive-clash diamond painted at `center`.
+fn paint_clash_diamond(painter: &egui::Painter, center: Pos2, p: theme::Palette, dark: bool) {
+    let r = 6.2_f32;
+    let tone = p.amber.lerp_to_gamma(super::CORAL_ISSUE, 0.52_f32);
+    let fill = p
+        .panel
+        .lerp_to_gamma(tone, if dark { 0.34_f32 } else { 0.22_f32 });
+    let ink = p.ink_on(tone, fill);
+    let pts = vec![
+        pos2(center.x, center.y - r),
+        pos2(center.x + r, center.y),
+        pos2(center.x, center.y + r),
+        pos2(center.x - r, center.y),
+    ];
+    painter.add(Shape::convex_polygon(pts, fill, Stroke::new(1.05_f32, ink)));
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        "≠",
+        FontId::monospace(8.8_f32),
+        ink,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_self_iteration_loops(
     painter: &egui::Painter,
@@ -281,6 +913,7 @@ fn paint_self_iteration_loops(
     p: theme::Palette,
     dark: bool,
 ) {
+    let soft_gl = design::is_software_gl();
     for &(pid, rect) in persona_order {
         let person = scoped_by_id.get(pid).copied();
         let eff_work = view
@@ -332,7 +965,8 @@ fn paint_self_iteration_loops(
         };
         let loop_col = p.ink(base_col).gamma_multiply(alpha);
 
-        if is_live && is_lit {
+        // Software-GL guard #1: bloom stroke & orb halo skipped on software GL
+        if !soft_gl && is_live && is_lit {
             paint_bezier_solid(
                 painter,
                 ctrl,
@@ -354,7 +988,9 @@ fn paint_self_iteration_loops(
             let t = ((time * 0.65_f64 + phase_for(pid)) % 1.0_f64) as f32;
             let pt = cubic_bezier_point(ctrl, t);
             let orb_col = p.ink(base_col);
-            painter.circle_filled(pt, 4.0_f32, orb_col.gamma_multiply(0.22_f32));
+            if !soft_gl {
+                painter.circle_filled(pt, 4.0_f32, orb_col.gamma_multiply(0.22_f32));
+            }
             painter.circle_filled(pt, 2.0_f32, orb_col.gamma_multiply(0.95_f32));
         }
     }
@@ -395,12 +1031,15 @@ pub(super) fn paint_peer_arcs(
         );
         return;
     }
+    let soft_gl = design::is_software_gl();
     let model = view.model;
     let visible_idx: BTreeMap<&str, (usize, Rect)> = persona_order
         .iter()
         .enumerate()
         .map(|(i, &(id, rect))| (id, (i, rect)))
         .collect();
+    let visible_ids: HashSet<&str> = visible_idx.keys().copied().collect();
+
     let mut arcs: Vec<PeerArc<'_>> = Vec::new();
     for (i, &(id_a, rect_a)) in persona_order.iter().enumerate() {
         let Some(&person_a) = scoped_by_id.get(id_a) else {
@@ -437,8 +1076,50 @@ pub(super) fn paint_peer_arcs(
         }
     }
 
-    // Use the dedicated peer-to-peer handoff tracker so broadcast/user messages
-    // never wipe out the active inter-persona relay arc.
+    // Collect ALL live in-flight peer intents so multiple interacting pairs light up
+    // immediately with simultaneous traveling comets.
+    let live_intents = detect_live_peer_intents(view, scoped_personas, &visible_ids);
+    for intent in &live_intents {
+        if let (Some(&(i_from, r_from)), Some(&(i_to, r_to))) =
+            (visible_idx.get(intent.from), visible_idx.get(intent.to))
+        {
+            let (idx_a, idx_b, id_a, id_b, rect_a, rect_b) = if i_from < i_to {
+                (
+                    i_from,
+                    i_to,
+                    persona_order[i_from].0,
+                    persona_order[i_to].0,
+                    r_from,
+                    r_to,
+                )
+            } else {
+                (
+                    i_to,
+                    i_from,
+                    persona_order[i_to].0,
+                    persona_order[i_from].0,
+                    r_to,
+                    r_from,
+                )
+            };
+            if !arcs.iter().any(|a| a.idx_a == idx_a && a.idx_b == idx_b) {
+                arcs.push(PeerArc {
+                    idx_a,
+                    idx_b,
+                    id_a,
+                    id_b,
+                    rect_a,
+                    rect_b,
+                    count: 1,
+                    last_seq: 0,
+                    snippet: intent.snippet,
+                    dir_a_to_b: i_from < i_to,
+                });
+            }
+        }
+    }
+
+    // Dedicated peer-to-peer handoff tracker so broadcast/user messages never wipe out active relays.
     let flow_hottest = view.flow.hottest_peer_handoff_for(view.scope_work);
     if let Some(h) = flow_hottest {
         if h.from != h.to {
@@ -447,9 +1128,23 @@ pub(super) fn paint_peer_arcs(
                 visible_idx.get(h.to.as_str()),
             ) {
                 let (idx_a, idx_b, id_a, id_b, rect_a, rect_b) = if i_from < i_to {
-                    (i_from, i_to, persona_order[i_from].0, persona_order[i_to].0, r_from, r_to)
+                    (
+                        i_from,
+                        i_to,
+                        persona_order[i_from].0,
+                        persona_order[i_to].0,
+                        r_from,
+                        r_to,
+                    )
                 } else {
-                    (i_to, i_from, persona_order[i_to].0, persona_order[i_from].0, r_to, r_from)
+                    (
+                        i_to,
+                        i_from,
+                        persona_order[i_to].0,
+                        persona_order[i_from].0,
+                        r_to,
+                        r_from,
+                    )
                 };
                 if !arcs.iter().any(|a| a.idx_a == idx_a && a.idx_b == idx_b) {
                     arcs.push(PeerArc {
@@ -485,45 +1180,164 @@ pub(super) fn paint_peer_arcs(
         return;
     }
 
-    let hottest_match: Option<(usize, &HottestHandoff, bool)> = flow_hottest.and_then(|h| {
+    // Map every arc to its live in-flight relay or hottest handoff (supports multiple simultaneous live relays!)
+    let mut active_relays: BTreeMap<usize, ActivePeerRelay<'_>> = BTreeMap::new();
+    for intent in &live_intents {
+        if let Some((idx, forward)) = arcs.iter().enumerate().find_map(|(idx, arc)| {
+            if intent.from == arc.id_a && intent.to == arc.id_b {
+                Some((idx, true))
+            } else if intent.from == arc.id_b && intent.to == arc.id_a {
+                Some((idx, false))
+            } else {
+                None
+            }
+        }) {
+            active_relays.entry(idx).or_insert(ActivePeerRelay::LiveIntent {
+                from: intent.from,
+                to: intent.to,
+                forward,
+                work_id: intent.work_id,
+                snippet: intent.snippet,
+            });
+        }
+    }
+    let hottest_arc_idx: Option<usize> = flow_hottest.and_then(|h| {
         arcs.iter().enumerate().find_map(|(idx, arc)| {
             if h.from == arc.id_a && h.to == arc.id_b {
-                Some((idx, h, true))
+                active_relays.entry(idx).or_insert(ActivePeerRelay::Hottest {
+                    handoff: h,
+                    forward: true,
+                });
+                Some(idx)
             } else if h.from == arc.id_b && h.to == arc.id_a {
-                Some((idx, h, false))
+                active_relays.entry(idx).or_insert(ActivePeerRelay::Hottest {
+                    handoff: h,
+                    forward: false,
+                });
+                Some(idx)
             } else {
                 None
             }
         })
     });
-    let hottest_arc_idx = hottest_match.map(|(idx, _, _)| idx);
 
-    // Identify top 6 strongest pairs for apex count pills
-    let mut ranked: Vec<usize> = (0..arcs.len()).collect();
-    ranked.sort_by(|&a, &b| arcs[b].count.cmp(&arcs[a].count));
-    let top_pill_indices: BTreeSet<usize> = ranked.iter().copied().take(MAX_PEER_PILLS).collect();
-
-    // Paint weaker arcs first, strongest later, and the illuminated hottest handoff arc LAST on top
-    let mut draw_order: Vec<usize> = (0..arcs.len()).collect();
-    draw_order.sort_by(|&a, &b| {
+    // Identify the top 2 active/recent peer strands for full luminous opacity + permanent pills.
+    // All remaining historical arcs are softly ghosted at 10% opacity with NO permanent pill wall
+    // (revealing full chords & pills cleanly on hover or focus).
+    let mut recency_ranked: Vec<usize> = (0..arcs.len()).collect();
+    recency_ranked.sort_by(|&a, &b| {
+        let a_live = active_relays.get(&a).is_some_and(ActivePeerRelay::is_live_intent);
+        let b_live = active_relays.get(&b).is_some_and(ActivePeerRelay::is_live_intent);
         let a_hot = hottest_arc_idx == Some(a);
         let b_hot = hottest_arc_idx == Some(b);
-        a_hot.cmp(&b_hot).then_with(|| arcs[a].count.cmp(&arcs[b].count))
+        b_live
+            .cmp(&a_live)
+            .then_with(|| b_hot.cmp(&a_hot))
+            .then_with(|| arcs[b].last_seq.cmp(&arcs[a].last_seq))
+            .then_with(|| arcs[b].count.cmp(&arcs[a].count))
+    });
+    let mut luminous_arc_indices: BTreeSet<usize> = recency_ranked
+        .iter()
+        .copied()
+        .take(MAX_LUMINOUS_PEER_ARCS)
+        .collect();
+    for (&idx, relay) in &active_relays {
+        if relay.is_live_intent() {
+            luminous_arc_indices.insert(idx);
+        }
+    }
+
+    // Stagger per-card left-edge anchor ports vertically (±8px around card.center().y)
+    // ordered by target index so curves never collide on one pixel or cross near the edge.
+    let mut ports_by_persona: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
+    for (idx, arc) in arcs.iter().enumerate() {
+        ports_by_persona
+            .entry(arc.id_a)
+            .or_default()
+            .push((idx, arc.idx_b));
+        ports_by_persona
+            .entry(arc.id_b)
+            .or_default()
+            .push((idx, arc.idx_a));
+    }
+    let mut port_dy: BTreeMap<(usize, &str), f32> = BTreeMap::new();
+    for (pid, mut list) in ports_by_persona {
+        list.sort_by_key(|&(arc_idx, target_idx)| (target_idx, arc_idx));
+        let n = list.len();
+        let rect_h = visible_idx.get(pid).map_or(48.0_f32, |(_, r)| r.height());
+        let spread = if rect_h <= 1.0_f32 {
+            8.0_f32
+        } else {
+            8.0_f32.min((rect_h * 0.28_f32).max(3.0_f32))
+        };
+        for (slot, (arc_idx, _)) in list.into_iter().enumerate() {
+            let dy = if n <= 1 {
+                0.0_f32
+            } else {
+                let frac = slot as f32 / (n - 1) as f32;
+                egui::lerp(-spread..=spread, frac)
+            };
+            port_dy.insert((arc_idx, pid), dy);
+        }
+    }
+
+    // Paint ghosted historical arcs first, luminous resting arcs next, active relays LAST on top
+    let mut draw_order: Vec<usize> = (0..arcs.len()).collect();
+    draw_order.sort_by(|&a, &b| {
+        let a_active = active_relays.contains_key(&a);
+        let b_active = active_relays.contains_key(&b);
+        let a_lum = luminous_arc_indices.contains(&a);
+        let b_lum = luminous_arc_indices.contains(&b);
+        a_active
+            .cmp(&b_active)
+            .then_with(|| a_lum.cmp(&b_lum))
+            .then_with(|| arcs[a].count.cmp(&arcs[b].count))
     });
 
     let is_slim_rail = layout_is_slim_rail(layout);
     let mut placed_pills: Vec<Rect> = Vec::new();
-    let mut pill_specs: Vec<(usize, [Pos2; 4], Color32, bool)> = Vec::new();
-    let mut hottest_pill_spec: Option<(usize, [Pos2; 4], &HottestHandoff, bool, Color32, Color32, bool, f32)> = None;
-    let mut hottest_spark: Option<([Pos2; 4], Color32, bool)> = None;
+    let mut dash_pts: Vec<Pos2> = Vec::new();
+
+    struct RestingPillSpec {
+        idx: usize,
+        ctrl: [Pos2; 4],
+        col_a: Color32,
+        col_b: Color32,
+        blended: Color32,
+        endpoint_lit: bool,
+        luminous: bool,
+        is_invited: bool,
+        is_tea: bool,
+        clash: Option<String>,
+    }
+
+    struct ActivePillSpec<'a> {
+        idx: usize,
+        ctrl: [Pos2; 4],
+        relay: &'a ActivePeerRelay<'a>,
+        from_base: Color32,
+        to_base: Color32,
+        from_col: Color32,
+        to_col: Color32,
+        endpoint_lit: bool,
+        stroke_w: f32,
+        bloom_dampen: f32,
+        is_tea: bool,
+        clash: Option<String>,
+    }
+
+    let mut pill_specs: Vec<RestingPillSpec> = Vec::new();
+    let mut active_pill_specs: Vec<ActivePillSpec<'_>> = Vec::new();
+    let mut active_comets: Vec<([Pos2; 4], Color32, Color32, bool, f32, f64, f64)> = Vec::new();
 
     for idx in draw_order {
         let arc = &arcs[idx];
-        let p0 = pos2(arc.rect_a.left(), arc.rect_a.center().y);
-        let p3 = pos2(arc.rect_b.left(), arc.rect_b.center().y);
+        let dy_a = port_dy.get(&(idx, arc.id_a)).copied().unwrap_or(0.0_f32);
+        let dy_b = port_dy.get(&(idx, arc.id_b)).copied().unwrap_or(0.0_f32);
+        let p0 = pos2(arc.rect_a.left(), arc.rect_a.center().y + dy_a);
+        let p3 = pos2(arc.rect_b.left(), arc.rect_b.center().y + dy_b);
         let anchor_x = p0.x.min(p3.x);
         // For a symmetric horizontal-tangent cubic Bézier, apex X at t=0.5 is `anchor_x - 0.75 * depth`.
-        // Bound the apex strictly inside the gutter so curves never clip off the left edge.
         let max_excursion = if is_slim_rail {
             18.0_f32.min((anchor_x - (layout.gutter_x0 + 5.0_f32)).max(8.0_f32))
         } else {
@@ -534,98 +1348,247 @@ pub(super) fn paint_peer_arcs(
         } else {
             let span = arc.idx_b.saturating_sub(arc.idx_a) as f32;
             let stagger = ((arc.idx_a % 3) as f32) * 0.05_f32;
-            (0.48_f32 + 0.17_f32 * (span - 1.0_f32).min(3.0_f32) + stagger).clamp(0.48_f32, 0.96_f32)
+            (0.48_f32 + 0.17_f32 * (span - 1.0_f32).min(3.0_f32) + stagger)
+                .clamp(0.48_f32, 0.96_f32)
         };
         let depth = (max_excursion * frac) / 0.75_f32;
         let ctrl = [p0, pos2(p0.x - depth, p0.y), pos2(p3.x - depth, p3.y), p3];
 
-        let col_a = p.ink(view.color(arc.id_a));
-        let col_b = p.ink(view.color(arc.id_b));
-        let blended = col_a.lerp_to_gamma(col_b, 0.5_f32);
+        let person_a = scoped_by_id.get(arc.id_a).copied();
+        let person_b = scoped_by_id.get(arc.id_b).copied();
+        let both_paused = person_a.is_some_and(|pr| pr.state == NowState::Paused)
+            && person_b.is_some_and(|pr| pr.state == NowState::Paused);
+        let bloom_dampen = if both_paused { 0.50_f32 } else { 1.0_f32 };
+        let is_invited = person_a.is_some_and(|pr| pr.state == NowState::Invited)
+            || person_b.is_some_and(|pr| pr.state == NowState::Invited);
 
+        let raw_col_a = view.color(arc.id_a);
+        let raw_col_b = view.color(arc.id_b);
+        let col_a = p.ink(raw_col_a);
+        let col_b = p.ink(raw_col_b);
+
+        // Fix `V→S ×7` focus leak: on Focus::Work / Focus::Delivery / Focus::Outcome require
+        // BOTH endpoints to be lit (`a_lit && b_lit`); only use `a_lit || b_lit` on Focus::Persona.
         let a_lit = active_lit.has_persona(arc.id_a);
         let b_lit = active_lit.has_persona(arc.id_b);
-        let endpoint_lit = !active_lit.is_empty() && (a_lit || b_lit);
+        let endpoint_lit = if active_lit.is_empty() {
+            false
+        } else if matches!(focus, Focus::Persona(_)) {
+            a_lit || b_lit
+        } else {
+            a_lit && b_lit
+        };
         let dimmed = !active_lit.is_empty() && !endpoint_lit;
+
         let stroke_w = if is_slim_rail {
             0.95_f32 + (arc.count as f32).ln().clamp(0.0_f32, 1.15_f32)
         } else {
-            1.2_f32 + (arc.count as f32).ln().clamp(0.0_f32, 2.2_f32)
+            1.15_f32 + (arc.count as f32).ln().clamp(0.0_f32, 2.0_f32)
         };
 
-        if let Some((hot_idx, h, forward)) = hottest_match {
-            if hot_idx == idx {
-                let from_base = view.color(&h.from);
-                let from_col = p.ink(from_base);
-                let handoff_col = from_col.lerp_to_gamma(p.ink(TEAL), 0.35_f32);
-                let inner_alpha = if endpoint_lit {
-                    0.94_f32
-                } else if dimmed {
-                    if dark { 0.22_f32 } else { 0.30_f32 }
-                } else if dark {
-                    0.82_f32
-                } else {
-                    0.88_f32
-                };
-                let bloom_alpha = if dimmed { 0.06_f32 } else { 0.16_f32 };
+        let clash = detect_peer_clash(view, arc.id_a, arc.id_b);
 
-                // Optical bloom + crisp inner directional stroke
+        if let Some(relay) = active_relays.get(&idx) {
+            let forward = relay.forward();
+            let is_tea = arc_is_social_tea(view, arc.id_a, arc.id_b, arc.last_seq, relay.work_hint());
+            let from_base = view.color(relay.from_id());
+            let to_base = view.color(relay.to_id());
+            let accent_lift = if is_tea { p.ink(p.amber) } else { p.ink(TEAL) };
+            let from_col = p
+                .ink(from_base)
+                .lerp_to_gamma(accent_lift, if is_tea { 0.34_f32 } else { 0.25_f32 });
+            let to_col = p
+                .ink(to_base)
+                .lerp_to_gamma(accent_lift, if is_tea { 0.34_f32 } else { 0.25_f32 });
+
+            let inner_alpha = if relay.is_live_intent() && !dimmed {
+                0.96_f32
+            } else if endpoint_lit {
+                0.94_f32
+            } else if dimmed {
+                if dark { 0.14_f32 } else { 0.22_f32 }
+            } else if both_paused {
+                if dark { 0.56_f32 } else { 0.64_f32 }
+            } else if dark {
+                0.84_f32
+            } else {
+                0.88_f32
+            };
+            let bloom_alpha = (if dimmed { 0.04_f32 } else { 0.16_f32 }) * bloom_dampen;
+
+            // Software-GL guard #2: optical bloom skipped on software GL, dampened 50% when both Paused
+            if !soft_gl && bloom_alpha > 0.01_f32 {
+                let bloom_col = from_col.lerp_to_gamma(to_col, 0.5_f32);
                 paint_bezier_solid(
                     painter,
                     ctrl,
-                    Stroke::new(stroke_w + 3.4_f32, handoff_col.gamma_multiply(bloom_alpha)),
+                    Stroke::new(stroke_w + 3.2_f32, bloom_col.gamma_multiply(bloom_alpha)),
                 );
-                paint_bezier_solid(
-                    painter,
-                    ctrl,
-                    Stroke::new((stroke_w + 0.35_f32).max(1.8_f32), handoff_col.gamma_multiply(inner_alpha)),
-                );
-
-                // Origin dot at sender port + crisp 6×5px filled directional arrowhead at recipient port (`to`)
-                let (from_pt, to_pt) = if forward { (p0, p3) } else { (p3, p0) };
-                painter.circle_filled(
-                    from_pt,
-                    2.5_f32,
-                    handoff_col.gamma_multiply(inner_alpha.max(0.35_f32)),
-                );
-                paint_right_arrowhead(
-                    painter,
-                    pos2(to_pt.x - 0.5_f32, to_pt.y),
-                    6.0_f32,
-                    2.5_f32,
-                    handoff_col.gamma_multiply(if dimmed { 0.38_f32 } else { 0.96_f32 }),
-                );
-
-                if !dimmed {
-                    hottest_spark = Some((ctrl, handoff_col, forward));
-                }
-                hottest_pill_spec = Some((idx, ctrl, h, forward, from_base, handoff_col, endpoint_lit, stroke_w));
-                continue;
             }
+
+            let active_w = (stroke_w + 0.35_f32).max(1.8_f32);
+            let (c_start, c_end) = if forward {
+                (
+                    from_col.gamma_multiply(inner_alpha),
+                    to_col.gamma_multiply(inner_alpha),
+                )
+            } else {
+                (
+                    to_col.gamma_multiply(inner_alpha),
+                    from_col.gamma_multiply(inner_alpha),
+                )
+            };
+            if is_invited {
+                sample_bezier_into(ctrl, 24, &mut dash_pts);
+                painter.extend(Shape::dashed_line(
+                    &dash_pts,
+                    Stroke::new(active_w, p.ink(p.amber).gamma_multiply(inner_alpha)),
+                    5.0_f32,
+                    3.5_f32,
+                ));
+            } else {
+                paint_gradient_bezier_ribbon(painter, ctrl, active_w, c_start, c_end, 18, soft_gl);
+            }
+
+            // Active / latest relay: origin pearl at sender + SINGLE filled arrowhead at receiver
+            let (from_pt, to_pt) = if forward { (p0, p3) } else { (p3, p0) };
+            paint_origin_pearl(painter, from_pt, from_col, inner_alpha.max(0.35_f32), dark);
+            paint_right_arrowhead(
+                painter,
+                pos2(to_pt.x - 0.5_f32, to_pt.y),
+                6.0_f32,
+                2.5_f32,
+                to_col.gamma_multiply(if dimmed { 0.30_f32 } else { 0.96_f32 }),
+            );
+
+            if !dimmed {
+                let speed = if relay.is_live_intent() { 0.52_f64 } else { 0.38_f64 };
+                active_comets.push((
+                    ctrl,
+                    from_col,
+                    to_col,
+                    forward,
+                    if relay.is_live_intent() {
+                        1.0_f32
+                    } else {
+                        0.92_f32 * bloom_dampen
+                    },
+                    speed,
+                    phase_for(relay.from_id()),
+                ));
+            }
+            active_pill_specs.push(ActivePillSpec {
+                idx,
+                ctrl,
+                relay,
+                from_base,
+                to_base,
+                from_col,
+                to_col,
+                endpoint_lit,
+                stroke_w,
+                bloom_dampen,
+                is_tea,
+                clash,
+            });
+            continue;
         }
+
+        // Non-active peer bond: top-2 recent/focus-lit arcs render at crisp luminous opacity;
+        // older historical bonds softly ghost at 10% opacity with NO permanent pill wall.
+        let is_luminous = luminous_arc_indices.contains(&idx) || endpoint_lit;
+        let is_tea = arc_is_social_tea(view, arc.id_a, arc.id_b, arc.last_seq, None);
+        let warm = p.ink(p.amber);
+        let draw_col_a = if is_invited {
+            warm
+        } else if is_tea {
+            col_a.lerp_to_gamma(warm, 0.38_f32)
+        } else {
+            col_a
+        };
+        let draw_col_b = if is_invited {
+            warm
+        } else if is_tea {
+            col_b.lerp_to_gamma(warm, 0.38_f32)
+        } else {
+            col_b
+        };
+        let blended = draw_col_a.lerp_to_gamma(draw_col_b, 0.5_f32);
 
         let alpha = if endpoint_lit {
-            0.85_f32
-        } else if dimmed {
-            if dark { 0.10_f32 } else { 0.18_f32 }
+            0.84_f32
+        } else if dimmed || !is_luminous {
+            // Softly ghost historical / unfocused arcs at ~10% opacity
+            if dark { 0.10_f32 } else { 0.16_f32 }
+        } else if both_paused {
+            if dark { 0.28_f32 } else { 0.36_f32 }
+        } else if is_tea {
+            if dark { 0.44_f32 } else { 0.52_f32 }
         } else if dark {
-            0.28_f32
+            0.38_f32
         } else {
-            0.40_f32
+            0.48_f32
         };
-        let stroke = Stroke::new(stroke_w, blended.gamma_multiply(alpha));
 
-        paint_bezier_solid(painter, ctrl, stroke);
-        painter.circle_filled(p0, 2.2_f32, blended.gamma_multiply(alpha.max(0.25_f32)));
-        painter.circle_filled(p3, 2.2_f32, blended.gamma_multiply(alpha.max(0.25_f32)));
-        // Directional chevron along standard peer arcs so collaboration direction reads clearly
-        let chev_col = blended.gamma_multiply((alpha * 1.25_f32).clamp(0.28_f32, 0.92_f32));
-        paint_right_arrowhead(painter, pos2(p0.x - 0.5_f32, p0.y), 4.0_f32, 1.8_f32, chev_col);
-        paint_right_arrowhead(painter, pos2(p3.x - 0.5_f32, p3.y), 4.0_f32, 1.8_f32, chev_col);
-
-        if is_slim_rail || top_pill_indices.contains(&idx) {
-            pill_specs.push((idx, ctrl, blended, endpoint_lit));
+        let draw_w = if is_luminous { stroke_w } else { 1.0_f32 };
+        if is_invited {
+            sample_bezier_into(ctrl, 24, &mut dash_pts);
+            painter.extend(Shape::dashed_line(
+                &dash_pts,
+                Stroke::new(draw_w, warm.gamma_multiply(alpha.max(0.45_f32))),
+                4.5_f32,
+                3.5_f32,
+            ));
+        } else {
+            paint_gradient_bezier_ribbon(
+                painter,
+                ctrl,
+                draw_w,
+                draw_col_a.gamma_multiply(alpha),
+                draw_col_b.gamma_multiply(alpha),
+                16,
+                soft_gl,
+            );
         }
+
+        // Subtle circular port pins (`r = 2.0`) at resting endpoints; on luminous top-2 bonds
+        // show a single directional chevron ONLY at the latest recipient port (never both ends!).
+        let pin_alpha = if is_luminous {
+            alpha.max(0.32_f32)
+        } else {
+            alpha.max(0.14_f32)
+        };
+        if is_luminous && !dimmed {
+            let (src_pt, dst_pt, src_col, dst_col) = if arc.dir_a_to_b {
+                (p0, p3, draw_col_a, draw_col_b)
+            } else {
+                (p3, p0, draw_col_b, draw_col_a)
+            };
+            painter.circle_filled(src_pt, 2.0_f32, src_col.gamma_multiply(pin_alpha));
+            paint_right_arrowhead(
+                painter,
+                pos2(dst_pt.x - 0.5_f32, dst_pt.y),
+                4.8_f32,
+                2.0_f32,
+                dst_col.gamma_multiply((alpha * 1.25_f32).clamp(0.35_f32, 0.88_f32)),
+            );
+        } else {
+            painter.circle_filled(p0, 2.0_f32, draw_col_a.gamma_multiply(pin_alpha));
+            painter.circle_filled(p3, 2.0_f32, draw_col_b.gamma_multiply(pin_alpha));
+        }
+
+        pill_specs.push(RestingPillSpec {
+            idx,
+            ctrl,
+            col_a: raw_col_a,
+            col_b: raw_col_b,
+            blended,
+            endpoint_lit,
+            luminous: is_luminous && !dimmed,
+            is_invited,
+            is_tea,
+            clash,
+        });
     }
 
     // Tucked left-gutter `↻` self-iteration loops cleanly inside peer arcs
@@ -642,102 +1605,117 @@ pub(super) fn paint_peer_arcs(
         dark,
     );
 
-    // Live directional conversation spark along the hottest peer arc (kinetic ONLY when animating; 0.0 Hz idle!)
+    // Simultaneous live directional tapered comets along ALL active peer relays (ZERO rem_euclid teleport!)
     if animating {
-        if let Some((ctrl, spark_col, forward)) = hottest_spark {
-            let u = ((time * 0.36_f64) % 1.0_f64) as f32;
-            let t = if forward { u } else { 1.0_f32 - u };
-            let env = (u / 0.10_f32).min(1.0_f32) * ((1.0_f32 - u) / 0.10_f32).min(1.0_f32);
-            let trail_u = (u - 0.055_f32).rem_euclid(1.0_f32);
-            let trail_t = if forward { trail_u } else { 1.0_f32 - trail_u };
-            let trail_env =
-                (trail_u / 0.10_f32).min(1.0_f32) * ((1.0_f32 - trail_u) / 0.10_f32).min(1.0_f32);
-            let trail_pt = cubic_bezier_point(ctrl, trail_t);
-            painter.circle_filled(
-                trail_pt,
-                3.6_f32,
-                spark_col.gamma_multiply(0.14_f32 * trail_env),
-            );
-            painter.circle_filled(
-                trail_pt,
-                1.8_f32,
-                spark_col.gamma_multiply(0.55_f32 * trail_env),
-            );
-            let pt = cubic_bezier_point(ctrl, t);
-            painter.circle_filled(pt, 5.8_f32, spark_col.gamma_multiply(0.22_f32 * env));
-            painter.circle_filled(pt, 2.9_f32, spark_col.gamma_multiply(0.95_f32 * env));
-            painter.circle_filled(
-                pt,
-                1.2_f32,
-                Color32::from_rgba_unmultiplied(255, 255, 255, (215.0_f32 * env) as u8),
+        for (ctrl, col_start, col_end, forward, intensity, speed, phase) in active_comets {
+            let cycle_t = ((time * speed + phase) % 1.24_f64) as f32;
+            paint_bezier_comet(
+                painter,
+                ctrl,
+                col_start,
+                col_end,
+                cycle_t,
+                forward,
+                0.20_f32,
+                intensity,
+                soft_gl,
             );
         }
     }
 
     if is_slim_rail {
-        // Slim Delta Rail mode (`CHANGES` view): suppress text pills so crushed/truncated `L…`
-        // labels never paint over persona card borders; keep thin curves inside the narrow gutter
-        // with crisp apex hover tooltips (`Lyra → Kestrel ×10`) and click-to-inspect.
+        // Slim Delta Rail mode (`CHANGES` view): suppress text pills so crushed labels never paint
+        // over persona card borders; keep thin curves inside the narrow gutter with apex hover tips.
         let mut placed_hits: Vec<Rect> = Vec::new();
-        if let Some((idx, ctrl, h, forward, _from_base, handoff_col, _endpoint_lit, stroke_w)) =
-            hottest_pill_spec
-        {
-            let arc = &arcs[idx];
+        for spec in &active_pill_specs {
+            let arc = &arcs[spec.idx];
             if let Some(hit_rect) = place_slim_arc_hit(
-                ctrl,
+                spec.ctrl,
                 layout.gutter_x0,
                 layout.col1.left(),
                 layout.body_clip,
                 &placed_hits,
             ) {
                 placed_hits.push(hit_rect);
+                let hit_id = match spec.relay {
+                    ActivePeerRelay::Hottest { handoff, .. } => {
+                        ui.id().with(("peer-hottest-rail-arc", handoff.relay_id))
+                    }
+                    ActivePeerRelay::LiveIntent { from, to, .. } => {
+                        ui.id().with(("peer-live-rail-arc", *from, *to))
+                    }
+                };
                 let resp = ui
-                    .interact(
-                        hit_rect,
-                        ui.id().with(("peer-hottest-rail-arc", h.relay_id)),
-                        Sense::click(),
-                    )
+                    .interact(hit_rect, hit_id, Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
                 let hovered = resp.hovered();
                 let resp = if hovered {
-                    paint_bezier_solid(
+                    // Software-GL guard #3: slim-rail hover bloom skipped on software GL
+                    if !soft_gl {
+                        let bloom_col = spec.from_col.lerp_to_gamma(spec.to_col, 0.5_f32);
+                        paint_bezier_solid(
+                            painter,
+                            spec.ctrl,
+                            Stroke::new(
+                                spec.stroke_w + 3.0_f32,
+                                bloom_col.gamma_multiply(0.24_f32 * spec.bloom_dampen),
+                            ),
+                        );
+                    }
+                    let (cs, ce) = if spec.relay.forward() {
+                        (spec.from_col, spec.to_col)
+                    } else {
+                        (spec.to_col, spec.from_col)
+                    };
+                    paint_gradient_bezier_ribbon(
                         painter,
-                        ctrl,
-                        Stroke::new(stroke_w + 3.0_f32, handoff_col.gamma_multiply(0.24_f32)),
+                        spec.ctrl,
+                        (spec.stroke_w + 0.6_f32).max(1.8_f32),
+                        cs,
+                        ce,
+                        18,
+                        soft_gl,
                     );
-                    paint_bezier_solid(
-                        painter,
-                        ctrl,
-                        Stroke::new(
-                            (stroke_w + 0.6_f32).max(1.8_f32),
-                            handoff_col.gamma_multiply(0.96_f32),
-                        ),
-                    );
-                    let to_pt = if forward { ctrl[3] } else { ctrl[0] };
+                    let to_pt = if spec.relay.forward() {
+                        spec.ctrl[3]
+                    } else {
+                        spec.ctrl[0]
+                    };
                     paint_right_arrowhead(
                         painter,
                         pos2(to_pt.x - 0.5_f32, to_pt.y),
                         5.2_f32,
                         2.2_f32,
-                        handoff_col,
+                        spec.to_col,
                     );
-                    painter.circle_filled(hit_rect.center(), 3.2_f32, handoff_col);
+                    painter.circle_filled(hit_rect.center(), 3.2_f32, spec.from_col);
                     if tooltips_allowed(ui, view) {
-                        let from_name = model.label(&h.from);
-                        let to_name = model.label(&h.to);
-                        let snip = h.snippet.trim();
-                        let tip = if !snip.is_empty() {
-                            format!(
-                                "{from_name} → {to_name} ×{}\n{}\nClick to inspect in Flow & Outputs",
-                                arc.count,
-                                clip(snip, 140),
-                            )
-                        } else {
-                            format!(
-                                "{from_name} → {to_name} ×{}\nClick to inspect in Flow & Outputs",
-                                arc.count,
-                            )
+                        let from_name = model.label(spec.relay.from_id());
+                        let to_name = model.label(spec.relay.to_id());
+                        let mut tip = match spec.relay {
+                            ActivePeerRelay::Hottest { handoff, .. } => {
+                                let snip = handoff.snippet.trim();
+                                if !snip.is_empty() {
+                                    format!(
+                                        "{from_name} → {to_name} · {} exchanges\n{}\nClick to inspect in Flow & Outputs",
+                                        arc.count,
+                                        clip(snip, 140),
+                                    )
+                                } else {
+                                    format!(
+                                        "{from_name} → {to_name} · {} exchanges\nClick to inspect in Flow & Outputs",
+                                        arc.count,
+                                    )
+                                }
+                            }
+                            ActivePeerRelay::LiveIntent { snippet, .. } => match snippet {
+                                Some(s) => format!("{from_name} → {to_name} (live)\n{}", clip(s, 140)),
+                                None => format!("{from_name} → {to_name} (live)"),
+                            },
                         };
+                        if let Some(ref c) = spec.clash {
+                            tip.push_str(&format!("\n≠ {c}"));
+                        }
                         resp.on_hover_text(tip)
                     } else {
                         resp
@@ -746,24 +1724,26 @@ pub(super) fn paint_peer_arcs(
                     resp
                 };
                 if resp.clicked() {
-                    actions.push(Action::InspectFlowRelay {
-                        relay_id: h.relay_id,
-                        expand: false,
-                    });
+                    match spec.relay {
+                        ActivePeerRelay::Hottest { handoff, .. } => {
+                            actions.push(Action::InspectFlowRelay {
+                                relay_id: handoff.relay_id,
+                                expand: false,
+                            });
+                        }
+                        ActivePeerRelay::LiveIntent { from, .. } => {
+                            *focus = Focus::Persona((*from).to_owned());
+                        }
+                    }
                 }
             }
         }
 
-        pill_specs.sort_by(|a, b| arcs[b.0].count.cmp(&arcs[a.0].count));
-        for (idx, ctrl, blended, _endpoint_lit) in pill_specs {
-            let arc = &arcs[idx];
-            let (src_id, dst_id) = if arc.dir_a_to_b {
-                (arc.id_a, arc.id_b)
-            } else {
-                (arc.id_b, arc.id_a)
-            };
+        pill_specs.sort_by(|a, b| arcs[b.idx].count.cmp(&arcs[a.idx].count));
+        for spec in pill_specs {
+            let arc = &arcs[spec.idx];
             let Some(hit_rect) = place_slim_arc_hit(
-                ctrl,
+                spec.ctrl,
                 layout.gutter_x0,
                 layout.col1.left(),
                 layout.body_clip,
@@ -782,25 +1762,43 @@ pub(super) fn paint_peer_arcs(
             let hovered = resp.hovered();
             let resp = if hovered {
                 let hover_w = 1.3_f32 + (arc.count as f32).ln().clamp(0.0_f32, 1.8_f32);
-                paint_bezier_solid(
+                paint_gradient_bezier_ribbon(
                     painter,
-                    ctrl,
-                    Stroke::new(hover_w, blended.gamma_multiply(0.90_f32)),
+                    spec.ctrl,
+                    hover_w,
+                    p.ink(spec.col_a).gamma_multiply(0.90_f32),
+                    p.ink(spec.col_b).gamma_multiply(0.90_f32),
+                    16,
+                    soft_gl,
                 );
-                painter.circle_filled(ctrl[0], 2.4_f32, blended.gamma_multiply(0.92_f32));
-                painter.circle_filled(ctrl[3], 2.4_f32, blended.gamma_multiply(0.92_f32));
-                painter.circle_filled(hit_rect.center(), 3.0_f32, blended.gamma_multiply(0.95_f32));
+                let (src_pt, dst_pt, src_c, dst_c) = if arc.dir_a_to_b {
+                    (spec.ctrl[0], spec.ctrl[3], p.ink(spec.col_a), p.ink(spec.col_b))
+                } else {
+                    (spec.ctrl[3], spec.ctrl[0], p.ink(spec.col_b), p.ink(spec.col_a))
+                };
+                painter.circle_filled(src_pt, 2.2_f32, src_c.gamma_multiply(0.92_f32));
+                paint_right_arrowhead(
+                    painter,
+                    pos2(dst_pt.x - 0.5_f32, dst_pt.y),
+                    5.0_f32,
+                    2.1_f32,
+                    dst_c.gamma_multiply(0.95_f32),
+                );
+                painter.circle_filled(hit_rect.center(), 3.0_f32, spec.blended.gamma_multiply(0.95_f32));
                 if tooltips_allowed(ui, view) {
-                    let from_name = model.label(src_id);
-                    let to_name = model.label(dst_id);
-                    let tip = match arc.snippet.filter(|s| !s.trim().is_empty()) {
+                    let label_a = model.label(arc.id_a);
+                    let label_b = model.label(arc.id_b);
+                    let mut tip = match arc.snippet.filter(|s| !s.trim().is_empty()) {
                         Some(snip) => format!(
-                            "{from_name} → {to_name} ×{}\nLatest: \"{}\"",
+                            "{label_a} ↔ {label_b} · {} exchanges\nLatest: \"{}\"",
                             arc.count,
                             clip(snip, 140)
                         ),
-                        None => format!("{from_name} → {to_name} ×{}", arc.count),
+                        None => format!("{label_a} ↔ {label_b} · {} exchanges", arc.count),
                     };
+                    if let Some(ref c) = spec.clash {
+                        tip.push_str(&format!("\n≠ {c}"));
+                    }
                     resp.on_hover_text(tip)
                 } else {
                     resp
@@ -808,7 +1806,7 @@ pub(super) fn paint_peer_arcs(
             } else {
                 resp
             };
-            if resp.clicked() {
+            if resp.clicked() && arc.last_seq > 0 {
                 *focus = Focus::Event(arc.last_seq);
             }
         }
@@ -819,30 +1817,44 @@ pub(super) fn paint_peer_arcs(
         .iter()
         .map(|(_, r)| r.left())
         .fold(layout.col1.left() + super::COL_INSET_X, f32::min);
-    let pill_min_x = layout.gutter_x0 + PEER_GUTTER_LEFT_PAD;
-    let pill_right_limit =
-        (card_left - PEER_GUTTER_CARD_PAD).min(layout.col1.left() - 6.0_f32);
+    // Guarantee pills remain >= 10px clear of left viewport edge AND clearly left of Col 1 cards
+    let pill_min_x = (layout.gutter_x0 + PEER_GUTTER_LEFT_PAD)
+        .max(ui.clip_rect().left() + PEER_GUTTER_LEFT_PAD);
+    let pill_right_limit = (card_left - PEER_GUTTER_CARD_PAD).min(layout.col1.left() - 6.0_f32);
     let max_pill_w = (pill_right_limit - pill_min_x).max(0.0_f32);
-    if max_pill_w < 20.0_f32 {
+    if max_pill_w < 24.0_f32 {
         return;
     }
+    let opaque_canvas = Color32::from_rgb(p.canvas.r(), p.canvas.g(), p.canvas.b());
 
-    // Priority Pass 0: Place the illuminated hottest-handoff exchange badge (`S→V ×N`, full `From → To` in hover tooltip)
-    let mut hottest_pill_to_paint: Option<(Rect, Arc<egui::Galley>, Color32, bool)> = None;
-    if let Some((idx, ctrl, h, forward, from_base, handoff_col, endpoint_lit, stroke_w)) = hottest_pill_spec {
-        let arc = &arcs[idx];
-        let from_init = peer_initial(model, &h.from);
-        let to_init = peer_initial(model, &h.to);
-        let hot_max_w = max_pill_w;
-        let galley = shape_peer_pill(ui, from_init, to_init, arc.count, hot_max_w, 8.0_f32);
-        let pill_w = (galley.size().x + 8.0_f32).min(hot_max_w);
-        let pill_h = (galley.size().y + 4.0_f32).clamp(16.0_f32, 18.0_f32);
-        let pill_max_x = (pill_right_limit - pill_w).max(pill_min_x);
+    // Priority Pass 0: Place illuminated active/live relay badges (`●A → ●B · N`)
+    struct ActivePillPaint {
+        rect: Rect,
+        pill: DualDotPill,
+        from_base: Color32,
+        to_base: Color32,
+        bright: bool,
+        bloom_dampen: f32,
+        is_tea: bool,
+        clash_pt: Option<Pos2>,
+    }
+    let mut active_pills_to_paint: Vec<ActivePillPaint> = Vec::with_capacity(active_pill_specs.len());
+    for spec in &active_pill_specs {
+        let arc = &arcs[spec.idx];
+        let from_init = peer_initial(model, spec.relay.from_id());
+        let to_init = peer_initial(model, spec.relay.to_id());
+        let count_lbl = if spec.relay.is_live_intent() && arc.count <= 1 {
+            "live".to_owned()
+        } else {
+            arc.count.to_string()
+        };
+        let pill = shape_dual_dot_pill(ui, from_init, to_init, true, &count_lbl, max_pill_w, dark);
+        let pill_max_x = (pill_right_limit - pill.pill_w).max(pill_min_x);
 
         let chosen_rect = place_peer_pill_rect(
-            ctrl,
-            pill_w,
-            pill_h,
+            spec.ctrl,
+            pill.pill_w,
+            pill.pill_h,
             pill_min_x,
             pill_max_x,
             layout.body_clip,
@@ -850,36 +1862,78 @@ pub(super) fn paint_peer_arcs(
         );
         if let Some(pill_rect) = chosen_rect {
             placed_pills.push(pill_rect);
+            let pill_id = match spec.relay {
+                ActivePeerRelay::Hottest { handoff, .. } => {
+                    ui.id().with(("peer-hottest-pill", handoff.relay_id))
+                }
+                ActivePeerRelay::LiveIntent { from, to, .. } => {
+                    ui.id().with(("peer-live-pill", *from, *to))
+                }
+            };
             let resp = ui
-                .interact(
-                    pill_rect,
-                    ui.id().with(("peer-hottest-pill", h.relay_id)),
-                    Sense::click(),
-                )
+                .interact(pill_rect, pill_id, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             let hovered = resp.hovered();
             let resp = if hovered {
-                // Re-stroke arc & arrowhead vividly on hover before painting pills
-                paint_bezier_solid(
+                // Software-GL guard #4a: pill hover bloom skipped on software GL
+                if !soft_gl {
+                    let bloom_col = spec.from_col.lerp_to_gamma(spec.to_col, 0.5_f32);
+                    paint_bezier_solid(
+                        painter,
+                        spec.ctrl,
+                        Stroke::new(
+                            spec.stroke_w + 4.0_f32,
+                            bloom_col.gamma_multiply(0.24_f32 * spec.bloom_dampen),
+                        ),
+                    );
+                }
+                let (cs, ce) = if spec.relay.forward() {
+                    (spec.from_col, spec.to_col)
+                } else {
+                    (spec.to_col, spec.from_col)
+                };
+                paint_gradient_bezier_ribbon(
                     painter,
-                    ctrl,
-                    Stroke::new(stroke_w + 4.0_f32, handoff_col.gamma_multiply(0.24_f32)),
+                    spec.ctrl,
+                    (spec.stroke_w + 0.6_f32).max(2.1_f32),
+                    cs,
+                    ce,
+                    18,
+                    soft_gl,
                 );
-                paint_bezier_solid(
-                    painter,
-                    ctrl,
-                    Stroke::new((stroke_w + 0.6_f32).max(2.1_f32), handoff_col.gamma_multiply(0.98_f32)),
-                );
-                let to_pt = if forward { ctrl[3] } else { ctrl[0] };
+                let (from_pt, to_pt) = if spec.relay.forward() {
+                    (spec.ctrl[0], spec.ctrl[3])
+                } else {
+                    (spec.ctrl[3], spec.ctrl[0])
+                };
+                paint_origin_pearl(painter, from_pt, spec.from_col, 0.98_f32, dark);
                 paint_right_arrowhead(
                     painter,
                     pos2(to_pt.x - 0.5_f32, to_pt.y),
                     6.0_f32,
                     2.5_f32,
-                    handoff_col,
+                    spec.to_col,
                 );
                 if tooltips_allowed(ui, view) {
-                    resp.on_hover_text(format_handoff_tooltip(view, h))
+                    let mut tip = match spec.relay {
+                        ActivePeerRelay::Hottest { handoff, .. } => {
+                            format_handoff_tooltip(view, handoff)
+                        }
+                        ActivePeerRelay::LiveIntent {
+                            from, to, snippet, ..
+                        } => {
+                            let fnm = model.label(from);
+                            let tnm = model.label(to);
+                            match snippet {
+                                Some(s) => format!("{fnm} → {tnm} (composing live)\n{}", clip(s, 160)),
+                                None => format!("{fnm} → {tnm} (composing live)"),
+                            }
+                        }
+                    };
+                    if let Some(ref c) = spec.clash {
+                        tip.push_str(&format!("\n≠ {c}"));
+                    }
+                    resp.on_hover_text(tip)
                 } else {
                     resp
                 }
@@ -887,36 +1941,66 @@ pub(super) fn paint_peer_arcs(
                 resp
             };
             if resp.clicked() {
-                actions.push(Action::InspectFlowRelay {
-                    relay_id: h.relay_id,
-                    expand: false,
-                });
+                match spec.relay {
+                    ActivePeerRelay::Hottest { handoff, .. } => {
+                        actions.push(Action::InspectFlowRelay {
+                            relay_id: handoff.relay_id,
+                            expand: false,
+                        });
+                    }
+                    ActivePeerRelay::LiveIntent { from, .. } => {
+                        *focus = Focus::Persona((*from).to_owned());
+                    }
+                }
             }
-            hottest_pill_to_paint = Some((pill_rect, galley, from_base, hovered || endpoint_lit));
+            let clash_pt = spec.clash.as_ref().and_then(|_| {
+                let c = pos2(pill_rect.right() + 6.0_f32, pill_rect.center().y);
+                (c.x + 6.0_f32 <= pill_right_limit).then_some(c)
+            });
+            active_pills_to_paint.push(ActivePillPaint {
+                rect: pill_rect,
+                pill,
+                from_base: spec.from_base,
+                to_base: spec.to_base,
+                bright: hovered || spec.endpoint_lit || spec.relay.is_live_intent(),
+                bloom_dampen: spec.bloom_dampen,
+                is_tea: spec.is_tea,
+                clash_pt,
+            });
         }
     }
 
-    // Pass 1: Layout remaining apex count pills (strongest first), resolve hover/click, and re-stroke hovered arcs BEFORE painting pills.
-    pill_specs.sort_by(|a, b| arcs[b.0].count.cmp(&arcs[a.0].count));
+    // Pass 1: Layout luminous resting pills (top-2 + focus-lit) permanently, while ghosted
+    // historical arcs get subtle apex hit zones and reveal their chord + pill ONLY on hover!
+    pill_specs.sort_by(|a, b| {
+        b.luminous
+            .cmp(&a.luminous)
+            .then_with(|| arcs[b.idx].last_seq.cmp(&arcs[a.idx].last_seq))
+            .then_with(|| arcs[b.idx].count.cmp(&arcs[a.idx].count))
+    });
+    struct RestingPillPaint {
+        rect: Rect,
+        pill: DualDotPill,
+        col_a: Color32,
+        col_b: Color32,
+        blended: Color32,
+        bright: bool,
+        is_tea: bool,
+        clash_pt: Option<Pos2>,
+    }
     let mut pills_to_paint = Vec::with_capacity(pill_specs.len());
-    for (idx, ctrl, blended, endpoint_lit) in pill_specs {
-        let arc = &arcs[idx];
-        let (src_id, dst_id) = if arc.dir_a_to_b {
-            (arc.id_a, arc.id_b)
-        } else {
-            (arc.id_b, arc.id_a)
-        };
-        let from_init = peer_initial(model, src_id);
-        let to_init = peer_initial(model, dst_id);
-        let galley = shape_peer_pill(ui, from_init, to_init, arc.count, max_pill_w, 7.0_f32);
-        let pill_w = (galley.size().x + 7.0_f32).min(max_pill_w);
-        let pill_h = (galley.size().y + 3.0_f32).max(14.0_f32);
-        let pill_max_x = (pill_right_limit - pill_w).max(pill_min_x);
+    for spec in pill_specs {
+        let arc = &arcs[spec.idx];
+        let init_a = peer_initial(model, arc.id_a);
+        let init_b = peer_initial(model, arc.id_b);
+        let count_lbl = arc.count.to_string();
+        let pill = shape_dual_dot_pill(ui, init_a, init_b, false, &count_lbl, max_pill_w, dark);
+        let pill_max_x = (pill_right_limit - pill.pill_w).max(pill_min_x);
 
         let Some(pill_rect) = place_peer_pill_rect(
-            ctrl,
-            pill_w,
-            pill_h,
+            spec.ctrl,
+            pill.pill_w,
+            pill.pill_h,
             pill_min_x,
             pill_max_x,
             layout.body_clip,
@@ -924,23 +2008,58 @@ pub(super) fn paint_peer_arcs(
         ) else {
             continue;
         };
-        placed_pills.push(pill_rect);
+        if spec.luminous {
+            placed_pills.push(pill_rect);
+        }
 
         let resp = ui
-            .interact(pill_rect, ui.id().with(("peer-arc-pill", arc.id_a, arc.id_b)), Sense::click())
+            .interact(
+                pill_rect,
+                ui.id().with(("peer-arc-pill", arc.id_a, arc.id_b)),
+                Sense::click(),
+            )
             .on_hover_cursor(CursorIcon::PointingHand);
 
         let hovered = resp.hovered();
         let resp = if hovered {
-            // Re-stroke arc vividly on direct pill hover before painting pills (clean Z-order)
-            let hover_w = 1.4_f32 + (arc.count as f32).ln().clamp(0.0_f32, 2.2_f32);
-            paint_bezier_solid(painter, ctrl, Stroke::new(hover_w, blended.gamma_multiply(0.88_f32)));
-            painter.circle_filled(ctrl[0], 2.6_f32, blended.gamma_multiply(0.92_f32));
-            painter.circle_filled(ctrl[3], 2.6_f32, blended.gamma_multiply(0.92_f32));
+            let hover_w = 1.4_f32 + (arc.count as f32).ln().clamp(0.0_f32, 2.0_f32);
+            if spec.is_invited {
+                sample_bezier_into(spec.ctrl, 24, &mut dash_pts);
+                painter.extend(Shape::dashed_line(
+                    &dash_pts,
+                    Stroke::new(hover_w, p.ink(p.amber).gamma_multiply(0.92_f32)),
+                    4.5_f32,
+                    3.5_f32,
+                ));
+            } else {
+                paint_gradient_bezier_ribbon(
+                    painter,
+                    spec.ctrl,
+                    hover_w,
+                    p.ink(spec.col_a).gamma_multiply(0.90_f32),
+                    p.ink(spec.col_b).gamma_multiply(0.90_f32),
+                    16,
+                    soft_gl,
+                );
+            }
+            // Reveal single directional arrowhead at latest recipient + origin dot at sender on hover
+            let (src_pt, dst_pt, src_c, dst_c) = if arc.dir_a_to_b {
+                (spec.ctrl[0], spec.ctrl[3], p.ink(spec.col_a), p.ink(spec.col_b))
+            } else {
+                (spec.ctrl[3], spec.ctrl[0], p.ink(spec.col_b), p.ink(spec.col_a))
+            };
+            painter.circle_filled(src_pt, 2.4_f32, src_c.gamma_multiply(0.94_f32));
+            paint_right_arrowhead(
+                painter,
+                pos2(dst_pt.x - 0.5_f32, dst_pt.y),
+                5.4_f32,
+                2.2_f32,
+                dst_c.gamma_multiply(0.96_f32),
+            );
             if tooltips_allowed(ui, view) {
                 let label_a = model.label(arc.id_a);
                 let label_b = model.label(arc.id_b);
-                let tip = match arc.snippet.filter(|s| !s.trim().is_empty()) {
+                let mut tip = match arc.snippet.filter(|s| !s.trim().is_empty()) {
                     Some(snip) => format!(
                         "{label_a} ↔ {label_b} · {} exchanges\nLatest: \"{}\"",
                         arc.count,
@@ -948,6 +2067,9 @@ pub(super) fn paint_peer_arcs(
                     ),
                     None => format!("{label_a} ↔ {label_b} · {} exchanges", arc.count),
                 };
+                if let Some(ref c) = spec.clash {
+                    tip.push_str(&format!("\n≠ {c}"));
+                }
                 resp.on_hover_text(tip)
             } else {
                 resp
@@ -955,89 +2077,127 @@ pub(super) fn paint_peer_arcs(
         } else {
             resp
         };
-        if resp.clicked() {
+        if resp.clicked() && arc.last_seq > 0 {
             *focus = Focus::Event(arc.last_seq);
         }
-        pills_to_paint.push((pill_rect, galley, blended, endpoint_lit || hovered));
+        // Only paint permanent pills for top-2 luminous/focus-lit arcs OR hovered ghosted arcs!
+        if spec.luminous || hovered {
+            let clash_pt = spec.clash.as_ref().and_then(|_| {
+                let c = pos2(pill_rect.right() + 6.0_f32, pill_rect.center().y);
+                (c.x + 6.0_f32 <= pill_right_limit).then_some(c)
+            });
+            pills_to_paint.push(RestingPillPaint {
+                rect: pill_rect,
+                pill,
+                col_a: spec.col_a,
+                col_b: spec.col_b,
+                blended: spec.blended,
+                bright: spec.endpoint_lit || hovered,
+                is_tea: spec.is_tea,
+                clash_pt,
+            });
+        }
     }
 
-    // Pass 2: Paint standard count apex pills above arc strokes.
-    for (pill_rect, galley, blended, bright) in pills_to_paint {
-        let pill_fill = if bright {
-            p.panel.lerp_to_gamma(blended, if dark { 0.24_f32 } else { 0.14_f32 })
+    // Pass 2: Paint visible resting pills above arc strokes with opaque `p.canvas` knockout halo
+    for rp in pills_to_paint {
+        painter.rect_filled(rp.rect.expand(2.5_f32), CornerRadius::same(10), opaque_canvas);
+
+        let pill_fill = if rp.bright {
+            p.panel
+                .lerp_to_gamma(rp.blended, if dark { 0.22_f32 } else { 0.13_f32 })
+        } else if rp.is_tea {
+            p.panel
+                .lerp_to_gamma(p.amber, if dark { 0.09_f32 } else { 0.055_f32 })
         } else {
             p.panel.lerp_to_gamma(p.field, 0.5_f32)
         };
-        let ink = if bright {
-            p.ink_on(blended, pill_fill)
+        let text_ink = if rp.bright {
+            p.ink_on(rp.blended, pill_fill)
         } else {
             p.ink_on(p.muted, pill_fill)
         };
-        painter.rect_filled(pill_rect, CornerRadius::same(7), pill_fill);
+        let dot_a_ink = p.ink_on(rp.col_a, pill_fill);
+        let dot_b_ink = p.ink_on(rp.col_b, pill_fill);
+
+        painter.rect_filled(rp.rect, CornerRadius::same(8), pill_fill);
         painter.rect_stroke(
-            pill_rect,
-            CornerRadius::same(7),
+            rp.rect,
+            CornerRadius::same(8),
             Stroke::new(
-                if bright { 1.0_f32 } else { 0.75_f32 },
-                blended.gamma_multiply(if bright {
-                    0.85_f32
+                if rp.bright { 1.0_f32 } else { 0.75_f32 },
+                rp.blended.gamma_multiply(if rp.bright {
+                    0.82_f32
                 } else if dark {
-                    0.36_f32
+                    0.34_f32
                 } else {
-                    0.46_f32
+                    0.44_f32
                 }),
             ),
             StrokeKind::Inside,
         );
-        let gsz = galley.size();
-        painter.galley(
-            pos2(
-                pill_rect.center().x - gsz.x * 0.5_f32,
-                pill_rect.center().y - gsz.y * 0.5_f32,
-            ),
-            galley,
-            ink,
-        );
+        paint_dual_dot_pill_contents(painter, rp.rect, &rp.pill, dot_a_ink, dot_b_ink, text_ink);
+        if let Some(cp) = rp.clash_pt {
+            paint_clash_diamond(painter, cp, p, dark);
+        }
     }
 
-    // Pass 3: Paint illuminated hottest-handoff apex pill (`O→F`) cleanly on top with soft halo.
-    if let Some((pill_rect, galley, from_base, hovered_or_lit)) = hottest_pill_to_paint {
-        let halo_col = p.ink(from_base).gamma_multiply(if dark {
-            if hovered_or_lit { 0.22_f32 } else { 0.14_f32 }
-        } else if hovered_or_lit {
-            0.16_f32
-        } else {
-            0.10_f32
-        });
-        painter.rect_filled(pill_rect.expand(2.0_f32), CornerRadius::same(11), halo_col);
+    // Pass 3: Paint active/live directional relay pills cleanly on top with opaque knockout + subtle halo
+    for ap in active_pills_to_paint {
+        painter.rect_filled(ap.rect.expand(2.5_f32), CornerRadius::same(11), opaque_canvas);
 
-        let pill_fill = if hovered_or_lit {
-            p.panel.lerp_to_gamma(from_base, if dark { 0.28_f32 } else { 0.18_f32 })
+        // Software-GL guard #4b: outer tinted glow halo skipped on software GL & dampened when paused
+        if !soft_gl {
+            let halo_alpha = (if dark {
+                if ap.bright { 0.22_f32 } else { 0.14_f32 }
+            } else if ap.bright {
+                0.15_f32
+            } else {
+                0.10_f32
+            }) * ap.bloom_dampen;
+            if halo_alpha > 0.01_f32 {
+                let halo_tone = if ap.is_tea { p.amber } else { ap.from_base };
+                painter.rect_filled(
+                    ap.rect.expand(2.0_f32),
+                    CornerRadius::same(11),
+                    p.ink(halo_tone).gamma_multiply(halo_alpha),
+                );
+            }
+        }
+
+        let tone = if ap.is_tea { p.amber } else { ap.from_base };
+        let pill_fill = if ap.bright {
+            p.panel
+                .lerp_to_gamma(tone, if dark { 0.26_f32 } else { 0.16_f32 })
         } else {
-            widgets::dual_wash(p, dark, from_base)
+            widgets::dual_wash(p, dark, tone)
         };
-        let ink = p.ink_on(from_base, pill_fill);
-        let border_col = if hovered_or_lit {
-            ink
+        let text_ink = p.ink_on(tone, pill_fill);
+        let dot_from_ink = p.ink_on(ap.from_base, pill_fill);
+        let dot_to_ink = p.ink_on(ap.to_base, pill_fill);
+        let border_col = if ap.bright {
+            text_ink
         } else {
-            widgets::dual_border(p, dark, from_base)
+            widgets::dual_border(p, dark, tone)
         };
-        painter.rect_filled(pill_rect, CornerRadius::same(9), pill_fill);
+        painter.rect_filled(ap.rect, CornerRadius::same(9), pill_fill);
         painter.rect_stroke(
-            pill_rect,
+            ap.rect,
             CornerRadius::same(9),
-            Stroke::new(1.25_f32, border_col),
+            Stroke::new(1.2_f32, border_col),
             StrokeKind::Inside,
         );
-        let gsz = galley.size();
-        painter.galley(
-            pos2(
-                pill_rect.center().x - gsz.x * 0.5_f32,
-                pill_rect.center().y - gsz.y * 0.5_f32,
-            ),
-            galley,
-            ink,
+        paint_dual_dot_pill_contents(
+            painter,
+            ap.rect,
+            &ap.pill,
+            dot_from_ink,
+            dot_to_ink,
+            text_ink,
         );
+        if let Some(cp) = ap.clash_pt {
+            paint_clash_diamond(painter, cp, p, dark);
+        }
     }
 }
 
@@ -1049,11 +2209,62 @@ pub(super) struct OutcomePort<'a> {
     lit: bool,
 }
 
+pub(super) struct WorkTerminalSocket<'a> {
+    pub work_id: &'a str,
+    pub pos: Pos2,
+    pub tone: Color32,
+    pub is_live: bool,
+    pub lit: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StrandPosture {
     Active,
     Invited,
     Inactive,
+}
+
+/// Evenly distributed terminal socket Y along a Work / Evening Tea card vertical edge.
+/// Fans strands vertically across `±22px` around `w_rect.center().y` (or slightly wider
+/// when >4 strands land on a tall card), clamped comfortably inside visible card bounds.
+fn distributed_socket_y(w_rect: Rect, idx: usize, count: usize) -> f32 {
+    if count <= 1 || w_rect.height() < 26.0_f32 {
+        return w_rect.center().y;
+    }
+    let max_safe_half = (w_rect.height() * 0.5_f32 - 14.0_f32).max(0.0_f32);
+    let desired_half = 22.0_f32.max(((count.saturating_sub(1)) as f32) * 8.5_f32);
+    let half_span = desired_half.min(max_safe_half);
+    if half_span <= 1.0_f32 {
+        return w_rect.center().y;
+    }
+    let frac = idx as f32 / (count - 1) as f32;
+    w_rect.center().y + egui::lerp(-half_span..=half_span, frac)
+}
+
+/// Machined burnished-brass Work terminal socket eyelet.
+fn paint_brass_terminal_socket(
+    painter: &egui::Painter,
+    pt: Pos2,
+    core_col: Color32,
+    engaged: bool,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let brass = if dark {
+        Color32::from_rgb(212, 166, 90)
+    } else {
+        p.ink(p.amber)
+    };
+    painter.circle_filled(pt, 4.0_f32, p.plinth);
+    painter.circle_stroke(
+        pt,
+        3.3_f32,
+        Stroke::new(
+            if engaged { 1.25_f32 } else { 0.95_f32 },
+            brass.gamma_multiply(if engaged { 0.95_f32 } else { 0.65_f32 }),
+        ),
+    );
+    painter.circle_filled(pt, if engaged { 1.85_f32 } else { 1.45_f32 }, core_col);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1065,7 +2276,7 @@ pub(super) fn paint_persona_work_strands<'a>(
     work_rects: &BTreeMap<&'a str, Rect>,
     outcome_anchors: &BTreeMap<&'a str, Pos2>,
     outcome_ports: &mut Vec<OutcomePort<'a>>,
-    work_center_targeted: &mut HashSet<&'a str>,
+    work_left_sockets: &mut Vec<WorkTerminalSocket<'a>>,
     persona_has_outgoing: &mut HashSet<&'a str>,
     active_lit: &LitSet,
     focus: &Focus,
@@ -1074,9 +2285,10 @@ pub(super) fn paint_persona_work_strands<'a>(
     dark: bool,
 ) {
     let model = view.model;
+    let soft_gl = design::is_software_gl();
     let mut links: BTreeSet<(&'a str, &'a str)> = BTreeSet::new();
 
-    // Derive visible `(persona_id, work_id)` strands directly from visible works + personas (ZERO `model.edges` scan, ZERO String clones!)
+    // Derive visible `(persona_id, work_id)` strands directly from visible works + personas
     for &wid in work_rects.keys() {
         if let Some(work) = model.work(wid) {
             for m in &work.members {
@@ -1118,8 +2330,15 @@ pub(super) fn paint_persona_work_strands<'a>(
         .map(|&pr| (pr.id.as_str(), pr))
         .collect();
 
-    // Order: dimmed/inactive first (0), default middle (1), highlighted/live on top (2)
-    let mut ordered: Vec<(u8, &'a str, &'a str, StrandPosture)> = links
+    struct ResolvedStrand<'a> {
+        layer: u8,
+        pid: &'a str,
+        wid: &'a str,
+        posture: StrandPosture,
+        outcome_target: Option<Pos2>,
+    }
+
+    let mut ordered: Vec<ResolvedStrand<'a>> = links
         .into_iter()
         .filter_map(|(pid, wid)| {
             let person = model
@@ -1159,8 +2378,8 @@ pub(super) fn paint_persona_work_strands<'a>(
                 return None;
             }
 
-            let is_live = posture == StrandPosture::Active
-                && person.is_some_and(|pr| pr.state.is_live());
+            let is_live =
+                posture == StrandPosture::Active && person.is_some_and(|pr| pr.state.is_live());
             let both_lit = active_lit.has_persona(pid) && active_lit.has_work(wid);
             let is_peer_in_persona_focus =
                 matches!(focus, Focus::Persona(fp) if fp.as_str() != pid);
@@ -1175,60 +2394,123 @@ pub(super) fn paint_persona_work_strands<'a>(
             } else {
                 1
             };
-            Some((layer, pid, wid, posture))
+
+            let outcome_target = if posture == StrandPosture::Active {
+                person
+                    .and_then(|pr| pr.active_outcome_id.as_deref())
+                    .filter(|oref| model.outcome(oref).is_some_and(|o| o.work == wid))
+                    .and_then(|oref| outcome_anchors.get(oref).copied())
+            } else {
+                None
+            };
+
+            Some(ResolvedStrand {
+                layer,
+                pid,
+                wid,
+                posture,
+                outcome_target,
+            })
         })
         .collect();
-    ordered.sort_by_key(|(layer, _, _, _)| *layer);
+
+    // Assign vertically distributed left-edge sockets per Work card ordered by source persona Y
+    // so multiple incoming Persona→Work strands fan across `w_rect.left()` (±22px) instead of pinching.
+    let mut non_outcome_by_work: BTreeMap<&'a str, Vec<(&'a str, f32)>> = BTreeMap::new();
+    for s in &ordered {
+        if s.outcome_target.is_none() {
+            if let Some(&p_rect) = persona_rects.get(s.pid) {
+                non_outcome_by_work
+                    .entry(s.wid)
+                    .or_default()
+                    .push((s.pid, p_rect.center().y));
+            }
+        }
+    }
+    let mut left_socket_pos: BTreeMap<(&'a str, &'a str), Pos2> = BTreeMap::new();
+    for (wid, mut peers) in non_outcome_by_work {
+        let Some(&w_rect) = work_rects.get(wid) else {
+            continue;
+        };
+        peers.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        let total = peers.len();
+        for (slot, (pid, _)) in peers.into_iter().enumerate() {
+            let y = distributed_socket_y(w_rect, slot, total);
+            left_socket_pos.insert((pid, wid), pos2(w_rect.left(), y));
+        }
+    }
+
+    ordered.sort_by_key(|s| s.layer);
 
     let mut dash_pts: Vec<Pos2> = Vec::new();
-    for (layer, pid, wid, posture) in ordered {
-        let Some(&p_rect) = persona_rects.get(pid) else { continue };
-        let Some(&w_rect) = work_rects.get(wid) else { continue };
-        persona_has_outgoing.insert(pid);
-        let person = model
-            .persona_in_work(pid, wid)
-            .or_else(|| scoped_by_id.get(pid).copied());
-        let is_live =
-            posture == StrandPosture::Active && person.is_some_and(|pr| pr.state.is_live());
-        let is_acting = posture == StrandPosture::Active
-            && person.is_some_and(|pr| pr.state == NowState::Acting);
-        let is_waiting = posture == StrandPosture::Active
-            && person.is_some_and(|pr| pr.state == NowState::Waiting);
-        let both_lit = active_lit.has_persona(pid) && active_lit.has_work(wid);
-
-        // Outcome-targeted Bézier anchoring: when this active persona has a visible `active_outcome_id`
-        // inside `wid`, land the strand directly on that outcome row's left edge on the Work card.
-        let outcome_target = if posture == StrandPosture::Active {
-            person
-                .and_then(|pr| pr.active_outcome_id.as_deref())
-                .filter(|oref| model.outcome(oref).is_some_and(|o| o.work == wid))
-                .and_then(|oref| outcome_anchors.get(oref).copied())
-        } else {
-            None
+    for s in ordered {
+        let Some(&p_rect) = persona_rects.get(s.pid) else {
+            continue;
         };
+        let Some(&w_rect) = work_rects.get(s.wid) else {
+            continue;
+        };
+        persona_has_outgoing.insert(s.pid);
+        let person = model
+            .persona_in_work(s.pid, s.wid)
+            .or_else(|| scoped_by_id.get(s.pid).copied());
+        let is_social = model.work(s.wid).is_some_and(|w| w.is_social());
+        let is_live =
+            s.posture == StrandPosture::Active && person.is_some_and(|pr| pr.state.is_live());
+        let is_acting = s.posture == StrandPosture::Active
+            && person.is_some_and(|pr| pr.state == NowState::Acting);
+        let is_waiting = s.posture == StrandPosture::Active
+            && person.is_some_and(|pr| pr.state == NowState::Waiting);
+        let both_lit = active_lit.has_persona(s.pid) && active_lit.has_work(s.wid);
+        let lit = active_lit.is_empty() || both_lit;
 
         let start = p_rect.right_center();
-        let end = if let Some(pt) = outcome_target {
+        let end = if let Some(pt) = s.outcome_target {
             outcome_ports.push(OutcomePort {
                 pos: pt,
-                persona_id: pid,
-                work_id: wid,
+                persona_id: s.pid,
+                work_id: s.wid,
                 is_live,
-                lit: active_lit.is_empty() || both_lit,
+                lit,
             });
             pt
         } else {
-            work_center_targeted.insert(wid);
-            w_rect.left_center()
+            let pt = left_socket_pos
+                .get(&(s.pid, s.wid))
+                .copied()
+                .unwrap_or_else(|| w_rect.left_center());
+            let socket_tone = match s.posture {
+                StrandPosture::Invited => p.ink(p.amber),
+                StrandPosture::Inactive => p.muted,
+                StrandPosture::Active => {
+                    let base = p.ink(view.color(s.pid));
+                    if is_live {
+                        base.lerp_to_gamma(p.ink(if is_social { p.amber } else { TEAL }), 0.40_f32)
+                    } else if is_social {
+                        base.lerp_to_gamma(p.ink(p.amber), 0.28_f32)
+                    } else {
+                        base
+                    }
+                }
+            };
+            work_left_sockets.push(WorkTerminalSocket {
+                work_id: s.wid,
+                pos: pt,
+                tone: socket_tone,
+                is_live,
+                lit,
+            });
+            pt
         };
+
         let dx = (end.x - start.x) * 0.48_f32;
         let ctrl = [start, pos2(start.x + dx, start.y), pos2(end.x - dx, end.y), end];
 
-        match posture {
+        match s.posture {
             StrandPosture::Invited => {
                 // Pending invitation: unmistakable dashed amber strand
                 let strand_col = p.ink(p.amber);
-                let (width, alpha) = match layer {
+                let (width, alpha) = match s.layer {
                     2 => (1.9_f32, 0.90_f32),
                     0 => (1.0_f32, if dark { 0.16_f32 } else { 0.24_f32 }),
                     _ => (1.45_f32, if dark { 0.72_f32 } else { 0.78_f32 }),
@@ -1238,62 +2520,100 @@ pub(super) fn paint_persona_work_strands<'a>(
                 painter.extend(Shape::dashed_line(&dash_pts, stroke, 5.0_f32, 3.5_f32));
             }
             StrandPosture::Inactive => {
-                // Declined / departed / retired (only drawn when explicitly focused): faint muted dotted/dashed strand
                 let alpha = if dark { 0.32_f32 } else { 0.42_f32 };
                 let stroke = Stroke::new(1.0_f32, p.muted.gamma_multiply(alpha));
                 sample_bezier_into(ctrl, 24, &mut dash_pts);
                 painter.extend(Shape::dashed_line(&dash_pts, stroke, 2.5_f32, 4.0_f32));
             }
             StrandPosture::Active => {
-                let base_col = p.ink(view.color(pid));
+                let base_col = p.ink(view.color(s.pid));
+                let terminal_hue = if is_social {
+                    p.ink(p.amber)
+                } else if is_live {
+                    p.ink(TEAL)
+                } else {
+                    base_col
+                };
                 let strand_col = if is_live {
-                    base_col.lerp_to_gamma(p.ink(TEAL), 0.45_f32)
+                    base_col.lerp_to_gamma(
+                        p.ink(if is_social { p.amber } else { TEAL }),
+                        0.40_f32,
+                    )
+                } else if is_social {
+                    base_col.lerp_to_gamma(p.ink(p.amber), 0.28_f32)
                 } else {
                     base_col
                 };
 
-                let (width, alpha) = match layer {
-                    2 => (2.2_f32, 0.90_f32),
+                let (width, alpha) = match s.layer {
+                    2 => (2.15_f32, 0.90_f32),
                     0 => (1.0_f32, if dark { 0.12_f32 } else { 0.20_f32 }),
                     _ => (1.3_f32, if dark { 0.48_f32 } else { 0.56_f32 }),
                 };
 
                 let is_selected_strand = *focus != Focus::None && both_lit;
-                let show_under_glow =
-                    layer == 2 && (is_selected_strand || !design::is_software_gl());
-                if show_under_glow {
+                let show_under_glow = s.layer == 2 && (is_selected_strand || !soft_gl);
+                if show_under_glow && !soft_gl {
                     paint_bezier_solid(
                         painter,
                         ctrl,
-                        Stroke::new(width + 3.2_f32, strand_col.gamma_multiply(0.16_f32)),
+                        Stroke::new(width + 3.0_f32, strand_col.gamma_multiply(0.16_f32)),
                     );
                 }
 
                 let stroke = Stroke::new(width, strand_col.gamma_multiply(alpha));
-                if is_waiting && !both_lit && layer != 0 {
+                if is_waiting && !both_lit && s.layer != 0 {
                     sample_bezier_into(ctrl, 22, &mut dash_pts);
                     painter.extend(Shape::dashed_line(&dash_pts, stroke, 4.5_f32, 3.5_f32));
                 } else {
-                    paint_bezier_solid(painter, ctrl, stroke);
+                    paint_gradient_bezier_ribbon(
+                        painter,
+                        ctrl,
+                        width,
+                        base_col.gamma_multiply(alpha),
+                        terminal_hue.gamma_multiply(alpha),
+                        16,
+                        soft_gl,
+                    );
                 }
 
-                // Kinetic energy pulse packets ONLY when live (strict 0.0 Hz idle CPU)
-                if is_live && layer != 0 {
+                // Kinetic tapered comet packets ONLY when live (strict 0.0 Hz idle CPU, ZERO wraparound teleport!)
+                if is_live && s.layer != 0 {
                     let streaming =
                         person.is_some_and(|pr| pr.stream_bytes > 0 || pr.live_draft.is_some());
                     let speed = if is_acting {
-                        0.56_f64
+                        0.58_f64
                     } else if streaming {
-                        0.50_f64
+                        0.52_f64
                     } else {
-                        0.38_f64
+                        0.40_f64
                     };
-                    let phase = phase_for(pid);
-                    let lead_t = ((time * speed + phase) % 1.0_f64) as f32;
-                    paint_strand_pulse_train(painter, ctrl, strand_col, lead_t, 1.0_f32);
+                    let phase = phase_for(s.pid);
+                    let lead_cycle = ((time * speed + phase) % 1.24_f64) as f32;
+                    paint_bezier_comet(
+                        painter,
+                        ctrl,
+                        base_col,
+                        terminal_hue,
+                        lead_cycle,
+                        true,
+                        0.20_f32,
+                        1.0_f32,
+                        soft_gl,
+                    );
                     if streaming || is_acting {
-                        let echo_t = (lead_t + 0.5_f32) % 1.0_f32;
-                        paint_strand_pulse_train(painter, ctrl, strand_col, echo_t, 0.72_f32);
+                        let echo_cycle = ((time * speed + phase + 0.62_f64) % 1.24_f64) as f32;
+                        paint_bezier_comet(
+                            painter,
+                            ctrl,
+                            base_col,
+                            terminal_hue,
+                            echo_cycle,
+                            true,
+                            0.16_f32,
+                            0.68_f32,
+                            soft_gl,
+                        );
                     }
                 }
             }
@@ -1301,59 +2621,41 @@ pub(super) fn paint_persona_work_strands<'a>(
     }
 }
 
-fn paint_strand_pulse_train(
-    painter: &egui::Painter,
-    ctrl: [Pos2; 4],
-    strand_col: Color32,
-    lead_t: f32,
-    intensity: f32,
-) {
-    // 3 staggered packets: leading crisp orb + 2 soft trailing glow halos
-    const PACKETS: [(f32, f32, f32, bool); 3] = [
-        (-0.125_f32, 0.54_f32, 0.42_f32, false),
-        (-0.062_f32, 0.76_f32, 0.72_f32, false),
-        (0.000_f32, 1.00_f32, 1.00_f32, true),
-    ];
-    for (offset, r_scale, a_scale, has_core) in PACKETS {
-        let t = (lead_t + offset).rem_euclid(1.0_f32);
-        let env = ((t / 0.085_f32).min(1.0_f32) * ((1.0_f32 - t) / 0.085_f32).min(1.0_f32))
-            .clamp(0.0_f32, 1.0_f32);
-        if env <= 0.02_f32 {
-            continue;
-        }
-        let pt = cubic_bezier_point(ctrl, t);
-        let alpha = a_scale * intensity * env;
-        painter.circle_filled(
-            pt,
-            7.4_f32 * r_scale,
-            strand_col.gamma_multiply(0.18_f32 * alpha),
-        );
-        painter.circle_filled(
-            pt,
-            3.5_f32 * r_scale,
-            strand_col.gamma_multiply(alpha),
-        );
-        if has_core {
-            painter.circle_filled(
-                pt,
-                1.45_f32 * intensity.max(0.75_f32),
-                Color32::from_rgba_unmultiplied(255, 255, 255, (225.0_f32 * env * intensity) as u8),
-            );
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_work_delivery_strands(
+pub(super) fn paint_work_delivery_strands<'a>(
     painter: &egui::Painter,
-    view: &View,
-    work_rects: &BTreeMap<&str, Rect>,
-    delivery_rects: &[(&str, &str, &str, Rect)],
+    view: &View<'a>,
+    work_rects: &BTreeMap<&'a str, Rect>,
+    delivery_rects: &[(&'a str, &'a str, &'a str, Rect)],
+    work_right_sockets: &mut Vec<WorkTerminalSocket<'a>>,
     active_lit: &LitSet,
     focus: &Focus,
     p: theme::Palette,
     dark: bool,
 ) {
+    // Group visible deliveries by work and sort vertically so right-edge sockets never pinch or cross.
+    let mut by_work: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+    for (i, &(_, wid, _, _)) in delivery_rects.iter().enumerate() {
+        if work_rects.contains_key(wid) {
+            by_work.entry(wid).or_default().push(i);
+        }
+    }
+    let mut start_pos: BTreeMap<usize, Pos2> = BTreeMap::new();
+    for (wid, mut indices) in by_work {
+        let w_rect = work_rects[wid];
+        indices.sort_by(|&a, &b| {
+            delivery_rects[a]
+                .3
+                .center()
+                .y
+                .total_cmp(&delivery_rects[b].3.center().y)
+        });
+        let total = indices.len();
+        for (slot, i) in indices.into_iter().enumerate() {
+            start_pos.insert(i, pos2(w_rect.right(), distributed_socket_y(w_rect, slot, total)));
+        }
+    }
+
     let mut ordered: Vec<(u8, usize)> = delivery_rects
         .iter()
         .enumerate()
@@ -1374,11 +2676,14 @@ pub(super) fn paint_work_delivery_strands(
     let soft_gl = design::is_software_gl();
     let has_focus = *focus != Focus::None;
     for (layer, i) in ordered {
-        let (_, wid, owner_id, d_rect) = delivery_rects[i];
+        let (d_ref, wid, owner_id, d_rect) = delivery_rects[i];
         let Some(&w_rect) = work_rects.get(wid) else {
             continue;
         };
-        let start = w_rect.right_center();
+        let start = start_pos
+            .get(&i)
+            .copied()
+            .unwrap_or_else(|| w_rect.right_center());
         let end = d_rect.left_center();
         let dx = (end.x - start.x) * 0.48_f32;
         let ctrl = [start, pos2(start.x + dx, start.y), pos2(end.x - dx, end.y), end];
@@ -1388,29 +2693,175 @@ pub(super) fn paint_work_delivery_strands(
         } else {
             p.ink(view.color(owner_id))
         };
+        let lit = active_lit.is_empty() || active_lit.has_delivery(d_ref);
+        work_right_sockets.push(WorkTerminalSocket {
+            work_id: wid,
+            pos: start,
+            tone: owner_ink,
+            is_live: false,
+            lit,
+        });
+
         match layer {
             2 => {
-                if has_focus || !soft_gl {
+                if !soft_gl && has_focus {
                     paint_bezier_solid(
                         painter,
                         ctrl,
-                        Stroke::new(4.8_f32, owner_ink.gamma_multiply(0.15_f32)),
+                        Stroke::new(4.6_f32, owner_ink.gamma_multiply(0.15_f32)),
                     );
                 }
-                paint_bezier_solid(
+                paint_gradient_bezier_ribbon(
                     painter,
                     ctrl,
-                    Stroke::new(2.0_f32, owner_ink.gamma_multiply(0.86_f32)),
+                    2.0_f32,
+                    p.ink(p.blue).lerp_to_gamma(owner_ink, 0.5_f32).gamma_multiply(0.86_f32),
+                    owner_ink.gamma_multiply(0.90_f32),
+                    16,
+                    soft_gl,
                 );
             }
             0 => {
                 let alpha = if dark { 0.10_f32 } else { 0.18_f32 };
-                paint_bezier_solid(painter, ctrl, Stroke::new(0.9_f32, owner_ink.gamma_multiply(alpha)));
+                paint_bezier_solid(
+                    painter,
+                    ctrl,
+                    Stroke::new(0.9_f32, owner_ink.gamma_multiply(alpha)),
+                );
             }
             _ => {
                 let alpha = if dark { 0.34_f32 } else { 0.44_f32 };
-                paint_bezier_solid(painter, ctrl, Stroke::new(1.15_f32, owner_ink.gamma_multiply(alpha)));
+                paint_gradient_bezier_ribbon(
+                    painter,
+                    ctrl,
+                    1.2_f32,
+                    p.ink(p.blue).lerp_to_gamma(owner_ink, 0.55_f32).gamma_multiply(alpha),
+                    owner_ink.gamma_multiply(alpha),
+                    14,
+                    soft_gl,
+                );
             }
+        }
+    }
+}
+
+/// Warm amber/speaker-tinted Bezier speaker threads connecting Col 2 Evening Tea Hearth card's
+/// right edge to Col 3 Room Exchanges (including live `"Composing at the table…"` cards!).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_social_exchange_strands<'a>(
+    painter: &egui::Painter,
+    view: &View<'a>,
+    work_rects: &BTreeMap<&'a str, Rect>,
+    social_exchange_rects: &[(&'a str, &'a str, i64, Rect)],
+    work_right_sockets: &mut Vec<WorkTerminalSocket<'a>>,
+    active_lit: &LitSet,
+    time: f64,
+    animating: bool,
+    p: theme::Palette,
+    dark: bool,
+) {
+    if social_exchange_rects.is_empty() {
+        return;
+    }
+    let soft_gl = design::is_software_gl();
+    let mut by_work: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+    for (i, &(wid, _, _, _)) in social_exchange_rects.iter().enumerate() {
+        if work_rects.contains_key(wid) {
+            by_work.entry(wid).or_default().push(i);
+        }
+    }
+    for (wid, mut indices) in by_work {
+        let w_rect = work_rects[wid];
+        indices.sort_by(|&a, &b| {
+            social_exchange_rects[a]
+                .3
+                .center()
+                .y
+                .total_cmp(&social_exchange_rects[b].3.center().y)
+        });
+        let total = indices.len();
+        for (slot, i) in indices.into_iter().enumerate() {
+            let (_, actor_id, seq, card_rect) = social_exchange_rects[i];
+            let is_live_composing = seq < 0;
+            let is_top_filament = slot == 0;
+            let start = pos2(w_rect.right(), distributed_socket_y(w_rect, slot, total));
+            let end = card_rect.left_center();
+            let dx = (end.x - start.x) * 0.48_f32;
+            let ctrl = [start, pos2(start.x + dx, start.y), pos2(end.x - dx, end.y), end];
+
+            let speaker_col = if view.model.persona(actor_id).is_some() {
+                p.ink(view.color(actor_id))
+            } else if actor_id.eq_ignore_ascii_case("user") {
+                p.ink(p.teal)
+            } else {
+                p.ink(p.amber)
+            };
+            let brass_start = p.ink(p.amber);
+            let lit = active_lit.is_empty()
+                || active_lit.has_persona(actor_id)
+                || active_lit.has_work(wid);
+            let alpha = if is_live_composing {
+                0.90_f32
+            } else if !lit {
+                if dark { 0.14_f32 } else { 0.20_f32 }
+            } else if is_top_filament {
+                if dark { 0.68_f32 } else { 0.72_f32 }
+            } else if !active_lit.is_empty() {
+                0.76_f32
+            } else if dark {
+                0.38_f32
+            } else {
+                0.46_f32
+            };
+            // Subtle luminous output glow on the primary Hearth -> top of ROOM EXCHANGES filament
+            if !soft_gl && lit && (is_live_composing || is_top_filament) {
+                paint_bezier_solid(
+                    painter,
+                    ctrl,
+                    Stroke::new(
+                        if is_live_composing { 4.8_f32 } else { 3.8_f32 },
+                        brass_start
+                            .lerp_to_gamma(speaker_col, 0.5_f32)
+                            .gamma_multiply(if is_live_composing { 0.18_f32 } else { 0.12_f32 }),
+                    ),
+                );
+            }
+            paint_gradient_bezier_ribbon(
+                painter,
+                ctrl,
+                if is_live_composing {
+                    1.85_f32
+                } else if is_top_filament {
+                    1.55_f32
+                } else {
+                    1.20_f32
+                },
+                brass_start.gamma_multiply(alpha),
+                speaker_col.gamma_multiply(alpha),
+                16,
+                soft_gl,
+            );
+            if animating && is_live_composing {
+                let cycle_t = ((time * 0.46_f64 + phase_for(actor_id)) % 1.24_f64) as f32;
+                paint_bezier_comet(
+                    painter,
+                    ctrl,
+                    brass_start,
+                    speaker_col,
+                    cycle_t,
+                    true,
+                    0.22_f32,
+                    0.95_f32,
+                    soft_gl,
+                );
+            }
+            work_right_sockets.push(WorkTerminalSocket {
+                work_id: wid,
+                pos: start,
+                tone: speaker_col,
+                is_live: is_live_composing || is_top_filament,
+                lit,
+            });
         }
     }
 }
@@ -1422,7 +2873,11 @@ fn paint_socket_port(
     color: Color32,
     engaged: bool,
 ) {
-    let r = if engaged { radius } else { (radius - 0.4_f32).max(2.0_f32) };
+    let r = if engaged {
+        radius
+    } else {
+        (radius - 0.4_f32).max(2.0_f32)
+    };
     painter.circle_filled(pt, r, color);
 }
 
@@ -1435,8 +2890,10 @@ pub(super) fn paint_anchor_ports(
     persona_has_outgoing: &HashSet<&str>,
     work_rects: &BTreeMap<&str, Rect>,
     outcome_ports: &[OutcomePort<'_>],
-    work_center_targeted: &HashSet<&str>,
+    work_left_sockets: &[WorkTerminalSocket<'_>],
+    work_right_sockets: &[WorkTerminalSocket<'_>],
     delivery_rects: &[(&str, &str, &str, Rect)],
+    social_exchange_rects: &[(&str, &str, i64, Rect)],
     active_lit: &LitSet,
     p: theme::Palette,
     dark: bool,
@@ -1485,33 +2942,38 @@ pub(super) fn paint_anchor_ports(
         );
     }
 
-    // Work left & right junction dots — left dot ONLY when a center-targeted strand actually lands here,
-    // right dot ONLY when a visible delivery strand originates here.
-    for (&wid, rect) in work_rects {
-        let work = view.model.work(wid);
-        let lit = active_lit.is_empty() || active_lit.has_work(wid);
-        let work_live = work.is_some_and(|w| {
-            w.is_open()
-                && w.members.iter().any(|m| {
-                    view.model
-                        .persona_in_work(m, &w.id)
-                        .is_some_and(|pr| pr.state.is_live())
+    // Distributed burnished-brass Work terminal sockets on BOTH left and right Work edges
+    for socket_list in [work_left_sockets, work_right_sockets] {
+        let mut dedup: BTreeMap<(&str, i32, i32), &WorkTerminalSocket<'_>> = BTreeMap::new();
+        for sock in socket_list {
+            let key = (
+                sock.work_id,
+                sock.pos.x.round() as i32,
+                (sock.pos.y / 3.0_f32).round() as i32,
+            );
+            dedup
+                .entry(key)
+                .and_modify(|existing| {
+                    if (sock.lit, sock.is_live) > (existing.lit, existing.is_live) {
+                        *existing = sock;
+                    }
                 })
-        });
-        let accent_col = if work_live { p.ink(TEAL) } else { p.ink(p.accent) };
-        let dot_col = if !lit {
-            p.border.gamma_multiply(dimmed_alpha)
-        } else if !active_lit.is_empty() || work_live {
-            accent_col
-        } else {
-            p.border.lerp_to_gamma(accent_col, 0.55_f32)
-        };
-        let engaged = lit && (work_live || !active_lit.is_empty());
-        if work_center_targeted.contains(wid) {
-            paint_socket_port(painter, rect.left_center(), 3.2_f32, dot_col, engaged);
+                .or_insert(sock);
         }
-        if delivery_rects.iter().any(|&(_, dwid, _, _)| dwid == wid) {
-            paint_socket_port(painter, rect.right_center(), 3.2_f32, dot_col, engaged);
+        for sock in dedup.into_values() {
+            let core_col = if !sock.lit {
+                p.border.gamma_multiply(dimmed_alpha)
+            } else {
+                sock.tone
+            };
+            paint_brass_terminal_socket(
+                painter,
+                sock.pos,
+                core_col,
+                sock.lit && (sock.is_live || !active_lit.is_empty()),
+                p,
+                dark,
+            );
         }
     }
 
@@ -1564,7 +3026,47 @@ pub(super) fn paint_anchor_ports(
         } else {
             p.border.gamma_multiply(dimmed_alpha)
         };
-        paint_socket_port(painter, rect.left_center(), 2.8_f32, dot_col, lit && !active_lit.is_empty());
+        paint_socket_port(
+            painter,
+            rect.left_center(),
+            2.8_f32,
+            dot_col,
+            lit && !active_lit.is_empty(),
+        );
+    }
+
+    // Room Exchange left-edge speaker junction dots (only when connected to a visible Evening Tea Hearth)
+    for &(e_wid, actor_id, seq, rect) in social_exchange_rects {
+        if !work_rects.contains_key(e_wid) {
+            continue;
+        }
+        let is_live = seq < 0;
+        let lit = active_lit.is_empty()
+            || active_lit.has_persona(actor_id)
+            || active_lit.has_work(e_wid);
+        let col = if view.model.persona(actor_id).is_some() {
+            p.ink(view.color(actor_id))
+        } else if actor_id.eq_ignore_ascii_case("user") {
+            p.ink(p.teal)
+        } else {
+            p.ink(p.amber)
+        };
+        let dot_col = if lit {
+            col.gamma_multiply(if is_live || !active_lit.is_empty() {
+                0.94_f32
+            } else {
+                0.78_f32
+            })
+        } else {
+            p.border.gamma_multiply(dimmed_alpha)
+        };
+        paint_socket_port(
+            painter,
+            rect.left_center(),
+            if is_live { 3.0_f32 } else { 2.5_f32 },
+            dot_col,
+            lit && (is_live || !active_lit.is_empty()),
+        );
     }
 }
 
@@ -1577,7 +3079,7 @@ fn paint_bezier_solid(painter: &egui::Painter, ctrl: [Pos2; 4], stroke: Stroke) 
     ));
 }
 
-fn phase_for(id: &str) -> f64 {
+pub(super) fn phase_for(id: &str) -> f64 {
     let mut h = 0u64;
     for b in id.bytes() {
         h = h.wrapping_mul(31).wrapping_add(u64::from(b));

@@ -21,6 +21,10 @@ const MAX_MARKDOWN_BYTES: u64 = 8 * 1024 * 1024;
 /// Keeps ultra-narrow embedded drawers (such as the ~389px Focus Drawer) uncluttered while
 /// preserving the outline pill on Stage, Visual Delta, File Desk, Files, and File History.
 const FLOATING_OUTLINE_MIN_WIDTH: f32 = 430.0_f32;
+/// Minimum heading count before auto-docking the 216px left `Outline` rail on wide viewports.
+/// Shorter documents (2–7 headings) default to the centered reading plate + unobtrusive
+/// floating `Outline (N)` pill so we never allocate a mostly-empty sidebar column.
+const AUTO_DOCK_OUTLINE_MIN_HEADINGS: usize = 8;
 
 /// Rich Markdown document view with readable ~760–860px editorial measure,
 /// floating translucent Outline pill (overlay card or wide side rail), and host-wired Find/Copy.
@@ -687,7 +691,7 @@ impl RenderedView for MarkdownDocView {
         let show_toc = can_show_outline
             && self
                 .toc_override
-                .unwrap_or(wide_rail && self.headings.len() >= 2);
+                .unwrap_or(wide_rail && self.headings.len() >= AUTO_DOCK_OUTLINE_MIN_HEADINGS);
         let rail_open = show_toc && wide_rail;
         // Hide the floating top-right `Outline (N)` pill whenever the left docked
         // OUTLINE sidebar is already open (it has its own `×` close button),
@@ -733,10 +737,15 @@ impl RenderedView for MarkdownDocView {
                                     },
                                 );
                                 ui.add_space(4.0_f32);
+                                let scroll_max_h = ui
+                                    .available_height()
+                                    .min((avail_h - 48.0_f32).max(48.0_f32))
+                                    .max(48.0_f32);
                                 let toc_id = egui::Id::new((&self.id_salt, "toc-side"));
                                 egui::ScrollArea::vertical()
                                     .id_salt(toc_id)
-                                    .auto_shrink([false, false])
+                                    .max_height(scroll_max_h)
+                                    .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         self.render_outline_entries(ui, p);
                                     });

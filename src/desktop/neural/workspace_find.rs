@@ -61,11 +61,28 @@ impl App {
                 }
             }
         }
-        // Let embedded document viewers (Files / Delivery Desk) handle Ctrl+F for in-document find.
-        let canvas_viewer_active = matches!(self.tool, Some(Tool::Artifacts | Tool::Delivery))
-            && self.dialog.is_none()
-            && !self.workspace_find.open;
-        let open_f = !canvas_viewer_active
+        // Let embedded document viewers (Files, Delivery Desk, File History) and blocking
+        // overlays/dialogs own Ctrl+F instead of workspace-wide Find stealing it.
+        let local_find_panel_active = self.file_history.is_open()
+            || matches!(self.tool, Some(Tool::Artifacts | Tool::Delivery))
+            || self.viewer.find_is_open()
+            || self.files.find_is_open()
+            || self.delivery_desk.find_is_open();
+        let blocking_overlay_active = self.workspace_find.open
+            || self.stage.palette.open
+            || self.dialog.is_some()
+            || self.command_bench.open
+            || self.print_preview.is_some()
+            || self.export_dialog.is_some()
+            || self.intake.is_some()
+            || self.finding_notice.is_some()
+            || self.role_receipts.is_some()
+            || self.rejection.is_some()
+            || self.requested_activities.is_open()
+            || egui::Popup::is_any_open(ctx)
+            || ctx.memory(|m| m.top_modal_layer().is_some());
+        let open_f = !local_find_panel_active
+            && !blocking_overlay_active
             && !text_edit_focused(ctx)
             && ctx.input_mut(|input| input.consume_shortcut(&FIND_SHORTCUT));
         if open_f {
@@ -167,6 +184,9 @@ impl Finder {
             } else {
                 (false, false, false, false, false, false, false, false)
             };
+        if tab_next || tab_prev {
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
         let mut switch_to_commands = switch_cmd_shortcut;
         let size = ctx.content_rect().size();
         let tight = size.x < 340.0_f32 || size.y < 310.0_f32;
@@ -176,6 +196,17 @@ impl Finder {
         let id = egui::Id::new(OVERLAY);
         let dark = ctx.style().visuals.dark_mode;
         let p = theme::Palette::new(dark);
+        let elevated_scrim = if dark {
+            Color32::from_rgba_unmultiplied(7, 8, 11, 188)
+        } else {
+            Color32::from_rgba_unmultiplied(24, 21, 18, 86)
+        };
+        let modal_shadow = egui::Shadow {
+            offset: [0, 18],
+            blur: 44,
+            spread: 4,
+            color: Color32::from_black_alpha(if dark { 180 } else { 54 }),
+        };
         let area = egui::Modal::default_area(id).anchor(
             egui::Align2::CENTER_TOP,
             egui::vec2(
@@ -183,44 +214,139 @@ impl Finder {
                 if tight {
                     4.0_f32
                 } else {
-                    (size.y * 0.09_f32).clamp(8.0_f32, 84.0_f32)
+                    (size.y * 0.145_f32).clamp(116.0_f32, 164.0_f32)
                 },
             ),
         );
         let frame = egui::Frame::popup(&ctx.style())
             .fill(p.panel)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(10)
+            .stroke(Stroke::new(1.0_f32, p.border_for(p.accent)))
+            .corner_radius(11)
             .inner_margin(margin)
-            .shadow(p.elevated_shadow());
+            .shadow(modal_shadow);
+        let mut close_clicked = false;
         let response = egui::Modal::new(id)
             .area(area)
             .frame(frame)
-            .backdrop_color(p.backdrop_scrim())
+            .backdrop_color(elevated_scrim)
             .show(ctx, |ui| {
                 let modal_w = (size.x - 2.0_f32 * f32::from(margin) - 16.0_f32)
-                    .clamp(1.0_f32, 650.0_f32);
+                    .clamp(1.0_f32, 616.0_f32);
                 ui.set_width(modal_w);
                 ui.spacing_mut().item_spacing.y = if tight { 4.0_f32 } else { 7.0_f32 };
 
-                // Spotlight-style top bar: single search plate with ⌘K Commands trigger and single Esc button
+                // Unified Studio Modal Header (OUTSIDE search TextEdit, matching Command & Jump 1:1)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0_f32;
+                    ui.label(
+                        design::semibold(
+                            if tight { "Find" } else { "Workspace Find" },
+                            if tight { 14.5_f32 } else { 16.0_f32 },
+                        )
+                        .color(p.text),
+                    );
+                    if !tight {
+                        if let Some(ws_leaf) = app
+                            .root
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            egui::Frame::new()
+                                .fill(p.field)
+                                .stroke(Stroke::new(0.75_f32, p.hairline))
+                                .corner_radius(4)
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(stage::model::clip(ws_leaf, 22))
+                                            .monospace()
+                                            .size(10.0_f32)
+                                            .color(p.muted),
+                                    );
+                                });
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        let close_btn = egui::Button::new(
+                            RichText::new("Esc")
+                                .monospace()
+                                .size(10.5_f32)
+                                .color(p.muted),
+                        )
+                        .fill(p.field)
+                        .stroke(Stroke::new(0.75_f32, p.border))
+                        .corner_radius(5)
+                        .small();
+                        if ui
+                            .add(close_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Close Workspace Find (Esc)")
+                            .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                        if !tight {
+                            let cmd_key = if cfg!(target_os = "macos") {
+                                "⌘K"
+                            } else {
+                                "Ctrl+K"
+                            };
+                            let mut switch_job = egui::text::LayoutJob::default();
+                            switch_job.append(
+                                cmd_key,
+                                0.0_f32,
+                                egui::TextFormat::simple(
+                                    FontId::monospace(10.0_f32),
+                                    p.ink(p.accent),
+                                ),
+                            );
+                            switch_job.append(
+                                " Commands",
+                                0.0_f32,
+                                egui::TextFormat::simple(
+                                    FontId::new(11.0_f32, theme::font_medium()),
+                                    p.muted,
+                                ),
+                            );
+                            let cmd_btn = egui::Button::new(switch_job)
+                                .fill(p.field)
+                                .stroke(Stroke::new(0.75_f32, p.border))
+                                .corner_radius(5)
+                                .small();
+                            if ui
+                                .add(cmd_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "Switch to Command & Jump Palette ({cmd_key})"
+                                ))
+                                .clicked()
+                            {
+                                switch_to_commands = true;
+                            }
+                        }
+                    });
+                });
+
+                // Framed Precision Search Plate containing ONLY `[🔍] [TextEdit] [×]`
                 let has_query = !self.query.is_empty();
                 let mut cleared_query = false;
-                let mut close_clicked = false;
                 let input_has_focus = ctx.memory(|m| m.has_focus(field_id));
                 let mut field_response: Option<egui::Response> = None;
-                let input_font_sz = if tight { 13.5_f32 } else { 15.0_f32 };
+                let input_font_sz = if tight { 13.5_f32 } else { 14.0_f32 };
                 let bar_h = ui
                     .fonts_mut(|f| f.row_height(&FontId::proportional(input_font_sz)))
                     .max(ui.spacing().interact_size.y);
-                egui::Frame::new()
+                let search_plate_resp = egui::Frame::new()
                     .fill(p.field)
                     .stroke(Stroke::new(
                         if input_has_focus { 1.25_f32 } else { 0.85_f32 },
                         if input_has_focus { p.accent } else { p.border },
                     ))
                     .corner_radius(7)
-                    .inner_margin(egui::Margin::symmetric(9, 5))
+                    .inner_margin(egui::Margin::symmetric(9, 6))
                     .show(ui, |ui| {
                         let inner_w = ui.available_width().max(40.0_f32);
                         ui.allocate_ui_with_layout(
@@ -228,77 +354,24 @@ impl Finder {
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                let close_btn = egui::Button::new(
-                                    RichText::new("Esc")
-                                        .monospace()
-                                        .size(11.0_f32)
-                                        .color(p.muted),
-                                )
-                                .fill(p.panel)
-                                .stroke(Stroke::new(0.75_f32, p.border))
-                                .corner_radius(4)
-                                .small();
-                                if ui
-                                    .add(close_btn)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("Close search palette (Esc)")
-                                    .clicked()
-                                {
-                                    close_clicked = true;
-                                }
-                                if !tight {
-                                    let cmd_key = if cfg!(target_os = "macos") {
-                                        "⌘K"
-                                    } else {
-                                        "Ctrl+K"
-                                    };
-                                    let clicked = ui
-                                        .scope(|ui| {
-                                            let w = &mut ui.visuals_mut().widgets;
-                                            w.inactive.fg_stroke = Stroke::new(1.0_f32, p.muted);
-                                            w.hovered.weak_bg_fill = p.hover;
-                                            w.hovered.bg_fill = p.hover;
-                                            w.hovered.bg_stroke = Stroke::NONE;
-                                            w.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
-                                            w.active.weak_bg_fill = p.selection;
-                                            w.active.bg_fill = p.selection;
-                                            w.active.bg_stroke = Stroke::NONE;
-                                            w.active.fg_stroke = Stroke::new(1.0_f32, p.text);
-                                            ui.add(
-                                                egui::Button::new(
-                                                    RichText::new(format!("{cmd_key} Commands"))
-                                                        .size(11.0_f32),
-                                                )
-                                                .frame_when_inactive(false)
-                                                .corner_radius(4)
-                                                .small()
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(format!(
-                                                "Switch to Command & Jump Palette ({cmd_key})"
-                                            ))
-                                            .clicked()
-                                        })
-                                        .inner;
-                                    if clicked {
-                                        switch_to_commands = true;
-                                    }
-                                }
                                 if has_query {
                                     let (clear_rect, clear_resp) = ui.allocate_exact_size(
-                                        egui::vec2(18.0_f32, 18.0_f32),
+                                        egui::vec2(22.0_f32, 22.0_f32),
                                         egui::Sense::click(),
                                     );
                                     let clear_resp = clear_resp
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text("Clear search query");
                                     if clear_resp.hovered() || clear_resp.has_focus() {
-                                        ui.painter().rect_filled(clear_rect, 4.0_f32, p.hover);
+                                        ui.painter().circle_filled(
+                                            clear_rect.center(),
+                                            10.0_f32,
+                                            p.hover,
+                                        );
                                     }
                                     theme::paint_icon(
                                         ui.painter(),
-                                        clear_rect.shrink(4.0_f32),
+                                        clear_rect.shrink(5.5_f32),
                                         Icon::Close,
                                         if clear_resp.hovered() {
                                             p.text
@@ -315,7 +388,7 @@ impl Finder {
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 7.0_f32;
                                         let (icon_r, _) = ui.allocate_exact_size(
-                                            egui::vec2(15.0_f32, 15.0_f32),
+                                            egui::vec2(14.0_f32, 14.0_f32),
                                             egui::Sense::hover(),
                                         );
                                         theme::paint_icon(
@@ -329,6 +402,7 @@ impl Finder {
                                             egui::TextEdit::singleline(&mut self.query)
                                                 .id(field_id)
                                                 .frame(false)
+                                                .lock_focus(true)
                                                 .font(FontId::proportional(input_font_sz))
                                                 .hint_text(if tight {
                                                     "Find in workspace…"
@@ -342,16 +416,30 @@ impl Finder {
                                 );
                             },
                         );
-                    });
+                    })
+                    .response;
+                if input_has_focus {
+                    ui.painter().rect_stroke(
+                        search_plate_resp.rect.expand(1.5_f32),
+                        8,
+                        Stroke::new(
+                            2.0_f32,
+                            p.accent.gamma_multiply(if dark { 0.18_f32 } else { 0.13_f32 }),
+                        ),
+                        egui::StrokeKind::Outside,
+                    );
+                }
                 if close_clicked {
                     ui.close();
                 }
                 let field = field_response.expect("search input rendered");
                 if cleared_query {
                     self.query.clear();
-                    field.request_focus();
+                    if !field.has_focus() {
+                        field.request_focus();
+                    }
                 }
-                if opening {
+                if opening && !field.has_focus() {
                     field.request_focus();
                 }
 
@@ -365,6 +453,9 @@ impl Finder {
                         self.kind_counts = [0; 6];
                         self.hits.clear();
                         self.cursor = 0;
+                    }
+                    if (tab_next || tab_prev) && !field.has_focus() {
+                        field.request_focus();
                     }
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0_f32;
@@ -409,11 +500,18 @@ impl Finder {
                         .kind
                         .and_then(Kind::filter_index)
                         .map_or(0, |idx| idx + 1);
-                    let next = if tab_next {
-                        (pos + 1) % len
-                    } else {
-                        (pos + len - 1) % len
-                    };
+                    let mut next = pos;
+                    for _ in 0..len {
+                        next = if tab_next {
+                            (next + 1) % len
+                        } else {
+                            (next + len - 1) % len
+                        };
+                        let non_empty = next == 0 || self.kind_counts[next - 1] > 0;
+                        if non_empty || next == pos {
+                            break;
+                        }
+                    }
                     self.kind = if next == 0 {
                         None
                     } else {
@@ -424,7 +522,9 @@ impl Finder {
 
                 let changed_kind = self.kind_filters(ui) || cycled_kind;
                 if changed_kind {
-                    field.request_focus();
+                    if !field.has_focus() {
+                        field.request_focus();
+                    }
                     self.hits = self.index.search(&self.query, self.kind);
                     self.cursor = 0;
                 }
@@ -678,60 +778,84 @@ impl Finder {
                 design::divider_h(ui);
                 ui.add_space(5.0_f32);
 
-                // Footer: result readout on left, precision keycap hints on right
+                // Unified Modal Footer: `X of Y results` left,
+                // `[↑ ↓] Move · [Tab] Filter · [↵] Open · [Esc] Close` right
                 let hit_count = self.hits.len();
-                let count_label = if hit_count > 1 {
-                    format!("{} of {}", self.cursor + 1, counted(hit_count as u64, "result", "results"))
+                let count_label = if hit_count == 0 {
+                    "0 results".to_owned()
+                } else if hit_count == 1 {
+                    "1 of 1 result".to_owned()
                 } else {
-                    counted(hit_count as u64, "result", "results")
+                    format!(
+                        "{} of {}",
+                        self.cursor + 1,
+                        counted(hit_count as u64, "result", "results")
+                    )
                 };
                 let wide_footer = !tight && ui.available_width() >= 420.0_f32;
+                let dot_col = p.muted_subtle();
                 if wide_footer {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
-                        ui.label(
-                            RichText::new(&count_label)
-                                .monospace()
-                                .size(11.0_f32)
-                                .color(p.muted),
-                        );
+                        ui.label(design::mono_bold(&count_label, 10.5_f32).color(p.muted));
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0_f32;
-                                keycap_hint(ui, "Enter", "Open");
-                                if ui.available_width() >= 180.0_f32 {
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                keycap_hint(ui, "Esc", "Close");
+                                ui.label(RichText::new("·").size(11.0_f32).color(dot_col));
+                                keycap_hint(ui, "↵", "Open");
+                                if ui.available_width() >= 210.0_f32 {
+                                    ui.label(RichText::new("·").size(11.0_f32).color(dot_col));
                                     keycap_hint(ui, "Tab", "Filter");
                                 }
-                                keycap_hint(ui, "↑ ↓", "Select");
+                                ui.label(RichText::new("·").size(11.0_f32).color(dot_col));
+                                keycap_hint(ui, "↑ ↓", "Move");
                             },
                         );
                     });
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
-                        ui.label(
-                            RichText::new(&count_label)
-                                .monospace()
-                                .size(11.0_f32)
-                                .color(p.muted),
-                        );
+                        ui.label(design::mono_bold(&count_label, 10.5_f32).color(p.muted));
                     });
                     if !tight {
                         ui.add_space(2.0_f32);
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0_f32;
-                            keycap_hint(ui, "↑ ↓", "Select");
-                            keycap_hint(ui, "Enter", "Open");
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            keycap_hint(ui, "↑ ↓", "Move");
+                            ui.label(RichText::new("·").size(11.0_f32).color(dot_col));
+                            keycap_hint(ui, "↵", "Open");
+                            ui.label(RichText::new("·").size(11.0_f32).color(dot_col));
+                            keycap_hint(ui, "Esc", "Close");
                         });
                     }
                 }
             });
+        let modal_rect = response.response.rect;
         let layer_painter = ctx.layer_painter(response.response.layer_id);
+        layer_painter.rect_stroke(
+            modal_rect.expand(2.5_f32),
+            13,
+            Stroke::new(
+                2.0_f32,
+                p.accent.gamma_multiply(if dark { 0.14_f32 } else { 0.09_f32 }),
+            ),
+            egui::StrokeKind::Outside,
+        );
+        layer_painter.rect_stroke(
+            modal_rect.expand(0.5_f32),
+            11,
+            Stroke::new(
+                1.0_f32,
+                p.ink(p.accent).gamma_multiply(if dark { 0.34_f32 } else { 0.24_f32 }),
+            ),
+            egui::StrokeKind::Outside,
+        );
         design::specimen_card_chrome(
             &layer_painter,
-            response.response.rect,
-            10.0_f32,
+            modal_rect,
+            11.0_f32,
             Some(p.accent),
             p,
             dark,
@@ -743,7 +867,13 @@ impl Finder {
             ctx.request_repaint();
             return FindOutcome::SwitchToCommands;
         }
-        if chosen.is_some() || response.should_close() {
+        let dismissed_cleanly = close_clicked
+            || (response.should_close()
+                && (!response.backdrop_response.clicked()
+                    || ctx
+                        .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+                        .is_none_or(|pos| !modal_rect.contains(pos))));
+        if chosen.is_some() || dismissed_cleanly {
             self.open = false;
             ctx.memory_mut(|m| m.surrender_focus(field_id));
             if chosen.is_some() {
@@ -772,7 +902,7 @@ impl Finder {
                 None => format!("All ({})", self.all_count),
                 Some(k) => {
                     let count = k.filter_index().map_or(0, |idx| self.kind_counts[idx]);
-                    format!("{} ({count})", k.filter())
+                    format!("{} ({count})", kind_filter_label(k))
                 }
             };
             egui::ComboBox::from_id_salt("find-type")
@@ -784,7 +914,7 @@ impl Finder {
                         ui.selectable_value(
                             &mut self.kind,
                             Some(kind),
-                            format!("{} ({})", kind.filter(), self.kind_counts[idx]),
+                            format!("{} ({})", kind_filter_label(kind), self.kind_counts[idx]),
                         );
                     }
                 });
@@ -870,7 +1000,7 @@ impl Finder {
                         } else if hovered {
                             p.ink_on(p.text, surface)
                         } else if empty {
-                            p.muted_subtle()
+                            p.muted_subtle().gamma_multiply(0.62_f32)
                         } else {
                             p.muted
                         };
@@ -878,6 +1008,8 @@ impl Finder {
                             p.ink_on(accent, active_fill)
                         } else if hovered {
                             p.ink_on(p.muted, surface)
+                        } else if empty {
+                            p.muted_subtle().gamma_multiply(0.54_f32)
                         } else {
                             p.muted_subtle()
                         };
@@ -926,16 +1058,16 @@ impl Finder {
                     for (idx, &kind) in Kind::FILTERS.iter().enumerate() {
                         let count = self.kind_counts[idx];
                         let active = self.kind == Some(kind);
+                        let lbl = kind_filter_label(kind);
                         let tip = if active {
-                            format!("Showing {} · Click to show all categories", kind.filter())
+                            format!("Showing {lbl} · Click to show all categories")
                         } else {
                             format!(
-                                "Filter to {} ({})",
-                                kind.filter(),
+                                "Filter to {lbl} ({})",
                                 counted(count as u64, "match", "matches")
                             )
                         };
-                        if render_tab(ui, kind.filter(), count, active, kind.accent(), true, tip) {
+                        if render_tab(ui, lbl, count, active, kind.accent(), true, tip) {
                             self.kind = if active { None } else { Some(kind) };
                         }
                     }
@@ -943,6 +1075,150 @@ impl Finder {
             });
         }
         self.kind != previous
+    }
+}
+
+fn kind_filter_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Activity => "Work",
+        Kind::TaskRole => "Commitments",
+        Kind::Delivery => "Deliverables",
+        other => other.filter(),
+    }
+}
+
+fn kind_short_badge(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Activity => "WORK",
+        Kind::TaskRole => "COMMITMENT",
+        Kind::Delivery => "DELIVERABLE",
+        other => other.short_badge(),
+    }
+}
+
+fn match_reason_label(reason: MatchReason) -> &'static str {
+    match reason {
+        MatchReason::Member => "MATCHED FILE",
+        MatchReason::Activity => "WORK",
+        other => other.label(),
+    }
+}
+
+fn normalize_find_subtitle(kind: Kind, detail: &str) -> std::borrow::Cow<'_, str> {
+    match kind {
+        Kind::Activity => {
+            if let Some(rest) = detail.strip_prefix("Activity  ·  ") {
+                return std::borrow::Cow::Owned(format!("Work  ·  {rest}"));
+            }
+            if let Some(rest) = detail.strip_prefix("Activity · ") {
+                return std::borrow::Cow::Owned(format!("Work · {rest}"));
+            }
+        }
+        Kind::Delivery => {
+            if let Some(rest) = detail.strip_prefix("Delivery  ·  ") {
+                return std::borrow::Cow::Owned(format!("Deliverable  ·  {rest}"));
+            }
+            if let Some(rest) = detail.strip_prefix("Delivery · ") {
+                return std::borrow::Cow::Owned(format!("Deliverable · {rest}"));
+            }
+        }
+        Kind::TaskRole => {
+            if let Some(rest) = detail.strip_prefix("Human role  ·  ") {
+                return std::borrow::Cow::Owned(format!("Commitment  ·  {rest}"));
+            }
+            if let Some(rest) = detail.strip_prefix("Human role · ") {
+                return std::borrow::Cow::Owned(format!("Commitment · {rest}"));
+            }
+        }
+        _ => {}
+    }
+    std::borrow::Cow::Borrowed(detail)
+}
+
+/// Match-centered middle elision for single-line titles: when a query hit sits past the
+/// right truncation edge, middle-elide around the match so the highlighted substring is
+/// guaranteed visible (e.g. `Write a concise markdown… notes/storage.md`).
+fn elide_around_match<'a>(
+    ui: &Ui,
+    text: &'a str,
+    tokens: &[&str],
+    font_size: f32,
+    max_width: f32,
+) -> std::borrow::Cow<'a, str> {
+    if tokens.is_empty() || text.len() < 32 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let spans = match_spans(text, tokens);
+    let Some(&(m_start, m_end)) = spans.first() else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let font_id = FontId::proportional(font_size);
+    let full_w = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font_id.clone(), Color32::PLACEHOLDER)
+        .size()
+        .x;
+    if full_w <= max_width {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let to_end_w = ui
+        .painter()
+        .layout_no_wrap(
+            text[..m_end].to_owned(),
+            font_id.clone(),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x;
+    if to_end_w <= max_width - 14.0_f32 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+
+    // Build a clean middle-elided string keeping an opening anchor + `… ` + match neighborhood.
+    let mut prefix_end = text
+        .char_indices()
+        .take(22)
+        .last()
+        .map_or(0, |(i, c)| i + c.len_utf8())
+        .min(m_start);
+    if let Some(ws) = text[..prefix_end].rfind(char::is_whitespace) {
+        if ws >= 10 {
+            prefix_end = ws;
+        }
+    }
+    let mut tail_start = text[..m_start]
+        .char_indices()
+        .rev()
+        .nth(14)
+        .map_or(0, |(i, _)| i);
+    if tail_start > 0 {
+        if let Some(ws) = text[tail_start..m_start].find(char::is_whitespace) {
+            let cand = tail_start + ws + 1;
+            if cand <= m_start && text.is_char_boundary(cand) {
+                tail_start = cand;
+            }
+        }
+    }
+    if tail_start <= prefix_end {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let candidate = format!("{}… {}", text[..prefix_end].trim_end(), text[tail_start..].trim_start());
+    let cand_match_end = candidate.len().min(
+        text[..prefix_end].trim_end().len() + "… ".len() + (m_end - tail_start),
+    );
+    let cand_w = ui
+        .painter()
+        .layout_no_wrap(
+            candidate[..cand_match_end].to_owned(),
+            font_id,
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x;
+    if cand_w <= max_width - 4.0_f32 {
+        std::borrow::Cow::Owned(candidate)
+    } else {
+        std::borrow::Cow::Owned(format!("…{}", text[tail_start..].trim_start()))
     }
 }
 
@@ -1041,24 +1317,15 @@ fn render_result_row(
         (kind == Kind::File && (!narrow || selected)).then(|| file_format_badge(heading));
     let row_bg = if selected {
         p.panel
-            .lerp_to_gamma(p.accent, if dark { 0.16_f32 } else { 0.12_f32 })
+            .lerp_to_gamma(p.accent, if dark { 0.14_f32 } else { 0.10_f32 })
     } else {
         p.panel
     };
+    let is_superseded = kind == Kind::File && detail.contains("Earlier edition");
     let row_accent = file_format
         .as_ref()
         .map_or_else(|| kind.accent(), |(_, col, _)| *col);
     let row_accent_ink = p.ink_on(row_accent, row_bg);
-    let tinted_pill = |text: String, tone: Color32| -> PillSpec {
-        let bg = row_bg.lerp_to_gamma(tone, if dark { 0.20_f32 } else { 0.12_f32 });
-        let fg = p.ink_on(tone, bg);
-        PillSpec {
-            text,
-            fg,
-            bg,
-            border: p.border_for(tone),
-        }
-    };
     let quiet_pill = |text: String| -> PillSpec {
         let bg = p.field;
         PillSpec {
@@ -1068,29 +1335,43 @@ fn render_result_row(
             border: p.border.gamma_multiply(0.70_f32),
         }
     };
+    let subtle_tinted_pill = |text: String, tone: Color32| -> PillSpec {
+        let bg = row_bg.lerp_to_gamma(tone, if dark { 0.14_f32 } else { 0.09_f32 });
+        let fg = p.ink_on(tone, bg);
+        PillSpec {
+            text,
+            fg,
+            bg,
+            border: p.border_for(tone).gamma_multiply(0.75_f32),
+        }
+    };
 
-    // Pre-compute right-aligned pills (capped to max 2) & optional mini Astrolabe sigils
+    // Pre-compute calm right-aligned pills (strictly capped to <= 2) & persona attribution sigils.
+    let resolved_reason = if !narrow { match_reason() } else { None };
     let mut pills: Vec<PillSpec> = Vec::new();
     let mut inline_sigils: Vec<&str> = Vec::new();
     if !narrow {
-        if let Some(reason) = match_reason() {
-            pills.push(tinted_pill(reason.label().to_owned(), reason.accent()));
+        if let Some(reason) = resolved_reason {
+            let lbl = match_reason_label(reason).to_owned();
+            if matches!(reason, MatchReason::Filename | MatchReason::Member) {
+                pills.push(subtle_tinted_pill(lbl, reason.accent()));
+            } else {
+                pills.push(quiet_pill(lbl));
+            }
         }
         match kind {
             Kind::File => {
-                // Left medallion already renders the format; avoid a redundant format pill.
                 if let Some(rev) = reference
                     .rsplit_once('@')
                     .and_then(|(_, n)| n.parse::<u64>().ok())
                 {
-                    if rev > 1 {
-                        pills.push(tinted_pill(format!("v{rev}"), p.amber));
+                    if rev > 1 && !is_superseded {
+                        pills.push(subtle_tinted_pill(format!("v{rev} · Current"), p.amber));
+                    } else if is_superseded {
+                        pills.push(quiet_pill(format!("v{rev} · Earlier")));
                     } else {
                         pills.push(quiet_pill(format!("v{rev}")));
                     }
-                }
-                if !badge.is_empty() {
-                    pills.push(quiet_pill(badge.to_owned()));
                 }
                 if actor_is_persona {
                     inline_sigils.push(actor);
@@ -1098,49 +1379,48 @@ fn render_result_row(
             }
             Kind::Person => {
                 if !badge.is_empty() {
-                    pills.push(tinted_pill(badge.to_owned(), p.amber));
+                    pills.push(subtle_tinted_pill(badge.to_owned(), p.amber));
                 }
-                pills.push(tinted_pill(kind.short_badge().to_owned(), row_accent));
+                pills.push(quiet_pill(kind_short_badge(kind).to_owned()));
             }
             Kind::Activity => {
                 for m in members.iter().take(3) {
                     inline_sigils.push(m.as_str());
                 }
-                let label = if badge.is_empty() {
-                    kind.short_badge()
+                let lbl = if badge.eq_ignore_ascii_case("CONVERSATION") {
+                    "EVENING TEA"
                 } else {
-                    badge
+                    kind_short_badge(kind)
                 };
-                pills.push(tinted_pill(label.to_owned(), row_accent));
+                pills.push(quiet_pill(lbl.to_owned()));
             }
             Kind::Delivery => {
-                if !badge.is_empty() {
-                    pills.push(quiet_pill(badge.to_owned()));
+                // Strict icon grammar: Delivery icon on left, author persona orb on right.
+                // Omit redundant `[1 file]` pill (subtitle already lists file count / matched file).
+                if actor_is_persona {
+                    inline_sigils.push(actor);
                 }
-                pills.push(tinted_pill(kind.short_badge().to_owned(), row_accent));
+                pills.push(quiet_pill(kind_short_badge(kind).to_owned()));
             }
             Kind::Request => {
-                let label = if badge.is_empty() {
-                    kind.short_badge()
+                if actor_is_persona {
+                    inline_sigils.push(actor);
+                }
+                let lbl = if badge.is_empty() {
+                    kind_short_badge(kind)
                 } else {
                     badge
                 };
-                pills.push(tinted_pill(label.to_owned(), row_accent));
+                pills.push(quiet_pill(lbl.to_owned()));
             }
             Kind::TaskRole => {
-                pills.push(tinted_pill(kind.short_badge().to_owned(), row_accent));
+                pills.push(quiet_pill(kind_short_badge(kind).to_owned()));
             }
             Kind::Event => {
                 if !badge.is_empty() {
-                    let bg = p.field;
-                    pills.push(PillSpec {
-                        text: badge.to_owned(),
-                        fg: p.ink_on(p.text, bg),
-                        bg,
-                        border: p.border,
-                    });
+                    pills.push(quiet_pill(badge.to_owned()));
                 }
-                pills.push(tinted_pill(kind.short_badge().to_owned(), row_accent));
+                pills.push(quiet_pill(kind_short_badge(kind).to_owned()));
             }
         }
         pills.truncate(2);
@@ -1151,7 +1431,7 @@ fn render_result_row(
         .map(|spec| {
             let galley = ui
                 .painter()
-                .layout_no_wrap(spec.text, FontId::monospace(11.0_f32), spec.fg);
+                .layout_no_wrap(spec.text, FontId::monospace(10.5_f32), spec.fg);
             (galley, spec.fg, spec.bg, spec.border)
         })
         .collect();
@@ -1163,6 +1443,7 @@ fn render_result_row(
     } else {
         (inline_sigils.len() as f32) * (sigil_size + sigil_gap) + 3.0_f32
     };
+    let enter_cue_w = if selected && !narrow { 18.0_f32 } else { 0.0_f32 };
     let pills_w: f32 = measured_pills
         .iter()
         .map(|(g, _, _, _)| g.size().x + 12.0_f32 + 4.0_f32)
@@ -1170,35 +1451,72 @@ fn render_result_row(
     let right_reserve = if narrow {
         8.0_f32
     } else {
-        (pills_w + sigils_w + 10.0_f32).min(width * 0.45_f32)
+        (pills_w + sigils_w + enter_cue_w + 10.0_f32).min(width * 0.48_f32)
     };
-    let left_inset = if narrow { 10.0_f32 } else { 50.0_f32 };
+    let left_inset = if narrow { 10.0_f32 } else { 52.0_f32 };
     let text_max_w = (width - left_inset - right_reserve).max(40.0_f32);
 
+    // Unified warm-amber match highlight (identical across Ctrl+K and Ctrl+F titles & subtitles)
     let match_bg = if dark {
-        p.accent.gamma_multiply(0.25_f32)
+        Color32::from_rgba_unmultiplied(243, 187, 136, 22)
     } else {
-        Color32::from_rgb(245, 206, 118)
+        Color32::from_rgba_unmultiplied(238, 178, 88, 64)
     };
-    let title_base = p.ink_on(p.text, row_bg);
-    let sub_base = p.ink_on(p.muted, row_bg);
-    let match_fg = p.ink_on(
-        if dark {
-            Color32::from_rgb(255, 249, 238)
-        } else {
-            p.text
-        },
-        row_bg.blend(match_bg),
-    );
-    let (display_heading, owned_detail) = if kind == Kind::File {
+    let title_base = if is_superseded && !selected {
+        p.ink_on(p.text, row_bg).gamma_multiply(0.74_f32)
+    } else {
+        p.ink_on(p.text, row_bg)
+    };
+    let sub_base = if is_superseded && !selected {
+        p.ink_on(p.muted, row_bg).gamma_multiply(0.82_f32)
+    } else {
+        p.ink_on(p.muted, row_bg)
+    };
+    let match_fg = if dark {
+        Color32::from_rgb(243, 187, 136)
+    } else {
+        p.ink_on(p.amber, row_bg.blend(match_bg))
+    };
+    let (raw_heading, owned_detail) = if kind == Kind::File {
         file_row_display(heading, detail)
     } else {
         (heading, None)
     };
-    let display_detail = owned_detail.as_deref().unwrap_or(detail);
+    let norm_detail = normalize_find_subtitle(kind, owned_detail.as_deref().unwrap_or(detail));
+    // For Delivery MEMBER matches, explicitly surface the matched member filename in the subtitle!
+    let matched_delivery_file: Option<String> = if kind == Kind::Delivery && !tokens.is_empty() {
+        app.stage.model.delivery(reference).and_then(|d| {
+            d.artifacts.iter().find_map(|art| {
+                let leaf = if !art.name.trim().is_empty() {
+                    art.name.trim()
+                } else {
+                    art.path.rsplit('/').next().unwrap_or(art.path.as_str()).trim()
+                };
+                let folded_path = art.path.to_lowercase();
+                let folded_name = leaf.to_lowercase();
+                tokens
+                    .iter()
+                    .any(|t| !t.is_empty() && (folded_name.contains(t) || folded_path.contains(t)))
+                    .then(|| leaf.to_owned())
+            })
+        })
+    } else {
+        None
+    };
+    let display_detail: std::borrow::Cow<'_, str> = match matched_delivery_file {
+        Some(ref fname) if !norm_detail.contains(fname.as_str()) => {
+            std::borrow::Cow::Owned(format!("{norm_detail}  ·  File: {fname}"))
+        }
+        _ => norm_detail,
+    };
+    let display_heading: std::borrow::Cow<'_, str> = if narrow {
+        std::borrow::Cow::Borrowed(raw_heading)
+    } else {
+        elide_around_match(ui, raw_heading, tokens, 14.5_f32, text_max_w)
+    };
     let title = highlighted_galley(
         ui,
-        display_heading,
+        display_heading.as_ref(),
         tokens,
         14.5_f32,
         title_base,
@@ -1209,7 +1527,7 @@ fn render_result_row(
     );
     let subtitle = highlighted_galley(
         ui,
-        display_detail,
+        display_detail.as_ref(),
         tokens,
         12.0_f32,
         sub_base,
@@ -1234,20 +1552,22 @@ fn render_result_row(
     let hovered = response.hovered() || response.has_focus();
 
     {
-        // Row plate surface + active left accent bar (unselected rows stay calm with no permanent border)
+        // Unified selection style: warm copper wash + hairline copper border + inset 2.5px
+        // warm-copper pill bar (ZERO teal-stripe-inside-copper clash!).
         if selected {
             ui.painter().rect_filled(rect, 6, row_bg);
             ui.painter().rect_stroke(
                 rect,
                 6,
-                Stroke::new(1.0_f32, p.accent.gamma_multiply(0.65_f32)),
+                Stroke::new(0.95_f32, p.accent.gamma_multiply(0.55_f32)),
                 egui::StrokeKind::Inside,
             );
             let bar = egui::Rect::from_min_max(
-                egui::pos2(rect.left() + 1.5_f32, rect.top() + 5.0_f32),
-                egui::pos2(rect.left() + 4.5_f32, rect.bottom() - 5.0_f32),
+                egui::pos2(rect.left() + 3.0_f32, rect.top() + 6.0_f32),
+                egui::pos2(rect.left() + 5.5_f32, rect.bottom() - 6.0_f32),
             );
-            ui.painter().rect_filled(bar, 2, row_accent_ink);
+            ui.painter()
+                .rect_filled(bar, 2, p.ink_on(p.accent, row_bg));
         } else if hovered {
             ui.painter().rect_filled(rect, 6, p.hover);
             ui.painter().rect_stroke(
@@ -1266,24 +1586,26 @@ fn render_result_row(
             );
         }
 
-        // Left Emblem: Optical Astrolabe sigil / Format Medallion / Category Icon Crest
+        // Strict Left Emblem Contract: ALWAYS Entity Type (`MD`, Work, Delivery, Request,
+        // Commitment, Event) — Persona Astrolabe sigil ONLY on `Kind::Person` rows!
         if !narrow {
             let emblem_rect = egui::Rect::from_center_size(
-                rect.left_center() + egui::vec2(24.0_f32, 0.0_f32),
+                rect.left_center() + egui::vec2(26.0_f32, 0.0_f32),
                 egui::Vec2::splat(32.0_f32),
             );
             if is_persona_row {
                 app.paint_persona_sigil(ui, emblem_rect, reference, None);
             } else if let Some((ext_code, fmt_col, _)) = &file_format {
+                let alpha_scale = if is_superseded && !selected { 0.68_f32 } else { 1.0_f32 };
                 let med_bg = p
                     .panel
-                    .lerp_to_gamma(*fmt_col, if dark { 0.22_f32 } else { 0.14_f32 });
-                let ink = p.ink_on(*fmt_col, med_bg);
+                    .lerp_to_gamma(*fmt_col, if dark { 0.18_f32 } else { 0.12_f32 } * alpha_scale);
+                let ink = p.ink_on(*fmt_col, med_bg).gamma_multiply(alpha_scale);
                 ui.painter().rect_filled(emblem_rect, 6, med_bg);
                 ui.painter().rect_stroke(
                     emblem_rect,
                     6,
-                    Stroke::new(0.85_f32, ink.gamma_multiply(0.48_f32)),
+                    Stroke::new(0.85_f32, ink.gamma_multiply(0.42_f32)),
                     egui::StrokeKind::Inside,
                 );
                 let g = ui.painter().layout_no_wrap(
@@ -1299,8 +1621,6 @@ fn render_result_row(
                     g,
                     ink,
                 );
-            } else if actor_is_persona {
-                app.paint_persona_sigil(ui, emblem_rect, actor, None);
             } else {
                 ui.painter().rect_filled(emblem_rect, 6, p.plinth);
                 ui.painter().rect_stroke(
@@ -1325,10 +1645,27 @@ fn render_result_row(
         ui.painter().galley(title_top, title, title_base);
         ui.painter().galley(sub_top, subtitle, sub_base);
 
-        // Paint right-aligned pills + inline mini Astrolabe sigils on the title baseline
+        // Paint right-aligned `↵` active cue, calm metadata pills, and persona attribution orbs
         if !narrow {
             let right_min_x = title_top.x + text_max_w + 4.0_f32;
             let mut cursor_x = rect.right() - 8.0_f32;
+            if selected {
+                let cue_g = ui.painter().layout_no_wrap(
+                    "↵".to_owned(),
+                    FontId::monospace(11.5_f32),
+                    p.ink_on(p.accent, row_bg).gamma_multiply(0.85_f32),
+                );
+                let cue_w = cue_g.size().x;
+                let cue_left = cursor_x - cue_w;
+                if cue_left >= right_min_x {
+                    ui.painter().galley(
+                        egui::pos2(cue_left, title_center_y - cue_g.size().y * 0.5_f32),
+                        cue_g,
+                        p.ink_on(p.accent, row_bg).gamma_multiply(0.85_f32),
+                    );
+                    cursor_x = cue_left - 6.0_f32;
+                }
+            }
             for (galley, fg, bg, border) in &measured_pills {
                 let pill_w = galley.size().x + 12.0_f32;
                 let pill_h = (galley.size().y + 4.0_f32).max(18.0_f32);
@@ -1415,7 +1752,7 @@ fn render_result_row(
             );
             ui.add(
                 egui::Label::new(preview(
-                    display_detail,
+                    display_detail.as_ref(),
                     12.5_f32,
                     ui.visuals().weak_text_color(),
                     2,
@@ -1574,13 +1911,14 @@ fn highlighted_galley(
     max_rows: usize,
 ) -> std::sync::Arc<egui::Galley> {
     let font_id = FontId::proportional(font_size);
+    let match_font = FontId::new(font_size, theme::font_semibold());
     let spans = match_spans(text, tokens);
     let mut job = egui::text::LayoutJob::default();
     if spans.is_empty() {
         job.append(text, 0.0_f32, egui::TextFormat::simple(font_id, base_color));
     } else {
-        let base_fmt = egui::TextFormat::simple(font_id.clone(), base_color);
-        let mut match_fmt = egui::TextFormat::simple(font_id, match_fg);
+        let base_fmt = egui::TextFormat::simple(font_id, base_color);
+        let mut match_fmt = egui::TextFormat::simple(match_font, match_fg);
         match_fmt.background = match_bg;
         let mut cursor = 0usize;
         for (start, end) in spans {
@@ -1607,6 +1945,6 @@ fn keycap_hint(ui: &mut Ui, key: &str, action: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0_f32;
         design::paint_keycap(ui, key, p);
-        ui.label(RichText::new(action).size(11.0_f32).color(p.muted));
+        ui.label(design::medium(action, 10.5_f32).color(p.muted));
     });
 }

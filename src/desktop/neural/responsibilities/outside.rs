@@ -69,6 +69,7 @@ fn status(
     ui: &mut Ui,
     members: &[Value],
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    cohort_colors: &BTreeMap<String, Color32>,
     step: &Value,
 ) {
     let p = theme::palette(ui);
@@ -89,10 +90,11 @@ fn status(
         if !requester.is_empty() {
             let (sig_rect, _) =
                 ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
-            paint_member_sigil(ui, sig_rect, requester, req_name, sigils);
+            paint_member_sigil(ui, sig_rect, requester, req_name, sigils, cohort_colors);
         }
         ui.label(
-            design::semibold(req_name, 12.5_f32).color(p.ink(persona_color(requester))),
+            design::semibold(req_name, 12.5_f32)
+                .color(p.ink(cohort_color(cohort_colors, requester))),
         );
         ui.label(RichText::new("→").size(12.0_f32).color(p.muted_subtle()));
         if let Some(who) = step["claimed_by"].as_str() {
@@ -129,6 +131,7 @@ pub(super) fn current(
     ui: &mut Ui,
     members: &[Value],
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    cohort_colors: &BTreeMap<String, Color32>,
     steps: &[Value],
 ) -> Option<Action> {
     if steps.is_empty() {
@@ -259,7 +262,7 @@ pub(super) fn current(
                                 );
                             });
                             ui.add_space(3.0_f32);
-                            status(ui, members, sigils, step);
+                            status(ui, members, sigils, cohort_colors, step);
                         });
                     let rr = row.response.rect;
                     let hit_id = ui.make_persistent_id(("outside-step-card", id));
@@ -352,6 +355,7 @@ pub(super) fn at_end(
     ui: &mut Ui,
     members: &[Value],
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    cohort_colors: &BTreeMap<String, Color32>,
     closure: &Value,
     current: &[Value],
 ) -> Option<Action> {
@@ -381,6 +385,7 @@ pub(super) fn at_end(
     }
     let mut action = None;
     egui::CollapsingHeader::new(format!("Outside steps at closure · {}", steps.len()))
+        .id_salt("outside-steps-at-closure")
         .default_open(steps.len() == 1)
         .show(ui, |ui| {
             for (idx, step) in steps.iter().enumerate() {
@@ -403,7 +408,7 @@ pub(super) fn at_end(
                         .wrap(),
                     );
                     ui.add_space(2.0_f32);
-                    status(ui, members, sigils, step);
+                    status(ui, members, sigils, cohort_colors, step);
                     ui.add_space(3.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         if ui

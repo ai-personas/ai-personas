@@ -3,13 +3,13 @@
 
 use super::primitives::{contains_ascii_ci, paint_calm_filter_notice, paint_calm_notice};
 use super::super::{CodeHunkLine, FileRevision};
-use super::{FilterCacheKind, FilteredListCache};
+use super::{FilterCacheKind, FilteredListCache, HunkVirtualRow};
 use crate::desktop::theme;
 use eframe::egui::{
     self, pos2, vec2, Color32, CornerRadius, FontId, Margin, Rect, Sense, Stroke, Ui,
 };
 
-const ROW_H_DIFF: f32 = 17.0_f32;
+const ROW_H_DIFF: f32 = 18.5_f32;
 const MAX_HUNK_LINE_BYTES: usize = 4096;
 
 fn cap_hunk_line(line: &str) -> &str {
@@ -99,17 +99,55 @@ pub(super) fn paint_virtualized_hunks(
     let query = filter.trim().to_ascii_lowercase();
     if !cache.matches(rev_id, cache_kind, hunks.len(), &query) {
         cache.indices.clear();
+        cache.hunk_rows.clear();
         cache.max_line_cells = 0;
         if query.is_empty() {
-            cache.indices.reserve(hunks.len());
+            cache.hunk_rows.reserve(hunks.len().saturating_add(8));
+            let mut prev_old: Option<u32> = None;
+            let mut prev_new: Option<u32> = None;
             for (i, line) in hunks.iter().enumerate() {
-                cache.indices.push(i);
+                if i == 0 {
+                    let leading = match (line.old_line, line.new_line) {
+                        (Some(o), Some(n)) => o.min(n).saturating_sub(1),
+                        (Some(o), None) => o.saturating_sub(1),
+                        (None, Some(n)) => n.saturating_sub(1),
+                        (None, None) => 0,
+                    };
+                    if leading > 0 {
+                        cache.hunk_rows.push(HunkVirtualRow::Gap { skipped: leading });
+                        cache.max_line_cells = cache.max_line_cells.max(30);
+                    }
+                } else {
+                    let old_gap = prev_old
+                        .zip(line.old_line)
+                        .map(|(p, c)| c.saturating_sub(p.saturating_add(1)));
+                    let new_gap = prev_new
+                        .zip(line.new_line)
+                        .map(|(p, c)| c.saturating_sub(p.saturating_add(1)));
+                    let skipped = old_gap
+                        .zip(new_gap)
+                        .map(|(a, b)| a.max(b))
+                        .or(new_gap)
+                        .or(old_gap)
+                        .unwrap_or(0);
+                    if skipped > 0 {
+                        cache.hunk_rows.push(HunkVirtualRow::Gap { skipped });
+                        cache.max_line_cells = cache.max_line_cells.max(30);
+                    }
+                }
+                cache.hunk_rows.push(HunkVirtualRow::Line(i));
                 cache.max_line_cells = cache.max_line_cells.max(line_display_cells(&line.text));
+                if line.old_line.is_some() {
+                    prev_old = line.old_line;
+                }
+                if line.new_line.is_some() {
+                    prev_new = line.new_line;
+                }
             }
         } else {
             for (i, line) in hunks.iter().enumerate() {
                 if contains_ascii_ci(&line.text, &query) {
-                    cache.indices.push(i);
+                    cache.hunk_rows.push(HunkVirtualRow::Line(i));
                     cache.max_line_cells =
                         cache.max_line_cells.max(line_display_cells(&line.text));
                 }
@@ -131,7 +169,7 @@ pub(super) fn paint_virtualized_hunks(
     let width_cache_id = scroll_id.with((
         "hunk-max-w",
         rev_id,
-        cache.indices.len(),
+        cache.hunk_rows.len(),
         theme::galley_epoch(ui.ctx()),
     ));
     let observed_w = ui
@@ -160,7 +198,7 @@ pub(super) fn paint_virtualized_hunks(
         .inner_margin(Margin::symmetric(0, 3))
         .show(ui, |ui| {
             ui.set_width((avail_w - 2.0_f32).max(140.0_f32));
-            if cache.indices.is_empty() {
+            if cache.hunk_rows.is_empty() {
                 ui.set_min_height(scroll_h);
                 ui.add_space(6.0_f32);
                 if hunks.is_empty() {
@@ -184,7 +222,7 @@ pub(super) fn paint_virtualized_hunks(
                 .min_scrolled_height(scroll_h)
                 .max_height(scroll_h)
                 .auto_shrink([false, false])
-                .show_rows(ui, ROW_H_DIFF, cache.indices.len(), |ui, range| {
+                .show_rows(ui, ROW_H_DIFF, cache.hunk_rows.len(), |ui, range| {
                     let viewport_w = ui.available_width().max(140.0_f32);
                     let row_w = desired_w.max(viewport_w);
                     if desired_w > viewport_w {
@@ -192,7 +230,6 @@ pub(super) fn paint_virtualized_hunks(
                     }
 
                     for vis_idx in range {
-                        let line = &hunks[cache.indices[vis_idx]];
                         let (row_rect, row_resp) =
                             ui.allocate_exact_size(vec2(row_w, ROW_H_DIFF), Sense::hover());
                         if !ui.is_rect_visible(row_rect) {
@@ -203,6 +240,81 @@ pub(super) fn paint_virtualized_hunks(
                             continue;
                         }
                         let painter = ui.painter().with_clip_rect(row_clip);
+
+                        let line_idx = match cache.hunk_rows[vis_idx] {
+                            HunkVirtualRow::Gap { skipped } => {
+                                let gap_bg = p.field.lerp_to_gamma(p.plinth, 0.68_f32);
+                                let gap_ink = p.ink_on(p.muted, gap_bg);
+                                let rule_col = p.hairline.gamma_multiply(0.75_f32);
+                                painter.rect_filled(row_rect, CornerRadius::ZERO, gap_bg);
+                                painter.hline(
+                                    row_rect.x_range(),
+                                    row_rect.top() + 0.5_f32,
+                                    Stroke::new(0.6_f32, rule_col),
+                                );
+                                painter.hline(
+                                    row_rect.x_range(),
+                                    row_rect.bottom() - 0.5_f32,
+                                    Stroke::new(0.6_f32, rule_col),
+                                );
+
+                                // Gutter continuation mark (`⋮`) and divider
+                                let div_x = row_rect.left() + 3.0_f32 + num_w * 2.0_f32 + 1.5_f32;
+                                let cy = row_rect.center().y;
+                                let gutter_ink = p.ink_on(p.muted_subtle(), gap_bg);
+                                let dots_g = painter.layout_no_wrap(
+                                    "⋮".to_owned(),
+                                    FontId::monospace(10.0_f32),
+                                    gutter_ink,
+                                );
+                                let gutter_cx = row_rect.left() + 3.0_f32 + num_w;
+                                painter.galley(
+                                    pos2(
+                                        gutter_cx - dots_g.size().x * 0.5_f32,
+                                        cy - dots_g.size().y * 0.5_f32,
+                                    ),
+                                    dots_g,
+                                    gutter_ink,
+                                );
+                                painter.line_segment(
+                                    [pos2(div_x, row_rect.top()), pos2(div_x, row_rect.bottom())],
+                                    Stroke::new(0.6_f32, rule_col),
+                                );
+
+                                // Editorial separator label (`··· N unchanged lines ···`) with subtle flanking hairline
+                                let noun = if skipped == 1 { "line" } else { "lines" };
+                                let label = format!("··· {skipped} unchanged {noun} ···");
+                                let lbl_g = painter.layout_no_wrap(
+                                    label,
+                                    FontId::monospace(10.0_f32),
+                                    gap_ink,
+                                );
+                                let code_x = row_rect.left() + gutter_total;
+                                let text_x = code_x + 4.0_f32;
+                                let text_w = lbl_g.size().x;
+                                let needed_w = gutter_total + text_w + right_margin + 8.0_f32;
+                                if needed_w > frame_max_w {
+                                    frame_max_w = needed_w;
+                                }
+                                painter.galley(
+                                    pos2(text_x, cy - lbl_g.size().y * 0.5_f32),
+                                    lbl_g,
+                                    gap_ink,
+                                );
+                                let rule_start = text_x + text_w + 10.0_f32;
+                                let rule_end =
+                                    (row_rect.right() - 10.0_f32).min(code_x + viewport_w);
+                                if rule_end > rule_start + 12.0_f32 {
+                                    painter.line_segment(
+                                        [pos2(rule_start, cy), pos2(rule_end, cy)],
+                                        Stroke::new(0.6_f32, rule_col.gamma_multiply(0.8_f32)),
+                                    );
+                                }
+                                continue;
+                            }
+                            HunkVirtualRow::Line(idx) => idx,
+                        };
+                        let line = &hunks[line_idx];
 
                         let (bg, bar_col, sign, sign_col) = if line.kind > 0 {
                             (Some(add_bg), Some(add_ink), "+", add_ink)
@@ -421,10 +533,9 @@ fn syntax_tinted_job(
             return job;
         }
 
-        // Quoted string literal (`"..."` or `'...'`)
-        if b == b'"' || b == b'\'' {
+        // Double-quoted string literal (`"..."`)
+        if b == b'"' {
             flush_plain(&mut job, &capped[plain_start..i]);
-            let quote = b;
             let start = i;
             i = i.saturating_add(1);
             while i < bytes.len() {
@@ -432,7 +543,7 @@ fn syntax_tinted_job(
                     i = i.saturating_add(2);
                     continue;
                 }
-                if bytes[i] == quote {
+                if bytes[i] == b'"' {
                     i = i.saturating_add(1);
                     break;
                 }
@@ -450,6 +561,59 @@ fn syntax_tinted_job(
             );
             i = safe_end;
             plain_start = i;
+            continue;
+        }
+
+        // Single quote: Rust char literal (`'x'`, `'\n'`, `'\u{...}'`), Rust lifetime/label
+        // (`'a`, `'static`, `'_`, `'outer:`), or closed single-quoted string (`'hello'`).
+        if b == b'\'' {
+            if let Some(end) = scan_char_literal(capped, i) {
+                flush_plain(&mut job, &capped[plain_start..i]);
+                job.append(
+                    &capped[i..end],
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: font.clone(),
+                        color: str_col,
+                        ..Default::default()
+                    },
+                );
+                i = end;
+                plain_start = i;
+                continue;
+            }
+            if let Some(end) = scan_rust_lifetime(capped, i) {
+                flush_plain(&mut job, &capped[plain_start..i]);
+                job.append(
+                    &capped[i..end],
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: font.clone(),
+                        color: kw_col,
+                        ..Default::default()
+                    },
+                );
+                i = end;
+                plain_start = i;
+                continue;
+            }
+            if let Some(end) = scan_closed_single_quoted_string(capped, i) {
+                flush_plain(&mut job, &capped[plain_start..i]);
+                job.append(
+                    &capped[i..end],
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: font.clone(),
+                        color: str_col,
+                        ..Default::default()
+                    },
+                );
+                i = end;
+                plain_start = i;
+                continue;
+            }
+            // Unmatched apostrophe: leave plain instead of swallowing the rest of the line.
+            i = i.saturating_add(1);
             continue;
         }
 
@@ -972,6 +1136,177 @@ fn clamp_char_boundary(s: &str, mut idx: usize) -> usize {
         idx = idx.saturating_add(1);
     }
     idx
+}
+
+fn scan_char_literal(s: &str, start: usize) -> Option<usize> {
+    let rest = s.get(start + 1..)?;
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    if first == '\'' {
+        return None;
+    }
+    if first == '\\' {
+        let esc = chars.next()?;
+        let mut cursor = start + 1 + 1 + esc.len_utf8();
+        if esc == 'x' {
+            // `\xNN'`
+            for _ in 0..2 {
+                let c = chars.next()?;
+                if !c.is_ascii_hexdigit() {
+                    return None;
+                }
+                cursor += c.len_utf8();
+            }
+        } else if esc == 'u' {
+            if chars.next()? != '{' {
+                return None;
+            }
+            cursor += 1;
+            let mut hex_len = 0usize;
+            loop {
+                let c = chars.next()?;
+                cursor += c.len_utf8();
+                if c == '}' {
+                    break;
+                }
+                if !c.is_ascii_hexdigit() || hex_len >= 6 {
+                    return None;
+                }
+                hex_len += 1;
+            }
+            if hex_len == 0 {
+                return None;
+            }
+        }
+        if chars.next() == Some('\'') {
+            return Some(cursor + 1);
+        }
+        return None;
+    }
+    if chars.next() == Some('\'') {
+        return Some(start + 1 + first.len_utf8() + 1);
+    }
+    None
+}
+
+fn has_unclosed_angle_bracket(before: &str) -> bool {
+    let mut depth = 0isize;
+    for b in before.bytes() {
+        match b {
+            b'<' => depth += 1,
+            b'>' => depth = (depth - 1).max(0),
+            _ => {}
+        }
+    }
+    depth > 0
+}
+
+fn scan_rust_lifetime(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let next = *bytes.get(start + 1)?;
+    if !(next.is_ascii_alphabetic() || next == b'_') {
+        return None;
+    }
+    if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        return None;
+    }
+    let mut j = start + 2;
+    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+        j += 1;
+    }
+    // Single-quoted word literal like `'foo'` (JS/Python/SQL) -> NOT a Rust lifetime.
+    if bytes.get(j) == Some(&b'\'') {
+        return None;
+    }
+    let ident = &s[start + 1..j];
+    if ident == "static" || ident == "_" {
+        return Some(j);
+    }
+    let before = s[..start].trim_end();
+    let prev_sig = before.as_bytes().last().copied();
+    let after = bytes.get(j).copied();
+    let after_ws = s[j..].trim_start().as_bytes().first().copied();
+
+    // Direct Rust lifetime contexts: `&'a`, `<'a`, `for<'a>`, `'outer: loop`, `break 'outer`, `continue 'outer`
+    if matches!(prev_sig, Some(b'&' | b'<')) {
+        return Some(j);
+    }
+    if after == Some(b':')
+        && (before.is_empty() || matches!(prev_sig, Some(b'{' | b';' | b'=' | b'(')))
+    {
+        return Some(j);
+    }
+    if before.ends_with("break")
+        || before.ends_with("continue")
+        || (after_ws == Some(b':') && before.ends_with("where"))
+    {
+        let prefix_len = if before.ends_with("break") {
+            5
+        } else if before.ends_with("continue") {
+            8
+        } else {
+            5
+        };
+        let boundary = before
+            .len()
+            .checked_sub(prefix_len)
+            .is_some_and(|idx| {
+                idx == 0
+                    || !(before.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                        || before.as_bytes()[idx - 1] == b'_')
+            });
+        if boundary {
+            return Some(j);
+        }
+    }
+
+    // Generic / trait-bound lifetime (`Foo<'a, 'b, 'c>`, `T: 'a + 'b`, `where 'b: 'a`):
+    // Guard against Python/JS dicts (`{'k': 'hello + world'}`) and string concat (`'a' + 'b, c'`).
+    let before_delim = before
+        .get(..before.len().saturating_sub(1))
+        .map(str::trim_end)
+        .and_then(|t| t.as_bytes().last().copied());
+    let prev_delim_is_quoted = matches!(before_delim, Some(b'\'' | b'"'));
+
+    if matches!(prev_sig, Some(b',' | b':' | b'+'))
+        && !prev_delim_is_quoted
+        && matches!(
+            after_ws,
+            None | Some(b'>' | b'+' | b':' | b';' | b')' | b']' | b'{')
+        )
+    {
+        return Some(j);
+    }
+    if prev_sig == Some(b',') && after_ws == Some(b',') && has_unclosed_angle_bracket(before) {
+        return Some(j);
+    }
+    if prev_sig == Some(b'+') && !prev_delim_is_quoted && after_ws == Some(b',') {
+        return Some(j);
+    }
+    if matches!(prev_sig, Some(b',' | b':'))
+        && !prev_delim_is_quoted
+        && after == Some(b',')
+        && scan_closed_single_quoted_string(s, start).is_none()
+    {
+        return Some(j);
+    }
+    None
+}
+
+fn scan_closed_single_quoted_string(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = start.saturating_add(1);
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i.saturating_add(1) < bytes.len() {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            return Some(clamp_char_boundary(s, i.saturating_add(1)));
+        }
+        i = i.saturating_add(1);
+    }
+    None
 }
 
 fn is_code_keyword(word: &str) -> bool {

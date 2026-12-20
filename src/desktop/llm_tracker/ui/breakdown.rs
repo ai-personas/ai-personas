@@ -37,12 +37,27 @@ fn fmt_net_cache_savings(m: &MetricBucket) -> String {
     }
 }
 
-fn fmt_row_billed(m: &MetricBucket, est_label: &'static str) -> String {
+fn fmt_row_billed(
+    m: &MetricBucket,
+    mode: Option<BillingMode>,
+    est_label: &'static str,
+) -> String {
+    if m.calls == 0 {
+        return "Idle · 0 calls".to_owned();
+    }
     if m.actual_billed_usd <= 1e-9
         && m.measured_cost_calls == 0
         && m.unreported_cost_calls == 0
     {
-        "Plan / unbilled".to_owned()
+        match mode {
+            Some(BillingMode::PayPerToken) => "Billed USD: unknown".to_owned(),
+            Some(BillingMode::ColabCompute) => "No direct USD API · Colab CU".to_owned(),
+            Some(BillingMode::LocalSelfHosted) => "Local (power only)".to_owned(),
+            Some(BillingMode::FreeApi) => "Free tier (no API charge)".to_owned(),
+            Some(BillingMode::SubscriptionOAuth) => "OAuth plan".to_owned(),
+            Some(BillingMode::CloudSelfHosted) => "Cloud instance".to_owned(),
+            None => "Unbilled / plan".to_owned(),
+        }
     } else {
         let tag = billed_spend_tag(m, est_label, "Billed");
         format!(
@@ -316,15 +331,19 @@ pub(super) fn show_breakdown_tab(
                     let row = RowSummary {
                         metrics: &task.metrics,
                         max_tok,
-                        stat: format!(
-                            "{} · Market {}",
-                            fmt_row_billed(&task.metrics, "Est."),
-                            fmt_market_equiv_usd(
-                                task.metrics.market_equiv_usd,
-                                task.metrics.total_tokens,
-                                task.metrics.unreported_token_calls,
-                            ),
-                        ),
+                        stat: if task.metrics.calls == 0 {
+                            "Idle in scope · 0 calls".to_owned()
+                        } else {
+                            format!(
+                                "{} | Est. API equiv. {}",
+                                fmt_row_billed(&task.metrics, None, "Est."),
+                                fmt_market_equiv_usd(
+                                    task.metrics.market_equiv_usd,
+                                    task.metrics.total_tokens,
+                                    task.metrics.unreported_token_calls,
+                                ),
+                            )
+                        },
                         caption: format!(
                             "When: {}  ·  Account: {}  ·  Studio: {}  ·  {calls_detail} · {} tok{bytes_part} · {} cache",
                             fmt_span(task.first_call_unix, task.last_call_unix),
@@ -420,16 +439,20 @@ pub(super) fn show_breakdown_tab(
                     let row = RowSummary {
                         metrics: &m.metrics,
                         max_tok,
-                        stat: format!(
-                            "{} · Market {} (net cache {})",
-                            fmt_row_billed(&m.metrics, "Est."),
-                            fmt_market_equiv_usd(
-                                m.metrics.market_equiv_usd,
-                                m.metrics.total_tokens,
-                                m.metrics.unreported_token_calls,
-                            ),
-                            fmt_net_cache_savings(&m.metrics),
-                        ),
+                        stat: if m.metrics.calls == 0 {
+                            "Idle in scope · 0 calls".to_owned()
+                        } else {
+                            format!(
+                                "{} | Est. API equiv. {} (net cache {})",
+                                fmt_row_billed(&m.metrics, Some(m.billing_mode), "Est."),
+                                fmt_market_equiv_usd(
+                                    m.metrics.market_equiv_usd,
+                                    m.metrics.total_tokens,
+                                    m.metrics.unreported_token_calls,
+                                ),
+                                fmt_net_cache_savings(&m.metrics),
+                            )
+                        },
                         caption: format!(
                             "When: {} · {} · {calls_detail} · {} tok{bytes_part} · Rate: ${:.2} in / ${:.2} cache / ${:.2} write / ${:.2} out per 1M",
                             fmt_span(m.first_unix, m.last_unix),
@@ -499,7 +522,7 @@ pub(super) fn show_breakdown_tab(
                         metrics: &per.metrics,
                         max_tok,
                         stat: format!(
-                            "Market {} · {} tok",
+                            "Est. API equiv. {} · {} tok",
                             fmt_market_equiv_usd(
                                 per.metrics.market_equiv_usd,
                                 per.metrics.total_tokens,
@@ -638,15 +661,19 @@ pub(super) fn show_breakdown_tab(
                     let row = RowSummary {
                         metrics: &ws.metrics,
                         max_tok,
-                        stat: format!(
-                            "{} · Market {}",
-                            fmt_row_billed(&ws.metrics, "Est."),
-                            fmt_market_equiv_usd(
-                                ws.metrics.market_equiv_usd,
-                                ws.metrics.total_tokens,
-                                ws.metrics.unreported_token_calls,
-                            ),
-                        ),
+                        stat: if ws.metrics.calls == 0 {
+                            "Idle in scope · 0 calls".to_owned()
+                        } else {
+                            format!(
+                                "{} | Est. API equiv. {}",
+                                fmt_row_billed(&ws.metrics, None, "Est."),
+                                fmt_market_equiv_usd(
+                                    ws.metrics.market_equiv_usd,
+                                    ws.metrics.total_tokens,
+                                    ws.metrics.unreported_token_calls,
+                                ),
+                            )
+                        },
                         caption: format!(
                             "When: {}  ·  Account: {}  ·  {calls_detail} · {} tok{bytes_part} · {} cache",
                             fmt_span(ws.first_call_unix, ws.last_call_unix),
@@ -746,18 +773,33 @@ pub(super) fn show_breakdown_tab(
                     let bytes_part = fmt_raw_bytes_summary(&prov.metrics)
                         .map(|b| format!(" · {b}"))
                         .unwrap_or_default();
+                    let prov_billed = if prov.billing_mode == BillingMode::ColabCompute
+                        && prov.metrics.actual_billed_usd <= 1e-9
+                        && !prov.metrics.has_unknown_cost()
+                        && r.colab_summary.estimated_cu_burned > 0.005
+                    {
+                        format!(
+                            "No direct USD API · ~{:.2} CU",
+                            r.colab_summary.estimated_cu_burned,
+                        )
+                    } else {
+                        fmt_row_billed(&prov.metrics, Some(prov.billing_mode), "Est. API")
+                    };
                     let row = RowSummary {
                         metrics: &prov.metrics,
                         max_tok,
-                        stat: format!(
-                            "{} · Market {}",
-                            fmt_row_billed(&prov.metrics, "Est. API"),
-                            fmt_market_equiv_usd(
-                                prov.metrics.market_equiv_usd,
-                                prov.metrics.total_tokens,
-                                prov.metrics.unreported_token_calls,
-                            ),
-                        ),
+                        stat: if prov.metrics.calls == 0 {
+                            "Idle in scope · 0 calls".to_owned()
+                        } else {
+                            format!(
+                                "{prov_billed} | Est. API equiv. {}",
+                                fmt_market_equiv_usd(
+                                    prov.metrics.market_equiv_usd,
+                                    prov.metrics.total_tokens,
+                                    prov.metrics.unreported_token_calls,
+                                ),
+                            )
+                        },
                         caption: format!(
                             "{calls_detail} · {} tok{bytes_part} · Cache {} · Net cache {}",
                             fmt_tokens_with_unknown(

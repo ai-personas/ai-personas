@@ -42,6 +42,10 @@ fn scroll_or_inline<R>(
 }
 
 const GHOST_BRONZE: Color32 = Color32::from_rgb(196, 152, 108);
+pub(in crate::desktop::neural) const ROLLBACK_CORAL_CRIMSON: Color32 =
+    Color32::from_rgb(224, 96, 108);
+pub(in crate::desktop::neural) const ADOPTION_ANTIQUE_BRASS: Color32 =
+    Color32::from_rgb(212, 168, 92);
 
 pub(in crate::desktop::neural) fn short_digest(raw: &str) -> String {
     let trimmed = raw.trim().strip_prefix("object:").unwrap_or(raw.trim());
@@ -54,6 +58,14 @@ pub(in crate::desktop::neural) fn short_digest(raw: &str) -> String {
     } else {
         short
     }
+}
+
+fn short_digest_8(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().strip_prefix("object:").unwrap_or(raw.trim());
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(8).collect())
 }
 
 pub(in crate::desktop::neural) fn parse_persona_origin(
@@ -123,22 +135,57 @@ pub(in crate::desktop::neural) fn paint_identity_triptych(
     extra_tip: Option<&str>,
     p: theme::Palette,
 ) {
-    let wrap_short = short_digest(wrapper_hash);
-    let weight_short = weight_digest.map(short_digest).unwrap_or_else(|| "—".to_owned());
+    let wrap_short = short_digest_8(wrapper_hash).unwrap_or_else(|| "—".to_owned());
+    let weight_clean = weight_digest.map(str::trim).filter(|s| !s.is_empty());
     let mut tip = format!(
         "Wrapper Hash ≠ Weight Digest ≠ Output Diff\n• Wrapper hash (metadata + intent + evidence): {}\n• Weight digest (canonical sparse U, c, b, W, V): {}\n• Output diff (input-dependent): {output_diff_label}",
         if wrapper_hash.trim().is_empty() { "—" } else { wrapper_hash.trim() },
-        weight_digest.filter(|s| !s.trim().is_empty()).unwrap_or("unavailable"),
+        weight_clean.unwrap_or("uncomputed / unavailable"),
     );
     if let Some(extra) = extra_tip.filter(|s| !s.trim().is_empty()) {
         tip.push_str("\n\n");
         tip.push_str(extra);
     }
+    let wrap_label = format!("Wrap {wrap_short}");
+    let (weight_label, weight_tone) = match weight_clean.and_then(short_digest_8) {
+        Some(h) => (format!("Wgt {h}"), TEAL),
+        None => ("Weights uncomputed".to_owned(), p.amber),
+    };
+    let measure_badge = |ui: &Ui, text: &str| -> f32 {
+        let g = egui::WidgetText::from(RichText::new(text).size(theme::SMALL_TEXT))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            );
+        g.size().x + 12.0_f32
+    };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 2.0_f32);
-        tip_badge(ui, &format!("Wrapper {wrap_short}"), p.muted, Some(&tip));
+        let sep_w = egui::WidgetText::from(RichText::new("≠").size(10.5_f32))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            )
+            .size()
+            .x;
+        let row_left = ui.max_rect().left();
+        let row_right = ui.max_rect().right();
+        let wrap_before_pair = |ui: &mut Ui, next_badge_w: f32| {
+            let need = sep_w + 4.0_f32 + next_badge_w + 4.0_f32;
+            let rem = (row_right - ui.cursor().left()).max(0.0_f32);
+            if ui.cursor().left() > row_left + 1.0_f32 && rem < need {
+                ui.end_row();
+            }
+        };
+        tip_badge(ui, &wrap_label, p.muted, Some(&tip));
+        wrap_before_pair(ui, measure_badge(ui, &weight_label));
         ui.label(RichText::new("≠").size(10.5_f32).color(p.muted));
-        tip_badge(ui, &format!("Weights {weight_short}"), TEAL, Some(&tip));
+        tip_badge(ui, &weight_label, weight_tone, Some(&tip));
+        wrap_before_pair(ui, measure_badge(ui, output_diff_label));
         ui.label(RichText::new("≠").size(10.5_f32).color(p.muted));
         tip_badge(ui, output_diff_label, output_diff_tone, Some(&tip));
     });
@@ -280,10 +327,12 @@ pub(in crate::desktop::neural) fn adoption_status_badge(
     p: theme::Palette,
 ) -> (String, Color32) {
     match status {
-        "active_under_observation" => ("Active under observation".to_owned(), PURPLE),
+        "active_under_observation" => {
+            ("Active under observation".to_owned(), ADOPTION_ANTIQUE_BRASS)
+        }
         "supported" => ("Supported".to_owned(), TEAL),
-        "regressed" => ("Regressed".to_owned(), theme::ACCENT),
-        "rolled_back" => ("Rolled back".to_owned(), p.amber),
+        "regressed" => ("Regressed".to_owned(), ROLLBACK_CORAL_CRIMSON),
+        "rolled_back" => ("Rolled back".to_owned(), ROLLBACK_CORAL_CRIMSON),
         other => (title(other), p.muted),
     }
 }
@@ -379,10 +428,13 @@ pub(in crate::desktop::neural) fn paint_adoption_details(
 
 fn disposition_color(kind: &str, p: theme::Palette) -> Color32 {
     match kind {
-        "supported" | "confirmed" | "adopted" | "change" | "activate" | "consistent" => TEAL,
-        "adopted_and_under_observation" | "observed" | "assessed" | "revisit" => PURPLE,
-        "refuted" | "rejected" | "regressed" | "contrary" | "rollback" | "closed"
-        | "closed_no_change" | "no_change" => theme::ACCENT,
+        "supported" | "confirmed" | "consistent" => TEAL,
+        "adopted" | "change" | "activate" | "adopted_and_under_observation" => {
+            ADOPTION_ANTIQUE_BRASS
+        }
+        "observed" | "assessed" | "revisit" => PURPLE,
+        "refuted" | "rejected" | "regressed" | "contrary" | "rollback" => ROLLBACK_CORAL_CRIMSON,
+        "closed" | "closed_no_change" | "no_change" => theme::ACCENT,
         "defer" | "deferred" | "open" | "undecided" | "investigating" | "awaiting_evidence" => {
             theme::BLUE
         }
@@ -483,6 +535,7 @@ impl App {
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.spacing_mut().interact_size.y = 22.0_f32;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                     // Persona switcher: compact popup when > 4 personas, inline pills when <= 4 (zero JSON clones!)
@@ -786,8 +839,10 @@ impl App {
                     let chip_tint = p.ink(raw_chip_hue);
                     let chip_fill = if drawer_open {
                         p.selection
+                    } else if dark {
+                        chip_tint.gamma_multiply(0.13_f32)
                     } else {
-                        chip_tint.gamma_multiply(if dark { 0.11_f32 } else { 0.09_f32 })
+                        p.panel.lerp_to_gamma(chip_tint, 0.14_f32)
                     };
                     let chip_text_col = if drawer_open {
                         p.ink_on(p.text, chip_fill)
@@ -802,8 +857,14 @@ impl App {
                     .small()
                     .fill(chip_fill)
                     .stroke(Stroke::new(
-                        0.85_f32,
-                        chip_tint.gamma_multiply(if drawer_open { 0.65_f32 } else { 0.35_f32 }),
+                        if dark { 0.85_f32 } else { 1.0_f32 },
+                        chip_tint.gamma_multiply(if drawer_open {
+                            0.72_f32
+                        } else if dark {
+                            0.40_f32
+                        } else {
+                            0.55_f32
+                        }),
                     ));
                     if ui
                         .add(drawer_btn)
@@ -820,7 +881,7 @@ impl App {
         }
 
         let person = self.selected_person();
-        let Some(character) = self.snapshot.characters.get(&self.persona).cloned() else {
+        let Some(character) = self.snapshot.characters.get(&self.persona).map(Arc::clone) else {
             ui.add_space(12.0_f32);
             design::state_card(
                 ui,
@@ -874,7 +935,7 @@ impl App {
             6 | 8 => 4,
             _ => 0,
         };
-        let proof_summary = self.six_rung_proof_summary(&character, epoch);
+        let proof_summary = self.cached_six_rung_proof(ui, &character, epoch);
         let revision_lens_label = proof_summary.lens_tab_label(epoch);
         let mut selected_lens = active_lens;
         let lens_items: [(usize, &str, Option<usize>); 5] = [
@@ -1023,6 +1084,7 @@ impl App {
                             &character,
                             contract,
                             epoch,
+                            proof_summary.as_ref(),
                             revision_count,
                             dev_questions,
                             development_count,
@@ -1064,6 +1126,7 @@ impl App {
                         &character,
                         contract,
                         epoch,
+                        proof_summary.as_ref(),
                         revision_count,
                         dev_questions,
                         development_count,
@@ -1140,6 +1203,7 @@ impl App {
             .inner_margin(egui::Margin::symmetric(10, if tight_stage { 5 } else { 8 }))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.spacing_mut().interact_size.y = if tight_stage { 21.0_f32 } else { 24.0_f32 };
                 ui.horizontal(|ui| {
                     let (av_rect, av_resp) = ui.allocate_exact_size(
                         egui::vec2(sigil_sz, sigil_sz),
@@ -1211,17 +1275,20 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 2.0_f32);
                             paint_persona_origin_badge(ui, &persona_origin, epoch, p);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} in · {} hid · {} out · {} coeff",
-                                    contract.inputs.len(),
-                                    character.model.hidden_units,
-                                    contract.outputs.len(),
-                                    character.model.parameters.len(),
-                                ))
-                                .monospace()
-                                .size(10.5_f32)
-                                .color(p.muted),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{}\u{00A0}in · {}\u{00A0}hid · {}\u{00A0}out · {}\u{00A0}coeff",
+                                        contract.inputs.len(),
+                                        character.model.hidden_units,
+                                        contract.outputs.len(),
+                                        character.model.parameters.len(),
+                                    ))
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(p.muted),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
                             );
                         });
                     });
@@ -1430,6 +1497,33 @@ impl App {
                         }
                     });
                 });
+                let mut active_vials = 0usize;
+                let mut neutral_vials = 0usize;
+                for axis in &contract.inputs {
+                    if let Some(v) = evaluation
+                        .appraisal
+                        .features
+                        .get(&axis.id)
+                        .and_then(|f| f.value)
+                        .filter(|v| v.is_finite())
+                    {
+                        if v.abs() < 1e-6_f64 {
+                            neutral_vials += 1;
+                        } else {
+                            active_vials += 1;
+                        }
+                    }
+                }
+                let total_channels = contract.inputs.len();
+                let untested_vials = total_channels.saturating_sub(active_vials + neutral_vials);
+                let has_recorded_contextual = !is_what_if
+                    && view == InputView::Next
+                    && active_vials == 0
+                    && neutral_vials == 0
+                    && self.evaluation(InputView::Recorded).is_some_and(|(ev, ctx)| {
+                        ctx && ev.appraisal.features.values().any(|f| f.value.is_some())
+                    });
+
                 ui.add_space(if tight_stage { 1.0_f32 } else { 3.0_f32 });
                 let max_well_h = rail_h.map(|avail_h| {
                     let used_above = (ui.cursor().top() - stage_top_y).max(0.0_f32);
@@ -1496,20 +1590,18 @@ impl App {
                                 .or(provenance_age)
                                 .is_some())
                     {
-                        if tight_stage { 29.0_f32 } else { 32.0_f32 }
+                        if tight_stage { 24.0_f32 } else { 28.0_f32 }
                     } else {
                         0.0_f32
                     };
-                    let legend_h = super::radar::estimate_axis_code_legend_height(
-                        row_w,
-                        contract.outputs.len(),
-                        true,
-                    ) + 4.0_f32;
-                    let card_pad_and_gap = if tight_stage { 10.0_f32 } else { 19.0_f32 };
+                    // 3-vial weather channel strip (~26px) replaces the ~195px redundant abbreviation card
+                    let vials_h =
+                        26.0_f32 + if has_recorded_contextual { 26.0_f32 } else { 0.0_f32 };
+                    let card_pad_and_gap = if tight_stage { 10.0_f32 } else { 16.0_f32 };
                     let below_well =
-                        legend_h + poles_h + card_pad_and_gap + vad_h + freshness_h + 8.0_f32;
-                    let well_floor = if tight_stage { 166.0_f32 } else { 196.0_f32 };
-                    (avail_h - used_above - below_well).max(well_floor)
+                        vials_h + poles_h + card_pad_and_gap + vad_h + freshness_h + 6.0_f32;
+                    let well_floor = if tight_stage { 224.0_f32 } else { 228.0_f32 };
+                    (avail_h - used_above - below_well).clamp(well_floor, 240.0_f32)
                 });
                 let focus_id = egui::Id::new((
                     "stance-inline-path-axis",
@@ -1543,7 +1635,7 @@ impl App {
                     .filter(|id| contract.outputs.iter().any(|o| o.id == *id))
                     .or_else(|| cathedral_pinned_axis.clone())
                     .or(default_compass_axis);
-                let mut selected_from_compass = paint_hero_compass(
+                let selected_from_compass = paint_hero_compass(
                     ui,
                     contract,
                     evaluation,
@@ -1557,17 +1649,6 @@ impl App {
                     hue,
                     p,
                 );
-                ui.add_space(4.0_f32);
-                if let Some(legend_axis) = super::radar::paint_axis_code_legend(
-                    ui,
-                    ("character-compass-axis-legend", &self.persona),
-                    contract,
-                    active_focus_axis.as_deref(),
-                    true,
-                    p,
-                ) {
-                    selected_from_compass = Some(legend_axis);
-                }
                 if let Some(clicked_axis) = selected_from_compass {
                     ui.data_mut(|d| {
                         d.insert_temp(focus_id, clicked_axis.clone());
@@ -1582,6 +1663,121 @@ impl App {
                         }
                     });
                     ui.ctx().request_repaint();
+                }
+
+                // Compact 3-Vial Weather Channel Strip (Untested k=0 · Checked Neutral k=1 · Active v≠0, k=1)
+                ui.add_space(4.0_f32);
+                let strip_w = ui.available_width().max(200.0_f32);
+                let (vial_rect, vial_resp) =
+                    ui.allocate_exact_size(egui::vec2(strip_w, 22.0_f32), egui::Sense::hover());
+                let vp = ui.painter_at(vial_rect);
+                let vial_bg = if dark { p.plinth } else { p.field };
+                vp.rect(
+                    vial_rect,
+                    5.0_f32,
+                    vial_bg,
+                    Stroke::new(0.85_f32, p.border),
+                    egui::StrokeKind::Inside,
+                );
+                let col_w = strip_w / 3.0_f32;
+                let cy = vial_rect.center().y;
+                let sapph_ink = p.ink_on(p.blue, vial_bg);
+                let em_ink = p.ink_on(TEAL, vial_bg);
+                let muted_ink = p.ink_on(p.muted, vial_bg);
+                let vials = [
+                    (0usize, format!("{untested_vials} k=0"), muted_ink, untested_vials > 0),
+                    (1usize, format!("{neutral_vials} 0.00·k=1"), sapph_ink, neutral_vials > 0),
+                    (2usize, format!("{active_vials} v≠0·k=1"), em_ink, active_vials > 0),
+                ];
+                for (slot_i, label, col, lit) in vials {
+                    let x0 = vial_rect.left() + slot_i as f32 * col_w;
+                    if slot_i > 0 {
+                        vp.line_segment(
+                            [
+                                egui::pos2(x0, vial_rect.top() + 4.0_f32),
+                                egui::pos2(x0, vial_rect.bottom() - 4.0_f32),
+                            ],
+                            Stroke::new(0.75_f32, p.hairline),
+                        );
+                    }
+                    let g = vp.layout_no_wrap(
+                        label,
+                        FontId::monospace(9.5_f32),
+                        if lit { col } else { muted_ink.gamma_multiply(0.72_f32) },
+                    );
+                    let total_w = 11.0_f32 + g.size().x;
+                    let start_x = x0 + ((col_w - total_w) * 0.5_f32).max(4.0_f32);
+                    let dot_c = egui::pos2(start_x + 3.5_f32, cy);
+                    match slot_i {
+                        0 => {
+                            widgets::paint_dashed_circle(
+                                &vp,
+                                dot_c,
+                                3.1_f32,
+                                Stroke::new(1.0_f32, if lit { col } else { muted_ink.gamma_multiply(0.55_f32) }),
+                                6,
+                            );
+                        }
+                        1 => {
+                            let c = if lit { col } else { sapph_ink.gamma_multiply(0.42_f32) };
+                            vp.circle_filled(dot_c, 3.2_f32, c);
+                            vp.circle_filled(dot_c, 1.1_f32, vial_bg);
+                        }
+                        _ => {
+                            let c = if lit { col } else { em_ink.gamma_multiply(0.42_f32) };
+                            if lit {
+                                vp.circle_filled(dot_c, 4.8_f32, c.gamma_multiply(0.24_f32));
+                            }
+                            vp.circle_filled(dot_c, 3.1_f32, c);
+                        }
+                    }
+                    vp.galley(
+                        egui::pos2(start_x + 10.5_f32, cy - g.size().y * 0.5_f32),
+                        g,
+                        if lit { col } else { muted_ink.gamma_multiply(0.72_f32) },
+                    );
+                }
+                vial_resp.on_hover_text(format!(
+                    "Passing Weather channel breakdown ({total_channels} channels):\n• {untested_vials} untested (k=0, hollow dashed) — omitted from evaluation\n• {neutral_vials} checked neutral (0.00 · k=1, sapphire) — explicitly evaluated at zero\n• {active_vials} active (v≠0 · k=1, emerald) — nonzero observed weather"
+                ));
+
+                if has_recorded_contextual {
+                    ui.add_space(4.0_f32);
+                    let mut load_recorded = false;
+                    ui.scope(|ui| {
+                        ui.spacing_mut().interact_size.y = 22.0_f32;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                            design::pill_tag(
+                                ui,
+                                &format!("{untested_vials}/{total_channels} untested (k=0) · baseline"),
+                                p.amber,
+                                true,
+                                false,
+                            );
+                            if ui
+                                .small_button("Load last recorded weather")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    "Switch to the latest saved contextual appraisal to inspect Passing Weather over Enduring Climate",
+                                )
+                                .clicked()
+                            {
+                                load_recorded = true;
+                            }
+                        });
+                    });
+                    if load_recorded {
+                        self.character_input = InputView::Recorded;
+                        let manual_id = egui::Id::new((
+                            "character-input-manual",
+                            &self.root,
+                            &self.persona,
+                            &self.work,
+                        ));
+                        ui.data_mut(|d| d.insert_temp(manual_id, InputView::Recorded));
+                        ui.ctx().request_repaint();
+                    }
                 }
                 if let Some(state) = character_state {
                     show_poles_strip(ui, state, contract, hue, p);
@@ -1645,6 +1841,7 @@ impl App {
         character: &data::Character,
         contract: &FeatureContract,
         epoch: u64,
+        proof: &evolution::SixRungProof,
         revision_count: usize,
         dev_questions: usize,
         development_count: usize,
@@ -1673,6 +1870,7 @@ impl App {
                 ui,
                 character,
                 epoch,
+                proof,
                 revision_count,
                 dev_questions,
                 development_count,

@@ -112,6 +112,40 @@ impl SseFrameParser {
         if !self.line.is_empty() || self.saw_data || self.event_name.is_some() {
             return Ok(None);
         }
+        // Skip complete UTF-8 `:` keepalive comment lines (and any trailing blank
+        // lines) directly on the fast path so keepalives never drop into line buffering.
+        while remaining.starts_with(b":") {
+            let Some(nl) = remaining.iter().position(|&b| b == b'\n') else {
+                return Ok(None);
+            };
+            let consumed = nl + 1;
+            if self.frame_bytes.saturating_add(consumed) > self.max_frame_bytes {
+                return Ok(None);
+            }
+            let line_end = if nl > 0 && remaining[nl - 1] == b'\r' {
+                nl - 1
+            } else {
+                nl
+            };
+            if std::str::from_utf8(&remaining[..line_end]).is_err() {
+                return Ok(None);
+            }
+            *remaining = &remaining[consumed..];
+            self.first_line = false;
+            self.comment_count = self.comment_count.saturating_add(1);
+            self.frame_bytes = 0;
+            loop {
+                if remaining.starts_with(b"\n") {
+                    *remaining = &remaining[1..];
+                    self.frame_bytes = 0;
+                } else if remaining.starts_with(b"\r\n") {
+                    *remaining = &remaining[2..];
+                    self.frame_bytes = 0;
+                } else {
+                    break;
+                }
+            }
+        }
         if remaining.starts_with(b"data:") {
             let Some(nl) = remaining.iter().position(|&b| b == b'\n') else {
                 return Ok(None);
@@ -280,12 +314,6 @@ impl SseFrameParser {
         &mut self,
         remaining: &mut &[u8],
     ) -> Result<Option<SseEvent>, SseFrameError> {
-        if let Some(frame) = self.try_next_direct_frame(remaining)? {
-            return Ok(Some(SseEvent {
-                event: frame.event.map(str::to_owned),
-                data: frame.data.to_owned(),
-            }));
-        }
         if self.step_to_ready(remaining)? {
             return Ok(Some(SseEvent {
                 event: self.ready_event.take(),

@@ -566,11 +566,6 @@ struct ScopeSummary {
     discipline_formats: BTreeMap<Discipline, Vec<(&'static str, usize, Color32)>>,
 }
 
-fn asset_id_from_ref(reference: &str) -> &str {
-    let stripped = reference.strip_prefix("asset:").unwrap_or(reference);
-    stripped.rsplit_once('@').map_or(stripped, |(id, _)| id)
-}
-
 fn join_pegboard_list(peg: &Value, key: &str) -> String {
     peg[key]
         .as_array()
@@ -585,15 +580,6 @@ fn join_pegboard_list(peg: &Value, key: &str) -> String {
 
 fn build_assets_index(app: &App) -> AssetsIndexCache {
     let mut items = Vec::with_capacity(app.snapshot.assets.len());
-    let needs_live_warnings = app
-        .snapshot
-        .assets
-        .iter()
-        .any(|a| !a["active_warnings"].is_array());
-    let live_db = needs_live_warnings
-        .then(|| data::open(&app.root).ok())
-        .flatten();
-    let mut live_warnings_cache: BTreeMap<String, Vec<Value>> = BTreeMap::new();
 
     for (index, asset) in app.snapshot.assets.iter().enumerate() {
         let b = &asset["body"];
@@ -615,25 +601,10 @@ fn build_assets_index(app: &App) -> AssetsIndexCache {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_owned);
-        let active_warnings = if let Some(arr) = asset["active_warnings"].as_array() {
-            arr.clone()
-        } else if let Some(db) = live_db.as_ref() {
-            let reference = s(asset, "reference");
-            let aid = asset_id_from_ref(reference);
-            if aid.is_empty() {
-                Vec::new()
-            } else {
-                live_warnings_cache
-                    .entry(aid.to_owned())
-                    .or_insert_with(|| {
-                        ai_personas::neural::asset_feedback::active_warnings(db, aid)
-                            .unwrap_or_default()
-                    })
-                    .clone()
-            }
-        } else {
-            Vec::new()
-        };
+        let active_warnings = asset["active_warnings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let path = s(b, "path");
         let media = s(asset, "media");
         let ext = path_ext_lower(path);
@@ -1424,150 +1395,33 @@ impl App {
                 *clicked_all = true;
             }
 
-            // Pegboard Jigs filter chip
-            {
-                let peg_fill = if active_pegboard {
-                    palette
-                        .panel
-                        .lerp_to_gamma(TEAL, if dark { 0.22_f32 } else { 0.14_f32 })
-                } else {
-                    palette.field
-                };
-                let peg_ink = palette.ink_on(TEAL, peg_fill);
-                let peg_lbl_col = if active_pegboard {
-                    palette.ink_on(palette.text, peg_fill)
-                } else {
-                    peg_ink
-                };
-                let peg_cnt_col = if active_pegboard {
-                    peg_ink
-                } else {
-                    palette.ink_on(palette.muted, peg_fill)
-                };
-                let mut peg_job = egui::text::LayoutJob::default();
-                peg_job.append(
+            // Pegboard Jigs chip: hide from primary strip when count == 0 and inactive
+            // (remains accessible inside the Scope popover).
+            if summary.pegboard_count > 0 || active_pegboard {
+                if paint_calm_filter_chip(
+                    ui,
                     "Pegboard Jigs",
-                    0.0_f32,
-                    egui::TextFormat::simple(
-                        FontId::new(
-                            11.0_f32,
-                            if active_pegboard {
-                                theme::font_semibold()
-                            } else {
-                                theme::font_medium()
-                            },
-                        ),
-                        peg_lbl_col,
-                    ),
-                );
-                peg_job.append(
-                    &format!(" {}", summary.pegboard_count),
-                    0.0_f32,
-                    egui::TextFormat::simple(
-                        if active_pegboard {
-                            FontId::new(10.0_f32, theme::font_mono_bold())
-                        } else {
-                            FontId::monospace(10.0_f32)
-                        },
-                        peg_cnt_col,
-                    ),
-                );
-                let peg_stroke = Stroke::new(
-                    if active_pegboard { 1.15_f32 } else { 0.75_f32 },
-                    if active_pegboard {
-                        peg_ink
-                    } else {
-                        peg_ink.gamma_multiply(0.36_f32)
-                    },
-                );
-                let peg_chip = egui::Button::new(peg_job)
-                    .fill(peg_fill)
-                    .stroke(peg_stroke)
-                    .corner_radius(4)
-                    .min_size(egui::vec2(0.0_f32, 20.0_f32))
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .small();
-                if ui
-                    .add(peg_chip)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(if active_pegboard {
-                        "Click to clear Community Pegboard Jigs filter"
-                    } else {
-                        "Filter shared craft tools, scripts, jigs, and notes tagged on the Community Pegboard"
-                    })
-                    .clicked()
+                    summary.pegboard_count,
+                    TEAL,
+                    active_pegboard,
+                    palette,
+                    dark,
+                )
+                .on_hover_text(if active_pegboard {
+                    "Click to clear Community Pegboard Jigs filter"
+                } else {
+                    "Filter shared craft tools, scripts, jigs, and notes tagged on the Community Pegboard"
+                })
+                .clicked()
                 {
                     *toggled_pegboard = true;
                 }
             }
 
-            // Dynamic discipline chips (WCAG AA via palette.ink_on against exact chip fill)
+            // Calm discipline chips: neutral field + 5px colored dot when inactive; tinted fill ONLY when active.
             for &(disc, count, label, color) in &summary.disciplines {
                 let active = active_disc == Some(disc);
-                let fill = if active {
-                    palette
-                        .panel
-                        .lerp_to_gamma(color, if dark { 0.20_f32 } else { 0.14_f32 })
-                } else {
-                    palette.field
-                };
-                let chip_ink = palette.ink_on(color, fill);
-                let label_col = if active {
-                    palette.ink_on(palette.text, fill)
-                } else {
-                    chip_ink
-                };
-                let count_col = if active {
-                    chip_ink
-                } else {
-                    palette.ink_on(palette.muted, fill)
-                };
-                let mut job = egui::text::LayoutJob::default();
-                job.append(
-                    label,
-                    0.0_f32,
-                    egui::TextFormat::simple(
-                        FontId::new(
-                            11.0_f32,
-                            if active {
-                                theme::font_semibold()
-                            } else {
-                                theme::font_medium()
-                            },
-                        ),
-                        label_col,
-                    ),
-                );
-                job.append(
-                    &format!(" {count}"),
-                    0.0_f32,
-                    egui::TextFormat::simple(
-                        if active {
-                            FontId::new(10.0_f32, theme::font_mono_bold())
-                        } else {
-                            FontId::monospace(10.0_f32)
-                        },
-                        count_col,
-                    ),
-                );
-                let stroke = Stroke::new(
-                    if active { 1.15_f32 } else { 0.75_f32 },
-                    if active {
-                        chip_ink
-                    } else {
-                        chip_ink.gamma_multiply(0.36_f32)
-                    },
-                );
-                let chip = egui::Button::new(job)
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(4)
-                    .min_size(egui::vec2(0.0_f32, 20.0_f32))
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .small();
-                if ui
-                    .add(chip)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                if paint_calm_filter_chip(ui, label, count, color, active, palette, dark)
                     .on_hover_ui(|ui| {
                         if active {
                             ui.label(format!("Click to clear {label} filter"));
@@ -1782,7 +1636,7 @@ impl App {
                 }
             } else if show_work {
                 if work_id.is_empty() {
-                    "Workspace".to_owned()
+                    "Shared archive".to_owned()
                 } else {
                     widgets::short_text(&self.work_name(work_id), 28)
                 }
@@ -1904,6 +1758,7 @@ impl App {
                 .rect_filled(tick, 1, pill_ink.gamma_multiply(0.45_f32));
         }
 
+        let mut clicked_history_rev = false;
         let inner = egui::Rect::from_min_max(
             egui::pos2(rect.left() + 10.0_f32, rect.top() + f32::from(CARD_PADDING_V)),
             egui::pos2(rect.right() - 8.0_f32, rect.bottom() - f32::from(CARD_PADDING_V)),
@@ -2011,7 +1866,27 @@ impl App {
                                     palette.hairline,
                                 )
                             };
-                            paint_micro_pill(ui, &format!("v{rev}"), v_fg, v_bg, v_stroke);
+                            let v_lbl = format!("v{rev}");
+                            if reference.starts_with("asset:") {
+                                let v_resp = ui
+                                    .add(
+                                        egui::Button::new(
+                                            design::mono_bold(&v_lbl, 9.5_f32).color(v_fg),
+                                        )
+                                        .fill(v_bg)
+                                        .stroke(Stroke::new(0.75_f32, v_stroke))
+                                        .corner_radius(3)
+                                        .min_size(egui::vec2(0.0_f32, 16.0_f32))
+                                        .small(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!("View file history (v{rev})"));
+                                if v_resp.clicked() {
+                                    clicked_history_rev = true;
+                                }
+                            } else {
+                                paint_micro_pill(ui, &v_lbl, v_fg, v_bg, v_stroke);
+                            }
                         }
 
                         let left_w = ui.available_width().max(1.0_f32);
@@ -2119,6 +1994,9 @@ impl App {
         let response = response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(credit_hover);
+        if clicked_history_rev {
+            return Some(RowAction::History(ref_owned));
+        }
         ctx_action.or_else(|| response.clicked().then_some(RowAction::Open(ref_owned)))
     }
 
@@ -2147,19 +2025,7 @@ impl App {
             + usize::from(parsed.pegboard_only)
             + usize::from(parsed.tag.is_some());
 
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "Studio Archive & Community Pegboard · shared craft tools/notes (separate from private Character Weights)",
-                )
-                .size(10.5_f32)
-                .color(palette.muted),
-            )
-            .wrap(),
-        );
-        ui.add_space(3.0_f32);
-
-        // Row 1: Studio search_field + compact folded Scope / Format popover button
+        // Row 1: Studio search_field + compact folded Scope / Format popover button (flush at sidebar top)
         let mut toggled_disc_from_menu: Option<Discipline> = None;
         let mut clicked_all_from_menu = false;
         let mut toggled_pegboard_from_menu = false;
@@ -2221,6 +2087,24 @@ impl App {
                                 initial_cached.summary.retired_count,
                             );
                             let menu_cached = self.cached_scope_summary(ui.ctx(), &assets_idx);
+                            ui.add_space(6.0_f32);
+                            design::divider_h(ui);
+                            ui.add_space(4.0_f32);
+                            let peg_n = menu_cached.summary.pegboard_count;
+                            let peg_lbl = if parsed.pegboard_only {
+                                format!("✓ Pegboard Jigs ({peg_n})")
+                            } else {
+                                format!("Pegboard Jigs ({peg_n})")
+                            };
+                            if ui
+                                .selectable_label(parsed.pegboard_only, peg_lbl)
+                                .on_hover_text(
+                                    "Filter shared craft tools, scripts, jigs, and notes tagged on the Community Pegboard",
+                                )
+                                .clicked()
+                            {
+                                toggled_pegboard_from_menu = true;
+                            }
                             if short_height && !menu_cached.summary.disciplines.is_empty() {
                                 ui.add_space(6.0_f32);
                                 design::divider_h(ui);
@@ -2789,9 +2673,10 @@ impl App {
             let files_total_h = file_count as f32 * row_stride;
             let total_h = folders_total_h + files_total_h + 10.0_f32;
 
-            egui::ScrollArea::vertical()
+            let scroll_out = egui::ScrollArea::vertical()
                 .id_salt(scroll)
                 .max_height(scroll_max_h)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .auto_shrink([false, false])
                 .show_viewport(ui, |ui, viewport| {
                     ui.spacing_mut().item_spacing.y = 0.0_f32;
@@ -2885,6 +2770,16 @@ impl App {
                         ui.allocate_space(egui::vec2(content_w, trailing));
                     }
                 });
+            if scroll_out.content_size.y > scroll_out.inner_rect.height() + 2.0_f32
+                && scroll_out.state.offset.y + scroll_out.inner_rect.height()
+                    < scroll_out.content_size.y - 2.0_f32
+            {
+                super::workspace::paint_bottom_scroll_fade(
+                    ui,
+                    scroll_out.inner_rect,
+                    palette.panel,
+                );
+            }
         }
 
         if let Some(act) = row_action {
@@ -2970,6 +2865,98 @@ fn dismissible_chip(
     .on_hover_cursor(egui::CursorIcon::PointingHand)
     .on_hover_text(format!("Clear {label} filter"))
     .clicked()
+}
+
+fn paint_calm_filter_chip(
+    ui: &mut Ui,
+    label: &str,
+    count: usize,
+    color: Color32,
+    active: bool,
+    palette: theme::Palette,
+    dark: bool,
+) -> egui::Response {
+    let fill = if active {
+        palette
+            .panel
+            .lerp_to_gamma(color, if dark { 0.22_f32 } else { 0.14_f32 })
+    } else {
+        palette.field
+    };
+    let dot_ink = palette.ink_on(color, fill);
+    let label_col = if active {
+        palette.ink_on(palette.text, fill)
+    } else {
+        palette.ink_on(palette.muted, fill)
+    };
+    let count_col = if active {
+        dot_ink
+    } else {
+        palette.ink_on(palette.muted_subtle(), fill)
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        label,
+        0.0_f32,
+        egui::TextFormat::simple(
+            FontId::new(
+                11.0_f32,
+                if active {
+                    theme::font_semibold()
+                } else {
+                    theme::font_medium()
+                },
+            ),
+            label_col,
+        ),
+    );
+    job.append(
+        &format!(" {count}"),
+        0.0_f32,
+        egui::TextFormat::simple(
+            if active {
+                FontId::new(10.0_f32, theme::font_mono_bold())
+            } else {
+                FontId::monospace(10.0_f32)
+            },
+            count_col,
+        ),
+    );
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let dot_d = 5.0_f32;
+    let dot_gap = 5.0_f32;
+    let pad_x = 6.0_f32;
+    let sz = egui::vec2(
+        (pad_x * 2.0_f32 + dot_d + dot_gap + galley.size().x).ceil(),
+        (galley.size().y + 5.0_f32).max(20.0_f32).ceil(),
+    );
+    let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
+    let hovered = resp.hovered() || resp.has_focus();
+    let paint_fill = if !active && hovered {
+        palette.hover
+    } else {
+        fill
+    };
+    let stroke = if active {
+        Stroke::new(1.1_f32, dot_ink)
+    } else if hovered {
+        Stroke::new(0.85_f32, palette.border)
+    } else {
+        Stroke::new(0.75_f32, palette.hairline)
+    };
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(rect, 4.0_f32, paint_fill, stroke, egui::StrokeKind::Inside);
+        let dot_c = egui::pos2(rect.left() + pad_x + dot_d * 0.5_f32, rect.center().y);
+        painter.circle_filled(dot_c, dot_d * 0.5_f32, dot_ink);
+        let text_x = rect.left() + pad_x + dot_d + dot_gap;
+        painter.galley(
+            egui::pos2(text_x, rect.center().y - galley.size().y * 0.5_f32),
+            galley,
+            label_col,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn paint_micro_pill(

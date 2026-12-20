@@ -2463,26 +2463,46 @@ impl TableView {
 
         let mut filter_changed = false;
         let mut reordered = false;
-        let avail_bar_w = ui.available_width().max(1.0_f32);
-        let show_inline_filter = !self.hosted_chrome || avail_bar_w >= 460.0_f32;
-        let bar_resp = ui.scope(|ui| {
-            ui.set_width(avail_bar_w);
-            ui.spacing_mut().interact_size.y = 22.0_f32;
-            ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
-            ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
+        let hosted_chrome = self.hosted_chrome;
+        // When hosted by ViewerShell / Artifacts switcher bar, the host `[🔍]` Find overlay
+        // owns search/filter (`ViewCommand::Find` -> `set_filter`); never duplicate `[Filter…]`.
+        let show_inline_filter = !hosted_chrome;
+        let bar_resp = egui::Frame::new()
+            .fill(p.panel)
+            .inner_margin(egui::Margin {
+                left: 10,
+                right: 10,
+                top: 3,
+                bottom: 3,
+            })
+            .show(ui, |ui| {
+                let avail_bar_w = ui.available_width().max(1.0_f32);
+                ui.set_width(avail_bar_w);
+                ui.spacing_mut().interact_size.y = 22.0_f32;
+                ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
+                ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
 
-            let render_left = |ui: &mut Ui,
-                               layout: &mut Layout,
-                               header: &mut bool,
-                               order: &mut RowOrder,
-                               scroll_to_selected: &mut bool,
-                               selected_row: Option<usize>,
-                               unranked: usize,
-                               reordered: &mut bool| {
-                let prev_layout = *layout;
-                if compact_mode_tab(ui, *layout == Layout::Table, "Table", p).clicked() {
-                    *layout = Layout::Table;
-                }
+                let render_left = |ui: &mut Ui,
+                                   layout: &mut Layout,
+                                   header: &mut bool,
+                                   order: &mut RowOrder,
+                                   scroll_to_selected: &mut bool,
+                                   selected_row: Option<usize>,
+                                   unranked: usize,
+                                   reordered: &mut bool| {
+                    let prev_layout = *layout;
+                    // When hosted under an active `[Table]` switcher tab, omit the duplicate
+                    // active `[Table]` pill in `Layout::Table`; show a quiet `← Table` return
+                    // button when inspecting `Record` or `Plot`.
+                    if !hosted_chrome || *layout != Layout::Table {
+                        let table_lbl = if hosted_chrome { "← Table" } else { "Table" };
+                        if compact_mode_tab(ui, *layout == Layout::Table, table_lbl, p)
+                            .on_hover_text("Return to tabular grid view")
+                            .clicked()
+                        {
+                            *layout = Layout::Table;
+                        }
+                    }
                 if compact_mode_tab(ui, *layout == Layout::Record, "Record", p)
                     .on_hover_text("Read one row with its column names and copy individual fields")
                     .clicked()
@@ -2582,7 +2602,11 @@ impl TableView {
             let single_row_min_w = if self.layout == Layout::Plot {
                 if columns > 8 { 580.0_f32 } else { 440.0_f32 }
             } else {
-                let mut w = if show_inline_filter { 396.0_f32 } else { 260.0_f32 };
+                let mut w = if show_inline_filter {
+                    396.0_f32
+                } else {
+                    220.0_f32
+                };
                 if show_header_toggle {
                     w += 64.0_f32;
                 }
@@ -2976,21 +3000,28 @@ impl TableView {
         let bar_rect = bar_resp.response.rect;
         ui.painter().hline(
             bar_rect.x_range(),
-            bar_rect.bottom() + 2.0_f32,
+            bar_rect.bottom() - 0.5_f32,
             Stroke::new(1.0_f32, p.hairline),
         );
-        ui.add_space(4.0_f32);
 
         let has_header = self.header;
         let header_offset = usize::from(has_header).min(rows.len());
         let data = &rows[header_offset..];
         let rich_data = rich_rows.map(|rr| &rr[header_offset.min(rr.len())..]);
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 10,
+                right: 10,
+                top: 6,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
         if self.layout == Layout::Plot {
             let plot_colors = plot_series_colors(p);
             if columns <= 8 {
                 let mut toggle: Option<(usize, bool)> = None;
                 egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(8, 0))
+                    .inner_margin(egui::Margin::ZERO)
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
@@ -3706,7 +3737,8 @@ impl TableView {
             let header_h = 30.0_f32;
             let row_h = 26.0_f32;
             let content_h = (page_len as f32) * row_h;
-            let hscroll_reserve = if needs_hscroll { 12.0_f32 } else { 0.0_f32 };
+            let hscroll_reserve = if needs_hscroll { 14.0_f32 } else { 0.0_f32 };
+            let footer_h = 24.0_f32;
             let blob_reserve = if self.expanded_blob.is_some() {
                 196.0_f32
             } else {
@@ -3717,10 +3749,11 @@ impl TableView {
             let max_body_h = (ui.available_height()
                 - header_h
                 - hscroll_reserve
+                - footer_h
                 - blob_reserve
                 - hud_bottom_reserve
                 - 6.0_f32)
-                .max(120.0_f32);
+                .max(96.0_f32);
             let body_h = content_h.min(max_body_h).max(row_h);
             let blob_fill = p.blue.gamma_multiply(if dark { 0.16_f32 } else { 0.10_f32 });
             let blob_stroke = p.blue.gamma_multiply(if dark { 0.42_f32 } else { 0.34_f32 });
@@ -3826,10 +3859,37 @@ impl TableView {
                 .inner_margin(1)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                    egui::ScrollArea::horizontal()
+
+                    let prev_scroll = ui.spacing().scroll;
+                    let prev_inactive_fg = ui.visuals().widgets.inactive.fg_stroke.color;
+                    let prev_hovered_fg = ui.visuals().widgets.hovered.fg_stroke.color;
+                    if needs_hscroll {
+                        let sc = &mut ui.spacing_mut().scroll;
+                        sc.floating = false;
+                        sc.bar_width = 7.0_f32;
+                        sc.bar_inner_margin = 3.0_f32;
+                        sc.bar_outer_margin = 3.0_f32;
+                        ui.visuals_mut().widgets.inactive.fg_stroke.color =
+                            p.muted.gamma_multiply(if dark { 0.55_f32 } else { 0.50_f32 });
+                        ui.visuals_mut().widgets.hovered.fg_stroke.color =
+                            p.muted.gamma_multiply(if dark { 0.85_f32 } else { 0.80_f32 });
+                    }
+
+                    let hscroll_out = egui::ScrollArea::horizontal()
                         .id_salt("data-table-hscroll")
+                        .scroll_bar_visibility(if needs_hscroll {
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                        } else {
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                        })
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
+                            if needs_hscroll {
+                                ui.spacing_mut().scroll = prev_scroll;
+                                ui.visuals_mut().widgets.inactive.fg_stroke.color =
+                                    prev_inactive_fg;
+                                ui.visuals_mut().widgets.hovered.fg_stroke.color = prev_hovered_fg;
+                            }
                             ui.set_min_width(row_w);
                             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
@@ -4047,18 +4107,7 @@ impl TableView {
                                         egui::Sense::hover(),
                                     );
                                     let hovered = ui.rect_contains_pointer(row_rect);
-                                    let round_bottom = offset + 1 == page_len
-                                        || row_rect.bottom() >= body_clip.bottom() - 2.0_f32;
-                                    let row_cr = if round_bottom {
-                                        CornerRadius {
-                                            nw: 0,
-                                            ne: 0,
-                                            sw: 5,
-                                            se: 5,
-                                        }
-                                    } else {
-                                        CornerRadius::ZERO
-                                    };
+                                    let row_cr = CornerRadius::ZERO;
                                     if is_active_match_row {
                                         ui.painter().rect_filled(
                                             row_rect,
@@ -4074,12 +4123,7 @@ impl TableView {
                                                 row_rect.left_top(),
                                                 egui::vec2(2.5_f32, row_h),
                                             ),
-                                            CornerRadius {
-                                                nw: 0,
-                                                ne: 0,
-                                                sw: if round_bottom { 4 } else { 0 },
-                                                se: 0,
-                                            },
+                                            CornerRadius::ZERO,
                                             p.accent,
                                         );
                                     } else if is_selected_row {
@@ -4097,12 +4141,7 @@ impl TableView {
                                                 row_rect.left_top(),
                                                 egui::vec2(2.5_f32, row_h),
                                             ),
-                                            CornerRadius {
-                                                nw: 0,
-                                                ne: 0,
-                                                sw: if round_bottom { 4 } else { 0 },
-                                                se: 0,
-                                            },
+                                            CornerRadius::ZERO,
                                             p.accent,
                                         );
                                     } else if hovered {
@@ -4756,6 +4795,258 @@ impl TableView {
                                 }
                             });
                         });
+
+                    if needs_hscroll {
+                        ui.spacing_mut().scroll = prev_scroll;
+                        ui.visuals_mut().widgets.inactive.fg_stroke.color = prev_inactive_fg;
+                        ui.visuals_mut().widgets.hovered.fg_stroke.color = prev_hovered_fg;
+                    }
+
+                    // Compute exact horizontal clip & hidden column counts from `hscroll_out`.
+                    let vp_rect = hscroll_out.inner_rect;
+                    let h_offset = hscroll_out.state.offset.x;
+                    let max_h_offset = (row_w - vp_rect.width()).max(0.0_f32);
+                    let can_scroll_right =
+                        needs_hscroll && max_h_offset > 2.0_f32 && h_offset < max_h_offset - 2.0_f32;
+                    let can_scroll_left = needs_hscroll && h_offset > 2.0_f32;
+                    let vp_right = h_offset + vp_rect.width();
+                    let mut hidden_right_cols = 0_usize;
+                    let mut hidden_left_cols = 0_usize;
+                    if needs_hscroll {
+                        let mut col_x = gutter_w;
+                        for &w in col_widths {
+                            if col_x + w > vp_right + 4.0_f32 {
+                                hidden_right_cols += 1;
+                            }
+                            if col_x + 4.0_f32 < h_offset {
+                                hidden_left_cols += 1;
+                            }
+                            col_x += w;
+                        }
+                    }
+
+                    // Paint right-edge fade scrim + `+N cols ›` visual cue over clipped right edge.
+                    if can_scroll_right && vp_rect.width() >= 80.0_f32 {
+                        let fade_w = 28.0_f32.min(vp_rect.width() * 0.25_f32);
+                        let hdr_bot = (vp_rect.top() + header_h).min(vp_rect.bottom());
+                        let scrim_painter = ui.painter().with_clip_rect(vp_rect);
+
+                        let paint_hfade = |r: egui::Rect, solid: Color32| {
+                            if r.width() <= 0.0_f32 || r.height() <= 0.0_f32 {
+                                return;
+                            }
+                            let right_col = Color32::from_rgba_unmultiplied(
+                                solid.r(),
+                                solid.g(),
+                                solid.b(),
+                                if dark { 236 } else { 232 },
+                            );
+                            let mut mesh = egui::Mesh::default();
+                            mesh.colored_vertex(r.left_top(), Color32::TRANSPARENT);
+                            mesh.colored_vertex(r.right_top(), right_col);
+                            mesh.colored_vertex(r.right_bottom(), right_col);
+                            mesh.colored_vertex(r.left_bottom(), Color32::TRANSPARENT);
+                            mesh.add_triangle(0, 1, 2);
+                            mesh.add_triangle(0, 2, 3);
+                            scrim_painter.add(egui::Shape::mesh(mesh));
+                        };
+
+                        paint_hfade(
+                            egui::Rect::from_min_max(
+                                egui::pos2(vp_rect.right() - fade_w, vp_rect.top()),
+                                egui::pos2(vp_rect.right(), hdr_bot),
+                            ),
+                            p.header,
+                        );
+                        paint_hfade(
+                            egui::Rect::from_min_max(
+                                egui::pos2(vp_rect.right() - fade_w, hdr_bot),
+                                egui::pos2(vp_rect.right(), vp_rect.bottom()),
+                            ),
+                            p.panel,
+                        );
+
+                        if hidden_right_cols > 0 && vp_rect.width() >= 140.0_f32 {
+                            let badge_text = if hidden_right_cols == 1 {
+                                "+1 col ›".to_owned()
+                            } else {
+                                format!("+{hidden_right_cols} cols ›")
+                            };
+                            let badge_fill = p
+                                .panel
+                                .lerp_to_gamma(p.accent, if dark { 0.22_f32 } else { 0.14_f32 });
+                            let badge_fg = p.ink_on(p.accent, badge_fill);
+                            let badge_border = p.accent.gamma_multiply(0.55_f32);
+                            let galley = scrim_painter.layout_no_wrap(
+                                badge_text,
+                                FontId::new(10.5_f32, theme::font_mono_bold()),
+                                badge_fg,
+                            );
+                            let bw = galley.size().x + 10.0_f32;
+                            let bh = 18.0_f32;
+                            let badge_rect = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    vp_rect.right() - bw - 6.0_f32,
+                                    vp_rect.top() + (header_h - bh) * 0.5_f32,
+                                ),
+                                egui::vec2(bw, bh),
+                            );
+                            scrim_painter.rect(
+                                badge_rect,
+                                CornerRadius::same(4),
+                                badge_fill,
+                                Stroke::new(0.85_f32, badge_border),
+                                egui::StrokeKind::Inside,
+                            );
+                            scrim_painter.galley(
+                                egui::pos2(
+                                    badge_rect.left() + 5.0_f32,
+                                    badge_rect.center().y - galley.size().y * 0.5_f32,
+                                ),
+                                galley,
+                                badge_fg,
+                            );
+                        }
+                    }
+
+                    // Compact 24px bottom footer inside the table card (`N rows × M cols` + scroll cue).
+                    let footer_w = ui.available_width().max(1.0_f32);
+                    let (footer_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(footer_w, footer_h),
+                        egui::Sense::hover(),
+                    );
+                    let footer_bg = p.panel.lerp_to_gamma(p.header, 0.55_f32);
+                    ui.painter().rect_filled(
+                        footer_rect,
+                        CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: 5,
+                            se: 5,
+                        },
+                        footer_bg,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(footer_rect.left(), footer_rect.top() + 0.5_f32),
+                            egui::pos2(footer_rect.right(), footer_rect.top() + 0.5_f32),
+                        ],
+                        Stroke::new(0.75_f32, p.hairline),
+                    );
+
+                    let mut next_h_offset: Option<f32> = None;
+                    let footer_inner = footer_rect.shrink2(egui::vec2(10.0_f32, 0.0_f32));
+                    let mut footer_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("data-table-footer")
+                            .max_rect(footer_inner)
+                            .layout(egui::Layout::left_to_right(Align::Center)),
+                    );
+                    footer_ui.set_clip_rect(footer_rect.intersect(ui.clip_rect()));
+                    footer_ui.spacing_mut().interact_size.y = 18.0_f32;
+                    footer_ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 0.0_f32);
+
+                    let mut summary = if filtered {
+                        format!(
+                            "{} / {} × {}",
+                            DisplayCount(count),
+                            DisplayCounted(data.len(), "row", "rows"),
+                            DisplayCounted(columns, "col", "cols"),
+                        )
+                    } else {
+                        format!(
+                            "{} × {}",
+                            DisplayCounted(data.len(), "row", "rows"),
+                            DisplayCounted(columns, "col", "cols"),
+                        )
+                    };
+                    if pages > 1 {
+                        let _ = write!(
+                            summary,
+                            " · rows {}–{}",
+                            DisplayCount(page_start + 1),
+                            DisplayCount(page_end),
+                        );
+                    }
+
+                    egui::Sides::new()
+                        .height(footer_h)
+                        .shrink_left()
+                        .spacing(8.0_f32)
+                        .show(
+                            &mut footer_ui,
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(summary)
+                                            .monospace()
+                                            .size(11.0_f32)
+                                            .color(p.muted),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            },
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                // Right-to-left order inside Sides right closure
+                                if can_scroll_right && hidden_right_cols > 0 {
+                                    let lbl = if hidden_right_cols == 1 {
+                                        "+1 col →".to_owned()
+                                    } else {
+                                        format!("+{hidden_right_cols} cols →")
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                design::mono_bold(lbl, 10.5_f32)
+                                                    .color(p.ink_on(p.accent, footer_bg)),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(
+                                            "Scroll right to reveal hidden columns (or drag horizontal scrollbar / Shift+Scroll)",
+                                        )
+                                        .clicked()
+                                    {
+                                        let step = (vp_rect.width() * 0.65_f32).max(120.0_f32);
+                                        next_h_offset = Some((h_offset + step).min(max_h_offset));
+                                    }
+                                }
+                                if can_scroll_left && hidden_left_cols > 0 {
+                                    let lbl = if hidden_left_cols == 1 {
+                                        "← 1 col".to_owned()
+                                    } else {
+                                        format!("← {hidden_left_cols} cols")
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(lbl)
+                                                    .monospace()
+                                                    .size(10.5_f32)
+                                                    .color(p.muted),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Scroll left to earlier columns")
+                                        .clicked()
+                                    {
+                                        let step = (vp_rect.width() * 0.65_f32).max(120.0_f32);
+                                        next_h_offset = Some((h_offset - step).max(0.0_f32));
+                                    }
+                                }
+                            },
+                        );
+
+                    if let Some(target_x) = next_h_offset {
+                        let mut state = hscroll_out.state;
+                        state.offset.x = target_x;
+                        state.store(ui.ctx(), hscroll_out.id);
+                        ui.ctx().request_repaint();
+                    }
                 });
             design::specimen_card_chrome(
                 ui.painter(),
@@ -4843,6 +5134,7 @@ impl TableView {
                 ui.ctx().request_repaint();
             }
         }
+            });
     }
 }
 

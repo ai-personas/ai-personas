@@ -93,56 +93,7 @@ struct FastCustomToolCallInputDelta<'a> {
 /// reasoning repetition locally instead of waiting for remote gateway timeouts.
 pub(super) const MAX_CARRIER_TEXT_BYTES: usize = 256 * 1024;
 
-/// Minimum accumulated text length before scanning for degenerate repetition loops.
-pub(super) const RUNAWAY_REPETITION_MIN_BYTES: usize = 6144;
-/// Trailing byte window that must be strictly periodic to trigger runaway repetition.
-const RUNAWAY_REPETITION_WINDOW_BYTES: usize = 2048;
-/// Minimum additional bytes accumulated between consecutive repetition scans.
-pub(super) const RUNAWAY_REPETITION_CHECK_INTERVAL_BYTES: usize = 2048;
-/// Maximum byte period (inclusive) considered a degenerate repetition loop.
-/// At 256 bytes over a 2048-byte window, a loop must repeat at least 8 full times.
-const RUNAWAY_REPETITION_MAX_PERIOD_BYTES: usize = 256;
-
-/// Zero-false-positive detector for degenerate streaming token repetition loops
-/// (e.g. a model repeating a token, phrase, or JSON fragment for 2048+ contiguous bytes).
-///
-/// Returns `true` iff `text.len() >= 6144` and the trailing 2048 bytes are strictly
-/// periodic with some byte period `p` in `1..=256` (`tail[i] == tail[i - p]` for all
-/// `i` in `p..2048`). Runs in strict `O(2048)` time with zero heap allocation via the
-/// KMP prefix function (`min_period = W - pi[W - 1]`).
-pub(super) fn detect_runaway_repetition(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.len() < RUNAWAY_REPETITION_MIN_BYTES {
-        return false;
-    }
-    let tail = &bytes[bytes.len() - RUNAWAY_REPETITION_WINDOW_BYTES..];
-    let mut pi = [0u16; RUNAWAY_REPETITION_WINDOW_BYTES];
-    let mut matched: usize = 0;
-    for i in 1..RUNAWAY_REPETITION_WINDOW_BYTES {
-        while matched > 0 && tail[i] != tail[matched] {
-            matched = pi[matched - 1] as usize;
-        }
-        if tail[i] == tail[matched] {
-            matched += 1;
-            pi[i] = matched as u16;
-        }
-    }
-    let min_period =
-        RUNAWAY_REPETITION_WINDOW_BYTES - (pi[RUNAWAY_REPETITION_WINDOW_BYTES - 1] as usize);
-    (1..=RUNAWAY_REPETITION_MAX_PERIOD_BYTES).contains(&min_period)
-}
-
-/// Cadence wrapper: triggers `detect_runaway_repetition` once `text.len() >= 6144`
-/// and every `>= 2048` additional bytes thereafter.
-pub(super) fn check_runaway_repetition(text: &str, last_checked_len: &mut usize) -> bool {
-    if text.len() < RUNAWAY_REPETITION_MIN_BYTES
-        || text.len().saturating_sub(*last_checked_len) < RUNAWAY_REPETITION_CHECK_INTERVAL_BYTES
-    {
-        return false;
-    }
-    *last_checked_len = text.len();
-    detect_runaway_repetition(text)
-}
+pub(super) use super::repetition::check_runaway_repetition;
 
 #[derive(Clone, Copy)]
 struct StreamFailure {
@@ -331,11 +282,18 @@ struct Item {
     text_done: bool,
     saw_delta: bool,
     deltas: String,
+    json_tail_offset: Option<usize>,
+    deltas_events: u64,
     deltas_last_rep_check: usize,
+    deltas_last_rep_events: u64,
     reasoning_text_deltas: String,
+    reasoning_text_events: u64,
     reasoning_text_last_rep_check: usize,
+    reasoning_text_last_rep_events: u64,
     reasoning_summary_deltas: String,
+    reasoning_summary_events: u64,
     reasoning_summary_last_rep_check: usize,
+    reasoning_summary_last_rep_events: u64,
     final_text: Option<String>,
     added_complete_text: Option<String>,
     completed_snapshot: Option<Value>,
@@ -402,6 +360,18 @@ impl Item {
         }
         Ok(())
     }
+    fn deltas_json_tail(&mut self) -> Option<&str> {
+        let off = match self.json_tail_offset {
+            Some(off) if off <= self.deltas.len() && self.deltas.is_char_boundary(off) => off,
+            _ => {
+                let tail = super::chat_completions::streaming_carrier_json_tail(&self.deltas)?;
+                let off = self.deltas.len() - tail.len();
+                self.json_tail_offset = Some(off);
+                off
+            }
+        };
+        Some(&self.deltas[off..])
+    }
     fn push_delta(&mut self, delta: &str) -> Result<()> {
         if self
             .deltas
@@ -413,7 +383,13 @@ impl Item {
         }
         self.deltas.push_str(delta);
         self.saw_delta = true;
-        if check_runaway_repetition(&self.deltas, &mut self.deltas_last_rep_check) {
+        self.deltas_events = self.deltas_events.saturating_add(1);
+        if super::repetition::maybe_detect_runaway_repetition(
+            &self.deltas,
+            self.deltas_events,
+            &mut self.deltas_last_rep_check,
+            &mut self.deltas_last_rep_events,
+        ) {
             return Err(StreamFailure::from(Failure::Limit).at_field("runaway_repetition"));
         }
         Ok(())
@@ -423,9 +399,12 @@ impl Item {
             return Ok(());
         }
         self.reasoning_text_deltas.push_str(delta);
-        if check_runaway_repetition(
+        self.reasoning_text_events = self.reasoning_text_events.saturating_add(1);
+        if super::repetition::maybe_detect_runaway_repetition(
             &self.reasoning_text_deltas,
+            self.reasoning_text_events,
             &mut self.reasoning_text_last_rep_check,
+            &mut self.reasoning_text_last_rep_events,
         ) {
             return Err(StreamFailure::from(Failure::Limit).at_field("runaway_repetition"));
         }
@@ -436,9 +415,12 @@ impl Item {
             return Ok(());
         }
         self.reasoning_summary_deltas.push_str(delta);
-        if check_runaway_repetition(
+        self.reasoning_summary_events = self.reasoning_summary_events.saturating_add(1);
+        if super::repetition::maybe_detect_runaway_repetition(
             &self.reasoning_summary_deltas,
+            self.reasoning_summary_events,
             &mut self.reasoning_summary_last_rep_check,
+            &mut self.reasoning_summary_last_rep_events,
         ) {
             return Err(StreamFailure::from(Failure::Limit).at_field("runaway_repetition"));
         }
@@ -815,7 +797,7 @@ impl Collector {
         observed_res.map_err(|err| self.map_frame_error(err))?;
         let mut remaining = bytes;
         loop {
-            if let Some(frame) = self
+            while let Some(frame) = self
                 .frame
                 .try_next_direct_frame(&mut remaining)
                 .map_err(|err| self.map_frame_error(err))?
@@ -823,7 +805,9 @@ impl Collector {
                 self.event_frame(frame.event, frame.data)?;
                 self.observe_public_reply();
                 self.reset_frame_diagnostic();
-                continue;
+            }
+            if remaining.is_empty() {
+                break;
             }
             let Some(event) = self
                 .frame
@@ -1439,6 +1423,7 @@ impl Collector {
                     // followed by a complete answer explaining its limitation.
                     item.incomplete = kind_of_item != Kind::WebSearch
                         && value.get("status").and_then(Value::as_str) == Some("incomplete");
+                    let mut finished_reasoning: Option<String> = None;
                     if kind_of_item == Kind::Message && item.incomplete {
                         if let Some(text) = message_content(value)? {
                             item.text(text)?;
@@ -1455,13 +1440,22 @@ impl Collector {
                         }
                     } else {
                         reasoning_item(value, true, true)?;
-                        item.reasoning_text_deltas.clear();
-                        item.reasoning_text_deltas.shrink_to_fit();
-                        item.reasoning_summary_deltas.clear();
-                        item.reasoning_summary_deltas.shrink_to_fit();
+                        let summary = std::mem::take(&mut item.reasoning_summary_deltas);
+                        let text = std::mem::take(&mut item.reasoning_text_deltas);
+                        if !summary.is_empty() {
+                            finished_reasoning = Some(summary);
+                        } else if !text.is_empty() {
+                            finished_reasoning = Some(text);
+                        }
                     }
                     item.done = true;
                     item.completed_snapshot = Some(value.clone());
+                    if let (Some(reasoning), Some(cancellation)) =
+                        (finished_reasoning.as_deref(), self.cancellation.as_ref())
+                    {
+                        self.live_preview
+                            .capture_reasoning_tail(cancellation, reasoning);
+                    }
                 }
             }
             "response.content_part.added"
@@ -1719,7 +1713,7 @@ impl Collector {
             return;
         }
         let index = *carrier.candidates.first().unwrap();
-        let item = &self.items[&index];
+        let item = self.items.get_mut(&index).unwrap();
         let bound = match item.kind {
             // Allow unphased (`None`) message items on standard OpenAI/OpenRouter Responses
             // streams while still excluding `Phase::Commentary`; `PublicReply` strictly
@@ -1736,26 +1730,33 @@ impl Collector {
             carrier.projection.unbind_item_buffered();
             return;
         }
-        let raw_text = item.final_text.as_deref().unwrap_or(&item.deltas);
         let complete = item.final_text.is_some();
-        let json_tail = match carrier.json_tail_offset {
-            Some((cached_idx, off))
-                if cached_idx == index
-                    && off <= raw_text.len()
-                    && raw_text.is_char_boundary(off) =>
-            {
-                Some(&raw_text[off..])
-            }
-            _ => {
-                if let Some(tail) = super::chat_completions::streaming_carrier_json_tail(raw_text) {
-                    let off = raw_text.len() - tail.len();
-                    carrier.json_tail_offset = Some((index, off));
-                    Some(tail)
-                } else {
-                    carrier.json_tail_offset = None;
-                    None
+        let json_tail = if let Some(final_text) = item.final_text.as_deref() {
+            match carrier.json_tail_offset {
+                Some((cached_idx, off))
+                    if cached_idx == index
+                        && off <= final_text.len()
+                        && final_text.is_char_boundary(off) =>
+                {
+                    Some(&final_text[off..])
+                }
+                _ => {
+                    if let Some(tail) =
+                        super::chat_completions::streaming_carrier_json_tail(final_text)
+                    {
+                        let off = final_text.len() - tail.len();
+                        carrier.json_tail_offset = Some((index, off));
+                        Some(tail)
+                    } else {
+                        carrier.json_tail_offset = None;
+                        None
+                    }
                 }
             }
+        } else {
+            let _ = item.deltas_json_tail();
+            carrier.json_tail_offset = item.json_tail_offset.map(|off| (index, off));
+            item.json_tail_offset.map(|off| &item.deltas[off..])
         };
         if let Some(tail) = json_tail {
             carrier.projection.observe_item_buffered(index, tail, complete);
@@ -1764,27 +1765,75 @@ impl Collector {
         }
     }
 
-    fn update_live_preview(&mut self) {
-        let Some(cancellation) = &self.cancellation else {
+    fn flush_final_reasoning_preview(&mut self) {
+        let Some(cancellation) = self.cancellation.as_ref() else {
             return;
         };
+        if let Some(idx) = self.last_reasoning_preview_item {
+            if let Some(item) = self.items.get(&idx) {
+                if !item.reasoning_summary_deltas.is_empty() {
+                    self.live_preview
+                        .capture_reasoning_tail(cancellation, &item.reasoning_summary_deltas);
+                    return;
+                } else if !item.reasoning_text_deltas.is_empty() {
+                    self.live_preview
+                        .capture_reasoning_tail(cancellation, &item.reasoning_text_deltas);
+                    return;
+                }
+            }
+        }
+        if let Some(idx) = self.last_json_preview_item {
+            if let Some(item) = self.items.get(&idx) {
+                if let Some(off) = item.json_tail_offset.filter(|&o| {
+                    o > 0 && o <= item.deltas.len() && item.deltas.is_char_boundary(o)
+                }) {
+                    self.live_preview
+                        .capture_closed_inline_think(cancellation, &item.deltas[..off]);
+                }
+            }
+        }
+    }
+
+    fn update_live_preview(&mut self) {
+        if self.cancellation.is_none() {
+            return;
+        }
         let has_active_reply = self
             .public_reply
             .as_ref()
             .is_some_and(|c| c.projection.has_active_reply());
         if has_active_reply {
-            self.live_preview.note_reply_streaming(cancellation);
+            self.flush_final_reasoning_preview();
+            if let Some(cancellation) = self.cancellation.as_ref() {
+                self.live_preview.note_reply_streaming(cancellation);
+            }
             return;
         }
         if let Some(idx) = self.last_json_preview_item {
-            if let Some(item) = self.items.get(&idx) {
+            let json_tail_off = self.items.get_mut(&idx).and_then(|item| {
                 if !item.deltas.is_empty() && item.phase != Some(Phase::Commentary) {
-                    if let Some(json_tail) =
-                        super::chat_completions::streaming_carrier_json_tail(&item.deltas)
-                    {
-                        self.live_preview.observe_json(cancellation, json_tail);
-                        return;
-                    }
+                    item.deltas_json_tail()
+                        .is_some()
+                        .then_some(item.json_tail_offset)
+                        .flatten()
+                } else {
+                    None
+                }
+            });
+            if let Some(off) = json_tail_off {
+                self.flush_final_reasoning_preview();
+                if let (Some(cancellation), Some(item)) =
+                    (self.cancellation.as_ref(), self.items.get(&idx))
+                {
+                    self.live_preview
+                        .observe_json(cancellation, &item.deltas[off..]);
+                }
+                return;
+            }
+            if let (Some(cancellation), Some(item)) =
+                (self.cancellation.as_ref(), self.items.get(&idx))
+            {
+                if !item.deltas.is_empty() && item.phase != Some(Phase::Commentary) {
                     if let Some(think) =
                         super::public_reply::streaming_inline_think_tail(&item.deltas)
                     {
@@ -1795,7 +1844,9 @@ impl Collector {
             }
         }
         if let Some(idx) = self.last_reasoning_preview_item {
-            if let Some(item) = self.items.get(&idx) {
+            if let (Some(cancellation), Some(item)) =
+                (self.cancellation.as_ref(), self.items.get(&idx))
+            {
                 if !item.reasoning_summary_deltas.is_empty() {
                     self.live_preview
                         .observe_reasoning(cancellation, &item.reasoning_summary_deltas);
@@ -1910,11 +1961,18 @@ impl Collector {
             } else {
                 String::new()
             },
+            json_tail_offset: None,
+            deltas_events: 0,
             deltas_last_rep_check: 0,
+            deltas_last_rep_events: 0,
             reasoning_text_deltas: String::new(),
+            reasoning_text_events: 0,
             reasoning_text_last_rep_check: 0,
+            reasoning_text_last_rep_events: 0,
             reasoning_summary_deltas: String::new(),
+            reasoning_summary_events: 0,
             reasoning_summary_last_rep_check: 0,
+            reasoning_summary_last_rep_events: 0,
             final_text: None,
             added_complete_text: None,
             completed_snapshot: None,

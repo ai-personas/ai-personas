@@ -11,7 +11,7 @@ mod work_card;
 
 use super::super::{widgets, TEAL};
 use super::{
-    model::{clip, Entry, Node, PersonaNow, StageModel, WorkNode},
+    model::{clip, Entry, Node, NowState, PersonaNow, StageModel, WorkNode},
     stream::StreamMonitorState,
     Action, Actions, Focus, View,
 };
@@ -329,7 +329,7 @@ pub(crate) fn show(
         Some(wid) => model.works.iter().filter(|w| w.id == wid).collect(),
         None => model.works.iter().collect(),
     };
-    let scoped_personas: Vec<&PersonaNow> = {
+    let mut scoped_personas: Vec<&PersonaNow> = {
         let persona_display_work = view.scope_work.or(match &*focus {
             Focus::Work(wid) => Some(wid.as_str()),
             _ => None,
@@ -374,6 +374,14 @@ pub(crate) fn show(
             },
         }
     };
+    // Deterministically sort Stage personas by activity tier so waiting/active participants
+    // never get buried behind uninvited hallway (Idle) or Retired personas.
+    scoped_personas.sort_by(|a, b| {
+        persona_stage_tier(a.state)
+            .cmp(&persona_stage_tier(b.state))
+            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     // Only animate when at least one persona is live or settling (strict 0.0 Hz when idle).
     // Single animation repaint coordinator lives in `stage.rs` — zero redundant repaint here.
@@ -417,8 +425,11 @@ pub(crate) fn show(
     let mut render_stage = |ui: &mut Ui, canvas_rect: Rect| {
         let layout = LayoutMetrics::compute(canvas_rect, gutter_w);
 
-        // Recessed architectural column bays behind Columns 01, 02, and 03 (cleanly clear of Col 1's left peer-arc gutter)
-        paint_column_bays(ui.painter(), &layout, p, dark);
+        // Open Nocturnal Atelier drafting surface: whisper-fine vertical dividers + zero-lag ambient light pools
+        paint_atelier_dividers(ui.painter(), &layout, p, dark);
+        let ambient_clip = layout.body_clip.intersect(ui.clip_rect());
+        let ambient_painter = ui.painter().with_clip_rect(ambient_clip);
+        let ambient_slot = (!design::is_software_gl()).then(|| ambient_painter.add(Shape::Noop));
 
         paint_micro_header(
             ui,
@@ -427,7 +438,7 @@ pub(crate) fn show(
             delta_view,
             &layout,
             scoped_personas.len(),
-            scoped_works.len(),
+            &scoped_works,
             focus,
             actions,
             p,
@@ -440,6 +451,7 @@ pub(crate) fn show(
         let mut work_rects: BTreeMap<&str, Rect> = BTreeMap::new();
         let mut outcome_anchors: BTreeMap<&str, Pos2> = BTreeMap::new();
         let mut delivery_rects: Vec<(&str, &str, &str, Rect)> = Vec::new();
+        let mut social_exchange_rects: Vec<(&str, &str, i64, Rect)> = Vec::new();
 
         // Column 1: Persona Living Cards (strictly clipped to layout.col1)
         ui.scope_builder(
@@ -503,7 +515,7 @@ pub(crate) fn show(
             },
         );
 
-        // Column 3: Deliverables Stream (strictly clipped to layout.col3)
+        // Column 3: Deliverables & Room Exchanges Stream (strictly clipped to layout.col3)
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt("stage-col3-deliveries")
@@ -522,15 +534,36 @@ pub(crate) fn show(
                     state,
                     &active_lit,
                     has_focus,
+                    time,
+                    animating,
                     focus,
                     actions,
                     &mut next_hovered,
                     &mut delivery_rects,
+                    &mut social_exchange_rects,
                     p,
                     dark,
                 );
             },
         );
+
+        // Commit ambient light pools behind active/focused personas and open Work/Tea Hearths
+        // in ONE single GPU draw call (zero cost on software GL).
+        if let Some(slot) = ambient_slot {
+            commit_ambient_light_pools(
+                &ambient_painter,
+                slot,
+                view,
+                &scoped_personas,
+                &persona_rects,
+                &work_rects,
+                focus,
+                time,
+                animating,
+                p,
+                dark,
+            );
+        }
 
         // Live Cubic Bézier Connection Layer + Left-Gutter Peer Collaboration Arcs + Self-Iteration Loops
         let conn_clip = layout.body_clip.intersect(ui.clip_rect());
@@ -551,7 +584,8 @@ pub(crate) fn show(
             dark,
         );
         let mut outcome_ports: Vec<edges::OutcomePort<'_>> = Vec::new();
-        let mut work_center_targeted: HashSet<&str> = HashSet::new();
+        let mut work_left_sockets: Vec<edges::WorkTerminalSocket<'_>> = Vec::new();
+        let mut work_right_sockets: Vec<edges::WorkTerminalSocket<'_>> = Vec::new();
         let mut persona_has_outgoing: HashSet<&str> = HashSet::new();
         edges::paint_persona_work_strands(
             &conn_painter,
@@ -561,7 +595,7 @@ pub(crate) fn show(
             &work_rects,
             &outcome_anchors,
             &mut outcome_ports,
-            &mut work_center_targeted,
+            &mut work_left_sockets,
             &mut persona_has_outgoing,
             &active_lit,
             focus,
@@ -574,8 +608,21 @@ pub(crate) fn show(
             view,
             &work_rects,
             &delivery_rects,
+            &mut work_right_sockets,
             &active_lit,
             focus,
+            p,
+            dark,
+        );
+        edges::paint_social_exchange_strands(
+            &conn_painter,
+            view,
+            &work_rects,
+            &social_exchange_rects,
+            &mut work_right_sockets,
+            &active_lit,
+            time,
+            animating,
             p,
             dark,
         );
@@ -587,8 +634,10 @@ pub(crate) fn show(
             &persona_has_outgoing,
             &work_rects,
             &outcome_ports,
-            &work_center_targeted,
+            &work_left_sockets,
+            &work_right_sockets,
             &delivery_rects,
+            &social_exchange_rects,
             &active_lit,
             p,
             dark,
@@ -662,6 +711,17 @@ fn resolve_active_lit_cached(state: &mut State, view: &View, focus: &Focus) -> A
 }
 
 #[inline]
+fn persona_stage_tier(state: NowState) -> u8 {
+    match state {
+        NowState::Thinking | NowState::Acting | NowState::Uncertain | NowState::Ready => 0,
+        NowState::Waiting | NowState::Invited | NowState::Paused | NowState::Canceled => 1,
+        NowState::Stopped | NowState::Declined | NowState::Departed => 2,
+        NowState::Idle => 3,
+        NowState::Retired => 4,
+    }
+}
+
+#[inline]
 fn lit_opacity(dark: bool, is_lit: bool, lit_empty: bool, has_focus: bool) -> f32 {
     if lit_empty || is_lit {
         1.0_f32
@@ -674,45 +734,190 @@ fn lit_opacity(dark: bool, is_lit: bool, lit_empty: bool, has_focus: bool) -> f3
     }
 }
 
-pub(super) fn paint_single_column_bay(
-    painter: &egui::Painter,
-    col: Rect,
-    header_bottom: f32,
-    p: theme::Palette,
-    dark: bool,
-) {
-    let bay_fill = p
-        .canvas
-        .lerp_to_gamma(p.plinth, if dark { 0.56_f32 } else { 0.50_f32 });
-    let bay_stroke = Stroke::new(
-        0.75_f32,
-        p.hairline
-            .gamma_multiply(if dark { 0.58_f32 } else { 0.72_f32 }),
-    );
-    let corner = CornerRadius::same(10);
-    let bay_top = (col.top() - 3.0_f32).max(header_bottom + 5.0_f32);
-    // Inset left edge by +1px (cards start at col.left() + 4px) so Col 1's bay
-    // gives the left-gutter `B→A` curved relay badge crisp clearance without colliding
-    // with a hard vertical line.
-    let bay = Rect::from_min_max(
-        pos2(col.left() + 1.0_f32, bay_top),
-        pos2(col.right() - 1.0_f32, col.bottom()),
-    );
-    if bay.width() < 24.0_f32 || bay.height() < 24.0_f32 {
-        return;
-    }
-    painter.rect_filled(bay, corner, bay_fill);
-    painter.rect_stroke(bay, corner, bay_stroke, StrokeKind::Inside);
-}
-
-fn paint_column_bays(
+/// Nocturnal Atelier open-canvas vertical hairlines (single combined Mesh, faded top & bottom)
+/// plus a whisper-fine top rule under the column headers.
+fn paint_atelier_dividers(
     painter: &egui::Painter,
     layout: &LayoutMetrics,
     p: theme::Palette,
     dark: bool,
 ) {
-    for col in [layout.col1, layout.col2, layout.col3] {
-        paint_single_column_bay(painter, col, layout.header.bottom(), p, dark);
+    let top_y = (layout.header.bottom() + 2.5_f32).min(layout.body_clip.top());
+    if !layout.body_clip.is_finite()
+        || !layout.col1.is_finite()
+        || !layout.col2.is_finite()
+        || !layout.col3.is_finite()
+        || !top_y.is_finite()
+    {
+        return;
+    }
+    painter.hline(
+        layout.col1.left()..=layout.col3.right(),
+        top_y,
+        Stroke::new(
+            0.75_f32,
+            p.hairline
+                .gamma_multiply(if dark { 0.42_f32 } else { 0.56_f32 }),
+        ),
+    );
+
+    let y0 = layout.body_clip.top() + 4.0_f32;
+    let y3 = layout.body_clip.bottom() - 4.0_f32;
+    if !(y3 - y0 >= 36.0_f32) {
+        return;
+    }
+    let fade = 32.0_f32.min((y3 - y0) * 0.25_f32);
+    let y1 = y0 + fade;
+    let y2 = y3 - fade;
+    let mid_col = p
+        .hairline
+        .gamma_multiply(if dark { 0.44_f32 } else { 0.60_f32 });
+    let half_w = 0.45_f32;
+
+    let mut mesh = egui::Mesh::default();
+    for x in [
+        (layout.col1.right() + layout.col2.left()) * 0.5_f32,
+        (layout.col2.right() + layout.col3.left()) * 0.5_f32,
+    ] {
+        let base = mesh.vertices.len() as u32;
+        for &(yy, col) in &[
+            (y0, Color32::TRANSPARENT),
+            (y1, mid_col),
+            (y2, mid_col),
+            (y3, Color32::TRANSPARENT),
+        ] {
+            mesh.colored_vertex(pos2(x - half_w, yy), col);
+            mesh.colored_vertex(pos2(x + half_w, yy), col);
+        }
+        for seg in 0u32..3 {
+            let r0 = base + seg * 2;
+            let r1 = r0 + 2;
+            mesh.add_triangle(r0, r0 + 1, r1 + 1);
+            mesh.add_triangle(r0, r1 + 1, r1);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Append one radial gradient fan (`center_col -> TRANSPARENT`) into a shared `egui::Mesh`.
+pub(super) fn append_radial_pool(
+    mesh: &mut egui::Mesh,
+    center: Pos2,
+    rx: f32,
+    ry: f32,
+    center_col: Color32,
+    segments: usize,
+) {
+    if !center.x.is_finite()
+        || !center.y.is_finite()
+        || !rx.is_finite()
+        || !ry.is_finite()
+        || !(rx > 2.0_f32 && ry > 2.0_f32)
+        || center_col.a() == 0
+    {
+        return;
+    }
+    let steps = segments.max(12);
+    let base = mesh.vertices.len() as u32;
+    mesh.colored_vertex(center, center_col);
+    for i in 0..=steps {
+        let a = std::f32::consts::TAU * (i as f32) / (steps as f32);
+        let (sa, ca) = a.sin_cos();
+        mesh.colored_vertex(
+            pos2(center.x + ca * rx, center.y + sa * ry),
+            Color32::TRANSPARENT,
+        );
+    }
+    for i in 0..steps as u32 {
+        mesh.add_triangle(base, base + 1 + i, base + 2 + i);
+    }
+}
+
+/// Commit ALL ambient radial light pools (active/focused personas + central Work/Tea Hearth)
+/// in ONE single GPU draw call via the pre-reserved `Shape::Noop` slot.
+/// Skipped completely on `design::is_software_gl()`.
+#[allow(clippy::too_many_arguments)]
+fn commit_ambient_light_pools(
+    painter: &egui::Painter,
+    slot: egui::layers::ShapeIdx,
+    view: &View,
+    scoped_personas: &[&PersonaNow],
+    persona_rects: &BTreeMap<&str, Rect>,
+    work_rects: &BTreeMap<&str, Rect>,
+    focus: &Focus,
+    time: f64,
+    animating: bool,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let mut mesh = egui::Mesh::default();
+    // 1. Active / live / focused persona pools
+    for &person in scoped_personas {
+        let is_selected = matches!(focus, Focus::Persona(id) if id == &person.id);
+        if !(person.state.is_live() || is_selected) {
+            continue;
+        }
+        let Some(&rect) = persona_rects.get(person.id.as_str()) else {
+            continue;
+        };
+        let breath = if animating && person.state.is_live() {
+            design::organic_breath(time, 4.4_f64, edges::phase_for(&person.id))
+        } else {
+            0.45_f32
+        };
+        let hue = view.color(&person.id);
+        let peak = if dark {
+            if person.state.is_live() {
+                0.085_f32 + 0.035_f32 * breath
+            } else {
+                0.065_f32
+            }
+        } else if person.state.is_live() {
+            0.055_f32 + 0.025_f32 * breath
+        } else {
+            0.045_f32
+        };
+        append_radial_pool(
+            &mut mesh,
+            pos2(rect.left() + 44.0_f32, rect.center().y),
+            rect.width() * 0.62_f32,
+            rect.height().max(90.0_f32) * 0.85_f32,
+            hue.gamma_multiply(peak),
+            20,
+        );
+    }
+
+    // 2. Central Work / Evening Tea Hearth ambient pool
+    for (&wid, &w_rect) in work_rects {
+        let Some(work) = view.model.work(wid) else {
+            continue;
+        };
+        if !work.is_open() && !matches!(focus, Focus::Work(id) if id == wid) {
+            continue;
+        }
+        let hearth_hue = if work.is_social() { p.amber } else { p.blue };
+        let breath = if animating {
+            design::organic_breath(time, 5.6_f64, edges::phase_for(wid))
+        } else {
+            0.40_f32
+        };
+        let peak = if dark {
+            0.070_f32 + 0.025_f32 * breath
+        } else {
+            0.045_f32 + 0.015_f32 * breath
+        };
+        append_radial_pool(
+            &mut mesh,
+            w_rect.center(),
+            (w_rect.width() * 0.80_f32).max(120.0_f32),
+            (w_rect.height().max(110.0_f32) * 0.85_f32).max(100.0_f32),
+            hearth_hue.gamma_multiply(peak),
+            24,
+        );
+    }
+
+    if !mesh.indices.is_empty() {
+        painter.set(slot, Shape::mesh(mesh));
     }
 }
 
@@ -722,6 +927,9 @@ fn paint_stage_hscroll_cue(
     is_left: bool,
     p: theme::Palette,
 ) {
+    if !rect.is_positive() || !rect.is_finite() {
+        return;
+    }
     let solid_bg = Color32::from_rgb(p.canvas.r(), p.canvas.g(), p.canvas.b());
     let header_bot = (rect.top() + HEADER_H + 3.0_f32).min(rect.bottom());
     let btn_r = 8.0_f32;
@@ -1170,7 +1378,7 @@ fn paint_micro_header(
     delta_view: &mut StageDeltaView,
     layout: &LayoutMetrics,
     persona_count: usize,
-    work_count: usize,
+    scoped_works: &[&WorkNode],
     focus: &mut Focus,
     actions: &mut Actions,
     p: theme::Palette,
@@ -1276,7 +1484,11 @@ fn paint_micro_header(
     };
     if rev_n > 0 && right_x - c3_left > 120.0_f32 {
         let delta_galley = if !has_other_pills && !narrow_col3 {
-            let solo_delta = format!("Δ {rev_n} diffs ↗");
+            let solo_delta = if rev_n == 1 {
+                "Δ 1 change ↗".to_owned()
+            } else {
+                format!("Δ {rev_n} changes ↗")
+            };
             let (g, w) = shape_header_pill(ui, &solo_delta);
             if (right_x - c3_left) >= col3_title_reserve + w {
                 g
@@ -1318,11 +1530,7 @@ fn paint_micro_header(
     if has_focus {
         let rem_full = right_x - c3_left - col3_title_reserve;
         let rem_short = right_x - c3_left - col3_short_reserve;
-        let esc_candidates: &[&str] = if has_scope {
-            &["Esc · Clear focus", "Esc · clear", "Esc"]
-        } else {
-            &["Esc · all", "Esc"]
-        };
+        let esc_candidates: &[&str] = &["Clear focus · Esc", "Clear · Esc", "Esc"];
         let esc_galley = if !very_narrow_col3 {
             esc_candidates
                 .iter()
@@ -1345,7 +1553,7 @@ fn paint_micro_header(
             right_x,
             cy,
             esc_galley,
-            p.accent,
+            p.muted,
             "Clear focus and reveal the full Stage (Esc)",
             "stage-clear-focus",
             allow_tooltips,
@@ -1447,20 +1655,49 @@ fn paint_micro_header(
         p,
     );
 
-    let col2_full = if work_count > 0 {
-        format!("WORK · {work_count}")
+    let work_count = scoped_works.len();
+    let social_count = scoped_works.iter().filter(|w| w.is_social()).count();
+    let task_count = work_count.saturating_sub(social_count);
+    if work_count > 0 && social_count == work_count {
+        let col2_full = format!("EVENING TEA · {work_count}");
+        let col2_short = format!("TEA · {work_count}");
+        paint_tracked_col_header(
+            ui,
+            &painter,
+            c2_left,
+            c2_right,
+            cy,
+            &[col2_full.as_str(), "EVENING TEA", col2_short.as_str(), "TEA"],
+            p,
+        );
+    } else if social_count > 0 && task_count > 0 {
+        let col2_full = format!("WORK & TEA · {work_count}");
+        let col2_short = format!("WORK · {work_count}");
+        paint_tracked_col_header(
+            ui,
+            &painter,
+            c2_left,
+            c2_right,
+            cy,
+            &[col2_full.as_str(), "WORK & TEA", col2_short.as_str(), "WORK"],
+            p,
+        );
     } else {
-        "WORK".to_owned()
-    };
-    paint_tracked_col_header(
-        ui,
-        &painter,
-        c2_left,
-        c2_right,
-        cy,
-        &[col2_full.as_str(), "WORK"],
-        p,
-    );
+        let col2_full = if work_count > 0 {
+            format!("WORK · {work_count}")
+        } else {
+            "WORK".to_owned()
+        };
+        paint_tracked_col_header(
+            ui,
+            &painter,
+            c2_left,
+            c2_right,
+            cy,
+            &[col2_full.as_str(), "WORK"],
+            p,
+        );
+    }
 
     // DELIVERABLES / ROOM EXCHANGES header (with clean breathing room left of pills and hscroll cue)
     let col3_clip_right = header_clip.right().min(hscroll_label_limit);
@@ -1563,26 +1800,50 @@ fn paint_header_pill_galley(
         allow_tooltips,
         tip,
     );
-    let fill = if resp.hovered() {
-        p.panel.lerp_to_gamma(tone, if dark { 0.24_f32 } else { 0.14_f32 })
+    let is_subtle = tone == p.muted;
+    let fill = if is_subtle {
+        if resp.hovered() {
+            p.panel.lerp_to_gamma(p.hover, if dark { 0.65_f32 } else { 0.55_f32 })
+        } else {
+            p.canvas.lerp_to_gamma(p.panel, if dark { 0.68_f32 } else { 0.75_f32 })
+        }
+    } else if resp.hovered() {
+        p.panel
+            .lerp_to_gamma(tone, if dark { 0.24_f32 } else { 0.14_f32 })
     } else {
         widgets::dual_wash(p, dark, tone)
     };
-    let ink = p.ink_on(tone, fill);
+    let ink = if is_subtle {
+        if resp.hovered() { p.text } else { p.muted }
+    } else {
+        p.ink_on(tone, fill)
+    };
     let clip = if hscroll_cover_x.is_finite() {
         ui.clip_rect().intersect(Rect::from_min_max(
             ui.clip_rect().min,
-            pos2(hscroll_cover_x.max(ui.clip_rect().left()), ui.clip_rect().bottom()),
+            pos2(
+                hscroll_cover_x.max(ui.clip_rect().left()),
+                ui.clip_rect().bottom(),
+            ),
         ))
     } else {
         ui.clip_rect()
     };
     let painter = ui.painter().with_clip_rect(clip);
     painter.rect_filled(rect, CornerRadius::same(10), fill);
+    let border_col = if is_subtle {
+        if resp.hovered() {
+            p.border
+        } else {
+            p.hairline.gamma_multiply(if dark { 0.72_f32 } else { 0.85_f32 })
+        }
+    } else {
+        ink.gamma_multiply(if resp.hovered() { 0.78_f32 } else { 0.42_f32 })
+    };
     painter.rect_stroke(
         rect,
         CornerRadius::same(10),
-        Stroke::new(0.85_f32, ink.gamma_multiply(if resp.hovered() { 0.78_f32 } else { 0.42_f32 })),
+        Stroke::new(0.85_f32, border_col),
         StrokeKind::Inside,
     );
     painter.galley(

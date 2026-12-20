@@ -1,5 +1,8 @@
 use super::super::*;
-use super::{disposition_color, paint_identity_triptych, scroll_or_inline, tip_badge};
+use super::{
+    disposition_color, paint_identity_triptych, scroll_or_inline, ADOPTION_ANTIQUE_BRASS,
+    ROLLBACK_CORAL_CRIMSON,
+};
 
 #[derive(Clone)]
 pub(in crate::desktop::neural) struct RungStatus {
@@ -56,44 +59,197 @@ pub(in crate::desktop::neural) fn paint_six_rung_staircase(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 2.0_f32);
                 eyebrow(ui, "Six-rung proof staircase");
                 ui.label(
-                    RichText::new("Each rung is an independent gate — never a scalar maturity score")
+                    RichText::new("Independent gates — never a scalar maturity score")
                         .size(10.5_f32)
                         .color(p.muted),
                 );
             });
             ui.add_space(4.0_f32);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
-                for (idx, rung) in proof.rungs.iter().enumerate() {
-                    if idx > 0 {
-                        ui.label(
-                            RichText::new("≠")
-                                .monospace()
-                                .size(11.0_f32)
-                                .color(p.muted),
-                        );
+
+            let avail_w = ui.available_width().max(240.0_f32);
+            let cols: usize = if avail_w >= 620.0_f32 { 6 } else { 3 };
+            let rows: usize = 6 / cols;
+            let sep_w = 14.0_f32;
+            let tread_w = ((avail_w - sep_w * (cols - 1) as f32) / cols as f32).max(56.0_f32);
+            let tread_h = 34.0_f32;
+            let step_rise = if cols == 6 { 2.0_f32 } else { 2.5_f32 };
+            let row_rise_span = (cols - 1) as f32 * step_rise;
+            let row_h = tread_h + row_rise_span;
+            let row_gap = 6.0_f32;
+            let total_h = rows as f32 * row_h + (rows - 1) as f32 * row_gap;
+
+            let (strip_rect, _) =
+                ui.allocate_exact_size(egui::vec2(avail_w, total_h), egui::Sense::hover());
+            let painter = ui.painter_at(strip_rect);
+
+            let tier_color = |number: u8| -> Color32 {
+                match number {
+                    1..=3 => PURPLE,
+                    4 => p.blue,
+                    5 => TEAL,
+                    _ => ADOPTION_ANTIQUE_BRASS,
+                }
+            };
+
+            for (idx, rung) in proof.rungs.iter().enumerate() {
+                let row = idx / cols;
+                let col = idx % cols;
+                let x = strip_rect.left() + col as f32 * (tread_w + sep_w);
+                let row_top = strip_rect.top() + row as f32 * (row_h + row_gap);
+                let y = row_top + (cols - 1 - col) as f32 * step_rise;
+                let tread_rect = egui::Rect::from_min_size(
+                    egui::pos2(x, y),
+                    egui::vec2(tread_w, tread_h),
+                );
+
+                let tier_col = tier_color(rung.number);
+                let marker_col = if rung.evidenced {
+                    if rung.number == 3 {
+                        ADOPTION_ANTIQUE_BRASS
+                    } else {
+                        tier_col
                     }
-                    let (marker, tone) = if rung.evidenced {
-                        ("●", TEAL)
+                } else {
+                    p.muted
+                };
+                let tier_ink = p.ink(tier_col);
+                let fill = if rung.evidenced {
+                    p.panel.lerp_to_gamma(
+                        tier_ink,
+                        if dark { 0.14_f32 } else { 0.08_f32 },
+                    )
+                } else if dark {
+                    p.field
+                } else {
+                    p.panel
+                };
+                let border_col = if rung.evidenced {
+                    p.border_for(marker_col)
+                } else {
+                    p.hairline
+                };
+                painter.rect(
+                    tread_rect,
+                    5.0_f32,
+                    fill,
+                    Stroke::new(if rung.evidenced { 1.0_f32 } else { 0.8_f32 }, border_col),
+                    egui::StrokeKind::Inside,
+                );
+                // Top tier color rail
+                let rail_alpha = if rung.evidenced { 0.92_f32 } else { 0.42_f32 };
+                painter.line_segment(
+                    [
+                        egui::pos2(tread_rect.left() + 4.0_f32, tread_rect.top() + 1.5_f32),
+                        egui::pos2(tread_rect.right() - 4.0_f32, tread_rect.top() + 1.5_f32),
+                    ],
+                    Stroke::new(2.2_f32, tier_ink.gamma_multiply(rail_alpha)),
+                );
+
+                // Status dot + Rung number
+                let num_y = tread_rect.top() + 11.5_f32;
+                let dot_c = egui::pos2(tread_rect.left() + 9.0_f32, num_y);
+                let dot_ink = p.ink_on(marker_col, fill);
+                if rung.evidenced {
+                    painter.circle_filled(dot_c, 3.6_f32, dot_ink.gamma_multiply(0.24_f32));
+                    painter.circle_filled(dot_c, 2.3_f32, dot_ink);
+                } else {
+                    painter.circle_stroke(
+                        dot_c,
+                        2.2_f32,
+                        Stroke::new(1.0_f32, p.muted.gamma_multiply(0.75_f32)),
+                    );
+                }
+                painter.text(
+                    egui::pos2(tread_rect.left() + 16.0_f32, num_y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("R{}", rung.number),
+                    FontId::monospace(9.5_f32),
+                    if rung.evidenced {
+                        dot_ink
                     } else {
-                        ("○", p.muted)
-                    };
-                    let state_text = if rung.evidenced {
-                        "Evidenced"
-                    } else {
-                        "Not yet evidenced / unrun"
-                    };
-                    let chip = format!("{marker} {} · {}", rung.number, rung.title);
-                    let tip = format!(
+                        p.ink_on(p.muted, fill)
+                    },
+                );
+
+                // Truncated tread title
+                let title_col = if rung.evidenced {
+                    p.ink_on(p.text, fill)
+                } else {
+                    p.ink_on(p.muted, fill)
+                };
+                let title_rich = if rung.evidenced {
+                    design::semibold(rung.title, 10.5_f32).color(title_col)
+                } else {
+                    RichText::new(rung.title).size(10.5_f32).color(title_col)
+                };
+                let title_g = egui::WidgetText::from(title_rich).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    (tread_w - 10.0_f32).max(24.0_f32),
+                    egui::FontSelection::Default,
+                );
+                let title_sz = title_g.size();
+                painter.galley(
+                    egui::pos2(
+                        tread_rect.left() + 6.0_f32,
+                        tread_rect.bottom() - 9.5_f32 - title_sz.y * 0.5_f32,
+                    ),
+                    title_g,
+                    title_col,
+                );
+
+                // Strictly between treads in the same row (never dangling at line end!)
+                if col + 1 < cols {
+                    let sep_x = tread_rect.right() + sep_w * 0.5_f32;
+                    let sep_y = tread_rect.center().y - step_rise * 0.5_f32;
+                    painter.text(
+                        egui::pos2(sep_x, sep_y),
+                        egui::Align2::CENTER_CENTER,
+                        "≠",
+                        FontId::monospace(10.5_f32),
+                        p.muted.gamma_multiply(0.85_f32),
+                    );
+                }
+
+                let state_text = if rung.evidenced {
+                    "Evidenced"
+                } else {
+                    "Not yet evidenced / unrun"
+                };
+                let resp = ui.interact(
+                    tread_rect,
+                    ui.id().with(("six-rung-tread", rung.number)),
+                    egui::Sense::hover(),
+                );
+                if resp.hovered() {
+                    resp.on_hover_text(format!(
                         "Rung {} · {}\nStatus: {state_text}\n{}\n\nProving an earlier rung never implies a later rung.",
                         rung.number, rung.title, rung.detail
-                    );
-                    tip_badge(ui, &chip, tone, Some(&tip));
+                    ));
                 }
-            });
+            }
+
+            // Crisp coral bottom firewall hairline
+            ui.add_space(5.0_f32);
+            let firewall_col = p.ink(ROLLBACK_CORAL_CRIMSON);
+            let (fw_rect, _) =
+                ui.allocate_exact_size(egui::vec2(avail_w, 2.0_f32), egui::Sense::hover());
+            ui.painter().line_segment(
+                [
+                    egui::pos2(fw_rect.left(), fw_rect.center().y),
+                    egui::pos2(fw_rect.right(), fw_rect.center().y),
+                ],
+                Stroke::new(1.25_f32, firewall_col.gamma_multiply(if dark { 0.65_f32 } else { 0.55_f32 })),
+            );
+            ui.add_space(2.0_f32);
+            ui.label(
+                RichText::new("No shortcut — proving rung k never proves k+1")
+                    .size(10.0_f32)
+                    .color(firewall_col.gamma_multiply(if dark { 0.88_f32 } else { 0.92_f32 })),
+            );
         });
 }
 
@@ -183,8 +339,8 @@ fn paint_causal_evolution_arc(
             proof.stage_summary(epoch),
             (epoch > 0).then_some(epoch as usize),
             10,
-            if proof.highest_evidenced_index().is_some() {
-                TEAL
+            if proof.highest_evidenced_index().is_some() || epoch > 1 {
+                ADOPTION_ANTIQUE_BRASS
             } else {
                 hue
             },
@@ -541,6 +697,10 @@ impl App {
                 }
             }
         }
+        let e1_numerical: Option<String> = character
+            .epoch1
+            .as_ref()
+            .and_then(|e1| e1.numerical_digest(contract).ok());
         if !weights_moved {
             if let Some(prev) = &character.previous {
                 if let Ok(prev_num) = prev.numerical_digest(contract) {
@@ -553,13 +713,11 @@ impl App {
             }
         }
         if !weights_moved {
-            if let Some(e1) = &character.epoch1 {
-                if let Ok(e1_num) = e1.numerical_digest(contract) {
-                    if e1_num != character.numerical {
-                        weights_moved = true;
-                    } else if epoch > 1 {
-                        metadata_rewrap_only = true;
-                    }
+            if let Some(e1_num) = e1_numerical.as_deref() {
+                if e1_num != character.numerical {
+                    weights_moved = true;
+                } else if epoch > 1 {
+                    metadata_rewrap_only = true;
                 }
             }
         }
@@ -599,6 +757,7 @@ impl App {
             .snapshot
             .assessments
             .iter()
+            .map(Arc::as_ref)
             .filter(|r| {
                 r["owner"] == self.persona
                     && match r["kind"].as_str() {
@@ -649,10 +808,8 @@ impl App {
         };
 
         // Rung 3: Reached Live Desk (adopted revised package actually supplied to an accepted live decision)
-        let current_matches_epoch1 = character
-            .epoch1
-            .as_ref()
-            .and_then(|e1| e1.numerical_digest(contract).ok())
+        let current_matches_epoch1 = e1_numerical
+            .as_deref()
             .is_some_and(|e1_num| e1_num == character.numerical);
         let current_epoch_restored_epoch1 = current_epoch_is_rollback
             && (current_epoch_restored_from == Some(1) || current_matches_epoch1);
@@ -904,6 +1061,7 @@ impl App {
         ui: &mut Ui,
         character: &data::Character,
         epoch: u64,
+        proof: &SixRungProof,
         revision_count: usize,
         dev_questions: usize,
         development_count: usize,
@@ -914,7 +1072,6 @@ impl App {
     ) {
         let p = theme::palette(ui);
         let hue = self.color(&self.persona);
-        let proof = self.six_rung_proof_summary(character, epoch);
 
         let _ = dev_questions;
         if let Some(target) = paint_causal_evolution_arc(
@@ -923,7 +1080,7 @@ impl App {
             development_count,
             comparison_count,
             revision_count,
-            &proof,
+            proof,
             self.character_tab,
             hue,
             p,
@@ -931,7 +1088,7 @@ impl App {
             self.character_tab = target;
         }
         ui.add_space(5.0_f32);
-        paint_six_rung_staircase(ui, &proof, p);
+        paint_six_rung_staircase(ui, proof, p);
         ui.add_space(6.0_f32);
         design::divider_h(ui);
         ui.add_space(6.0_f32);
@@ -1029,25 +1186,46 @@ impl App {
                             ui.add_space(6.0_f32);
                         }
 
-                        // 2. Featured Matched Behavioral Comparison (Comparison Compass + Reversal Beams!)
-                        ui.horizontal(|ui| {
-                            eyebrow(ui, "Latest matched behavioral proof");
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if comparison_count > 1
-                                        && ui
-                                            .link(format!("All {comparison_count} comparisons →"))
-                                            .clicked()
-                                    {
-                                        jump_tab = Some(7);
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(4.0_f32);
-                        self.comparisons_featured(ui, 1);
-                        ui.add_space(8.0_f32);
+                        // 2. Featured Matched Behavioral Comparison (compact strip when empty so Epoch Trail fits above fold)
+                        if comparison_count == 0 {
+                            card(ui)
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 2.0_f32);
+                                        eyebrow(ui, "Blind twin trials");
+                                        ui.label(
+                                            RichText::new("No recorded matched behavioral trial yet")
+                                                .size(12.0_f32)
+                                                .color(p.muted),
+                                        )
+                                        .on_hover_text(
+                                            "Matched blind twin trials compare two character conditions on the exact same frozen scenario before adoption.",
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0_f32);
+                        } else {
+                            ui.horizontal(|ui| {
+                                eyebrow(ui, "Latest matched behavioral proof");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if comparison_count > 1
+                                            && ui
+                                                .link(format!("All {comparison_count} comparisons →"))
+                                                .clicked()
+                                        {
+                                            jump_tab = Some(7);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0_f32);
+                            self.comparisons_featured(ui, 1);
+                            ui.add_space(8.0_f32);
+                        }
 
                         // 3. Epoch Activation Trail Summary
                         if !recent_activation_indices.is_empty() {
@@ -1082,15 +1260,38 @@ impl App {
                                 } else {
                                     "Adopted activation"
                                 };
-                                card(ui)
-                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                let is_rollback = kind_lbl == "Rollback";
+                                let ev_frame = card(ui)
+                                    .fill(if is_rollback {
+                                        p.wash(ROLLBACK_CORAL_CRIMSON)
+                                    } else {
+                                        p.panel
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if is_rollback {
+                                            p.border_for(ROLLBACK_CORAL_CRIMSON)
+                                        } else {
+                                            p.border
+                                        },
+                                    ))
+                                    .inner_margin(egui::Margin {
+                                        left: if is_rollback { 12 } else { 10 },
+                                        right: 10,
+                                        top: 8,
+                                        bottom: 8,
+                                    })
                                     .show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
                                         ui.horizontal_wrapped(|ui| {
                                             theme::badge(
                                                 ui,
                                                 &format!("Epoch {}", b["epoch"]),
-                                                if kind_lbl == "Rollback" { PURPLE } else { TEAL },
+                                                match kind_lbl {
+                                                    "Rollback" => ROLLBACK_CORAL_CRIMSON,
+                                                    "Adopted activation" => ADOPTION_ANTIQUE_BRASS,
+                                                    _ => TEAL,
+                                                },
                                             );
                                             ui.label(
                                                 design::semibold(kind_lbl, 14.0_f32).color(p.text),
@@ -1108,7 +1309,15 @@ impl App {
                                             document::message_markdown(ui, reason);
                                         }
                                         let wrapper_hash = s(b, "model");
-                                        let weight_digest = b["numerical"].as_str();
+                                        let weight_digest = b["numerical"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|d| !d.is_empty())
+                                            .or_else(|| {
+                                                (wrapper_hash == character.baseline.model
+                                                    && !character.numerical.is_empty())
+                                                .then_some(character.numerical.as_str())
+                                            });
                                         let (diff_lbl, diff_tone) =
                                             match b["numerical_change"].as_bool() {
                                                 Some(true) => ("Weights moved", TEAL),
@@ -1127,7 +1336,7 @@ impl App {
                                             None,
                                             p,
                                         );
-                                        if kind_lbl == "Rollback" {
+                                        if is_rollback {
                                             ui.add_space(2.0_f32);
                                             ui.label(
                                                 RichText::new(
@@ -1156,6 +1365,18 @@ impl App {
                                             }
                                         });
                                     });
+                                if is_rollback {
+                                    let r = ev_frame.response.rect.shrink(1.0_f32);
+                                    if r.height() > 14.0_f32 {
+                                        ui.painter().line_segment(
+                                            [
+                                                r.left_top() + egui::vec2(1.5_f32, 6.0_f32),
+                                                r.left_bottom() + egui::vec2(1.5_f32, -6.0_f32),
+                                            ],
+                                            Stroke::new(2.5_f32, p.ink(ROLLBACK_CORAL_CRIMSON)),
+                                        );
+                                    }
+                                }
                                 ui.add_space(5.0_f32);
                             }
                         }
@@ -1219,6 +1440,9 @@ impl App {
                 Some("closed_no_change" | "closed" | "no_change")
             );
             let follow_ups = body["follow_ups"].as_array().map_or(0, Vec::len);
+            let has_rollbacks = body["rollbacks"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty());
             let practice = body["disposition_subject"]["kind"] == "practice_application";
             let disp_raw = detail["disposition"].as_str().unwrap_or("");
             let disp_hue = disposition_color(disp_raw, p);
@@ -1241,6 +1465,9 @@ impl App {
                             )
                         {
                             theme::badge(ui, "Closed", theme::ACCENT);
+                        }
+                        if has_rollbacks {
+                            theme::badge(ui, "Rollback Cord", ROLLBACK_CORAL_CRIMSON);
                         }
                         if follow_ups > 0 {
                             theme::badge(
@@ -1271,6 +1498,7 @@ impl App {
                         );
                     egui::CollapsingHeader::new(heading)
                         .id_salt("question")
+                        .default_open(has_rollbacks)
                         .show(ui, |ui| {
                             document::message_markdown(ui, text);
                             if let Some(status) = &disposition {
@@ -1584,9 +1812,9 @@ impl App {
                     let next = s(&decision["next_model"], "kind");
                     let disp_hue = disposition_color(kind, p);
                     let card_accent = if next == "activate" {
-                        TEAL
+                        ADOPTION_ANTIQUE_BRASS
                     } else if next == "rollback" {
-                        theme::ACCENT
+                        ROLLBACK_CORAL_CRIMSON
                     } else {
                         disp_hue
                     };
@@ -1600,9 +1828,11 @@ impl App {
                             };
                             theme::badge(ui, &label, disp_hue);
                             match next {
-                                "activate" => theme::badge(ui, "Model switch · Activate", TEAL),
+                                "activate" => {
+                                    theme::badge(ui, "Model switch · Activate", ADOPTION_ANTIQUE_BRASS)
+                                }
                                 "rollback" => {
-                                    theme::badge(ui, "Model switch · Rollback", theme::ACCENT)
+                                    theme::badge(ui, "Model switch · Rollback", ROLLBACK_CORAL_CRIMSON)
                                 }
                                 "" => {
                                     ui.weak("Next model unavailable");

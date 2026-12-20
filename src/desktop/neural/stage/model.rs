@@ -6,9 +6,9 @@ use super::super::{
     data::{self, HydrationState, SharedVec},
     s, title, widgets,
 };
-use crate::desktop::design;
+use crate::desktop::{design, theme};
 use ai_personas::{
-    neural::live::{Progress, RunnerObservation},
+    neural::live::{LivePreviewKind, Progress, RunnerObservation},
     persona_model::{Evaluation, FeatureContract},
 };
 use eframe::egui;
@@ -393,7 +393,18 @@ pub(crate) struct PersonaNow {
     pub draft: Option<String>,
     /// Full live incoming reply draft text (preserving paragraph breaks).
     pub live_draft: Option<String>,
-    /// Whether the live reply draft is a beginning-only excerpt.
+    /// Live inner reasoning trace tail (up to ~600 chars), preserved after JSON/reply streaming starts.
+    pub live_reasoning: Option<String>,
+    /// Live public reply draft text from `progress.reply_draft` (preserving paragraph breaks).
+    pub live_reply: Option<String>,
+    /// Streaming peer message / invitation / response text (up to ~600 chars).
+    pub live_peer_text: Option<String>,
+    /// Active peer target persona ID from in-flight `peer.message` / `peer.invite`.
+    pub live_peer_target: Option<String>,
+    /// Coarse live preview category (`Thinking`, `PeerMessage`, `ToolPlan`, `Decision`).
+    #[allow(dead_code)]
+    pub live_kind: Option<LivePreviewKind>,
+    /// Whether the live reply draft shows only the latest 4 KB tail (head truncated).
     pub draft_truncated: bool,
     /// Active call or effect identifier (used to track real-time byte velocity).
     pub call_id: Option<String>,
@@ -433,7 +444,7 @@ pub(crate) struct PersonaNow {
     /// Authentic character stance, contextual appraisal, commitment, or voice
     /// (runtime bookkeeping strings filtered out).
     pub stance: Option<String>,
-    /// Top 4 character inclination axes.
+    /// Top salient character inclination axes (drives, primary restraint, and contextual shifts).
     pub top_drives: Vec<DriveChip>,
     /// Contextual modeled affect `[valence, arousal, dominance]`.
     pub vad: Option<[f32; 3]>,
@@ -496,6 +507,13 @@ impl AgreementSummary {
     pub(crate) fn has_consensus(&self) -> bool {
         self.status == ai_personas::neural::agreements::Status::Consensus
     }
+    pub(crate) fn has_quorum(&self) -> bool {
+        matches!(
+            self.status,
+            ai_personas::neural::agreements::Status::Consensus
+                | ai_personas::neural::agreements::Status::Quorum
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -529,6 +547,10 @@ pub(crate) struct WorkNode {
     pub deliveries_verified: usize,
     pub deliveries_issues: usize,
     pub deliveries_accepted: usize,
+    #[allow(dead_code)]
+    pub deliveries_unreviewed: usize,
+    #[allow(dead_code)]
+    pub deliveries_checked_only: usize,
     pub outcomes_complete: usize,
     pub outcomes_active: usize,
     pub outcomes_unowned: usize,
@@ -598,6 +620,22 @@ pub(crate) struct DeliveryNode {
     pub issued_created: Option<i64>,
 }
 
+impl DeliveryNode {
+    pub(crate) fn has_issue(&self) -> bool {
+        self.checks_failed > 0 || self.accepted == Some(false)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_verified(&self) -> bool {
+        self.accepted == Some(true)
+            || (self.checks > 0 && self.checks_failed == 0 && self.accepted != Some(false))
+    }
+
+    pub(crate) fn is_unreviewed(&self) -> bool {
+        !self.reviewed && self.accepted.is_none()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Edge {
     pub from: Node,
@@ -646,6 +684,20 @@ pub(crate) struct Need {
     pub title: String,
     pub detail: String,
     pub seq: Option<i64>,
+    /// Full untruncated `body["action"]` instructions for `NeedKind::Request`.
+    pub action_instructions: Option<String>,
+    /// Full untruncated `body["return_requested"]` feedback criteria for `NeedKind::Request`.
+    pub return_requested: Option<String>,
+    /// Human-readable request state (`"Open"`, `"Claimed"`, etc.) for `NeedKind::Request`.
+    pub request_state: Option<String>,
+    /// Operator who claimed this human request, if any.
+    pub claimed_by: Option<String>,
+    /// Revision number of the `human_request` record.
+    pub request_revision: Option<i64>,
+    /// Resolved artifact attachments for `NeedKind::Request`.
+    pub request_artifacts: Vec<DeliveryArtifact>,
+    /// Linked delivery handle (`field_packet.delivery` or first entry in `deliveries`).
+    pub linked_delivery: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -742,6 +794,7 @@ pub(crate) struct Pulse {
     pub waiting: usize,
     pub ready: usize,
     pub stopped: usize,
+    pub quiet: usize,
     pub retired: usize,
     pub paused: usize,
     pub runner: bool,
@@ -865,7 +918,7 @@ impl StageModel {
                 NowState::Stopped => pulse.stopped += 1,
                 NowState::Retired => pulse.retired += 1,
                 NowState::Paused | NowState::Canceled => paused_personas += 1,
-                NowState::Declined | NowState::Departed | NowState::Idle => {}
+                NowState::Declined | NowState::Departed | NowState::Idle => pulse.quiet += 1,
             }
             pulse.live += usize::from(p.live);
         }
@@ -1042,6 +1095,37 @@ fn format_social_label(id: &str, people: &[PersonRow]) -> String {
             .find(|p| p.id == other)
             .map_or_else(|| other.to_owned(), |p| p.label.clone()),
     }
+}
+
+fn format_social_exchange(
+    work_kind: &str,
+    acc: &WorkSocialAcc,
+    people: &[PersonRow],
+    asset_names: &BTreeMap<String, String>,
+) -> Option<(String, String, String)> {
+    let (_, from_id, to_id, explicit_human, preview) = acc.latest.as_ref()?;
+    let from = format_social_label(from_id, people);
+    let to = if work_kind == "social" {
+        if to_id.is_empty() || to_id == "*" || to_id.eq_ignore_ascii_case(from_id) {
+            String::new()
+        } else if to_id.eq_ignore_ascii_case("user") {
+            if *explicit_human {
+                format_social_label("user", people)
+            } else {
+                // Room-wide social reply: emit empty recipient `""` so renderers show
+                // `Tea Table` / `Room` / `<From>:` instead of misattributing `→ You`.
+                String::new()
+            }
+        } else {
+            format_social_label(to_id, people)
+        }
+    } else if to_id.is_empty() || to_id == "*" {
+        String::new()
+    } else {
+        format_social_label(to_id, people)
+    };
+    let clean_preview = sanitize_stage_text_with_assets(preview, 160, Some(asset_names));
+    Some((from, to, clean_preview))
 }
 
 pub(crate) fn outcome_is_withdrawn(o: &OutcomeNode) -> bool {
@@ -1511,9 +1595,610 @@ fn short_tool_target(target: &str) -> String {
     truncate_inline(trimmed, 48)
 }
 
+fn human_tool_name(tool: &str) -> &str {
+    match tool.trim() {
+        "persona.initialize" => "Forging compass",
+        "persona.patch" => "Character revision",
+        "persona.assess" => "Character assessment",
+        "result.deliver" => "Delivery package",
+        "result.review" => "Package review",
+        "peer.message" | "peer.respond" => "Peer message",
+        "peer.invite" => "Peer invitation",
+        "work.outcome" => "Outcome update",
+        "work.agreement" => "Team agreement",
+        "work.commitment" => "Commitment update",
+        "human.request" => "Operator request",
+        "asset.read" => "Read asset",
+        "asset.save" => "Saved asset",
+        "asset.register" => "Registered asset",
+        "asset.import" => "Imported asset",
+        "workspace.read" | "workspace.open" => "Read file",
+        "workspace.write" => "Wrote file",
+        "workspace.edit" => "Edited file",
+        "workspace.bundle" => "Workspace bundle",
+        "command.local" | "command.run" | "host.command" => "Command",
+        other => other,
+    }
+}
+
+fn looks_like_protocol_handle(tok: &str) -> bool {
+    let t = tok.trim_matches(|c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | ',' | ';' | '.' | ':' | '?' | '!' | '"' | '\'' | '`'
+        )
+    });
+    if let Some(hex) = t.strip_prefix("object:") {
+        return hex.len() >= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some(hex) = t.strip_prefix("work-") {
+        return hex.len() >= 12 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some(hex) = t.strip_prefix("asset-") {
+        if hex.len() >= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+    }
+    if let Some((prefix, rev)) = t.rsplit_once('@') {
+        if !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()) {
+            let lower = prefix.to_ascii_lowercase();
+            return lower.starts_with("asset-")
+                || lower.starts_with("asset:")
+                || lower.starts_with("delivery:")
+                || lower.starts_with("delivery-")
+                || lower.starts_with("outcome:")
+                || lower.starts_with("outcome-")
+                || lower.starts_with("experience:")
+                || lower.starts_with("candidate:")
+                || lower.starts_with("package_review:")
+                || lower.starts_with("agreement:")
+                || lower.starts_with("human_request:")
+                || lower.starts_with("help-")
+                || lower.starts_with("work:")
+                || lower.starts_with("work-")
+                || lower.starts_with("persona:");
+        }
+    }
+    false
+}
+
+fn resolve_asset_handle_name<'a>(
+    tok: &str,
+    asset_names: &'a BTreeMap<String, String>,
+) -> Option<&'a str> {
+    if asset_names.is_empty() {
+        return None;
+    }
+    let bare = tok.trim_matches(|c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | ',' | ';' | '.' | ':' | '?' | '!' | '"' | '\'' | '`'
+        )
+    });
+    asset_names
+        .get(bare)
+        .or_else(|| {
+            bare.strip_prefix("asset:")
+                .and_then(|rest| asset_names.get(rest))
+        })
+        .or_else(|| {
+            bare.rsplit_once('@').and_then(|(base, _)| {
+                asset_names.get(base).or_else(|| {
+                    base.strip_prefix("asset:")
+                        .and_then(|rest| asset_names.get(rest))
+                })
+            })
+        })
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+}
+
+fn sanitize_line_tokens(raw: &str, asset_names: Option<&BTreeMap<String, String>>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for tok in raw.split_whitespace() {
+        // Handle parenthesized or bracketed protocol handles like `(asset-eafbfd1d8947@1).`
+        let trail_after_close_start = tok
+            .rfind(|c: char| !matches!(c, ',' | ';' | '.' | ':' | '?' | '!'))
+            .map_or(0, |i| i + tok[i..].chars().next().map_or(0, char::len_utf8));
+        let (head, outer_trail) = (&tok[..trail_after_close_start], &tok[trail_after_close_start..]);
+        let is_wrapped_handle = ((head.starts_with('(') && head.ends_with(')'))
+            || (head.starts_with('[') && head.ends_with(']')))
+            && looks_like_protocol_handle(head);
+        if is_wrapped_handle {
+            if let Some(fname) =
+                asset_names.and_then(|m| resolve_asset_handle_name(head, m))
+            {
+                if !out.contains(fname) {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push('(');
+                    out.push_str(fname);
+                    out.push(')');
+                }
+            }
+            if !outer_trail.is_empty() {
+                out.push_str(outer_trail);
+            }
+            continue;
+        }
+        if looks_like_protocol_handle(tok) {
+            let trailing_start = tok
+                .rfind(|c: char| !matches!(c, ',' | ';' | '.' | ':' | '?' | '!' | ')' | ']'))
+                .map_or(0, |i| i + tok[i..].chars().next().map_or(0, char::len_utf8));
+            let trailing = &tok[trailing_start..];
+            if let Some(fname) =
+                asset_names.and_then(|m| resolve_asset_handle_name(tok, m))
+            {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(fname);
+                out.push_str(trailing);
+                continue;
+            }
+            let lower = tok.to_ascii_lowercase();
+            let replacement = if lower.contains("delivery") {
+                "delivery"
+            } else if lower.contains("outcome") {
+                "outcome"
+            } else if lower.contains("asset") {
+                "asset"
+            } else {
+                "record"
+            };
+            let prev_matches = out
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|w| w.eq_ignore_ascii_case(replacement));
+            if !prev_matches {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(replacement);
+            }
+            out.push_str(trailing);
+            continue;
+        }
+        let lead_len = tok
+            .find(|c: char| !matches!(c, '(' | '[' | '"' | '\'' | '`'))
+            .unwrap_or(tok.len());
+        let trail_start = tok
+            .rfind(|c: char| {
+                !matches!(c, ')' | ']' | '"' | '\'' | '`' | ',' | ';' | '.' | ':' | '?' | '!')
+            })
+            .map_or(lead_len, |i| {
+                i + tok[i..].chars().next().map_or(0, char::len_utf8)
+            });
+        let (lead, core, trail) = if lead_len <= trail_start {
+            (
+                &tok[..lead_len],
+                &tok[lead_len..trail_start],
+                &tok[trail_start..],
+            )
+        } else {
+            ("", tok, "")
+        };
+        let at_start = out.is_empty();
+        let mapped = match core {
+            "result.deliver" => {
+                if at_start {
+                    "Delivering package"
+                } else {
+                    "delivery"
+                }
+            }
+            "result.review" | "peer_review" | "package_review" => {
+                if at_start {
+                    "Peer review"
+                } else {
+                    "peer review"
+                }
+            }
+            "user_message" => "your reply",
+            "persona.initialize" => "Forging compass",
+            "peer.message" | "peer.respond" => {
+                if at_start {
+                    "Peer message"
+                } else {
+                    "peer message"
+                }
+            }
+            "peer.invite" => {
+                if at_start {
+                    "Peer invitation"
+                } else {
+                    "peer invitation"
+                }
+            }
+            "work.outcome" => {
+                if at_start {
+                    "Outcome update"
+                } else {
+                    "outcome update"
+                }
+            }
+            "work.agreement" => {
+                if at_start {
+                    "Team agreement"
+                } else {
+                    "team agreement"
+                }
+            }
+            "human.request" | "human_request" => {
+                if at_start {
+                    "Operator request"
+                } else {
+                    "operator request"
+                }
+            }
+            "delivery_check" => {
+                if at_start {
+                    "Delivery check"
+                } else {
+                    "delivery check"
+                }
+            }
+            _ => core,
+        };
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(lead);
+        out.push_str(mapped);
+        out.push_str(trail);
+    }
+    out
+}
+
+fn sanitize_stage_text_with_assets(
+    raw: &str,
+    max: usize,
+    asset_names: Option<&BTreeMap<String, String>>,
+) -> String {
+    let mut cur = raw.trim_matches('\u{feff}').trim();
+    for _ in 0..4 {
+        let before = cur;
+        cur = strip_turn_harness_prefix(cur);
+        if let Some(rest) = cur
+            .strip_prefix("Tools: ")
+            .or_else(|| cur.strip_prefix("Tool: "))
+        {
+            if let Some((tools_part, body)) = rest.split_once(" · ") {
+                let tools_trim = tools_part.trim();
+                if !tools_trim.is_empty()
+                    && tools_trim.contains('.')
+                    && tools_trim.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b',' | b' ')
+                    })
+                {
+                    cur = body.trim_start();
+                }
+            }
+        }
+        if cur == before {
+            break;
+        }
+    }
+    let cleaned = sanitize_line_tokens(cur, asset_names);
+    clip(&cleaned, max)
+}
+
+/// Strip raw internal protocol handles (`(asset-...@1)`, `asset:...@1`, `object:<hex>`)
+/// and humanize raw tool/event identifiers (`result.deliver`, `peer_review`, `user_message`,
+/// `persona.initialize`) for Stage card prose without altering retained records.
+pub(crate) fn sanitize_stage_text(raw: &str, max: usize) -> String {
+    sanitize_stage_text_with_assets(raw, max, None)
+}
+
+fn sanitize_multiline_handles(
+    raw: &str,
+    asset_names: &BTreeMap<String, String>,
+) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    let mut first = true;
+    for line in normalized.split('\n') {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains('@')
+            || trimmed.contains("object:")
+            || trimmed.contains("asset-")
+            || trimmed.contains("work-")
+        {
+            out.push_str(&sanitize_line_tokens(trimmed, Some(asset_names)));
+        } else {
+            out.push_str(line.trim_end());
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn humanize_next_step_text(raw: &str, asset_names: &BTreeMap<String, String>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed {
+        "result.deliver" | "work.deliver" | "delivery.issue" | "delivery.create" => {
+            return "Delivering package".to_owned();
+        }
+        "peer_review" | "result.review" | "work.review" | "package_review"
+        | "delivery.review" => {
+            return "Peer review".to_owned();
+        }
+        "user_message" | "human_reply" | "operator_reply" => {
+            return "your reply".to_owned();
+        }
+        "persona.initialize" => return "Forging compass".to_owned(),
+        "human.request" | "work.request" | "human_request" => {
+            return "Operator request".to_owned();
+        }
+        "peer.message" | "peer.respond" => return "Peer message".to_owned(),
+        "peer.invite" => return "Inviting peer".to_owned(),
+        "work.outcome" | "outcome.update" | "outcome.create" => {
+            return "Updating outcome".to_owned();
+        }
+        "work.handoff" | "handoff.offer" | "handoff.accept" => return "Handoff".to_owned(),
+        "work.agreement" | "agreement.propose" | "agreement.endorse" => {
+            return "Team agreement".to_owned();
+        }
+        "delivery_check" => return "Delivery check".to_owned(),
+        "workspace.write" => return "Writing file".to_owned(),
+        "workspace.edit" => return "Editing file".to_owned(),
+        "command.local" | "command.run" => return "Running command".to_owned(),
+        _ => {}
+    }
+    if !trimmed.contains(char::is_whitespace)
+        && trimmed.contains('_')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return title(trimmed);
+    }
+    sanitize_stage_text_with_assets(trimmed, 160, Some(asset_names))
+}
+
+fn strip_turn_harness_prefix(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    if trimmed.len() >= 7
+        && trimmed
+            .get(..6)
+            .is_some_and(|h| h.eq_ignore_ascii_case("[turn "))
+    {
+        if let Some(close) = trimmed.find(']').filter(|&i| i < 80) {
+            let inside = &trimmed[6..close];
+            if inside.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                return trimmed[close + 1..]
+                    .trim_start_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, ':' | '·' | '-' | '—' | '–')
+                    });
+            }
+        }
+    }
+    trimmed
+}
+
+fn strip_live_preview_label_prefix(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    for prefix in [
+        "Thinking: ",
+        "Working: ",
+        "Note: ",
+        "Model: ",
+        "Context: ",
+        "Maintenance: ",
+        "Continuation: ",
+        "Message: ",
+        "Inviting: ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim_start();
+        }
+    }
+    trimmed
+}
+
+fn strip_tools_scaffolding(s: &str) -> (Option<LivePreviewKind>, Option<&str>) {
+    let trimmed = s.trim_start();
+    let Some(rest) = trimmed.strip_prefix("Tools: ") else {
+        return (None, Some(trimmed));
+    };
+    let (tools_part, body_opt) = match rest.split_once(" · ") {
+        Some((tools, body)) => (tools.trim(), Some(body.trim_start())),
+        None => (rest.trim(), None),
+    };
+    let is_peer = tools_part.contains("peer.message") || tools_part.contains("peer.invite");
+    let kind = if is_peer {
+        Some(LivePreviewKind::PeerMessage)
+    } else if tools_part.contains("peer.respond") {
+        Some(LivePreviewKind::Decision)
+    } else {
+        Some(LivePreviewKind::ToolPlan)
+    };
+    (kind, body_opt.filter(|b| !b.is_empty()))
+}
+
+fn extract_peer_target_prefix(s: &str) -> Option<(String, &str)> {
+    let trimmed = s.trim_start();
+    let rest = trimmed
+        .strip_prefix("To ")
+        .or_else(|| trimmed.strip_prefix("Inviting "))?;
+    let (target, body) = rest.split_once(": ")?;
+    let t = target.trim();
+    if !t.is_empty()
+        && t != "*"
+        && t.len() <= 64
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':'))
+    {
+        Some((t.to_owned(), body.trim_start()))
+    } else {
+        None
+    }
+}
+
+fn is_suppressed_live_voice_stub(cleaned: &str, persona_id: &str, persona_label: &str) -> bool {
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || is_runtime_bookkeeping_text(trimmed) {
+        return true;
+    }
+    // Suppress bare machine tool names (e.g. "peer.message", "workspace.write", "result.deliver")
+    if !trimmed.contains(char::is_whitespace)
+        && trimmed.contains('.')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return true;
+    }
+    let char_count = trimmed.chars().count();
+    // Suppress < 24-char single-word echo stubs like "Working: Solis" -> "Solis"
+    if char_count < 24 && trimmed.split_whitespace().count() <= 1 {
+        return true;
+    }
+    let bare_alpha = trimmed.trim_matches(|c: char| !c.is_alphanumeric());
+    if char_count < 24
+        && (bare_alpha.eq_ignore_ascii_case(persona_id)
+            || bare_alpha.eq_ignore_ascii_case(persona_label))
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("awaiting the next human prompt")
+        || lower.contains("awaiting next human prompt")
+        || lower.contains("waiting for the next human prompt")
+        || lower.contains("awaiting the next prompt")
+    {
+        return true;
+    }
+    if lower.contains("finished round")
+        || lower.contains("completed round")
+        || lower.contains("finished its turn")
+        || lower.contains("completed its turn")
+        || lower.contains("ready for the next round")
+    {
+        return true;
+    }
+    let starts_with_self = (!persona_label.is_empty()
+        && lower
+            .strip_prefix(&persona_label.to_ascii_lowercase())
+            .is_some_and(|r| r.starts_with(char::is_whitespace)))
+        || (!persona_id.is_empty()
+            && lower
+                .strip_prefix(&persona_id.to_ascii_lowercase())
+                .is_some_and(|r| r.starts_with(char::is_whitespace)));
+    if (starts_with_self || char_count <= 160)
+        && (lower.contains("finished turn")
+            || lower.contains("completed turn")
+            || lower.contains("turn complete")
+            || lower.contains("round complete"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Clean a live preview / reasoning / peer / reply text channel:
+/// strips harness prefixes (`[Turn N · <id>]`, `Thinking:`, `Working:`, `Note:`,
+/// `Tools: peer.message · `), extracts any `To <target>:` routing metadata,
+/// sanitizes raw handles, and suppresses short echo stubs and third-person boilerplate.
+fn clean_live_voice_channel(
+    raw: &str,
+    persona_id: &str,
+    persona_label: &str,
+    asset_names: &BTreeMap<String, String>,
+) -> (Option<LivePreviewKind>, Option<String>, Option<String>) {
+    let mut cur = raw
+        .trim_matches('\u{feff}')
+        .trim_start_matches(['\r', '\n'])
+        .trim();
+    if cur.is_empty() {
+        return (None, None, None);
+    }
+    let mut inferred_kind: Option<LivePreviewKind> = None;
+    let mut extracted_target: Option<String> = None;
+    for _ in 0..4 {
+        let before = cur;
+        cur = strip_live_preview_label_prefix(cur);
+        let (tools_kind, after_tools) = strip_tools_scaffolding(cur);
+        if tools_kind.is_some() {
+            inferred_kind = inferred_kind.or(tools_kind);
+        }
+        match after_tools {
+            Some(next) => cur = next,
+            None => return (inferred_kind, extracted_target, None),
+        }
+        cur = strip_turn_harness_prefix(cur);
+        if let Some((target, body)) = extract_peer_target_prefix(cur) {
+            if extracted_target.is_none() {
+                extracted_target = Some(target);
+            }
+            inferred_kind = inferred_kind.or(Some(LivePreviewKind::PeerMessage));
+            cur = body;
+        }
+        if cur == before {
+            break;
+        }
+    }
+    let sanitized = sanitize_multiline_handles(cur, asset_names);
+    if is_suppressed_live_voice_stub(&sanitized, persona_id, persona_label) {
+        return (inferred_kind, extracted_target, None);
+    }
+    (inferred_kind, extracted_target, Some(sanitized))
+}
+
+fn resolve_delivery_artifact(
+    href: &str,
+    asset_meta: &BTreeMap<&str, (&str, Option<u64>, &str, Option<u64>)>,
+) -> DeliveryArtifact {
+    let (resolved_path, size, media, revision) = match asset_meta.get(href).copied() {
+        Some((p, sz, m, rev)) => (
+            (!p.is_empty()).then_some(p),
+            sz,
+            m,
+            rev.or_else(|| {
+                href.rsplit_once('@')
+                    .and_then(|(_, r)| r.parse::<u64>().ok())
+            }),
+        ),
+        None => (
+            None,
+            None,
+            "",
+            href.rsplit_once('@')
+                .and_then(|(_, r)| r.parse::<u64>().ok()),
+        ),
+    };
+    let path = resolved_path.unwrap_or(href);
+    let name = match resolved_path {
+        Some(p) => p.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(p),
+        None => href.strip_prefix("asset:").unwrap_or(href),
+    };
+    let fmt = crate::desktop::renderers::probe_path(path, (!media.is_empty()).then_some(media));
+    DeliveryArtifact {
+        reference: href.to_owned(),
+        name: name.to_owned(),
+        path: path.to_owned(),
+        badge: fmt.tag,
+        color: [fmt.color.r(), fmt.color.g(), fmt.color.b()],
+        size,
+        media: media.to_owned(),
+        revision,
+    }
+}
+
 /// Human-readable one-line summary for a `tool_result` event using `tool_outcome` metadata.
 fn summarize_tool_result(body: &Value, outcome: &Value) -> String {
     let tool = s(body, "tool");
+    let tool_display = human_tool_name(tool);
     let label = s(outcome, "label").trim();
     let file_path = s(outcome, "file_path").trim();
     let program = outcome["program"]
@@ -1531,10 +2216,10 @@ fn summarize_tool_result(body: &Value, outcome: &Value) -> String {
     let core = if !label.is_empty() && label != "Recorded" {
         if label == "Failed" {
             match (program, err) {
-                (Some(prog), Some(e)) => format!("{tool} ({prog}) failed · {e}"),
-                (Some(prog), None) => format!("{tool} ({prog}) failed"),
-                (None, Some(e)) => format!("{tool} failed · {e}"),
-                (None, None) => format!("{tool} failed"),
+                (Some(prog), Some(e)) => format!("{tool_display} ({prog}) failed · {e}"),
+                (Some(prog), None) => format!("{tool_display} ({prog}) failed"),
+                (None, Some(e)) => format!("{tool_display} failed · {e}"),
+                (None, None) => format!("{tool_display} failed"),
             }
         } else if matches!(
             tool,
@@ -1560,18 +2245,18 @@ fn summarize_tool_result(body: &Value, outcome: &Value) -> String {
             _ => "",
         };
         if verb.is_empty() {
-            format!("{tool} · {file_path}")
+            format!("{tool_display} · {file_path}")
         } else {
             format!("{verb} {file_path}")
         }
     } else if let Some(prog) = program {
-        format!("{tool} · {prog}")
+        format!("{tool_display} · {prog}")
     } else if let Some(e) = err {
-        format!("{tool} · {e}")
-    } else if !label.is_empty() && !tool.is_empty() {
-        format!("{tool} · {label}")
+        format!("{tool_display} · {e}")
+    } else if !label.is_empty() && !tool_display.is_empty() {
+        format!("{tool_display} · {label}")
     } else {
-        tool.to_owned()
+        tool_display.to_owned()
     };
 
     if !problem {
@@ -1841,7 +2526,7 @@ fn summarize(event: &Value) -> String {
             }
         }
     };
-    clip(&line, 200)
+    sanitize_stage_text(&line, 200)
 }
 
 /// Paragraph-preserving full body text for drawer & event inspection (≤ 1800 chars).
@@ -2428,6 +3113,10 @@ struct StreamKeyEntry {
     observed_at: i64,
     reply_draft: Option<(String, bool)>,
     live_preview: Option<String>,
+    live_reasoning: Option<String>,
+    live_peer_target: Option<String>,
+    live_peer_text: Option<String>,
+    live_kind: Option<LivePreviewKind>,
 }
 
 fn streams_match(cached: &[StreamKeyEntry], live: &BTreeMap<String, Progress>) -> bool {
@@ -2442,6 +3131,10 @@ fn streams_match(cached: &[StreamKeyEntry], live: &BTreeMap<String, Progress>) -
                     _ => false,
                 }
                 && c.live_preview == lv.live_preview
+                && c.live_reasoning == lv.live_reasoning
+                && c.live_peer_target == lv.live_peer_target
+                && c.live_peer_text == lv.live_peer_text
+                && c.live_kind == lv.live_kind
         })
 }
 
@@ -2457,6 +3150,10 @@ fn capture_streams(streams: &BTreeMap<String, Progress>) -> Vec<StreamKeyEntry> 
                 .as_ref()
                 .map(|d| (d.text.clone(), d.truncated)),
             live_preview: p.live_preview.clone(),
+            live_reasoning: p.live_reasoning.clone(),
+            live_peer_target: p.live_peer_target.clone(),
+            live_peer_text: p.live_peer_text.clone(),
+            live_kind: p.live_kind,
         })
         .collect()
 }
@@ -2464,8 +3161,8 @@ fn capture_streams(streams: &BTreeMap<String, Progress>) -> Vec<StreamKeyEntry> 
 #[derive(Clone, Debug, Default)]
 struct WorkSocialAcc {
     exchange_count: usize,
-    /// `(seq, from_id, to_id, preview)` of the latest peer `message` or `reply` in this work.
-    latest: Option<(i64, String, String, String)>,
+    /// `(seq, from_id, to_id, explicit_human, preview)` of the latest peer `message` or `reply` in this work.
+    latest: Option<(i64, String, String, bool, String)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2556,6 +3253,8 @@ pub(crate) struct Builder {
     recent_human_replies_by_work_acc: BTreeMap<String, Vec<i64>>,
     recent_human_replies_by_work: Arc<BTreeMap<String, Vec<i64>>>,
     recent_by_persona_acc: BTreeMap<String, Vec<i64>>,
+    recent_broadcast_user_messages_by_work_acc: BTreeMap<String, Vec<i64>>,
+    broadcast_user_talk_applied: BTreeSet<(i64, String)>,
     recent_by_persona: Arc<BTreeMap<String, Vec<i64>>>,
     recent_by_work_acc: BTreeMap<String, Vec<i64>>,
     recent_by_work: Arc<BTreeMap<String, Vec<i64>>>,
@@ -2594,6 +3293,7 @@ pub(crate) struct Builder {
     peers_by_work_persona: BTreeMap<(String, String), Vec<PeerLink>>,
     work_last_seq: BTreeMap<String, Option<i64>>,
     open_works_by_persona: BTreeMap<String, Vec<String>>,
+    asset_names: BTreeMap<String, String>,
     // Cached output & runner/stream inputs for O(1) decision-only backfill ticks.
     last_runner: Option<RunnerKey>,
     last_streams: Vec<StreamKeyEntry>,
@@ -2685,7 +3385,7 @@ impl Builder {
                 NowState::Stopped => pulse.stopped += 1,
                 NowState::Retired => pulse.retired += 1,
                 NowState::Paused | NowState::Canceled => paused_personas += 1,
-                NowState::Declined | NowState::Departed | NowState::Idle => {}
+                NowState::Declined | NowState::Departed | NowState::Idle => pulse.quiet += 1,
             }
             pulse.live += usize::from(p.live);
         }
@@ -2718,6 +3418,13 @@ impl Builder {
                             format!("{} consecutive decisions rejected", p.consecutive_rejections)
                         }),
                         seq: p.last_rejection_seq,
+                        action_instructions: None,
+                        return_requested: None,
+                        request_state: None,
+                        claimed_by: None,
+                        request_revision: None,
+                        request_artifacts: Vec::new(),
+                        linked_delivery: None,
                     });
                 }
             }
@@ -3219,13 +3926,8 @@ impl Builder {
         let mut updated: Vec<WorkNode> = self.works.iter().cloned().collect();
         for w in &mut updated {
             if let Some(acc) = self.work_social.get(&w.id) {
-                let latest = acc.latest.as_ref().map(|(_, from_id, to_id, preview)| {
-                    (
-                        format_social_label(from_id, &self.people),
-                        format_social_label(to_id, &self.people),
-                        preview.clone(),
-                    )
-                });
+                let latest =
+                    format_social_exchange(&w.kind, acc, &self.people, &self.asset_names);
                 if w.social_exchange_count != acc.exchange_count
                     || w.latest_social_exchange != latest
                 {
@@ -3308,12 +4010,16 @@ impl Builder {
                 && social
                     .latest
                     .as_ref()
-                    .is_none_or(|(prev_seq, _, _, _)| seq >= *prev_seq)
+                    .is_none_or(|(prev_seq, _, _, _, _)| seq >= *prev_seq)
             {
+                let reply_to = s(&event["body"], "reply_to").trim();
+                let explicit_human = (kind == "message" && target.eq_ignore_ascii_case("user"))
+                    || reply_to.eq_ignore_ascii_case("user");
                 social.latest = Some((
                     seq,
                     actor.to_owned(),
                     target.to_owned(),
+                    explicit_human,
                     clip(&entry.summary, 160),
                 ));
             }
@@ -3672,18 +4378,46 @@ impl Builder {
                 | "asset_feedback"
                 | "package_review"
         ) {
-            if let (Some(from), Some(to)) = (from, to) {
-                let snippet = matches!(
-                    kind,
-                    "message"
-                        | "reply"
-                        | "user_message"
-                        | "invitation_response"
-                        | "contribution_proposal"
-                        | "package_review"
-                )
-                .then_some(entry.summary.as_str());
-                self.record_peer_talk(work, from, to, seq, snippet);
+            let snippet = matches!(
+                kind,
+                "message"
+                    | "reply"
+                    | "user_message"
+                    | "invitation_response"
+                    | "contribution_proposal"
+                    | "package_review"
+            )
+            .then_some(entry.summary.as_str());
+            match (from, to) {
+                (Some(from), Some(to)) => {
+                    self.record_peer_talk(work, from, to, seq, snippet);
+                }
+                (Some(from), None)
+                    if kind == "user_message" && target == "*" && !work.is_empty() =>
+                {
+                    if let Some(&idx) = self.work_idx.get(work) {
+                        let members: Vec<String> = self
+                            .works
+                            .get(idx)
+                            .map(|w| w.members.clone())
+                            .unwrap_or_default();
+                        for member in members {
+                            if self
+                                .broadcast_user_talk_applied
+                                .insert((seq, member.clone()))
+                            {
+                                self.record_peer_talk(
+                                    work,
+                                    from.clone(),
+                                    Node::Persona(member),
+                                    seq,
+                                    snippet,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         if kind == "delivery_check" {
@@ -3752,6 +4486,15 @@ impl Builder {
                     .entry(entry.target.clone())
                     .or_default();
                 dirty.by_persona |= insert_recent_seq(slot, seq, RECENT_NODE_CAP);
+            } else if entry.kind == "user_message"
+                && entry.target == "*"
+                && !entry.work.is_empty()
+            {
+                let slot = self
+                    .recent_broadcast_user_messages_by_work_acc
+                    .entry(entry.work.clone())
+                    .or_default();
+                dirty.by_persona |= insert_recent_seq(slot, seq, RECENT_NODE_CAP);
             }
             for link in &entry.links {
                 match link {
@@ -3780,8 +4523,13 @@ impl Builder {
                     Node::Work(_) | Node::User => {}
                 }
             }
-            if entry.summary.contains("outcome:") {
-                for r in extract_summary_outcome_refs(&entry.summary) {
+            if entry.summary.contains("outcome:") || entry.full_text.contains("outcome:") {
+                let ref_source = if entry.full_text.contains("outcome:") {
+                    &entry.full_text
+                } else {
+                    &entry.summary
+                };
+                for r in extract_summary_outcome_refs(ref_source) {
                     let slot = self
                         .recent_by_outcome_ref_acc
                         .entry(r.to_owned())
@@ -3798,6 +4546,25 @@ impl Builder {
             }
         }
         Arc::new(entry)
+    }
+
+    fn rebuild_recent_by_persona(&mut self) {
+        if self.recent_broadcast_user_messages_by_work_acc.is_empty() {
+            self.recent_by_persona = Arc::new(self.recent_by_persona_acc.clone());
+            return;
+        }
+        let mut map = self.recent_by_persona_acc.clone();
+        for w in &self.works {
+            if let Some(seqs) = self.recent_broadcast_user_messages_by_work_acc.get(&w.id) {
+                for member in &w.members {
+                    let slot = map.entry(member.clone()).or_default();
+                    for &seq in seqs {
+                        insert_recent_seq(slot, seq, RECENT_NODE_CAP);
+                    }
+                }
+            }
+        }
+        self.recent_by_persona = Arc::new(map);
     }
 
     fn rebuild_recent_by_outcome(&mut self) {
@@ -4091,7 +4858,7 @@ impl Builder {
                 Arc::new(self.recent_human_replies_by_work_acc.clone());
         }
         if dirty.by_persona {
-            self.recent_by_persona = Arc::new(self.recent_by_persona_acc.clone());
+            self.rebuild_recent_by_persona();
         }
         if dirty.by_work {
             self.recent_by_work = Arc::new(self.recent_by_work_acc.clone());
@@ -4136,6 +4903,20 @@ impl Builder {
                     seed: s(b, "seed").to_owned(),
                 }
             })
+            .collect();
+        // Keep canonical persona ordering strictly deterministic across snapshots so
+        // Stage cards and Bottom Dock cards never jump positions mid-stream.
+        self.people.sort_by(|a, b| {
+            a.retired
+                .cmp(&b.retired)
+                .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let persona_rank: BTreeMap<&str, usize> = self
+            .people
+            .iter()
+            .enumerate()
+            .map(|(idx, row)| (row.id.as_str(), idx))
             .collect();
         let mut parts_by_persona: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         let mut members: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -4274,28 +5055,70 @@ impl Builder {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        // Asset lookup for delivery artifact resolution.
+        // Asset lookup for delivery/request artifact resolution & handle sanitization.
+        let mut asset_names: BTreeMap<String, String> = BTreeMap::new();
         let asset_meta: BTreeMap<&str, (&str, Option<u64>, &str, Option<u64>)> = snap
             .assets
             .iter()
             .filter_map(|a| {
                 let r = s(a, "reference");
-                (!r.is_empty()).then(|| {
+                if r.is_empty() {
+                    return None;
+                }
+                let path = s(&a["body"], "path");
+                if !path.is_empty() {
+                    let fname = path
+                        .rsplit('/')
+                        .next()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(path);
+                    asset_names.insert(r.to_owned(), fname.to_owned());
+                    if let Some(bare) = r.strip_prefix("asset:") {
+                        asset_names.insert(bare.to_owned(), fname.to_owned());
+                        if let Some((base, _)) = bare.rsplit_once('@') {
+                            asset_names
+                                .entry(base.to_owned())
+                                .or_insert_with(|| fname.to_owned());
+                        }
+                    }
+                    if let Some((base, _)) = r.rsplit_once('@') {
+                        asset_names
+                            .entry(base.to_owned())
+                            .or_insert_with(|| fname.to_owned());
+                    }
+                }
+                Some((
+                    r,
                     (
-                        r,
-                        (
-                            s(&a["body"], "path"),
-                            a["size"].as_u64(),
-                            s(a, "media"),
-                            a["revision"].as_u64(),
-                        ),
-                    )
-                })
+                        path,
+                        a["size"].as_u64(),
+                        s(a, "media"),
+                        a["revision"].as_u64(),
+                    ),
+                ))
             })
             .collect();
+        self.asset_names = asset_names;
 
         // Deliveries.
         let reviews = &status["delivery_reviews"];
+        let mut acceptance_fallback: BTreeMap<&str, (Option<bool>, usize)> = BTreeMap::new();
+        for acc in rows("acceptances") {
+            let ab = if acc["body"].is_object() {
+                &acc["body"]
+            } else {
+                acc
+            };
+            let dref = s(ab, "delivery");
+            if dref.is_empty() {
+                continue;
+            }
+            let entry = acceptance_fallback.entry(dref).or_insert((None, 0));
+            entry.1 = entry.1.saturating_add(1);
+            if let Some(v) = ab["accepted"].as_bool() {
+                entry.0 = Some(v);
+            }
+        }
         let package_reviews = &status["delivery_package_reviews"];
         let mandates = &status["delivery_mandates"];
         let mut peer_reviews_by_delivery: BTreeMap<&str, Vec<&PackageReviewRecord>> =
@@ -4375,10 +5198,14 @@ impl Builder {
                     .issued
                     .get(&reference)
                     .map_or((None, None), |&(q, c)| (Some(q), Some(c)));
+                let fallback_acc = acceptance_fallback.get(reference.as_str()).copied();
                 let accepted = review["accepted"]
                     .as_bool()
+                    .or_else(|| fallback_acc.and_then(|(v, _)| v))
                     .or_else(|| (b["user_accepted"] == true).then_some(true));
-                let reviewed = review["decision_count"].as_u64().unwrap_or(0) > 0 || accepted.is_some();
+                let reviewed = review["decision_count"].as_u64().unwrap_or(0) > 0
+                    || fallback_acc.is_some_and(|(_, cnt)| cnt > 0)
+                    || accepted.is_some();
                 let mandate = b["mandate"]
                     .as_str()
                     .filter(|m| !m.is_empty())
@@ -4390,46 +5217,7 @@ impl Builder {
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
-                    .map(|href| {
-                        let (resolved_path, size, media, revision) =
-                            match asset_meta.get(href).copied() {
-                                Some((p, sz, m, rev)) => (
-                                    (!p.is_empty()).then_some(p),
-                                    sz,
-                                    m,
-                                    rev.or_else(|| {
-                                        href.rsplit_once('@')
-                                            .and_then(|(_, r)| r.parse::<u64>().ok())
-                                    }),
-                                ),
-                                None => (
-                                    None,
-                                    None,
-                                    "",
-                                    href.rsplit_once('@')
-                                        .and_then(|(_, r)| r.parse::<u64>().ok()),
-                                ),
-                            };
-                        let path = resolved_path.unwrap_or(href);
-                        let name = match resolved_path {
-                            Some(p) => p.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(p),
-                            None => href.strip_prefix("asset:").unwrap_or(href),
-                        };
-                        let fmt = crate::desktop::renderers::probe_path(
-                            path,
-                            (!media.is_empty()).then_some(media),
-                        );
-                        DeliveryArtifact {
-                            reference: href.to_owned(),
-                            name: name.to_owned(),
-                            path: path.to_owned(),
-                            badge: fmt.tag,
-                            color: [fmt.color.r(), fmt.color.g(), fmt.color.b()],
-                            size,
-                            media: media.to_owned(),
-                            revision,
-                        }
-                    })
+                    .map(|href| resolve_delivery_artifact(href, &asset_meta))
                     .collect();
                 DeliveryNode {
                     work: s(b, "work").to_owned(),
@@ -4470,7 +5258,8 @@ impl Builder {
         let mut needs = Vec::new();
         for r in rows("human_requests") {
             let b = &r["body"];
-            if !matches!(s(b, "state"), "open" | "in_progress") {
+            let raw_state = s(b, "state");
+            if !matches!(raw_state, "open" | "in_progress") {
                 continue;
             }
             let work = s(b, "work");
@@ -4484,10 +5273,56 @@ impl Builder {
                 .iter()
                 .find_map(|k| b[*k].as_str().filter(|t| !t.trim().is_empty()))
                 .unwrap_or("Request for you");
-            let detail = ["detail", "reason", "context", "description"]
-                .iter()
-                .find_map(|k| b[*k].as_str().filter(|t| !t.trim().is_empty()))
-                .unwrap_or("");
+            let action_instructions = b["action"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let return_requested = b["return_requested"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let claimed_by = b["claimed_by"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let request_state = Some(match raw_state {
+                "open" => "Open".to_owned(),
+                "in_progress" => "Claimed".to_owned(),
+                other => title(other),
+            });
+            let request_revision = r["reference"]["revision"].as_i64();
+            let request_artifacts: Vec<DeliveryArtifact> = b["artifacts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|href| resolve_delivery_artifact(href, &asset_meta))
+                .collect();
+            let linked_delivery = b["field_packet"]["delivery"]
+                .as_str()
+                .or_else(|| {
+                    b["deliveries"]
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(str::to_owned);
+            let detail_src = [
+                "action",
+                "detail",
+                "reason",
+                "context",
+                "description",
+                "return_requested",
+            ]
+            .iter()
+            .find_map(|k| b[*k].as_str().filter(|t| !t.trim().is_empty()))
+            .unwrap_or("");
             needs.push(Need {
                 kind: NeedKind::Request,
                 urgent: true,
@@ -4495,8 +5330,15 @@ impl Builder {
                 work: (!work.is_empty()).then(|| work.to_owned()),
                 persona,
                 title: clip(title_str, 120),
-                detail: clip(detail, 200),
+                detail: clip(detail_src, 240),
                 seq: b["updated"].as_i64(),
+                action_instructions,
+                return_requested,
+                request_state,
+                claimed_by,
+                request_revision,
+                request_artifacts,
+                linked_delivery,
             });
         }
         for c in &self.controls {
@@ -4513,6 +5355,13 @@ impl Builder {
                 title: format!("{} {}", scope.replace(':', " "), s(c, "state")),
                 detail: clip(summary, 200),
                 seq: None,
+                action_instructions: None,
+                return_requested: None,
+                request_state: None,
+                claimed_by: None,
+                request_revision: None,
+                request_artifacts: Vec::new(),
+                linked_delivery: None,
             });
         }
         for e in self.effects.iter().filter(|e| s(e, "state") == "uncertain") {
@@ -4541,6 +5390,13 @@ impl Builder {
                 title,
                 detail: "Outbox tool outcome is uncertain; verify before re-running.".to_owned(),
                 seq: None,
+                action_instructions: None,
+                return_requested: None,
+                request_state: None,
+                claimed_by: None,
+                request_revision: None,
+                request_artifacts: Vec::new(),
+                linked_delivery: None,
             });
         }
         for c in &self.uncertain_calls {
@@ -4561,6 +5417,13 @@ impl Builder {
                 detail: "Model invocation left in uncertain state; recovery inspection needed."
                     .to_owned(),
                 seq: None,
+                action_instructions: None,
+                return_requested: None,
+                request_state: None,
+                claimed_by: None,
+                request_revision: None,
+                request_artifacts: Vec::new(),
+                linked_delivery: None,
             });
         }
         let open_work_ids_set: BTreeSet<&str> = rows("work")
@@ -4584,10 +5447,17 @@ impl Builder {
                     title: o.short_title.clone(),
                     detail: clip(&o.description, 200),
                     seq: None,
+                    action_instructions: None,
+                    return_requested: None,
+                    request_state: None,
+                    claimed_by: None,
+                    request_revision: None,
+                    request_artifacts: Vec::new(),
+                    linked_delivery: None,
                 });
             }
         }
-        for d in deliveries.iter().filter(|d| !d.reviewed && d.accepted.is_none()) {
+        for d in deliveries.iter().filter(|d| d.is_unreviewed()) {
             let urgent = matches!(d.scope.as_str(), "complete" | "claimed_complete");
             needs.push(Need {
                 kind: NeedKind::Review,
@@ -4603,6 +5473,13 @@ impl Builder {
                     d.remaining.len()
                 ),
                 seq: d.issued_seq,
+                action_instructions: None,
+                return_requested: None,
+                request_state: None,
+                claimed_by: None,
+                request_revision: None,
+                request_artifacts: Vec::new(),
+                linked_delivery: None,
             });
         }
         needs.sort_by_key(|n| (!n.urgent, n.kind.sort_rank(), std::cmp::Reverse(n.seq)));
@@ -4636,22 +5513,30 @@ impl Builder {
                     .push(o.reference.clone());
             }
         }
-        let mut deliveries_by_work: BTreeMap<&str, (Vec<String>, usize, usize, usize)> =
-            BTreeMap::new();
+        let mut deliveries_by_work: BTreeMap<
+            &str,
+            (Vec<String>, usize, usize, usize, usize, usize),
+        > = BTreeMap::new();
         let mut deliveries_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut delivery_idx: BTreeMap<String, usize> = BTreeMap::new();
         for (i, d) in deliveries.iter().enumerate() {
             delivery_idx.entry(d.reference.clone()).or_insert(i);
             let slot = deliveries_by_work.entry(d.work.as_str()).or_default();
             slot.0.push(d.reference.clone());
-            if d.checks > 0 && d.checks_failed == 0 {
+            if d.checks > 0 && d.checks_failed == 0 && d.accepted != Some(false) {
                 slot.1 += 1;
+                if d.accepted != Some(true) {
+                    slot.5 += 1;
+                }
             }
-            if d.checks_failed > 0 {
+            if d.has_issue() {
                 slot.2 += 1;
             }
             if d.accepted == Some(true) {
                 slot.3 += 1;
+            }
+            if d.is_unreviewed() {
+                slot.4 += 1;
             }
             if !d.owner.is_empty() {
                 deliveries_by_owner
@@ -4798,21 +5683,45 @@ impl Builder {
                 let kind = b["kind"].as_str().unwrap_or("task");
                 let need = s(b, "original_need");
                 let brief = handle(r);
-                let work_members = members.remove(id).unwrap_or_default();
-                let work_invited = invited_members.remove(id).unwrap_or_default();
-                let work_declined = declined_members.remove(id).unwrap_or_default();
+                let mut work_members = members.remove(id).unwrap_or_default();
+                work_members.sort_by(|a, b| {
+                    persona_rank
+                        .get(a.as_str())
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                        .cmp(&persona_rank.get(b.as_str()).copied().unwrap_or(usize::MAX))
+                        .then_with(|| a.cmp(b))
+                });
+                let mut work_invited = invited_members.remove(id).unwrap_or_default();
+                work_invited.sort_by(|a, b| {
+                    persona_rank
+                        .get(a.as_str())
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                        .cmp(&persona_rank.get(b.as_str()).copied().unwrap_or(usize::MAX))
+                        .then_with(|| a.cmp(b))
+                });
+                let mut work_declined = declined_members.remove(id).unwrap_or_default();
+                work_declined.sort_by(|a, b| {
+                    persona_rank
+                        .get(a.0.as_str())
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                        .cmp(
+                            &persona_rank
+                                .get(b.0.as_str())
+                                .copied()
+                                .unwrap_or(usize::MAX),
+                        )
+                        .then_with(|| a.0.cmp(&b.0))
+                });
                 let participants = work_members.len();
                 let (social_exchange_count, latest_social_exchange) = self
                     .work_social
                     .get(id)
                     .map_or((0, None), |acc| {
-                        let latest = acc.latest.as_ref().map(|(_, from_id, to_id, preview)| {
-                            (
-                                format_social_label(from_id, &self.people),
-                                format_social_label(to_id, &self.people),
-                                preview.clone(),
-                            )
-                        });
+                        let latest =
+                            format_social_exchange(kind, acc, &self.people, &self.asset_names);
                         (acc.exchange_count, latest)
                     });
                 let mut work_agreements: Vec<AgreementSummary> = agreements_by_work
@@ -4862,6 +5771,8 @@ impl Builder {
                     deliveries_verified,
                     deliveries_issues,
                     deliveries_accepted,
+                    deliveries_unreviewed,
+                    deliveries_checked_only,
                 ) = deliveries_by_work.remove(id).unwrap_or_default();
                 Some(WorkNode {
                     id: id.to_owned(),
@@ -4881,6 +5792,8 @@ impl Builder {
                     deliveries_verified,
                     deliveries_issues,
                     deliveries_accepted,
+                    deliveries_unreviewed,
+                    deliveries_checked_only,
                     outcomes_complete,
                     outcomes_active,
                     outcomes_unowned,
@@ -4907,6 +5820,42 @@ impl Builder {
                         list.push(w.id.clone());
                     }
                 }
+            }
+        }
+
+        // Hydrate Node::User -> Node::Persona talk edges for broadcast user messages
+        // once work membership is known (initial snapshot ingests events before records).
+        if !self.recent_broadcast_user_messages_by_work_acc.is_empty() {
+            let mut pending_broadcast_talk: Vec<(String, String, i64, Option<String>)> = Vec::new();
+            for w in &works {
+                if let Some(seqs) = self.recent_broadcast_user_messages_by_work_acc.get(&w.id) {
+                    for &seq in seqs {
+                        let snippet = self
+                            .timeline
+                            .binary_search_by_seq(seq)
+                            .ok()
+                            .map(|i| self.timeline[i].summary.clone());
+                        for m in &w.members {
+                            if self.broadcast_user_talk_applied.insert((seq, m.clone())) {
+                                pending_broadcast_talk.push((
+                                    w.id.clone(),
+                                    m.clone(),
+                                    seq,
+                                    snippet.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            for (work_id, member, seq, snippet) in pending_broadcast_talk {
+                self.record_peer_talk(
+                    &work_id,
+                    Node::User,
+                    Node::Persona(member),
+                    seq,
+                    snippet.as_deref(),
+                );
             }
         }
 
@@ -4980,6 +5929,9 @@ impl Builder {
         self.rebuild_peers();
         self.work_last_seq = work_last_seq;
         self.open_works_by_persona = open_works_by_persona;
+        if !self.recent_broadcast_user_messages_by_work_acc.is_empty() {
+            self.rebuild_recent_by_persona();
+        }
         if !self.recent_by_outcome_id_acc.is_empty() || !self.recent_by_outcome_ref_acc.is_empty() {
             self.rebuild_recent_by_outcome();
         }
@@ -4994,6 +5946,8 @@ impl Builder {
         BTreeMap<String, Vec<PersonaNow>>,
         BTreeMap<String, BTreeMap<String, usize>>,
     ) {
+        let cohort_colors =
+            theme::cohort_persona_colors(self.people.iter().map(|row| row.id.as_str()));
         let base_cache: BTreeMap<&str, PersonaBaseCache> = self
             .people
             .iter()
@@ -5001,7 +5955,10 @@ impl Builder {
                 let baseline = self.baselines.get(&row.id);
                 let radar_base = baseline.map(radar_points).unwrap_or_default();
                 let sigil_base = baseline.and_then(|ev| eval_sigil_axes(ev, &radar_base));
-                let color = super::super::persona_color(&row.id);
+                let color = cohort_colors
+                    .get(&row.id)
+                    .copied()
+                    .unwrap_or_else(|| theme::persona_color(&row.id));
                 (
                     row.id.as_str(),
                     PersonaBaseCache {
@@ -5293,10 +6250,85 @@ impl Builder {
                 .flatten()
                 .filter_map(Value::as_str)
                 .filter(|t| !t.trim().is_empty() && !is_runtime_bookkeeping_text(t))
-                .map(|t| clip(t, 160))
+                .map(|t| humanize_next_step_text(t, &self.asset_names))
+                .filter(|t| !t.is_empty())
                 .collect()
         };
         let next_step = remaining.first().cloned();
+        let sanitize_stance = |raw: &str| -> Option<String> {
+            let auth = authentic_stance_text(raw, 240)?;
+            let cleaned = sanitize_stage_text_with_assets(&auth, 240, Some(&self.asset_names));
+            authentic_stance_text(&cleaned, 240)
+        };
+        let stance = part
+            .and_then(|p| p["last_judgment"]["reason"].as_str())
+            .and_then(&sanitize_stance)
+            .or_else(|| {
+                work.as_deref().and_then(|w| {
+                    self.commitment_by_work
+                        .get(&(w.to_owned(), id.clone()))
+                        .and_then(|(_, commit)| sanitize_stance(commit))
+                })
+            })
+            .or_else(|| {
+                part.and_then(|p| p["appraisal_use"]["reason"].as_str())
+                    .and_then(&sanitize_stance)
+            })
+            .or_else(|| {
+                work.as_deref().and_then(|w| {
+                    self.appraisal_reason_by_work
+                        .get(&(w.to_owned(), id.clone()))
+                        .and_then(|(_, reason)| sanitize_stance(reason))
+                })
+            })
+            .or_else(|| {
+                self.character_intent
+                    .get(id)
+                    .and_then(|intent| sanitize_stance(intent))
+            })
+            .or_else(|| {
+                scope_work
+                    .is_none()
+                    .then(|| {
+                        self.commitment_by_persona
+                            .get(id)
+                            .and_then(|(_, commit)| sanitize_stance(commit))
+                            .or_else(|| {
+                                self.appraisal_reason
+                                    .get(id)
+                                    .and_then(|(_, reason)| sanitize_stance(reason))
+                            })
+                    })
+                    .flatten()
+            })
+            .or_else(|| seed_stance_excerpt(seed).and_then(|ex| sanitize_stance(&ex)));
+        let effective_work = scope_work.or(work.as_deref());
+        let (last_created, last_line) = match effective_work {
+            Some(wid) => self
+                .authored_by_work
+                .get(&(wid.to_owned(), id.clone()))
+                .map_or((None, None), |acc| {
+                    (
+                        acc.max_created,
+                        acc.latest_summary
+                            .as_deref()
+                            .map(|l| sanitize_stage_text_with_assets(l, 200, Some(&self.asset_names)))
+                            .filter(|l| !l.is_empty()),
+                    )
+                }),
+            None => self
+                .authored
+                .get(id)
+                .map_or((None, None), |acc| {
+                    (
+                        acc.max_created,
+                        acc.latest_summary
+                            .as_deref()
+                            .map(|l| sanitize_stage_text_with_assets(l, 200, Some(&self.asset_names)))
+                            .filter(|l| !l.is_empty()),
+                    )
+                }),
+        };
         let turn = if scope_work.is_some() {
             part.and_then(|p| p["turn"].as_u64()).unwrap_or(0)
         } else {
@@ -5358,6 +6390,11 @@ impl Builder {
         let mut paused_at = None;
         let mut draft = None;
         let mut live_draft = None;
+        let mut live_reasoning = None;
+        let mut live_reply = None;
+        let mut live_peer_text = None;
+        let mut live_peer_target = None;
+        let mut live_kind = None;
         let mut draft_truncated = false;
         let mut tool = None;
         let mut tool_target = None;
@@ -5365,29 +6402,100 @@ impl Builder {
         let mut active_phase_detail = None;
         let (state, doing) = if let Some(c) = call {
             let mut has_reply_draft = false;
-            let mut has_live_preview = false;
             if let Some(reply) = progress.and_then(|p| p.reply_draft.as_ref()) {
-                let clean = reply
-                    .text
-                    .trim_matches('\u{feff}')
-                    .trim_start_matches(['\r', '\n']);
-                if !clean.trim().is_empty() {
+                let (_, _, cleaned) =
+                    clean_live_voice_channel(&reply.text, id, label, &self.asset_names);
+                if let Some(clean) = cleaned {
                     has_reply_draft = true;
-                    live_draft = Some(clean.to_owned());
+                    live_reply = Some(clean.clone());
+                    live_draft = Some(clean.clone());
                     draft_truncated = reply.truncated;
-                    let snippet = tail(clean, 220);
+                    let snippet = tail(&clean, 220);
                     if !snippet.is_empty() {
                         draft = Some(snippet);
                     }
                 }
             }
+            if let Some(p) = progress {
+                live_kind = p.live_kind;
+                live_peer_target = p
+                    .live_peer_target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned);
+                if let Some(raw_reasoning) = p.live_reasoning.as_deref() {
+                    let (inf_kind, inf_target, cleaned) =
+                        clean_live_voice_channel(raw_reasoning, id, label, &self.asset_names);
+                    if live_kind.is_none() {
+                        live_kind = inf_kind;
+                    }
+                    if live_peer_target.is_none() {
+                        live_peer_target = inf_target;
+                    }
+                    live_reasoning = cleaned;
+                }
+                if let Some(raw_peer) = p.live_peer_text.as_deref() {
+                    let (inf_kind, inf_target, cleaned) =
+                        clean_live_voice_channel(raw_peer, id, label, &self.asset_names);
+                    if live_peer_target.is_none() {
+                        live_peer_target = inf_target;
+                    }
+                    let peer_is_respond = live_peer_target.is_none()
+                        && cleaned.as_deref().is_some_and(|t| {
+                            t.starts_with("Accepting") || t.starts_with("Declining")
+                        });
+                    if live_kind.is_none() {
+                        live_kind = if has_reply_draft || peer_is_respond {
+                            inf_kind.filter(|&k| k != LivePreviewKind::PeerMessage)
+                        } else {
+                            inf_kind.or(Some(LivePreviewKind::PeerMessage))
+                        };
+                    }
+                    live_peer_text = cleaned;
+                }
+            }
+            if let Some(preview) = progress.and_then(|p| p.live_preview.as_deref()) {
+                let (inf_kind, inf_target, cleaned) =
+                    clean_live_voice_channel(preview, id, label, &self.asset_names);
+                if live_peer_target.is_none() {
+                    live_peer_target = inf_target;
+                }
+                if live_kind.is_none() {
+                    let preview_is_respond = live_peer_target.is_none()
+                        && cleaned.as_deref().is_some_and(|t| {
+                            t.starts_with("Accepting") || t.starts_with("Declining")
+                        });
+                    live_kind = if has_reply_draft || preview_is_respond {
+                        inf_kind.filter(|&k| k != LivePreviewKind::PeerMessage)
+                    } else {
+                        inf_kind
+                    };
+                }
+                if let Some(clean) = cleaned {
+                    let preview_is_peer = inf_kind == Some(LivePreviewKind::PeerMessage)
+                        || live_kind == Some(LivePreviewKind::PeerMessage)
+                        || (live_peer_target.is_some()
+                            && preview.trim_start().starts_with("To "))
+                        || (live_peer_target.is_some()
+                            && preview.trim_start().starts_with("Inviting "));
+                    if preview_is_peer {
+                        if live_peer_text.is_none() {
+                            live_peer_text = Some(clean);
+                        }
+                    } else if live_reasoning.is_none() && live_peer_text.is_none() {
+                        live_reasoning = Some(clean);
+                    }
+                }
+            }
             if live_draft.is_none() {
-                if let Some(preview) = progress.and_then(|p| p.live_preview.as_deref()) {
-                    let clean = preview
-                        .trim_matches('\u{feff}')
-                        .trim_start_matches(['\r', '\n']);
+                let rich_fallback = match live_kind {
+                    Some(LivePreviewKind::PeerMessage) => live_peer_text.as_deref(),
+                    Some(LivePreviewKind::Thinking) => live_reasoning.as_deref(),
+                    _ => live_peer_text.as_deref().or(live_reasoning.as_deref()),
+                };
+                if let Some(clean) = rich_fallback {
                     if !clean.trim().is_empty() {
-                        has_live_preview = true;
                         live_draft = Some(clean.to_owned());
                         let snippet = tail(clean, 220);
                         if !snippet.is_empty() {
@@ -5397,34 +6505,57 @@ impl Builder {
                 }
             }
             let stage = s(c, "stage");
-            let call_state = s(c, "state");
-            active_phase_detail = Some(if has_reply_draft {
-                "Streaming response".to_owned()
+            let is_weighing_invite = part.is_some_and(|p| p["accepted"] != true);
+            let is_peer_respond = live_peer_target.is_none()
+                && live_peer_text
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("Accepting") || t.starts_with("Declining"));
+            if is_peer_respond && live_kind == Some(LivePreviewKind::PeerMessage) {
+                live_kind = Some(LivePreviewKind::Decision);
+            }
+            active_phase_detail = Some(if stage == "initialization" {
+                "Awakening".to_owned()
+            } else if is_weighing_invite || is_peer_respond {
+                "Considering invitation".to_owned()
+            } else if has_reply_draft {
+                "Composing".to_owned()
+            } else if live_peer_target.is_some()
+                || live_peer_text.is_some()
+                || live_kind == Some(LivePreviewKind::PeerMessage)
+            {
+                "To Peer".to_owned()
             } else if call_stage == "probe" {
-                "Assessing decision".to_owned()
-            } else if stage == "initialization" {
-                "Initializing character".to_owned()
-            } else if stage == "context_recovery" {
-                "Recovering context".to_owned()
-            } else if has_live_preview || stream_bytes > 0 {
-                "Streaming decision".to_owned()
-            } else if call_state == "responded" {
-                "Adopting decision".to_owned()
-            } else if call_state == "prepared" || call_state == "probe_prepared" {
-                "Dispatching call".to_owned()
+                "Assessing".to_owned()
             } else {
-                "Reasoning".to_owned()
+                "Thinking".to_owned()
             });
             let doing = draft.clone().unwrap_or_else(|| match stage {
-                "initialization" => "Initializing character".into(),
+                "initialization" => "Birth Sanctum · Forging initial character compass".into(),
                 "assessment" => "Assessing a decision".into(),
                 "context_recovery" => "Recovering context".into(),
+                _ if is_weighing_invite || is_peer_respond => "Considering invitation…".into(),
+                _ if live_peer_target.is_some()
+                    || live_peer_text.is_some()
+                    || live_kind == Some(LivePreviewKind::PeerMessage) =>
+                {
+                    match live_peer_target.as_deref() {
+                        Some(tgt) => {
+                            let lbl = self
+                                .people
+                                .iter()
+                                .find(|p| p.id == tgt)
+                                .map_or(tgt, |p| p.label.as_str());
+                            format!("Messaging {lbl}…")
+                        }
+                        None => "Responding to peer…".into(),
+                    }
+                }
                 _ if stream_bytes > 0 => "Composing a decision…".into(),
                 _ => "Deciding what to do".into(),
             });
             (NowState::Thinking, doing)
         } else if let Some(e) = effect {
-            let raw_tool = s(e, "tool");
+            let raw_tool = s(e, "tool").trim();
             let eff_state = s(e, "state");
             let is_queued = eff_state == "pending";
             let is_uncertain = eff_state == "uncertain";
@@ -5441,62 +6572,94 @@ impl Builder {
                 });
             let short_target = target_str.as_deref().map(short_tool_target);
             tool_target = target_str;
-            let name = match short_target.as_deref() {
-                Some(tgt) if !raw_tool.is_empty() => format!("{raw_tool} · {tgt}"),
-                Some(tgt) => tgt.to_owned(),
-                None => raw_tool.to_owned(),
-            };
-            tool = (!name.is_empty()).then(|| name.clone());
-            let doing = if is_queued {
-                if name.is_empty() {
-                    "Queued tool".to_owned()
+            if raw_tool == "persona.initialize" {
+                tool = Some("persona.initialize".to_owned());
+                let doing = if is_queued {
+                    "Queued · Forging initial compass".to_owned()
+                } else if is_uncertain {
+                    "Verifying initial character compass".to_owned()
                 } else {
-                    format!("Queued {name}")
-                }
-            } else if is_uncertain {
-                if name.is_empty() {
-                    "Verifying tool status".to_owned()
-                } else {
-                    format!("Verifying {name}")
-                }
-            } else if name.is_empty() {
-                "Running tool".to_owned()
+                    "Forging initial character compass".to_owned()
+                };
+                active_phase_detail = Some("Birth Sanctum · Forging compass".to_owned());
+                (
+                    if is_uncertain {
+                        NowState::Uncertain
+                    } else {
+                        NowState::Acting
+                    },
+                    doing,
+                )
             } else {
-                format!("Running {name}")
-            };
-            active_phase_detail = Some(if is_queued {
-                if name.is_empty() {
-                    "Queued tool".to_owned()
+                let name = match short_target.as_deref() {
+                    Some(tgt) if !raw_tool.is_empty() => {
+                        if raw_tool == tgt
+                            || raw_tool
+                                .strip_suffix(tgt)
+                                .is_some_and(|prefix| prefix.ends_with(" · "))
+                        {
+                            raw_tool.to_owned()
+                        } else {
+                            format!("{raw_tool} · {tgt}")
+                        }
+                    }
+                    Some(tgt) => tgt.to_owned(),
+                    None => raw_tool.to_owned(),
+                };
+                // Store pure tool name in `tool` (targets live in `tool_target`; `name` is used
+                // in `doing` and `active_phase_detail`), preventing downstream double-concatenation.
+                tool = (!raw_tool.is_empty()).then(|| raw_tool.to_owned());
+                let doing = if is_queued {
+                    if name.is_empty() {
+                        "Queued tool".to_owned()
+                    } else {
+                        format!("Queued {name}")
+                    }
+                } else if is_uncertain {
+                    if name.is_empty() {
+                        "Verifying tool status".to_owned()
+                    } else {
+                        format!("Verifying {name}")
+                    }
+                } else if name.is_empty() {
+                    "Running tool".to_owned()
                 } else {
-                    format!("Queued tool · {name}")
-                }
-            } else if is_uncertain {
-                if name.is_empty() {
-                    "Checking tool outcome".to_owned()
-                } else {
-                    format!("Checking {name}")
-                }
-            } else if e["job"].is_string() {
-                if name.is_empty() {
-                    "Background job running".to_owned()
-                } else if name.to_ascii_lowercase().contains("background") {
                     format!("Running {name}")
+                };
+                active_phase_detail = Some(if is_queued {
+                    if name.is_empty() {
+                        "Queued tool".to_owned()
+                    } else {
+                        format!("Queued tool · {name}")
+                    }
+                } else if is_uncertain {
+                    if name.is_empty() {
+                        "Checking tool outcome".to_owned()
+                    } else {
+                        format!("Checking {name}")
+                    }
+                } else if e["job"].is_string() {
+                    if name.is_empty() {
+                        "Background job running".to_owned()
+                    } else if name.to_ascii_lowercase().contains("background") {
+                        format!("Running {name}")
+                    } else {
+                        format!("Background · {name}")
+                    }
+                } else if name.is_empty() {
+                    "Running tool".to_owned()
                 } else {
-                    format!("Background · {name}")
-                }
-            } else if name.is_empty() {
-                "Running tool".to_owned()
-            } else {
-                format!("Running {name}")
-            });
-            (
-                if is_uncertain {
-                    NowState::Uncertain
-                } else {
-                    NowState::Acting
-                },
-                doing,
-            )
+                    format!("Running {name}")
+                });
+                (
+                    if is_uncertain {
+                        NowState::Uncertain
+                    } else {
+                        NowState::Acting
+                    },
+                    doing,
+                )
+            }
         } else if let Some(uc) = uncertain_call {
             let stage = s(uc, "stage");
             let detail = match stage {
@@ -5522,7 +6685,10 @@ impl Builder {
                             .filter(|r| !r.is_empty())
                     })
             });
-            let doing = intent.map_or_else(|| "Preparing next step…".into(), |r| clip(r, 200));
+            let doing = intent.map_or_else(
+                || "Preparing next step…".into(),
+                |r| sanitize_stage_text_with_assets(r, 200, Some(&self.asset_names)),
+            );
             active_phase_detail = Some(if part.is_some_and(|p| p["accepted"] != true) {
                 "Considering invitation".to_owned()
             } else {
@@ -5552,7 +6718,10 @@ impl Builder {
                     .filter(|r| !r.is_empty());
                 (
                     NowState::Declined,
-                    why.map_or_else(|| "Declined invitation".into(), |r| clip(r, 200)),
+                    why.map_or_else(
+                        || "Declined invitation".into(),
+                        |r| sanitize_stage_text_with_assets(r, 200, Some(&self.asset_names)),
+                    ),
                 )
             } else if p["departure"].is_string() || p["departure"].is_object() {
                 let why = p["departure"]["reason"]
@@ -5563,53 +6732,93 @@ impl Builder {
                     .filter(|r| !r.is_empty());
                 (
                     NowState::Departed,
-                    why.map_or_else(|| "Departed from this work".into(), |r| clip(r, 200)),
+                    why.map_or_else(
+                        || "Departed from this work".into(),
+                        |r| sanitize_stage_text_with_assets(r, 200, Some(&self.asset_names)),
+                    ),
                 )
             } else if !p["closed_by_activity"].is_null() || !self.open_works.contains(p_work) {
                 if matches!(cont_kind, "stop" | "stopped") {
                     (
                         NowState::Stopped,
-                        reason
-                            .or(purpose)
-                            .map_or_else(|| "Stopped on this work".into(), |r| clip(r, 200)),
+                        reason.or(purpose).map_or_else(
+                            || "Stopped on this work".into(),
+                            |r| sanitize_stage_text_with_assets(r, 200, Some(&self.asset_names)),
+                        ),
                     )
                 } else {
                     (
                         NowState::Idle,
-                        reason
-                            .or(purpose)
-                            .map_or_else(|| "Activity ended".into(), |r| clip(r, 200)),
+                        reason.or(purpose).map_or_else(
+                            || "Activity ended".into(),
+                            |r| sanitize_stage_text_with_assets(r, 200, Some(&self.asset_names)),
+                        ),
                     )
                 }
             } else if matches!(cont_kind, "stop" | "stopped") && p["pending_resume"].is_null() {
                 (
                     NowState::Stopped,
-                    reason
-                        .or(purpose)
-                        .map_or_else(|| "Stopped on this work".into(), |r| clip(r, 200)),
+                    reason.or(purpose).map_or_else(
+                        || "Stopped on this work".into(),
+                        |r| sanitize_stage_text_with_assets(r, 200, Some(&self.asset_names)),
+                    ),
                 )
             } else if let Some(ctrl) = held_control(id, p_work) {
                 if matches!(cont_kind, "wait" | "waiting") {
-                    waiting_on = reason.or(purpose).map(|r| clip(r, 200));
+                    waiting_on = reason
+                        .or(purpose)
+                        .map(|r| sanitize_stage_text_with_assets(r, 200, Some(&self.asset_names)))
+                        .filter(|r| !r.is_empty());
                 }
-                let reason_str = ctrl["last_failed_call"]["summary"]
+                let failed_summary = ctrl["last_failed_call"]["summary"]
                     .as_str()
                     .map(str::trim)
-                    .filter(|r| !r.is_empty())
-                    .or_else(|| {
-                        let r = s(ctrl, "reason").trim();
-                        (!r.is_empty()).then_some(r)
-                    });
+                    .filter(|r| !r.is_empty());
+                let reason_str = failed_summary.or_else(|| {
+                    let r = s(ctrl, "reason").trim();
+                    (!r.is_empty()).then_some(r)
+                });
                 pause_reason = reason_str.map(|r| clip(r, 200));
                 paused_at = ctrl["updated"].as_i64().filter(|&ts| ts > 0);
                 let is_canceled = s(ctrl, "state") == "canceled";
-                let line = pause_reason.clone().unwrap_or_else(|| {
+                // Preserve each persona's authentic suspended craft / wait / stance line
+                // on global and non-failure holds; `pause_reason` carries the hold banner/tooltip.
+                let underlying_doing = if p["accepted"] != true {
+                    Some(if *epoch == 0 {
+                        "Birth Sanctum · Awaiting initialization before weighing invite".to_owned()
+                    } else {
+                        "Weighing invitation to join".to_owned()
+                    })
+                } else if matches!(cont_kind, "wait" | "waiting") {
+                    waiting_on
+                        .clone()
+                        .filter(|t| !is_runtime_bookkeeping_text(t))
+                        .or_else(|| stance.clone())
+                        .or_else(|| next_step.clone())
+                        .or_else(|| last_line.clone())
+                } else {
+                    intent
+                        .filter(|r| !is_runtime_bookkeeping_text(r))
+                        .map(|r| sanitize_stage_text_with_assets(r, 200, Some(&self.asset_names)))
+                        .filter(|r| !r.is_empty())
+                        .or_else(|| stance.clone())
+                        .or_else(|| next_step.clone())
+                        .or_else(|| last_line.clone())
+                };
+                let default_hold = || {
                     if is_canceled {
                         "Scheduling canceled".into()
                     } else {
                         "Scheduling paused".into()
                     }
-                });
+                };
+                let line = if failed_summary.is_some() {
+                    pause_reason.clone().unwrap_or_else(default_hold)
+                } else {
+                    underlying_doing
+                        .or_else(|| pause_reason.clone())
+                        .unwrap_or_else(default_hold)
+                };
                 (
                     if is_canceled {
                         NowState::Canceled
@@ -5621,36 +6830,58 @@ impl Builder {
             } else if p["pending_resume"].is_object() {
                 (
                     NowState::Ready,
-                    purpose.map_or_else(|| "Resume requested".into(), |r| clip(r, 200)),
+                    purpose.map_or_else(
+                        || "Resume requested".into(),
+                        |r| sanitize_stage_text_with_assets(r, 200, Some(&self.asset_names)),
+                    ),
                 )
             } else if p["accepted"] != true {
-                (NowState::Invited, "Invited, not yet answered".into())
+                let line = if *epoch == 0 {
+                    "Birth Sanctum · Initializing character before weighing invite".into()
+                } else {
+                    "Weighing invitation to join".into()
+                };
+                (NowState::Invited, line)
             } else {
                 match cont_kind {
                     "wait" | "waiting" => {
-                        waiting_on = reason.or(purpose).map(|r| clip(r, 200));
+                        waiting_on = reason
+                            .or(purpose)
+                            .map(|r| {
+                                sanitize_stage_text_with_assets(r, 200, Some(&self.asset_names))
+                            })
+                            .filter(|r| !r.is_empty());
                         let line = waiting_on.clone().unwrap_or_else(|| "Chose to wait".into());
                         (NowState::Waiting, line)
                     }
                     "ready" => (
                         NowState::Ready,
-                        intent.map_or_else(|| "Ready to continue".into(), |r| clip(r, 200)),
+                        intent.map_or_else(
+                            || "Ready to continue".into(),
+                            |r| sanitize_stage_text_with_assets(r, 200, Some(&self.asset_names)),
+                        ),
                     ),
                     "stop" | "stopped" => (
                         NowState::Stopped,
-                        reason
-                            .or(purpose)
-                            .map_or_else(|| "Stopped on this work".into(), |r| clip(r, 200)),
+                        reason.or(purpose).map_or_else(
+                            || "Stopped on this work".into(),
+                            |r| sanitize_stage_text_with_assets(r, 200, Some(&self.asset_names)),
+                        ),
                     ),
                     _ => (
                         NowState::Idle,
-                        intent.map_or_else(|| "Participating".into(), |r| clip(r, 200)),
+                        intent.map_or_else(
+                            || "Participating".into(),
+                            |r| sanitize_stage_text_with_assets(r, 200, Some(&self.asset_names)),
+                        ),
                     ),
                 }
             }
         } else if scope_work.is_some_and(|wid| !self.open_works.contains(wid)) {
             (NowState::Idle, "Activity ended".into())
-        } else if let Some(ctrl) = held_control(id, work.as_deref().unwrap_or("")) {
+        } else if let Some(ctrl) = held_control(id, work.as_deref().unwrap_or("")).filter(|c| {
+            s(c, "scope").strip_prefix("persona:") == Some(id.as_str())
+        }) {
             let reason_str = ctrl["last_failed_call"]["summary"]
                 .as_str()
                 .map(str::trim)
@@ -5818,83 +7049,18 @@ impl Builder {
         };
         let top_drives: Vec<DriveChip> = live_eval
             .map(|ev| {
-                widgets::top_drives(ev, 4)
+                widgets::top_salient_drives(ev, contextual_eval.and(baseline), 5)
                     .into_iter()
-                    .map(|(axis_id, val)| {
-                        let base_val = baseline
-                            .and_then(|b| b.outputs.get(&axis_id))
-                            .map(|o| o.value)
-                            .unwrap_or(val);
-                        let delta = if contextual_eval.is_some() {
-                            (val - base_val) as f32
-                        } else {
-                            0.0_f32
-                        };
-                        DriveChip {
-                            label: title(&axis_id),
-                            id: axis_id,
-                            value: (val as f32).clamp(-1.0_f32, 1.0_f32),
-                            delta,
-                        }
+                    .map(|(axis_id, val, delta)| DriveChip {
+                        label: title(&axis_id),
+                        id: axis_id,
+                        value: (val as f32).clamp(-1.0_f32, 1.0_f32),
+                        delta: delta as f32,
                     })
                     .collect()
             })
             .unwrap_or_default();
         let vad = contextual_eval.and_then(eval_vad);
-        let stance = part
-            .and_then(|p| p["last_judgment"]["reason"].as_str())
-            .and_then(|r| authentic_stance_text(r, 240))
-            .or_else(|| {
-                work.as_deref().and_then(|w| {
-                    self.commitment_by_work
-                        .get(&(w.to_owned(), id.clone()))
-                        .and_then(|(_, commit)| authentic_stance_text(commit, 240))
-                })
-            })
-            .or_else(|| {
-                part.and_then(|p| p["appraisal_use"]["reason"].as_str())
-                    .and_then(|r| authentic_stance_text(r, 240))
-            })
-            .or_else(|| {
-                work.as_deref().and_then(|w| {
-                    self.appraisal_reason_by_work
-                        .get(&(w.to_owned(), id.clone()))
-                        .and_then(|(_, reason)| authentic_stance_text(reason, 240))
-                })
-            })
-            .or_else(|| self.character_intent.get(id).cloned())
-            .or_else(|| {
-                scope_work
-                    .is_none()
-                    .then(|| {
-                        self.commitment_by_persona
-                            .get(id)
-                            .and_then(|(_, commit)| authentic_stance_text(commit, 240))
-                            .or_else(|| {
-                                self.appraisal_reason
-                                    .get(id)
-                                    .and_then(|(_, reason)| authentic_stance_text(reason, 240))
-                            })
-                    })
-                    .flatten()
-            })
-            .or_else(|| seed_stance_excerpt(seed));
-
-        let effective_work = scope_work.or(work.as_deref());
-        let (last_created, last_line) = match effective_work {
-            Some(wid) => self
-                .authored_by_work
-                .get(&(wid.to_owned(), id.clone()))
-                .map_or((None, None), |acc| {
-                    (acc.max_created, acc.latest_summary.clone())
-                }),
-            None => self
-                .authored
-                .get(id)
-                .map_or((None, None), |acc| {
-                    (acc.max_created, acc.latest_summary.clone())
-                }),
-        };
         let owned_outcomes: Vec<String> = match scope_work {
             Some(wid) => self
                 .outcomes_by_owner
@@ -6015,6 +7181,16 @@ impl Builder {
         sigil.vad = vad;
         sigil.contextual = eval_basis == "Contextual";
         sigil.active = live;
+        sigil.focus = if !live {
+            design::SigilFocus::Calm
+        } else if state == NowState::Acting {
+            design::SigilFocus::ThinkingSelf
+        } else {
+            match active_phase_detail.as_deref() {
+                Some("Composing" | "To Peer") => design::SigilFocus::AddressingPeer,
+                _ => design::SigilFocus::ThinkingSelf,
+            }
+        };
         PersonaNow {
             id: id.clone(),
             label: label.clone(),
@@ -6035,6 +7211,11 @@ impl Builder {
             remaining,
             draft,
             live_draft,
+            live_reasoning,
+            live_reply,
+            live_peer_text,
+            live_peer_target,
+            live_kind,
             draft_truncated,
             call_id,
             call_stage,

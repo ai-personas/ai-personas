@@ -222,6 +222,12 @@ fn sanitize_schema_node(node: &mut Value) {
         "$comment",
         "uniqueItems",
         "description",
+        "default",
+        "title",
+        "examples",
+        "readOnly",
+        "writeOnly",
+        "deprecated",
     ] {
         object.remove(key);
     }
@@ -877,7 +883,7 @@ fn schema_property_rank(key: &str) -> usize {
         "situation" => 22,
         "replay_decision" => 22,
         // peer.respond input: accept -> commitment -> reason
-        // persona.initialize input: package -> named_parameters
+        // persona.initialize input: package -> biases -> named_parameters
         // work.propose_agreement: brief -> base -> title -> scope -> terms
         // work.agreement_position: agreement -> position -> previous -> reason
         // workspace.edit: path -> expected_sha256 -> old_text -> new_text -> replace_all
@@ -885,6 +891,7 @@ fn schema_property_rank(key: &str) -> usize {
         // result.deliver: title -> scope -> artifacts -> supported_use -> review_inputs -> reviews -> dispatches -> evidence -> remaining
         "accept" => 23,
         "package" => 23,
+        "hidden_units" => 23,
         "base" => 23,
         "position" => 23,
         "criterion" => 23,
@@ -905,7 +912,6 @@ fn schema_property_rank(key: &str) -> usize {
         "old_text" => 26,
         "finding" => 26,
         "artifacts" => 26,
-        "hidden_units" => 27,
         "previous" => 27,
         "new_text" => 27,
         "supported_use" => 27,
@@ -926,6 +932,7 @@ fn schema_property_rank(key: &str) -> usize {
         "channel" => 34,
         "next_context" => 35,
         "expected" => 35,
+        "biases" => 35,
         "named_parameters" => 36,
         "parameters" => 37,
         // Continuation & maintenance/model-transition secondary fields
@@ -976,11 +983,11 @@ fn schema_property_rank(key: &str) -> usize {
         "condition" => 77,
         "at_unix" => 78,
         "event_kind" => 79,
-        "wake_at_unix" => 80,
-        "on_events" => 81,
-        "on_peer_settled" => 82,
-        "on_peer_publication" => 83,
-        "peer" => 84,
+        "on_events" => 80,
+        "on_peer_settled" => 81,
+        "on_peer_publication" => 82,
+        "peer" => 83,
+        "wake_at_unix" => 84,
         _ => 100,
     }
 }
@@ -1026,7 +1033,7 @@ fn write_json_ordered(
                     serde_json::to_writer(&mut *out, k).map_err(|_| Failure::Configuration)?;
                     out.push(b':');
                     let child_in_schema = in_schema || k == "schema";
-                    let child_order_keys = child_in_schema && k == "properties";
+                    let child_order_keys = child_in_schema && !order_keys && k == "properties";
                     write_json_ordered(
                         out,
                         v,
@@ -1048,7 +1055,7 @@ fn write_json_ordered(
                         write_cached_ordered_schema(&mut *out, v)?;
                     } else {
                         let child_in_schema = in_schema || k == "schema";
-                        let child_order_keys = child_in_schema && k == "properties";
+                        let child_order_keys = child_in_schema && !order_keys && k == "properties";
                         write_json_ordered(
                             out,
                             v,
@@ -1341,34 +1348,39 @@ pub(super) fn body(
 
     // Control Jinja thinking / Harmony reasoning templates (Qwen3 / Qwen3.5 / DeepSeek-R1 /
     // GPT-OSS Harmony) via effort: default/low/minimal/none disable invisible <think> chains
-    // and cap Harmony reasoning_effort to "low" for 3-8x faster structured GBNF decisions;
-    // medium/high/xhigh enable deeper reasoning explicitly.
+    // (`reasoning_effort: "none"` for non-Harmony `llama-server` models, `"low"` for Harmony
+    // `gpt-oss` models) for 3-8x faster structured GBNF decisions; medium/high/xhigh enable
+    // deeper reasoning explicitly.
     let effort_norm = effort.trim().to_ascii_lowercase();
     let enable_thinking = matches!(
         effort_norm.as_str(),
         "medium" | "high" | "xhigh" | "max"
     );
+    let harmony = is_harmony_reasoning_model(model);
     let reasoning_effort = match effort_norm.as_str() {
         "high" | "xhigh" | "max" => "high",
         "medium" => "medium",
-        _ => "low",
+        _ if harmony => "low",
+        _ => "none",
     };
 
     let mut body = json!({
         "model": model,
         "stream": true,
         "stream_options": {"include_usage": true},
-        "temperature": 0.3,
+        "temperature": super::CHAT_COMPLETIONS_TEMPERATURE,
+        "presence_penalty": super::CHAT_COMPLETIONS_PRESENCE_PENALTY,
         "messages": messages,
         "response_format": response_format,
     });
     if include_llama_cpp_extensions {
         body["cache_prompt"] = json!(true);
         body["reasoning_effort"] = json!(reasoning_effort);
+        body["repeat_last_n"] = json!(256);
         if let Some(slot_id) = preferred_slot_id {
             body["id_slot"] = json!(slot_id);
         }
-    } else if include_chat_template_kwargs && is_harmony_reasoning_model(model) {
+    } else if include_chat_template_kwargs && harmony {
         body["reasoning_effort"] = json!(reasoning_effort);
     }
     if include_chat_template_kwargs {
@@ -1656,48 +1668,192 @@ fn classify_chat_error(err: &Value, is_colab: bool) -> error_classify::RemoteErr
 /// still bounded by the outer total request timeout).
 const MAX_KEEPALIVE_PROGRESS_BUMPS: u64 = 120;
 
-/// Minimum accumulated bytes before running the streaming repetition detector.
-const RUNAWAY_REPETITION_MIN_BYTES: usize = 6_144;
-/// Additional bytes accumulated between consecutive streaming repetition checks.
-const RUNAWAY_REPETITION_CHECK_STRIDE: usize = 2_048;
-/// Trailing suffix length inspected for strict periodicity.
-const RUNAWAY_REPETITION_WINDOW_BYTES: usize = 2_048;
-/// Maximum candidate period (in bytes) checked for strict periodicity.
-/// With a 2,048-byte window, `p <= 256` guarantees at least 8 consecutive
-/// byte-identical repetitions totaling 2,048 bytes.
-const RUNAWAY_REPETITION_MAX_PERIOD: usize = 256;
-
-/// Detects a degenerate streaming repetition loop by checking whether the final
-/// 2,048 bytes of `text` are strictly periodic with any period `p` in `1..=256`.
-fn detect_runaway_repetition(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.len() < RUNAWAY_REPETITION_WINDOW_BYTES {
-        return false;
-    }
-    let suffix = &bytes[bytes.len() - RUNAWAY_REPETITION_WINDOW_BYTES..];
-    let n = suffix.len();
-    for p in 1..=RUNAWAY_REPETITION_MAX_PERIOD {
-        // Virtually all non-matching periods fail on the very first byte comparison at the tail.
-        if suffix[n - 1] != suffix[n - 1 - p] {
-            continue;
+fn de_null_or_empty_str<'de, 'a, D>(
+    deserializer: D,
+) -> Result<Option<std::borrow::Cow<'a, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Option<std::borrow::Cow<'static, str>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("null or empty string")
         }
-        // Equivalent to verifying `suffix[i] == suffix[i - p]` for all `p <= i < n`.
-        if suffix[p..] == suffix[..n - p] {
-            return true;
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if !v.is_empty() {
+                return Err(E::custom("non-empty refusal"));
+            }
+            Ok(Some(std::borrow::Cow::Borrowed("")))
         }
     }
-    false
+    deserializer.deserialize_any(Visitor)
 }
 
-fn maybe_detect_runaway_repetition(text: &str, last_checked_len: &mut usize) -> bool {
-    let len = text.len();
-    if len >= RUNAWAY_REPETITION_MIN_BYTES
-        && len.saturating_sub(*last_checked_len) >= RUNAWAY_REPETITION_CHECK_STRIDE
-    {
-        *last_checked_len = len;
-        return detect_runaway_repetition(text);
+fn de_null_or_scalar<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("null or JSON scalar")
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_none<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_borrowed_str<E>(self, _: &'de str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_string<E>(self, _: String) -> Result<(), E> {
+            Ok(())
+        }
     }
-    false
+    deserializer.deserialize_any(Visitor)
+}
+
+fn de_null_or_empty_seq<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("null or empty array")
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_none<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom("non-empty array"));
+            }
+            Ok(())
+        }
+    }
+    deserializer.deserialize_any(Visitor)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct FastPromptProgress {
+    #[serde(default)]
+    total: Option<u64>,
+    #[serde(default)]
+    cache: Option<u64>,
+    #[serde(default)]
+    processed: Option<u64>,
+    #[serde(default)]
+    time_ms: Option<f64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FastDelta<'a> {
+    #[serde(default, borrow)]
+    role: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    content: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning_content: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, deserialize_with = "de_null_or_empty_str")]
+    refusal: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, deserialize_with = "de_null_or_empty_seq")]
+    tool_calls: (),
+    #[serde(default, deserialize_with = "de_null_or_empty_seq")]
+    annotations: (),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FastChoice<'a> {
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(borrow)]
+    delta: FastDelta<'a>,
+    #[serde(default, borrow)]
+    finish_reason: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, deserialize_with = "de_null_or_scalar")]
+    stop_reason: (),
+    #[serde(default, deserialize_with = "de_null_or_scalar")]
+    matched_stop: (),
+    #[serde(default)]
+    logprobs: Option<()>,
+    #[serde(default)]
+    token_ids: Option<()>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FastChunk<'a> {
+    #[serde(default, borrow)]
+    id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    object: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    created: Option<i64>,
+    #[serde(default, borrow)]
+    model: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    provider: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    obfuscation: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    system_fingerprint: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    service_tier: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    id_slot: Option<i64>,
+    #[serde(default)]
+    prompt_progress: Option<FastPromptProgress>,
+    #[serde(default)]
+    usage: Option<()>,
+    #[serde(default)]
+    prompt_logprobs: Option<()>,
+    #[serde(default)]
+    kv_transfer_params: Option<()>,
+    #[serde(default)]
+    prompt_token_ids: Option<()>,
+    #[serde(borrow)]
+    choices: [FastChoice<'a>; 1],
 }
 
 pub(super) struct ChatCompletions {
@@ -1712,8 +1868,12 @@ pub(super) struct ChatCompletions {
     content: String,
     json_tail_offset: Option<usize>,
     reasoning: String,
+    content_delta_events: u64,
+    reasoning_delta_events: u64,
     last_rep_check_content_len: usize,
     last_rep_check_reasoning_len: usize,
+    last_rep_check_content_events: u64,
+    last_rep_check_reasoning_events: u64,
     finish_reason: Option<String>,
     saw_done: bool,
     usage: Usage,
@@ -1748,8 +1908,12 @@ impl ChatCompletions {
             content: String::with_capacity(4096),
             json_tail_offset: None,
             reasoning: String::new(),
+            content_delta_events: 0,
+            reasoning_delta_events: 0,
             last_rep_check_content_len: 0,
             last_rep_check_reasoning_len: 0,
+            last_rep_check_content_events: 0,
+            last_rep_check_reasoning_events: 0,
             finish_reason: None,
             saw_done: false,
             usage: Usage::default(),
@@ -1927,7 +2091,13 @@ impl ChatCompletions {
             return Err(self.limit("event", "carrier_text_bytes"));
         }
         self.content.push_str(piece);
-        if maybe_detect_runaway_repetition(&self.content, &mut self.last_rep_check_content_len) {
+        self.content_delta_events = self.content_delta_events.saturating_add(1);
+        if super::repetition::maybe_detect_runaway_repetition(
+            &self.content,
+            self.content_delta_events,
+            &mut self.last_rep_check_content_len,
+            &mut self.last_rep_check_content_events,
+        ) {
             return Err(self.limit("event", "runaway_repetition"));
         }
         self.observe_public_reply_tail();
@@ -1944,8 +2114,13 @@ impl ChatCompletions {
             return Err(self.limit("event", "reasoning_text_bytes"));
         }
         self.reasoning.push_str(piece);
-        if maybe_detect_runaway_repetition(&self.reasoning, &mut self.last_rep_check_reasoning_len)
-        {
+        self.reasoning_delta_events = self.reasoning_delta_events.saturating_add(1);
+        if super::repetition::maybe_detect_runaway_repetition(
+            &self.reasoning,
+            self.reasoning_delta_events,
+            &mut self.last_rep_check_reasoning_len,
+            &mut self.last_rep_check_reasoning_events,
+        ) {
             return Err(self.limit("event", "runaway_repetition"));
         }
         Ok(())
@@ -1966,16 +2141,31 @@ impl ChatCompletions {
         }
     }
 
+    fn flush_final_reasoning_preview(&mut self) {
+        if !self.reasoning.is_empty() {
+            self.live_preview
+                .capture_reasoning_tail(&self.cancellation, &self.reasoning);
+        } else if let Some(off) = self
+            .json_tail_offset
+            .filter(|&o| o > 0 && o <= self.content.len() && self.content.is_char_boundary(o))
+        {
+            self.live_preview
+                .capture_closed_inline_think(&self.cancellation, &self.content[..off]);
+        }
+    }
+
     fn update_live_preview(&mut self) {
         let has_active_reply = self
             .public_reply
             .as_ref()
             .is_some_and(super::reply_progress::Projection::has_active_reply);
         if has_active_reply {
+            self.flush_final_reasoning_preview();
             self.live_preview.note_reply_streaming(&self.cancellation);
             return;
         }
         if let Some(off) = self.json_tail_offset {
+            self.flush_final_reasoning_preview();
             self.live_preview
                 .observe_json(&self.cancellation, &self.content[off..]);
         } else if let Some(think_tail) =
@@ -2008,54 +2198,24 @@ impl ChatCompletions {
         }
         self.events = self.events.checked_add(1).ok_or(Failure::Unrepresentable)?;
         // Fast zero-BTreeMap, borrowed-slice path for standard token delta chunks
-        // (`#[serde(deny_unknown_fields)]` + primitive-only optional metadata fields
-        // reject duplicate keys and fall back to full `parse_json_unique` on any
-        // chunk carrying nested objects, `usage`, `timings`, `error`, `refusal`,
-        // `reasoning`, or `tool_calls`).
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct FastDelta<'a> {
-            #[serde(default, borrow)]
-            role: Option<std::borrow::Cow<'a, str>>,
-            #[serde(default, borrow)]
-            content: Option<std::borrow::Cow<'a, str>>,
-        }
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct FastChoice<'a> {
-            #[serde(default)]
-            index: Option<u64>,
-            #[serde(borrow)]
-            delta: FastDelta<'a>,
-            #[serde(default, borrow)]
-            finish_reason: Option<std::borrow::Cow<'a, str>>,
-            #[serde(default)]
-            logprobs: Option<()>,
-        }
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct FastChunk<'a> {
-            #[serde(default, borrow)]
-            id: Option<std::borrow::Cow<'a, str>>,
-            #[serde(default, borrow)]
-            object: Option<std::borrow::Cow<'a, str>>,
-            #[serde(default)]
-            created: Option<i64>,
-            #[serde(default, borrow)]
-            model: Option<std::borrow::Cow<'a, str>>,
-            #[serde(default, borrow)]
-            system_fingerprint: Option<std::borrow::Cow<'a, str>>,
-            #[serde(default, borrow)]
-            service_tier: Option<std::borrow::Cow<'a, str>>,
-            #[serde(borrow)]
-            choices: [FastChoice<'a>; 1],
-        }
+        // (`#[serde(deny_unknown_fields)]` + strict metadata validators reject
+        // duplicate keys and fall back to full `parse_json_unique` on any chunk
+        // carrying non-null `usage`, `timings`, `error`, non-empty `refusal`,
+        // `token_ids`, or non-empty `tool_calls`/`annotations`).
         if let Ok(fast) = serde_json::from_str::<FastChunk<'_>>(trimmed) {
             let _ = (
                 fast.object,
                 fast.created,
+                fast.provider,
+                fast.obfuscation,
                 fast.system_fingerprint,
                 fast.service_tier,
+                fast.id_slot,
+                fast.prompt_progress,
+                fast.usage,
+                fast.prompt_logprobs,
+                fast.kv_transfer_params,
+                fast.prompt_token_ids,
             );
             if self.id.is_none() {
                 if let Some(id) = fast.id.filter(|s| !s.is_empty()) {
@@ -2066,8 +2226,28 @@ impl ChatCompletions {
                 self.observe_reported_model(m)?;
             }
             let [choice] = fast.choices;
-            let _ = (choice.index, choice.logprobs, choice.delta.role);
+            let _ = (
+                choice.index,
+                choice.logprobs,
+                choice.stop_reason,
+                choice.matched_stop,
+                choice.token_ids,
+                choice.delta.role,
+                choice.delta.refusal,
+                choice.delta.tool_calls,
+                choice.delta.annotations,
+            );
             let mut made_progress = false;
+            if let Some(piece) = choice
+                .delta
+                .reasoning_content
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| choice.delta.reasoning.as_deref().filter(|s| !s.is_empty()))
+            {
+                made_progress = true;
+                self.append_reasoning_delta(piece)?;
+            }
             if let Some(piece) = choice.delta.content {
                 if !piece.is_empty() {
                     made_progress = true;

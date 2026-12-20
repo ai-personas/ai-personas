@@ -429,6 +429,7 @@ enum StanceAction {
 }
 
 enum CausalStripAction {
+    JumpWhatIf,
     FocusAxis(String),
     JumpCathedral,
     TraceDecision,
@@ -462,43 +463,38 @@ fn paint_stance_causal_strip(
     };
     let (strip_rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
 
-    // Stage 1: Trait / Active Inclination
+    // Stage 1: Passing Weather (18 [value, known] channels)
+    let total_inputs = contract.inputs.len();
     let known_inputs = evaluation
         .appraisal
         .features
         .values()
         .filter(|f| f.value.is_some_and(f64::is_finite))
         .count();
-    let (trait_primary, trait_axis_id, trait_tip) = match ranked_axes.first().copied() {
-        Some((ax_id, val)) => {
-            let meaning = output_meaning(contract, ax_id).unwrap_or("");
-            let tip = format!(
-                "01 Trait · {} ({val:+.3})\n{}\nActive inputs: {known_inputs}/{} ({})\nClick to focus this axis in Pathway decomposition",
-                title(ax_id),
-                meaning,
-                contract.inputs.len(),
-                if contextual { "Contextual" } else { "Baseline" }
-            );
-            (
-                format!("{} {val:+.2}", widgets::short_axis_label(ax_id)),
-                Some(ax_id.to_owned()),
-                tip,
-            )
-        }
-        None => (
-            "Unscored".to_owned(),
-            None,
-            format!(
-                "01 Trait · No finite inclination outputs\nActive inputs: {known_inputs}/{}",
-                contract.inputs.len()
-            ),
-        ),
-    };
-    let trait_tag = if contextual {
-        format!("{known_inputs}/{}", contract.inputs.len())
+    let neutral_inputs = evaluation
+        .appraisal
+        .features
+        .values()
+        .filter(|f| f.value.is_some_and(|v| v.is_finite() && v.abs() < 1e-6_f64))
+        .count();
+    let untested_inputs = total_inputs.saturating_sub(known_inputs);
+    let weather_primary = if known_inputs == 0 {
+        format!("0/{total_inputs} known · {untested_inputs} k=0")
+    } else if neutral_inputs > 0 {
+        format!("{known_inputs}/{total_inputs} known · {neutral_inputs} calm")
     } else {
-        "Baseline".to_owned()
+        format!("{known_inputs}/{total_inputs} known · {untested_inputs} k=0")
     };
+    let weather_tag = if contextual {
+        "Ctx".to_owned()
+    } else {
+        "Base".to_owned()
+    };
+    let weather_hue = if known_inputs > 0 { TEAL } else { p.muted };
+    let weather_tip = format!(
+        "1. WEATHER · {known_inputs}/{total_inputs} known ({untested_inputs} untested k=0, {neutral_inputs} checked neutral 0.00·k=1)\nBasis: {}\nClick to inspect or probe all {total_inputs} weather channels in What-If Synth",
+        if contextual { "Passing Weather (contextual)" } else { "Climate baseline (all unknown)" }
+    );
 
     // Stage 2: Hidden ReLU Cores
     let firing_units: Vec<(usize, f64)> = (0..hidden_units)
@@ -512,23 +508,23 @@ fn paint_stance_causal_strip(
         .copied()
         .max_by(|a, b| a.1.total_cmp(&b.1));
     let hidden_tag = if hidden_units == 0 {
-        "0 ReLU".to_owned()
+        "Linear".to_owned()
+    } else if let Some((idx, val)) = peak_hidden {
+        format!("h{} {val:.2}", idx + 1)
     } else {
-        format!("{}/{hidden_units} ReLU", firing_units.len())
+        "Dormant".to_owned()
     };
     let hidden_primary = if hidden_units == 0 {
         "Direct linear".to_owned()
-    } else if let Some((idx, val)) = peak_hidden {
-        format!("h{} {val:.2} peak", idx + 1)
     } else {
-        "All dormant".to_owned()
+        format!("{}/{hidden_units} ReLU", firing_units.len())
     };
     let hidden_tip = if hidden_units == 0 {
-        "02 Hidden · Direct linear model (no hidden ReLU units)\nClick to open Synaptic Cathedral"
+        "2. HIDDEN · Direct linear model (no hidden ReLU units)\nClick to open Synaptic Cathedral"
             .to_owned()
     } else if firing_units.is_empty() {
         format!(
-            "02 Hidden · 0/{hidden_units} ReLU units firing under this appraisal\nClick to inspect pathways in Synaptic Cathedral"
+            "2. HIDDEN · 0/{hidden_units} ReLU units firing under this appraisal\nClick to inspect pathways in Synaptic Cathedral"
         )
     } else {
         let summary = firing_units
@@ -538,135 +534,141 @@ fn paint_stance_causal_strip(
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "02 Hidden · {}/{hidden_units} ReLU units firing ({summary})\nClick to inspect live pathways in Synaptic Cathedral",
+            "2. HIDDEN · {}/{hidden_units} ReLU units firing ({summary})\nClick to inspect live pathways in Synaptic Cathedral",
             firing_units.len()
         )
     };
 
-    // Stage 3: Behavioral Stance
+    // Stage 3: Compass Inclination Output (tanh)
+    let (compass_primary, compass_axis_id, compass_tip) = match ranked_axes.first().copied() {
+        Some((ax_id, val)) => {
+            let meaning = output_meaning(contract, ax_id).unwrap_or("");
+            let tip = format!(
+                "3. COMPASS · {} ({val:+.3})\n{}\nForward output = tanh(bias + direct + hidden)\nClick to focus this axis in Pathway decomposition",
+                title(ax_id),
+                meaning,
+            );
+            (
+                format!("{} {val:+.2}", widgets::short_axis_label(ax_id)),
+                Some(ax_id.to_owned()),
+                tip,
+            )
+        }
+        None => (
+            "Unavailable".to_owned(),
+            None,
+            "3. COMPASS · No finite inclination outputs".to_owned(),
+        ),
+    };
+    let compass_tag = "tanh".to_owned();
+
+    // Stage 4: Collapsed Behavioral Stance / Recorded Action
     let stance_basis_mismatch = latest_stance.is_some_and(|l| {
         (contextual && l.basis == "baseline") || (!contextual && l.basis == "contextual")
     });
-    let stance_raw_hue = if stance_basis_mismatch { p.amber } else { TEAL };
-    let (stance_tag, stance_primary, stance_tip, stance_clickable) = match latest_stance {
-        Some(latest) => {
-            let tag = match latest.basis.as_str() {
-                "baseline" => "Base turn",
-                "contextual" => "Ctx turn",
-                _ => "Recorded",
-            }
-            .to_owned();
-            let first_drive = latest
-                .stance
-                .leading_drives
-                .first()
-                .map(|r| clean_stance_axis(r))
-                .filter(|s| !s.is_empty());
-            let first_restraint = latest
-                .stance
-                .restrained_axes
-                .first()
-                .map(|r| clean_stance_axis(r))
-                .filter(|s| !s.is_empty());
-            let primary = if let Some(d) = first_drive {
-                format!("↑ {}", title(&d))
-            } else if let Some(r) = first_restraint {
-                format!("↓ {}", title(&r))
-            } else if !latest.stance.discretionary_effect.is_empty() {
-                excerpt(&latest.stance.discretionary_effect, 26)
-            } else {
-                "Recorded".to_owned()
-            };
-            let drives_str = latest
-                .stance
-                .leading_drives
-                .iter()
-                .map(|r| title(&clean_stance_axis(r)))
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let rest_str = latest
-                .stance
-                .restrained_axes
-                .iter()
-                .map(|r| title(&clean_stance_axis(r)))
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut tip = String::from(
-                "03 Stance · Derived from DecisionV4 judgment/reply/operations and active compass poles",
-            );
-            if !drives_str.is_empty() {
-                tip.push_str(&format!("\nDrives: ↑ {drives_str}"));
-            }
-            if !rest_str.is_empty() {
-                tip.push_str(&format!("\nRestraints: ↓ {rest_str}"));
-            }
-            if !latest.stance.discretionary_effect.is_empty() {
-                tip.push_str(&format!(
-                    "\n“{}”",
-                    excerpt(&latest.stance.discretionary_effect, 140)
-                ));
-            }
-            if latest.has_character_use {
-                tip.push_str("\nClick to trace neural paths for this decision");
-            }
-            (tag, primary, tip, latest.has_character_use)
-        }
-        None => (
-            "Pending".to_owned(),
-            "No stance yet".to_owned(),
-            "03 Stance · No behavioral stance recorded for this persona and activity yet".to_owned(),
-            false,
-        ),
+    let stance_raw_hue = if latest_stance.is_none() {
+        p.muted
+    } else if stance_basis_mismatch {
+        p.amber
+    } else {
+        TEAL
     };
-
-    // Stage 4: Recorded Action
-    let (action_tag, action_primary, action_tip, action_ref) = match latest_stance {
-        Some(latest) => {
-            let tag = latest
-                .accepted_utc
-                .get(11..16)
-                .map(|t| format!("{t}Z"))
-                .unwrap_or_else(|| "Latest".to_owned());
-            let clean_reason = document::excerpt(&latest.judgment_reason, 180);
-            let clean_effect = document::excerpt(&latest.stance.discretionary_effect, 180);
-            let ops_summary = decision_operations_summary(&latest.decision);
-            let primary = if !clean_reason.is_empty() {
-                clean_reason.clone()
-            } else if !clean_effect.is_empty() {
-                clean_effect
-            } else if !ops_summary.is_empty() {
-                ops_summary.clone()
-            } else {
-                "Decision recorded".to_owned()
-            };
-            let mut tip = format!(
-                "04 Action · {}",
-                latest
+    let (stance_tag, stance_primary, stance_tip, stance_clickable, stance_can_trace, action_ref) =
+        match latest_stance {
+            Some(latest) => {
+                let tag = latest
                     .accepted_utc
-                    .get(5..16)
-                    .map(|ts| format!("{ts} UTC"))
-                    .unwrap_or_else(|| "Latest decision".to_owned())
-            );
-            if !clean_reason.is_empty() {
-                tip.push_str(&format!("\n{clean_reason}"));
-            } else if !ops_summary.is_empty() {
-                tip.push_str(&format!("\n{ops_summary}"));
+                    .get(11..16)
+                    .map(|t| format!("{t}Z"))
+                    .unwrap_or_else(|| match latest.basis.as_str() {
+                        "baseline" => "Base".to_owned(),
+                        "contextual" => "Ctx".to_owned(),
+                        _ => "Turn".to_owned(),
+                    });
+                let first_drive = latest
+                    .stance
+                    .leading_drives
+                    .first()
+                    .map(|r| clean_stance_axis(r))
+                    .filter(|s| !s.is_empty());
+                let first_restraint = latest
+                    .stance
+                    .restrained_axes
+                    .first()
+                    .map(|r| clean_stance_axis(r))
+                    .filter(|s| !s.is_empty());
+                let clean_reason = document::excerpt(&latest.judgment_reason, 180);
+                let clean_effect = document::excerpt(&latest.stance.discretionary_effect, 180);
+                let ops_summary = decision_operations_summary(&latest.decision);
+                let primary = if let Some(d) = first_drive {
+                    format!("↑ {}", title(&d))
+                } else if let Some(r) = first_restraint {
+                    format!("↓ {}", title(&r))
+                } else if !clean_reason.is_empty() {
+                    excerpt(&clean_reason, 28)
+                } else if !clean_effect.is_empty() {
+                    excerpt(&clean_effect, 28)
+                } else if !ops_summary.is_empty() {
+                    excerpt(&ops_summary, 28)
+                } else {
+                    "Decision recorded".to_owned()
+                };
+                let drives_str = latest
+                    .stance
+                    .leading_drives
+                    .iter()
+                    .map(|r| title(&clean_stance_axis(r)))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let rest_str = latest
+                    .stance
+                    .restrained_axes
+                    .iter()
+                    .map(|r| title(&clean_stance_axis(r)))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut tip = format!(
+                    "4. STANCE / ACTION · {}",
+                    latest
+                        .accepted_utc
+                        .get(5..16)
+                        .map(|ts| format!("{ts} UTC"))
+                        .unwrap_or_else(|| "Latest decision".to_owned())
+                );
+                if !drives_str.is_empty() {
+                    tip.push_str(&format!("\nDrives: ↑ {drives_str}"));
+                }
+                if !rest_str.is_empty() {
+                    tip.push_str(&format!("\nRestraints: ↓ {rest_str}"));
+                }
+                if !clean_effect.is_empty() {
+                    tip.push_str(&format!("\n“{}”", excerpt(&clean_effect, 140)));
+                }
+                if !clean_reason.is_empty() {
+                    tip.push_str(&format!("\nAction: {clean_reason}"));
+                } else if !ops_summary.is_empty() {
+                    tip.push_str(&format!("\nAction: {ops_summary}"));
+                }
+                let r = (!latest.response_ref.is_empty()).then(|| latest.response_ref.clone());
+                let clickable = latest.has_character_use || r.is_some();
+                if latest.has_character_use {
+                    tip.push_str("\nClick to trace neural paths for this decision");
+                } else if r.is_some() {
+                    tip.push_str("\nClick to inspect the retained decision record");
+                }
+                (tag, primary, tip, clickable, latest.has_character_use, r)
             }
-            let r = (!latest.response_ref.is_empty()).then(|| latest.response_ref.clone());
-            if r.is_some() {
-                tip.push_str("\nClick to inspect the complete retained decision record");
-            }
-            (tag, primary, tip, r)
-        }
-        None => (
-            "—".to_owned(),
-            "No action yet".to_owned(),
-            "04 Action · No accepted decision recorded yet".to_owned(),
-            None,
-        ),
-    };
+            None => (
+                "Idle".to_owned(),
+                "Idle".to_owned(),
+                "4. STANCE / ACTION · No accepted decision or behavioral stance recorded for this activity yet".to_owned(),
+                false,
+                false,
+                None,
+            ),
+        };
 
     struct StageSpec<'a> {
         eyebrow: &'a str,
@@ -679,16 +681,16 @@ fn paint_stance_causal_strip(
     }
     let stages = [
         StageSpec {
-            eyebrow: "TRAIT",
-            tag: trait_tag,
-            primary: trait_primary,
-            raw_hue: hue,
-            accent: p.ink(hue),
-            tip: trait_tip,
-            clickable: trait_axis_id.is_some(),
+            eyebrow: "1. WEATHER",
+            tag: weather_tag,
+            primary: weather_primary,
+            raw_hue: weather_hue,
+            accent: p.ink(weather_hue),
+            tip: weather_tip,
+            clickable: true,
         },
         StageSpec {
-            eyebrow: "HIDDEN",
+            eyebrow: "2. HIDDEN",
             tag: hidden_tag,
             primary: hidden_primary,
             raw_hue: PURPLE,
@@ -697,22 +699,22 @@ fn paint_stance_causal_strip(
             clickable: true,
         },
         StageSpec {
-            eyebrow: "STANCE",
+            eyebrow: "3. COMPASS",
+            tag: compass_tag,
+            primary: compass_primary,
+            raw_hue: hue,
+            accent: p.ink(hue),
+            tip: compass_tip,
+            clickable: compass_axis_id.is_some(),
+        },
+        StageSpec {
+            eyebrow: "4. STANCE / ACTION",
             tag: stance_tag,
             primary: stance_primary,
             raw_hue: stance_raw_hue,
             accent: p.ink(stance_raw_hue),
             tip: stance_tip,
             clickable: stance_clickable,
-        },
-        StageSpec {
-            eyebrow: "ACTION",
-            tag: action_tag,
-            primary: action_primary,
-            raw_hue: p.amber,
-            accent: p.ink(p.amber),
-            tip: action_tip,
-            clickable: action_ref.is_some(),
         },
     ];
 
@@ -838,7 +840,7 @@ fn paint_stance_causal_strip(
         let primary_w = (pr.right() - right_reserve - text_x).max(20.0_f32);
         let primary_col = if is_hov {
             accent_on_plate
-        } else if !stage.clickable && i >= 2 && latest_stance.is_none() {
+        } else if !stage.clickable && i == 3 && latest_stance.is_none() {
             p.ink_on(p.muted, plate_fill)
         } else {
             p.ink_on(p.text, plate_fill)
@@ -874,18 +876,18 @@ fn paint_stance_causal_strip(
         if draw_horiz {
             let x_l = pr.right() + 2.0_f32;
             let x_r = plate_rects[i + 1].left() - 2.0_f32;
-            let arrow_col = stage
-                .accent
-                .gamma_multiply(if dark { 0.65_f32 } else { 0.72_f32 });
+            let arrow_col = p
+                .ink_on(stage.raw_hue, well_fill)
+                .gamma_multiply(if dark { 0.78_f32 } else { 0.92_f32 });
             painter.line_segment(
                 [egui::pos2(x_l, cy), egui::pos2(x_r - 4.0_f32, cy)],
-                Stroke::new(1.1_f32, arrow_col),
+                Stroke::new(if dark { 1.2_f32 } else { 1.4_f32 }, arrow_col),
             );
             painter.add(egui::Shape::convex_polygon(
                 vec![
                     egui::pos2(x_r, cy),
-                    egui::pos2(x_r - 4.8_f32, cy - 3.0_f32),
-                    egui::pos2(x_r - 4.8_f32, cy + 3.0_f32),
+                    egui::pos2(x_r - 5.0_f32, cy - 3.2_f32),
+                    egui::pos2(x_r - 5.0_f32, cy + 3.2_f32),
                 ],
                 arrow_col,
                 Stroke::NONE,
@@ -897,14 +899,14 @@ fn paint_stance_causal_strip(
         let y_top = plate_rects[0].bottom() + 1.0_f32;
         let y_bot = plate_rects[2].top() - 1.0_f32;
         if y_bot > y_top + 1.5_f32 {
-            let down_col = stages[1]
-                .accent
-                .gamma_multiply(if dark { 0.65_f32 } else { 0.72_f32 });
+            let down_col = p
+                .ink_on(stages[1].raw_hue, well_fill)
+                .gamma_multiply(if dark { 0.78_f32 } else { 0.92_f32 });
             painter.add(egui::Shape::convex_polygon(
                 vec![
                     egui::pos2(cx, y_bot),
-                    egui::pos2(cx - 3.5_f32, y_top),
-                    egui::pos2(cx + 3.5_f32, y_top),
+                    egui::pos2(cx - 3.6_f32, y_top),
+                    egui::pos2(cx + 3.6_f32, y_top),
                 ],
                 down_col,
                 Stroke::NONE,
@@ -913,10 +915,16 @@ fn paint_stance_causal_strip(
     }
 
     match clicked_stage {
-        Some(0) => trait_axis_id.map(CausalStripAction::FocusAxis),
+        Some(0) => Some(CausalStripAction::JumpWhatIf),
         Some(1) => Some(CausalStripAction::JumpCathedral),
-        Some(2) => Some(CausalStripAction::TraceDecision),
-        Some(3) => action_ref.map(CausalStripAction::InspectDecision),
+        Some(2) => compass_axis_id.map(CausalStripAction::FocusAxis),
+        Some(3) => {
+            if stance_can_trace {
+                Some(CausalStripAction::TraceDecision)
+            } else {
+                action_ref.map(CausalStripAction::InspectDecision)
+            }
+        }
         _ => None,
     }
 }
@@ -1521,66 +1529,129 @@ impl App {
 
                 if same_model {
                     if let Some(active_axis) = selected_axis.clone() {
-                        let mut chip_axes: Vec<(&str, f64)> =
-                            ranked_axes.iter().copied().take(6).collect();
-                        if !chip_axes.iter().any(|(id, _)| *id == active_axis.as_str()) {
-                            if let Some(&(ax_id, val)) =
-                                ranked_axes.iter().find(|(id, _)| *id == active_axis.as_str())
-                            {
-                                if chip_axes.len() >= 6 {
-                                    chip_axes.pop();
-                                }
-                                chip_axes.insert(0, (ax_id, val));
+                        // Symmetric Steering: Dominant top-3 · Relative low bottom-2 (tagged `rel-low` when > +0.20) · Spread
+                        let mut signed_axes: Vec<(&str, f64)> = ranked_axes.clone();
+                        signed_axes.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        let dominant_axes: Vec<(&str, f64)> =
+                            signed_axes.iter().copied().take(3).collect();
+                        let low_axes: Vec<(&str, f64)> = signed_axes
+                            .iter()
+                            .rev()
+                            .copied()
+                            .filter(|(id, _)| !dominant_axes.iter().any(|(d, _)| d == id))
+                            .take(2)
+                            .collect();
+                        let spread_opt = signed_axes
+                            .first()
+                            .zip(signed_axes.last())
+                            .map(|(hi, lo)| (hi.1 - lo.1).max(0.0_f64));
+                        let active_in_lists = dominant_axes
+                            .iter()
+                            .chain(low_axes.iter())
+                            .any(|(id, _)| *id == active_axis.as_str());
+                        let extra_active: Option<(&str, f64)> = if active_in_lists {
+                            None
+                        } else {
+                            ranked_axes
+                                .iter()
+                                .copied()
+                                .find(|(id, _)| *id == active_axis.as_str())
+                        };
+
+                        let mut render_focus_chip = |ui: &mut Ui,
+                                                     ax_id: &str,
+                                                     val: f64,
+                                                     is_rel_low: bool| {
+                            let sel = active_axis == ax_id;
+                            let from_cathedral = cathedral_pinned_axis == Some(ax_id);
+                            let ax_col = if is_rel_low {
+                                p.ink(p.amber)
+                            } else if val >= 0.0_f64 {
+                                p.ink(TEAL)
+                            } else {
+                                p.ink(theme::ACCENT)
+                            };
+                            let rel_tag = if is_rel_low && val > 0.20_f64 {
+                                " rel-low"
+                            } else {
+                                ""
+                            };
+                            let label = if from_cathedral {
+                                format!("● {} {val:+.2}{rel_tag}", widgets::short_axis_label(ax_id))
+                            } else {
+                                format!("{} {val:+.2}{rel_tag}", widgets::short_axis_label(ax_id))
+                            };
+                            let mut resp = ui.selectable_label(
+                                sel,
+                                RichText::new(label)
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(if sel { p.text } else { ax_col }),
+                            );
+                            if from_cathedral {
+                                resp = resp.on_hover_text(
+                                    "Carried from pinned Synaptic Cathedral focus · click another axis to switch",
+                                );
+                            } else if is_rel_low && val > 0.20_f64 {
+                                resp = resp.on_hover_text(format!(
+                                    "{} ({val:+.3}) — lowest relative inclination in this climate despite positive sign",
+                                    title(ax_id)
+                                ));
                             }
-                        }
+                            if resp.clicked() {
+                                selected_axis = Some(ax_id.to_owned());
+                                ui.data_mut(|d| {
+                                    d.insert_temp(focus_id, ax_id.to_owned());
+                                    if cathedral_pinned_axis.is_some() {
+                                        if let Some(out_idx) =
+                                            contract.outputs.iter().position(|o| o.id == ax_id)
+                                        {
+                                            d.insert_temp(
+                                                cathedral_pin_id,
+                                                Some(NetworkNode::Output(out_idx)),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        };
+
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
                             ui.label(
-                                RichText::new("Pathway focus:")
+                                RichText::new("Dominant:")
                                     .size(11.0_f32)
                                     .color(p.muted),
                             );
-                            for &(ax_id, val) in &chip_axes {
-                                let sel = active_axis == ax_id;
-                                let from_cathedral = cathedral_pinned_axis == Some(ax_id);
-                                let ax_col = if val >= 0.0_f64 {
-                                    p.ink(TEAL)
-                                } else {
-                                    p.ink(theme::ACCENT)
-                                };
-                                let label = if from_cathedral {
-                                    format!("● {} {val:+.2}", widgets::short_axis_label(ax_id))
-                                } else {
-                                    format!("{} {val:+.2}", widgets::short_axis_label(ax_id))
-                                };
-                                let mut resp = ui.selectable_label(
-                                    sel,
-                                    RichText::new(label)
-                                        .monospace()
+                            for &(ax_id, val) in &dominant_axes {
+                                render_focus_chip(ui, ax_id, val, false);
+                            }
+                            if !low_axes.is_empty() {
+                                ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
+                                ui.label(
+                                    RichText::new("Relative low:")
                                         .size(11.0_f32)
-                                        .color(if sel { p.text } else { ax_col }),
+                                        .color(p.muted),
                                 );
-                                if from_cathedral {
-                                    resp = resp.on_hover_text(
-                                        "Carried from pinned Synaptic Cathedral focus · click another axis to switch",
-                                    );
+                                for &(ax_id, val) in &low_axes {
+                                    render_focus_chip(ui, ax_id, val, true);
                                 }
-                                if resp.clicked() {
-                                    selected_axis = Some(ax_id.to_owned());
-                                    ui.data_mut(|d| {
-                                        d.insert_temp(focus_id, ax_id.to_owned());
-                                        if cathedral_pinned_axis.is_some() {
-                                            if let Some(out_idx) =
-                                                contract.outputs.iter().position(|o| o.id == ax_id)
-                                            {
-                                                d.insert_temp(
-                                                    cathedral_pin_id,
-                                                    Some(NetworkNode::Output(out_idx)),
-                                                );
-                                            }
-                                        }
-                                    });
-                                }
+                            }
+                            if let Some((ax_id, val)) = extra_active {
+                                ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
+                                render_focus_chip(ui, ax_id, val, false);
+                            }
+                            if let Some(sp) = spread_opt {
+                                design::pill_tag(
+                                    ui,
+                                    &format!("Spread {sp:.2}"),
+                                    p.muted,
+                                    true,
+                                    false,
+                                )
+                                .on_hover_text(
+                                    "Symmetric steering spread (highest − lowest inclination across all 12 axes)",
+                                );
                             }
                         });
                         ui.add_space(3.0_f32);
@@ -1593,6 +1664,145 @@ impl App {
                                 axis_now,
                                 hue,
                             );
+                            // Visual pre-tanh sum (Σ) vs post-tanh diamond pin (y = tanh(Σ)) on a non-clipping scale
+                            if let Some(out) = evaluation.outputs.get(axis_now) {
+                                let pre = out.bias + out.direct + out.interaction;
+                                let post = out.value;
+                                if pre.is_finite() && post.is_finite() {
+                                    ui.add_space(3.0_f32);
+                                    let scale_max = pre.abs().max(1.25_f64).ceil().max(1.5_f64);
+                                    let dark = p.dark;
+                                    let bar_w = ui.available_width().max(200.0_f32);
+                                    let (grect, gresp) = ui.allocate_exact_size(
+                                        egui::vec2(bar_w, 26.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    let gp = ui.painter_at(grect);
+                                    let gbg = if dark { p.plinth } else { p.field };
+                                    gp.rect(
+                                        grect,
+                                        5.0_f32,
+                                        gbg,
+                                        Stroke::new(0.85_f32, p.border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let left_lbl = format!("Σ = {pre:+.3}");
+                                    let right_lbl = format!("y = tanh(Σ) = {post:+.3}");
+                                    let pre_ink = p.ink_on(PURPLE, gbg);
+                                    let post_ink = p.ink_on(
+                                        if post >= 0.0_f64 { hue } else { theme::ACCENT },
+                                        gbg,
+                                    );
+                                    let lg = gp.layout_no_wrap(
+                                        left_lbl,
+                                        FontId::monospace(10.0_f32),
+                                        pre_ink,
+                                    );
+                                    let rg = gp.layout_no_wrap(
+                                        right_lbl,
+                                        FontId::monospace(10.0_f32),
+                                        post_ink,
+                                    );
+                                    let cy = grect.center().y;
+                                    gp.galley(
+                                        egui::pos2(grect.left() + 8.0_f32, cy - lg.size().y * 0.5_f32),
+                                        lg.clone(),
+                                        pre_ink,
+                                    );
+                                    gp.galley(
+                                        egui::pos2(
+                                            grect.right() - 8.0_f32 - rg.size().x,
+                                            cy - rg.size().y * 0.5_f32,
+                                        ),
+                                        rg.clone(),
+                                        post_ink,
+                                    );
+                                    let tx0 = grect.left() + 16.0_f32 + lg.size().x;
+                                    let tx1 = grect.right() - 16.0_f32 - rg.size().x;
+                                    if tx1 - tx0 >= 44.0_f32 {
+                                        let x_for = |v: f64| -> f32 {
+                                            let t = ((v / scale_max).clamp(-1.0_f64, 1.0_f64) as f32
+                                                + 1.0_f32)
+                                                * 0.5_f32;
+                                            egui::lerp(tx0..=tx1, t)
+                                        };
+                                        let x_zero = x_for(0.0_f64);
+                                        let x_neg1 = x_for(-1.0_f64);
+                                        let x_pos1 = x_for(1.0_f64);
+                                        let track = egui::Rect::from_min_max(
+                                            egui::pos2(tx0, cy - 3.0_f32),
+                                            egui::pos2(tx1, cy + 3.0_f32),
+                                        );
+                                        gp.rect_filled(
+                                            track,
+                                            2.5_f32,
+                                            if dark { p.field } else { p.panel },
+                                        );
+                                        gp.rect_stroke(
+                                            track,
+                                            2.5_f32,
+                                            Stroke::new(0.8_f32, p.border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        // [-1, +1] tanh output envelope ticks
+                                        for tick_x in [x_neg1, x_pos1] {
+                                            gp.line_segment(
+                                                [
+                                                    egui::pos2(tick_x, cy - 6.0_f32),
+                                                    egui::pos2(tick_x, cy + 6.0_f32),
+                                                ],
+                                                Stroke::new(0.85_f32, p.muted.gamma_multiply(0.55_f32)),
+                                            );
+                                        }
+                                        gp.line_segment(
+                                            [
+                                                egui::pos2(x_zero, cy - 7.0_f32),
+                                                egui::pos2(x_zero, cy + 7.0_f32),
+                                            ],
+                                            Stroke::new(1.0_f32, p.muted.gamma_multiply(0.85_f32)),
+                                        );
+                                        let x_pre = x_for(pre);
+                                        let x_post = x_for(post);
+                                        // Pre-tanh Σ bar + hairline pin
+                                        if (x_pre - x_zero).abs() >= 1.0_f32 {
+                                            gp.rect_filled(
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(x_zero.min(x_pre), cy - 2.2_f32),
+                                                    egui::pos2(x_zero.max(x_pre), cy + 2.2_f32),
+                                                ),
+                                                1.5_f32,
+                                                pre_ink.gamma_multiply(if dark { 0.45_f32 } else { 0.35_f32 }),
+                                            );
+                                        }
+                                        gp.line_segment(
+                                            [
+                                                egui::pos2(x_pre, cy - 7.0_f32),
+                                                egui::pos2(x_pre, cy + 7.0_f32),
+                                            ],
+                                            Stroke::new(1.6_f32, pre_ink),
+                                        );
+                                        // Post-tanh y diamond pin
+                                        let dr = 4.2_f32;
+                                        gp.add(egui::Shape::convex_polygon(
+                                            vec![
+                                                egui::pos2(x_post, cy - dr),
+                                                egui::pos2(x_post + dr, cy),
+                                                egui::pos2(x_post, cy + dr),
+                                                egui::pos2(x_post - dr, cy),
+                                            ],
+                                            post_ink,
+                                            Stroke::new(1.0_f32, gbg),
+                                        ));
+                                    }
+                                    gresp.on_hover_text(format!(
+                                        "{} · Pre-tanh linear sum vs Post-tanh inclination\nPre-tanh Σ = bias ({:+.3}) + direct ({:+.3}) + hidden ({:+.3}) = {pre:+.3}\nPost-tanh y = tanh(Σ) = {post:+.3} (bounded within [−1, +1]; non-clipping axis scale ±{scale_max:.1})",
+                                        title(axis_now),
+                                        out.bias,
+                                        out.direct,
+                                        out.interaction,
+                                    ));
+                                }
+                            }
                         }
                         ui.add_space(7.0_f32);
                     }
@@ -1658,8 +1868,43 @@ impl App {
                 // 5. Authored Intent & Starting Profile + Collapsible 18 Appraisal Inputs
                 card(ui).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    section(ui, "Authored intent", "Active model");
-                    document::message_markdown(ui, &character.model.intent);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 3.0_f32);
+                        eyebrow(ui, "Authored intent");
+                        design::pill_tag(
+                            ui,
+                            "Archive note · not prompt weight",
+                            p.muted,
+                            false,
+                            false,
+                        )
+                        .on_hover_text(
+                            "Stored author intent provenance for this model revision — live forward decisions are computed strictly from canonical (U, c, b, W, V) weights, never injected as a hidden system prompt.",
+                        );
+                    });
+                    ui.add_space(4.0_f32);
+                    egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.scope(|ui| {
+                                ui.style_mut()
+                                    .text_styles
+                                    .insert(egui::TextStyle::Body, FontId::proportional(13.0_f32));
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("authored-intent-scroll", &self.persona))
+                                    .max_height(150.0_f32)
+                                    .scroll_bar_visibility(
+                                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                    )
+                                    .show(ui, |ui| {
+                                        document::message_markdown(ui, &character.model.intent);
+                                    });
+                            });
+                        });
                     ui.add_space(8.0_f32);
                     ui.collapsing("Starting profile & attribution", |ui| {
                         let epoch_now = person["epoch"].as_u64().unwrap_or(0);
@@ -1743,7 +1988,16 @@ impl App {
                                     let value = feature
                                         .and_then(|f| f.value)
                                         .filter(|v| v.is_finite())
-                                        .map_or_else(|| "unknown".into(), |v| format!("{v:+.3}"));
+                                        .map_or_else(
+                                            || "untested · k=0".into(),
+                                            |v| {
+                                                if v.abs() < 1e-6_f64 {
+                                                    "0.00 · k=1 (checked neutral)".into()
+                                                } else {
+                                                    format!("{v:+.3} · k=1")
+                                                }
+                                            },
+                                        );
                                     ui.collapsing(format!("{}   {value}", title(&axis.id)), |ui| {
                                         ui.weak(&axis.meaning);
                                         if let Some(feature) = feature {
@@ -1780,7 +2034,7 @@ impl App {
                                 ui.collapsing(unk_label, |ui| {
                                     for (axis, feature) in &unknown_axes {
                                         ui.collapsing(
-                                            format!("{}   unknown", title(&axis.id)),
+                                            format!("{}   untested · k=0", title(&axis.id)),
                                             |ui| {
                                                 ui.weak(&axis.meaning);
                                                 if let Some(feature) = feature {
@@ -1838,6 +2092,9 @@ impl App {
                 }
                 if let Some(action) = causal_action {
                     match action {
+                        CausalStripAction::JumpWhatIf => {
+                            self.character_tab = 5;
+                        }
                         CausalStripAction::JumpCathedral => {
                             self.character_tab = 1;
                         }
@@ -1937,11 +2194,19 @@ impl App {
                             let clamped_v = (output.value as f32).clamp(-1.0_f32, 1.0_f32);
                             let end = midpoint + clamped_v * (bar_rect.width() * 0.5_f32);
                             let painter = ui.painter();
-                            painter.rect_filled(bar_rect, 3, p.field);
+                            let track_fill = if dark {
+                                p.field
+                            } else {
+                                p.field.lerp_to_gamma(p.border, 0.24_f32)
+                            };
+                            painter.rect_filled(bar_rect, 3, track_fill);
                             painter.rect_stroke(
                                 bar_rect,
                                 3,
-                                Stroke::new(0.75_f32, p.hairline),
+                                Stroke::new(
+                                    if dark { 0.80_f32 } else { 0.95_f32 },
+                                    if dark { p.border } else { p.border.lerp_to_gamma(p.muted, 0.20_f32) },
+                                ),
                                 egui::StrokeKind::Inside,
                             );
                             if (end - midpoint).abs() >= 1.0_f32 {

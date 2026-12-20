@@ -1,7 +1,10 @@
 //! Unified studio image canvas (`ImageCanvas`) and built-in raster & SVG renderers.
 
 use super::{
-    canvas_kit::{glass_hud_btn, glass_hud_divider, paint_checkerboard},
+    canvas_kit::{
+        apply_glass_hud_widget_visuals, floating_glass_hud_frame, floating_glass_hud_palette,
+        glass_hud_btn, glass_hud_divider, paint_checkerboard,
+    },
     FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
     RendererDescriptor, RendererGroup, RendererRegistry, ShellAction, ViewCapabilities,
     ViewCommand,
@@ -168,8 +171,22 @@ fn show_impl(
         Sense::click_and_drag(),
     );
 
-    let pad = (rect.width().min(rect.height()) * 0.04_f32).clamp(12.0_f32, 24.0_f32);
-    let stage = rect.shrink(pad);
+    let hud_visible = rect.width() >= 140.0_f32 && rect.height() >= 56.0_f32;
+    let pad = (rect.width().min(rect.height()) * 0.035_f32).clamp(12.0_f32, 20.0_f32);
+    // 10px bottom inset + 26px HUD capsule + symmetric `pad` clearance (~48–56px).
+    let bottom_hud_pad = if hud_visible && rect.height() >= 160.0_f32 {
+        36.0_f32 + pad
+    } else {
+        pad
+    };
+    let stage = Rect::from_min_max(
+        egui::pos2(rect.left() + pad, rect.top() + pad),
+        egui::pos2(
+            (rect.right() - pad).max(rect.left() + pad + 1.0_f32),
+            (rect.bottom() - bottom_hud_pad).max(rect.top() + pad + 1.0_f32),
+        ),
+    );
+    let stage_center = stage.center();
 
     // Compute pre-shortcut fit scale from actual canvas dimensions for keyboard `+`/`-`.
     let pre_oriented = state.orientation.size(display_size);
@@ -275,7 +292,7 @@ fn show_impl(
             let prev_scale = scale;
             let next_scale = (prev_scale * wheel_factor).clamp(MIN_ZOOM, MAX_ZOOM);
             if let Some(cursor) = response.hover_pos() {
-                let anchor = cursor - rect.center();
+                let anchor = cursor - stage_center;
                 let ratio = next_scale / prev_scale.max(1e-4_f32);
                 state.pan = anchor * (1.0_f32 - ratio) + state.pan * ratio;
             }
@@ -293,7 +310,7 @@ fn show_impl(
             let prev_scale = scale;
             let next_scale = 1.0_f32;
             if let Some(cursor) = response.interact_pointer_pos() {
-                let anchor = cursor - rect.center();
+                let anchor = cursor - stage_center;
                 let ratio = next_scale / prev_scale.max(1e-4_f32);
                 state.pan = anchor * (1.0_f32 - ratio) + state.pan * ratio;
             } else {
@@ -311,27 +328,23 @@ fn show_impl(
     // Clamp pan strictly so the image can never be lost off-screen.
     let img_w = oriented_size.x * scale;
     let img_h = oriented_size.y * scale;
-    let overshoot_x = 24.0_f32.min(rect.width() * 0.2_f32);
-    let overshoot_y = 24.0_f32.min(rect.height() * 0.2_f32);
-    let max_pan_x = ((img_w - rect.width()) * 0.5_f32 + overshoot_x)
-        .max(((rect.width() - img_w) * 0.5_f32).max(0.0_f32));
-    let max_pan_y = ((img_h - rect.height()) * 0.5_f32 + overshoot_y)
-        .max(((rect.height() - img_h) * 0.5_f32).max(0.0_f32));
+    let overshoot_x = 24.0_f32.min(stage.width() * 0.2_f32);
+    let overshoot_y = 24.0_f32.min(stage.height() * 0.2_f32);
+    let max_pan_x = ((img_w - stage.width()) * 0.5_f32 + overshoot_x)
+        .max(((stage.width() - img_w) * 0.5_f32).max(0.0_f32));
+    let max_pan_y = ((img_h - stage.height()) * 0.5_f32 + overshoot_y)
+        .max(((stage.height() - img_h) * 0.5_f32).max(0.0_f32));
     state.pan.x = state.pan.x.clamp(-max_pan_x, max_pan_x);
     state.pan.y = state.pan.y.clamp(-max_pan_y, max_pan_y);
     state.zoom = scale;
 
-    // Paint full-bleed viewport backdrop surround (zero corner radius avoids corner bleed).
+    // Paint full-bleed viewport surround strictly with `p.plinth` so Paper mat never
+    // flashbangs dark mode (Paper backing + elevation shadow stay inside specimen rect).
     let painter = ui.painter().with_clip_rect(rect);
-    let stage_bg = match state.backdrop {
-        ImageBackdrop::Checker => p.plinth,
-        ImageBackdrop::Paper => Color32::from_rgb(233, 230, 222),
-        ImageBackdrop::Dark => Color32::from_rgb(19, 21, 24),
-    };
-    painter.rect_filled(rect, CornerRadius::ZERO, stage_bg);
+    painter.rect_filled(rect, CornerRadius::ZERO, p.plinth);
 
-    // Paint image backdrop mat behind the image bounds.
-    let target = Rect::from_center_size(rect.center() + state.pan, oriented_size * scale);
+    // Paint image backdrop mat strictly behind specimen bounds.
+    let target = Rect::from_center_size(stage_center + state.pan, oriented_size * scale);
     let visible_target = target.intersect(rect);
     if visible_target.width() > 0.0_f32 && visible_target.height() > 0.0_f32 {
         match state.backdrop {
@@ -339,10 +352,41 @@ fn show_impl(
                 paint_checkerboard(ui.ctx(), &painter, visible_target, target.min);
             }
             ImageBackdrop::Paper => {
-                painter.rect_filled(visible_target, 0, Color32::from_rgb(252, 250, 245));
+                if dark {
+                    painter.rect_filled(
+                        target.translate(egui::vec2(0.0_f32, 4.0_f32)).expand(4.0_f32),
+                        CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 62),
+                    );
+                    painter.rect_filled(
+                        target.translate(egui::vec2(0.0_f32, 2.0_f32)).expand(1.5_f32),
+                        CornerRadius::same(1),
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 88),
+                    );
+                } else {
+                    painter.rect_filled(
+                        target.translate(egui::vec2(0.0_f32, 3.0_f32)).expand(3.5_f32),
+                        CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(40, 36, 28, 24),
+                    );
+                    painter.rect_filled(
+                        target.translate(egui::vec2(0.0_f32, 1.5_f32)).expand(1.0_f32),
+                        CornerRadius::same(1),
+                        Color32::from_rgba_unmultiplied(40, 36, 28, 42),
+                    );
+                }
+                painter.rect_filled(
+                    visible_target,
+                    CornerRadius::ZERO,
+                    Color32::from_rgb(252, 250, 245),
+                );
             }
             ImageBackdrop::Dark => {
-                painter.rect_filled(visible_target, 0, Color32::from_rgb(22, 24, 28));
+                painter.rect_filled(
+                    visible_target,
+                    CornerRadius::ZERO,
+                    Color32::from_rgb(22, 24, 28),
+                );
             }
         }
     }
@@ -351,14 +395,14 @@ fn show_impl(
     state.orientation.paint(&painter, texture.id(), target);
 
     // Crisp outer border around the specimen.
-    let specimen_border = match state.backdrop {
-        ImageBackdrop::Paper => Color32::from_rgba_unmultiplied(112, 108, 100, 130),
-        ImageBackdrop::Checker => Color32::from_rgba_unmultiplied(240, 238, 232, 80),
-        ImageBackdrop::Dark => Color32::from_rgba_unmultiplied(240, 238, 232, 48),
+    let specimen_border = if dark {
+        Color32::from_rgba_unmultiplied(245, 242, 236, 48)
+    } else {
+        Color32::from_rgba_unmultiplied(112, 108, 100, 124)
     };
     painter.rect_stroke(
         target,
-        0,
+        CornerRadius::ZERO,
         Stroke::new(0.85_f32, specimen_border),
         StrokeKind::Outside,
     );
@@ -368,12 +412,8 @@ fn show_impl(
         paint_pixel_grid(&painter, visible_target, target, scale, state.backdrop);
     }
 
-    // Glass surface palette matching the active stage backdrop.
-    let light_glass = match state.backdrop {
-        ImageBackdrop::Paper => true,
-        ImageBackdrop::Dark => false,
-        ImageBackdrop::Checker => !dark,
-    };
+    // Glass HUD matches active app theme (`!dark` => light glass; `dark` => dark glass over `p.plinth`).
+    let light_glass = !dark;
 
     // Dimensions for the floating HUD readout.
     let (base_w, base_h) = source_dims.unwrap_or((
@@ -397,7 +437,7 @@ fn show_impl(
 
     // Interactive floating translucent glass HUD capsule anchored at bottom-center.
     let mut active_hud_rect: Option<Rect> = None;
-    if rect.width() >= 140.0_f32 && rect.height() >= 56.0_f32 {
+    if hud_visible {
         let inset = 10.0_f32;
         let capsule_h = 26.0_f32;
         let show_dims = rect.width() >= 370.0_f32;
@@ -431,28 +471,9 @@ fn show_impl(
             egui::pos2(right_limit.max(left + 40.0_f32), rect.bottom() - inset),
         );
 
-        let (hud_bg, hud_border, hud_text, hud_muted, hud_accent, hud_active_bg, hud_hover_bg) =
-            if light_glass {
-                (
-                    Color32::from_rgba_unmultiplied(248, 246, 240, 230),
-                    Color32::from_rgba_unmultiplied(166, 162, 152, 190),
-                    Color32::from_rgb(34, 35, 32),
-                    Color32::from_rgb(96, 97, 90),
-                    Color32::from_rgb(144, 63, 41),
-                    Color32::from_rgba_unmultiplied(144, 63, 41, 28),
-                    Color32::from_rgba_unmultiplied(34, 32, 28, 18),
-                )
-            } else {
-                (
-                    Color32::from_rgba_unmultiplied(22, 24, 28, 215),
-                    Color32::from_rgba_unmultiplied(92, 96, 106, 175),
-                    Color32::from_rgb(236, 234, 228),
-                    Color32::from_rgb(164, 166, 172),
-                    Color32::from_rgb(244, 174, 139),
-                    Color32::from_rgba_unmultiplied(244, 174, 139, 36),
-                    Color32::from_rgba_unmultiplied(255, 252, 246, 24),
-                )
-            };
+        let g = floating_glass_hud_palette(dark, p);
+        let (hud_border, hud_text, hud_muted, hud_accent, hud_active_bg) =
+            (g.border, g.text, g.muted, g.accent, g.active_bg);
 
         let is_fit_now = state.fit_mode
             || ((scale - fit_scale).abs() < 0.025_f32 * fit_scale
@@ -466,20 +487,8 @@ fn show_impl(
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
                 ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-                {
-                    let w = &mut ui.visuals_mut().widgets;
-                    w.hovered.weak_bg_fill = hud_hover_bg;
-                    w.hovered.bg_fill = hud_hover_bg;
-                    w.hovered.bg_stroke = Stroke::NONE;
-                    w.active.weak_bg_fill = hud_active_bg;
-                    w.active.bg_fill = hud_active_bg;
-                    w.active.bg_stroke = Stroke::NONE;
-                }
-                egui::Frame::new()
-                    .fill(hud_bg)
-                    .stroke(Stroke::new(1.0_f32, hud_border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(8, 3))
+                apply_glass_hud_widget_visuals(ui, &g);
+                floating_glass_hud_frame(dark, p)
                     .show(ui, |ui| {
                         ui.set_height(20.0_f32);
                         ui.spacing_mut().item_spacing = egui::vec2(2.0_f32, 0.0_f32);

@@ -377,7 +377,7 @@ pub(super) fn diff_lines_structured(prev_text: &str, curr_text: &str) -> LineDif
         let start = pos.saturating_sub(CODE_HUNK_CONTEXT);
         let end = (pos + CODE_HUNK_CONTEXT + 1).min(ops.len());
         if let Some(last) = windows.last_mut() {
-            if start <= last.1 {
+            if start <= last.1.saturating_add(1) {
                 last.1 = last.1.max(end);
                 continue;
             }
@@ -489,7 +489,21 @@ pub(super) fn extract_symbol_from_line(line: &str) -> Option<String> {
                 }
             }
             if let Some((_, after_for)) = r.split_once(" for ") {
-                if let Some(name) = take_ident(after_for.trim_start()) {
+                let mut target = after_for.trim_start();
+                while let Some(stripped) = target
+                    .strip_prefix('&')
+                    .or_else(|| target.strip_prefix("mut "))
+                {
+                    target = stripped.trim_start();
+                    if let Some(after_tick) = target.strip_prefix('\'') {
+                        let skip = after_tick
+                            .bytes()
+                            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                            .count();
+                        target = after_tick[skip..].trim_start();
+                    }
+                }
+                if let Some(name) = take_ident(target) {
                     return Some(name);
                 }
             }

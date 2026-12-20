@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Args, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -39,8 +39,20 @@ pub enum Position {
 pub enum Status {
     Withdrawn,
     Consensus,
+    Quorum,
     Dissented,
     Open,
+}
+
+/// Strict majority of accepted active participants required for a room-wide
+/// quorum (`(n / 2) + 1`, or `0` when `n == 0`). For `n <= 2`, quorum equals
+/// unanimity (`Status::Consensus`).
+pub fn quorum_threshold(accepted_participants: usize) -> usize {
+    if accepted_participants == 0 {
+        0
+    } else {
+        (accepted_participants / 2) + 1
+    }
 }
 
 pub fn compute_status(
@@ -60,9 +72,43 @@ pub fn compute_status(
         && endorsed_accepted_participants >= accepted_participants
     {
         Status::Consensus
+    } else if current_brief
+        && accepted_participants >= 3
+        && endorsed_accepted_participants >= quorum_threshold(accepted_participants)
+    {
+        Status::Quorum
     } else {
         Status::Open
     }
+}
+
+pub fn endorsement_summary_json(
+    endorsed: usize,
+    dissented: usize,
+    withdrew: usize,
+    endorsed_accepted_participants: usize,
+    accepted_participants: usize,
+    current_brief: bool,
+) -> Value {
+    let quorum_needed = quorum_threshold(accepted_participants);
+    let status = compute_status(
+        endorsed,
+        dissented,
+        withdrew,
+        endorsed_accepted_participants,
+        accepted_participants,
+        current_brief,
+    );
+    json!({
+        "endorsed": endorsed,
+        "dissented": dissented,
+        "withdrew": withdrew,
+        "endorsed_accepted_participants": endorsed_accepted_participants,
+        "accepted_participants": accepted_participants,
+        "quorum_needed": quorum_needed,
+        "quorum_met": matches!(status, Status::Consensus | Status::Quorum),
+        "unanimous": status == Status::Consensus,
+    })
 }
 
 #[derive(Clone, Debug, Args, Deserialize, Serialize, JsonSchema)]
@@ -101,7 +147,7 @@ fn page_size() -> usize {
     20
 }
 
-const MAX_INLINE_TERMS_BYTES: usize = 8000;
+pub(super) const MAX_INLINE_TERMS_BYTES: usize = 8000;
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
@@ -372,6 +418,7 @@ pub(super) fn respond(
     Ok(receipt)
 }
 
+#[derive(Default)]
 struct PositionSummary {
     endorse: usize,
     dissent: usize,
@@ -390,6 +437,17 @@ impl PositionSummary {
 
     fn status(&self, accepted_participants: usize, current_brief: bool) -> Status {
         compute_status(
+            self.endorse,
+            self.dissent,
+            self.withdraw,
+            self.endorsed_accepted_participants,
+            accepted_participants,
+            current_brief,
+        )
+    }
+
+    fn endorsement_summary_json(&self, accepted_participants: usize, current_brief: bool) -> Value {
+        endorsement_summary_json(
             self.endorse,
             self.dissent,
             self.withdraw,
@@ -428,12 +486,14 @@ fn position_summary(
     let mut dissent = 0usize;
     let mut withdraw = 0usize;
     let mut endorsed_active = BTreeSet::new();
-    let mut stmt = db.prepare(
-        "SELECT json_extract(CAST(o.bytes AS TEXT),'$.position'),
-                json_extract(CAST(o.bytes AS TEXT),'$.author.kind'),
-                json_extract(CAST(o.bytes AS TEXT),'$.author.id')
-        FROM heads h JOIN objects o ON h.digest=o.digest WHERE h.kind='agreement_position'
-        AND json_extract(CAST(o.bytes AS TEXT),'$.agreement')=?1",
+    let mut stmt = db.prepare_cached(
+        "SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.position') END,
+                CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.author.kind') END,
+                CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.author.id') END
+        FROM heads h JOIN objects o ON h.digest=o.digest
+        WHERE h.kind='agreement_position'
+          AND json_valid(CAST(o.bytes AS TEXT))
+          AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.agreement') END=?1",
     )?;
     let mut rows = stmt.query([reference])?;
     while let Some(row) = rows.next()? {
@@ -464,6 +524,74 @@ fn position_summary(
     })
 }
 
+fn position_summaries_for_work(
+    db: &Connection,
+    work: &str,
+    accepted_personas: &BTreeSet<String>,
+) -> Result<BTreeMap<String, PositionSummary>> {
+    struct Acc {
+        endorse: usize,
+        dissent: usize,
+        withdraw: usize,
+        endorsed_active: BTreeSet<String>,
+    }
+    let mut grouped = BTreeMap::<String, Acc>::new();
+    let mut stmt = db.prepare_cached(
+        "SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.agreement') END,
+                CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.position') END,
+                CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.author.kind') END,
+                CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.author.id') END
+        FROM heads h JOIN objects o ON h.digest=o.digest
+        WHERE h.kind='agreement_position'
+          AND json_valid(CAST(o.bytes AS TEXT))
+          AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.work') END=?1",
+    )?;
+    let mut rows = stmt.query([work])?;
+    while let Some(row) = rows.next()? {
+        let Some(agreement): Option<String> = row.get(0)? else {
+            continue;
+        };
+        let position: String = row.get(1)?;
+        let entry = grouped.entry(agreement).or_insert_with(|| Acc {
+            endorse: 0,
+            dissent: 0,
+            withdraw: 0,
+            endorsed_active: BTreeSet::new(),
+        });
+        match position.as_str() {
+            "endorse" => {
+                entry.endorse += 1;
+                let author_kind: Option<String> = row.get(2)?;
+                let author_id: Option<String> = row.get(3)?;
+                if author_kind.as_deref() == Some("persona") {
+                    if let Some(id) = author_id {
+                        if accepted_personas.contains(&id) {
+                            entry.endorsed_active.insert(id);
+                        }
+                    }
+                }
+            }
+            "dissent" => entry.dissent += 1,
+            "withdraw" => entry.withdraw += 1,
+            _ => return Err(failure("Unknown signed agreement position")),
+        }
+    }
+    Ok(grouped
+        .into_iter()
+        .map(|(agreement, acc)| {
+            (
+                agreement,
+                PositionSummary {
+                    endorse: acc.endorse,
+                    dissent: acc.dissent,
+                    withdraw: acc.withdraw,
+                    endorsed_accepted_participants: acc.endorsed_active.len(),
+                },
+            )
+        })
+        .collect())
+}
+
 /// Page through actual version writes. Repeated notifications do not create extra signatories.
 pub fn inspect(db: &Connection, work: &str, reader: &Contact, query: &Lookup) -> Result<Value> {
     let brief = store::required(db, "work", work)?;
@@ -486,6 +614,8 @@ pub fn inspect(db: &Connection, work: &str, reader: &Contact, query: &Lookup) ->
         report["current_brief"] = json!(current_brief);
         report["positions"] = summary.counts_json();
         report["status"] = json!(summary.status(accepted_personas.len(), current_brief));
+        report["endorsement_summary"] =
+            summary.endorsement_summary_json(accepted_personas.len(), current_brief);
         report["your_position"] = json!(store::head(
             db,
             "agreement_position",
@@ -495,40 +625,64 @@ pub fn inspect(db: &Connection, work: &str, reader: &Contact, query: &Lookup) ->
     } else {
         "agreement"
     };
-    let filter = "FROM versions v JOIN objects o ON o.digest=v.digest
+    const FILTER: &str = "FROM versions v JOIN objects o ON o.digest=v.digest
         JOIN heads h USING(kind,id) LEFT JOIN invocations i ON v.invocation=i.id
-        WHERE v.kind=?1 AND (NOT ?4 OR v.revision=h.revision) AND json_extract(CAST(o.bytes AS TEXT),'$.work')=?2
-        AND (?3 IS NULL OR json_extract(CAST(o.bytes AS TEXT),'$.agreement')=?3)";
-    let total: i64 = db.query_row(
-        &format!("SELECT count(*) {filter}"),
-        params![kind, work, query.edition, query.latest_only],
-        |r| r.get(0),
-    )?;
-    let mut stmt = db.prepare(&format!(
-        "SELECT v.id,v.revision,v.digest,v.created,h.revision,v.invocation,i.actor,i.work {filter}
-        ORDER BY v.rowid DESC LIMIT ?5 OFFSET ?6"
-    ))?;
-    let mut rows = stmt.query(params![
-        kind,
-        work,
-        query.edition,
-        query.latest_only,
-        i64::try_from(query.page_size).unwrap_or(i64::MAX),
-        i64::try_from(query.offset).unwrap_or(i64::MAX)
-    ])?;
-    let mut items = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let revision: i64 = row.get(1)?;
-        let digest: String = row.get(2)?;
+        WHERE v.kind=?1 AND (NOT ?4 OR v.revision=h.revision)
+        AND json_valid(CAST(o.bytes AS TEXT))
+        AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.work') END=?2
+        AND (?3 IS NULL OR CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.agreement') END=?3)";
+    let total: i64 = {
+        let mut count_stmt = db.prepare_cached(&format!("SELECT count(*) {FILTER}"))?;
+        count_stmt.query_row(params![kind, work, query.edition, query.latest_only], |r| {
+            r.get(0)
+        })?
+    };
+    let summaries_by_agreement = if query.edition.is_none() && total > 0 {
+        position_summaries_for_work(db, work, &accepted_personas)?
+    } else {
+        BTreeMap::new()
+    };
+    let empty_summary = PositionSummary::default();
+    let page_rows = {
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT v.id,v.revision,v.digest,v.created,h.revision,v.invocation,i.actor,i.work {FILTER}
+            ORDER BY v.rowid DESC LIMIT ?5 OFFSET ?6"
+        ))?;
+        let collected = stmt
+            .query_map(
+                params![
+                    kind,
+                    work,
+                    query.edition,
+                    query.latest_only,
+                    i64::try_from(query.page_size).unwrap_or(i64::MAX),
+                    i64::try_from(query.offset).unwrap_or(i64::MAX)
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    };
+    let mut items = Vec::with_capacity(page_rows.len());
+    for (id, revision, digest, created, head_revision, call, inv_actor, inv_work) in page_rows {
         let body: Value = store::object(db, &digest)?;
-        let call: Option<String> = row.get(5)?;
         let author = &body["author"];
         let authored = match &call {
             Some(_) => {
                 author["kind"] == "persona"
-                    && row.get::<_, Option<String>>(6)?.as_deref() == author["id"].as_str()
-                    && row.get::<_, Option<String>>(7)?.as_deref() == Some(work)
+                    && inv_actor.as_deref() == author["id"].as_str()
+                    && inv_work.as_deref() == Some(work)
             }
             None => {
                 author["kind"] == "operator"
@@ -543,20 +697,24 @@ pub fn inspect(db: &Connection, work: &str, reader: &Contact, query: &Lookup) ->
             ));
         }
         let item_ref = format!("{kind}:{id}@{revision}");
-        let mut item = json!({"reference":item_ref,"revision":revision,"latest":revision == row.get::<_,i64>(4)?,
-            "author":author,"brief":body["brief"],"at_unix":row.get::<_,i64>(3)?,"decision":call});
+        let mut item = json!({"reference":item_ref,"revision":revision,"latest":revision == head_revision,
+            "author":author,"brief":body["brief"],"at_unix":created,"decision":call});
         if query.edition.is_some() {
             item["position"] = body["position"].clone();
             item["reason"] = body["reason"].clone();
             item["previous"] = body["previous"].clone();
         } else {
             let current_brief = body["brief"].as_str() == Some(brief_ref.as_str());
-            let summary = position_summary(db, &item_ref, &accepted_personas)?;
+            let summary = summaries_by_agreement
+                .get(&item_ref)
+                .unwrap_or(&empty_summary);
             item["title"] = body["title"].clone();
             item["scope"] = body["scope"].clone();
             item["current_brief"] = json!(current_brief);
             item["positions"] = summary.counts_json();
             item["status"] = json!(summary.status(accepted_personas.len(), current_brief));
+            item["endorsement_summary"] =
+                summary.endorsement_summary_json(accepted_personas.len(), current_brief);
             item["full_terms_supplied"] = json!(false);
             item["terms_via"] = json!("work.agreements");
             if let Some(terms) = body["terms"].as_str() {

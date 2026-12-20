@@ -56,7 +56,17 @@ pub(in crate::neural) fn shown<'a>(
             note["record"] == stripped
         } else if let Some(preview) = note["preview"].as_str() {
             let (expected_bytes_preview, _) = super::single_line_preview_bytes(raw_text, 240);
+            let (expected_open_preview, _) = super::single_line_preview_bytes(
+                raw_text,
+                super::OPEN_USER_COMM_PREVIEW_BYTES,
+            );
+            let (expected_compact_preview, _) = super::single_line_preview_bytes(
+                raw_text,
+                super::COMPACT_PEER_USER_COMM_PREVIEW_BYTES,
+            );
             preview == expected_bytes_preview
+                || preview == expected_open_preview
+                || preview == expected_compact_preview
                 || raw_text.starts_with(preview.trim_end_matches("..."))
         } else {
             false
@@ -80,6 +90,120 @@ pub(in crate::neural) fn shown<'a>(
             return Some((basis, shown_body));
         }
     }
+    if let Some(items) = tray::commission_field(&input.data, "open_user_communications")
+        .get("items")
+        .and_then(Value::as_array)
+    {
+        for item in items {
+            if item["reference"].as_str() != Some(reference) {
+                continue;
+            }
+            let (Some(author), Some(seq), Some(preview)) = (
+                item["peer_author"].as_str(),
+                item["seq"].as_i64(),
+                item["preview"].as_str(),
+            ) else {
+                continue;
+            };
+            if author.is_empty()
+                || author == input.actor
+                || seq <= 0
+                || seq > input.observation_through
+                || item
+                    .get("experience")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|r| *r != format!("experience:event-{seq}@1"))
+            {
+                continue;
+            }
+            let full_text_supplied = item["full_text_supplied"].as_bool();
+            let Ok(raw_record) = store::object::<Value>(db, digest) else {
+                continue;
+            };
+            let Some(raw_text) = raw_record["text"].as_str() else {
+                continue;
+            };
+            if item
+                .get("text_bytes")
+                .filter(|v| !v.is_null())
+                .is_some_and(|v| v.as_u64() != Some(raw_text.len() as u64))
+            {
+                continue;
+            }
+            let matches_limit = |limit: usize| {
+                let (expected, truncated) = super::single_line_preview_bytes(raw_text, limit);
+                preview == expected && full_text_supplied.is_none_or(|fts| !fts || !truncated)
+            };
+            if !matches_limit(super::OPEN_USER_COMM_PREVIEW_BYTES)
+                && !matches_limit(240)
+                && !matches_limit(super::COMPACT_PEER_USER_COMM_PREVIEW_BYTES)
+            {
+                continue;
+            }
+            // Compact `open_user_communications.items` entries may omit `kind` and
+            // `created`; fall back to the event row only when omitted so explicit
+            // card fields remain strictly verified by `live::roster_publication`.
+            let has_kind = item.get("kind").is_some_and(|v| !v.is_null());
+            let has_created = item.get("created").is_some_and(|v| !v.is_null());
+            let (kind_val, created_val) = if has_kind && has_created {
+                (item["kind"].clone(), item["created"].clone())
+            } else {
+                let Some((ev_kind, ev_created)) = db
+                    .prepare_cached(
+                        "SELECT kind, created FROM events WHERE seq = ?1 AND work = ?2 AND actor = ?3 AND target = 'user' AND digest = ?4",
+                    )
+                    .ok()
+                    .and_then(|mut stmt| {
+                        stmt.query_row(params![seq, &input.work, author, digest], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                        })
+                        .ok()
+                    })
+                else {
+                    continue;
+                };
+                (
+                    if has_kind {
+                        item["kind"].clone()
+                    } else {
+                        json!(ev_kind)
+                    },
+                    if has_created {
+                        item["created"].clone()
+                    } else {
+                        json!(ev_created)
+                    },
+                )
+            };
+            let canonical_card = json!({
+                "author": author,
+                "kind": &kind_val,
+                "created": &created_val,
+                "reference": reference,
+                "record": raw_record,
+            });
+            if crate::neural::live::roster_publication(
+                db,
+                seq,
+                &input.work,
+                author,
+                &canonical_card,
+            )
+            .unwrap_or(false)
+            {
+                let basis = json!({
+                    "event": seq,
+                    "author": author,
+                    "target": "user",
+                    "kind": &kind_val,
+                    "work": input.work,
+                    "shown_to": input.actor,
+                    "input_call": input.invocation,
+                });
+                return Some((basis, item));
+            }
+        }
+    }
     None
 }
 
@@ -94,8 +218,8 @@ pub(super) fn witness(
     work: &str,
     reference: &str,
 ) -> Result<Option<Value>> {
-    // Walk newest inputs first; don't sort all matching snapshots before checking one.
-    let mut q = db.prepare_cached("SELECT i.id,i.snapshot,i.response,i.receipt FROM invocations i NOT INDEXED
+    // Walk newest inputs first using the `invocations_work_actor_state` index.
+    let mut q = db.prepare_cached("SELECT i.id,i.snapshot,i.response,i.receipt FROM invocations i
         JOIN objects s ON s.digest=i.snapshot WHERE i.actor=?1 AND i.work=?2 AND i.state IN ('responded','accepted','rejected')
         AND i.receipt IS NOT NULL AND i.response IS NOT NULL AND instr(s.bytes,CAST(?3 AS BLOB))>0 ORDER BY i.rowid DESC")?;
     let mut rows = q.query(params![actor, work, reference])?;

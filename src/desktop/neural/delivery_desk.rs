@@ -93,11 +93,42 @@ struct CheckTallyCache {
     badge: Option<(String, Color32, String)>,
 }
 
+#[derive(Default)]
+struct RetiredPeerPassesCache {
+    populated: bool,
+    delivery: String,
+    events_len: usize,
+    last_seq: Option<i64>,
+    snapshot_generation: u64,
+    assets_len: usize,
+    count: usize,
+    details: Arc<Vec<String>>,
+}
+
+impl RetiredPeerPassesCache {
+    fn is_fresh(
+        &self,
+        delivery: &str,
+        events_len: usize,
+        last_seq: Option<i64>,
+        snapshot_generation: u64,
+        assets_len: usize,
+    ) -> bool {
+        self.populated
+            && self.delivery == delivery
+            && self.events_len == events_len
+            && self.last_seq == last_seq
+            && self.snapshot_generation == snapshot_generation
+            && self.assets_len == assets_len
+    }
+}
+
 pub(super) struct Desk {
     package: String,
     model_stamp: Option<DeliveryModelStamp>,
     model: Option<Arc<Package>>,
     check_tally_cache: CheckTallyCache,
+    retired_peer_passes: RetiredPeerPassesCache,
     selected: usize,
     pending_file: Option<String>,
     detail_tab: DetailTab,
@@ -136,6 +167,7 @@ impl Default for Desk {
             model_stamp: None,
             model: None,
             check_tally_cache: CheckTallyCache::default(),
+            retired_peer_passes: RetiredPeerPassesCache::default(),
             selected: 0,
             pending_file: None,
             detail_tab: DetailTab::default(),
@@ -187,6 +219,7 @@ impl Desk {
         self.inline.release();
         self.model_stamp = None;
         self.check_tally_cache = CheckTallyCache::default();
+        self.retired_peer_passes = RetiredPeerPassesCache::default();
         self.asset_index = AssetPathIndex::default();
         self.explorer_cache = ExplorerListCache::default();
         self.updates = updates::Updates::default();
@@ -649,7 +682,9 @@ fn status_pill(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
 fn status_pill_button(ui: &mut Ui, text: &str, color: Color32, active: bool, hover: &str) -> bool {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let max_text_w = (ui.max_rect().width() - 16.0_f32).max(40.0_f32);
+    let pad = egui::vec2(6.5_f32, 2.5_f32);
+    let avail_w = ui.available_width().max(40.0_f32);
+    let max_text_w = (avail_w - pad.x * 2.0_f32).max(24.0_f32);
     let rich = if active {
         design::semibold(text, 11.5_f32)
     } else {
@@ -661,9 +696,8 @@ fn status_pill_button(ui: &mut Ui, text: &str, color: Color32, active: bool, hov
         max_text_w,
         egui::TextStyle::Small,
     );
-    let pad = egui::vec2(6.5_f32, 2.5_f32);
     let size = egui::vec2(
-        (galley.size().x + pad.x * 2.0_f32).min(ui.max_rect().width().max(40.0_f32)),
+        (galley.size().x + pad.x * 2.0_f32).min(avail_w),
         galley.size().y + pad.y * 2.0_f32,
     );
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -982,6 +1016,17 @@ fn format_receiving_check_summary_badge(
         hover.push_str("\nClick to open Checks & reviews.");
     }
     Some((label, color, hover))
+}
+
+struct DeliveryHeaderSignals {
+    operator_accepted: Option<bool>,
+    checks_badge: (String, Color32, String),
+    peer_badge: (String, Color32, String),
+    human_badge: (String, Color32, String),
+    brief_drift: Option<String>,
+    retired_prior_passes: usize,
+    retired_prior_details: Arc<Vec<String>>,
+    updates_stamp: updates::UpdatesStamp,
 }
 
 impl App {
@@ -1396,7 +1441,7 @@ impl App {
         )
     }
 
-    fn retired_prior_peer_passes(&self, p: &Package) -> (usize, Vec<String>) {
+    fn compute_retired_prior_peer_passes(&self, p: &Package) -> (usize, Vec<String>) {
         fn parse_handle<'a>(handle: &'a str, prefix: &str) -> Option<(&'a str, i64)> {
             let rest = handle.strip_prefix(prefix)?;
             let (id, rev_s) = rest.rsplit_once('@')?;
@@ -1503,6 +1548,39 @@ impl App {
         }
 
         (retired_count, details)
+    }
+
+    fn ensure_retired_prior_peer_passes(&mut self, p: &Package) {
+        let events_len = self.events.len();
+        let last_seq = self.events.last().and_then(|e| e["event"].as_i64());
+        let snapshot_generation = self.snapshot_generation;
+        let assets_len = self.snapshot.assets.len();
+        if self.delivery_desk.retired_peer_passes.is_fresh(
+            &p.reference,
+            events_len,
+            last_seq,
+            snapshot_generation,
+            assets_len,
+        ) {
+            return;
+        }
+        let (count, details) = self.compute_retired_prior_peer_passes(p);
+        self.delivery_desk.retired_peer_passes = RetiredPeerPassesCache {
+            populated: true,
+            delivery: p.reference.clone(),
+            events_len,
+            last_seq,
+            snapshot_generation,
+            assets_len,
+            count,
+            details: Arc::new(details),
+        };
+    }
+
+    fn retired_prior_peer_passes(&mut self, p: &Package) -> (usize, Arc<Vec<String>>) {
+        self.ensure_retired_prior_peer_passes(p);
+        let cache = &self.delivery_desk.retired_peer_passes;
+        (cache.count, Arc::clone(&cache.details))
     }
 
     fn ensure_asset_index(&mut self) {
@@ -1695,9 +1773,13 @@ impl App {
         });
     }
 
-    fn workbench_command_bar(&mut self, ui: &mut Ui, p: &Package) {
+    fn workbench_command_bar(
+        &mut self,
+        ui: &mut Ui,
+        p: &Package,
+        header: &DeliveryHeaderSignals,
+    ) {
         let colors = theme::palette(ui);
-        let dark = ui.visuals().dark_mode;
         let b = &p.body;
         let title = s(b, "title");
         let owner = s(b, "owner");
@@ -1711,18 +1793,13 @@ impl App {
         let has_md = p.files.iter().any(|f| f.format.markdown());
         let has_zip = p.files.iter().any(|f| f.format.archive());
 
-        // Compute 3 strictly separate, non-masking badges:
-        // (1) Delivery / Automated Checks, (2) Peer Review, (3) Human Acceptance.
-        let operator_accepted =
-            self.snapshot.status["delivery_reviews"][&p.reference]["accepted"].as_bool();
-        let (checks_label, checks_col, checks_hover) =
-            self.delivery_checks_badge(&p.reference, colors.muted);
-        let (peer_label, peer_col, peer_hover) =
-            self.peer_review_badge(&p.reference, &p.body, colors.muted);
-        let (human_label, human_col, human_hover) =
-            self.human_acceptance_badge(&p.reference, colors.muted);
-        let brief_drift = self.brief_drift_warning(&p.reference);
-        let (retired_prior_passes, retired_prior_details) = self.retired_prior_peer_passes(p);
+        let operator_accepted = header.operator_accepted;
+        let (checks_label, checks_col, checks_hover) = &header.checks_badge;
+        let (peer_label, peer_col, peer_hover) = &header.peer_badge;
+        let (human_label, human_col, human_hover) = &header.human_badge;
+        let brief_drift = header.brief_drift.as_deref();
+        let retired_prior_passes = header.retired_prior_passes;
+        let retired_prior_details = &header.retired_prior_details;
         let (scope_label, scope_tint) = scope(b);
         let open_n = strings(&p.body["remaining"]).count();
 
@@ -1746,8 +1823,12 @@ impl App {
         let mut left_action: Option<CmdAction> = None;
         let mut right_action: Option<CmdAction> = None;
 
+        let single_row_bar = ui.available_width() >= 1240.0_f32
+            && brief_drift.is_none()
+            && retired_prior_passes == 0;
         let picker_title = {
-            let max_chars = ((ui.available_width() * 0.28_f32 / 7.2_f32) as usize).clamp(14, 42);
+            let frac = if single_row_bar { 0.22_f32 } else { 0.28_f32 };
+            let max_chars = ((ui.available_width() * frac / 7.2_f32) as usize).clamp(14, 38);
             let short = widgets::short_text(if title.is_empty() { &p.reference } else { title }, max_chars);
             if let Some(rev) = revision(&p.reference) {
                 format!("{short} · Rev {rev} ▾")
@@ -1772,7 +1853,7 @@ impl App {
                 egui::Sides::new().height(24.0_f32).shrink_left().show(
                     ui,
                     |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
                         let picker = ui.menu_button(
                             design::semibold(&picker_title, 12.5_f32).color(colors.text),
                             |ui| {
@@ -1858,6 +1939,24 @@ impl App {
                         ) {
                             left_action = Some(CmdAction::OpenUseAndLimits);
                         }
+                        if single_row_bar {
+                            design::divider_v(ui, 16.0_f32);
+                            if status_pill_button(
+                                ui,
+                                checks_label,
+                                *checks_col,
+                                false,
+                                checks_hover,
+                            ) {
+                                left_action = Some(CmdAction::OpenChecks);
+                            }
+                            if status_pill_button(ui, peer_label, *peer_col, false, peer_hover) {
+                                left_action = Some(CmdAction::OpenChecks);
+                            }
+                            if status_pill_button(ui, human_label, *human_col, false, human_hover) {
+                                left_action = Some(CmdAction::OpenChecks);
+                            }
+                        }
                         if !self.delivery_desk.folio_drawer_open && open_n > 0 {
                             let open_lbl = format!("! {open_n} open");
                             let open_hover = format!(
@@ -1874,7 +1973,7 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 5.0_f32;
                         // Right side of egui::Sides is RTL: add rightmost item first.
                         ui.menu_button(
-                            RichText::new("··· Package")
+                            RichText::new("Package ▾")
                                 .size(11.5_f32)
                                 .color(colors.text),
                             |ui| {
@@ -1988,15 +2087,20 @@ impl App {
                             },
                         );
 
+                        let feedback_lbl = if operator_accepted == Some(true) {
+                            "↩ Feedback"
+                        } else {
+                            "↩ Request revision"
+                        };
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Return…")
+                                    RichText::new(feedback_lbl)
                                         .size(11.5_f32)
                                         .color(colors.text),
                                 )
                                 .fill(colors.panel)
-                                .stroke(Stroke::new(0.85_f32, colors.border))
+                                .stroke(Stroke::new(0.9_f32, colors.border))
                                 .corner_radius(egui::CornerRadius::same(5))
                                 .min_size(egui::vec2(0.0_f32, 22.0_f32))
                                 .small(),
@@ -2010,81 +2114,134 @@ impl App {
                             right_action = Some(CmdAction::ReturnFeedback);
                         }
 
-                        let accept_wash = widgets::dual_wash(colors, dark, theme::GREEN);
-                        let accept_ink = colors.ink_on(theme::GREEN, accept_wash);
-                        let accept_border = widgets::dual_border(colors, dark, theme::GREEN);
-                        let accept_lbl = if operator_accepted == Some(true) {
-                            "Review"
-                        } else {
-                            "Accept"
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    design::semibold(accept_lbl, 11.5_f32).color(accept_ink),
+                        if operator_accepted == Some(true) {
+                            // Already accepted: crisp outlined neutral button so it never washes out in Light mode
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        design::semibold("Review", 11.5_f32).color(colors.text),
+                                    )
+                                    .fill(colors.panel)
+                                    .stroke(Stroke::new(1.0_f32, colors.border))
+                                    .corner_radius(egui::CornerRadius::same(5))
+                                    .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                    .small(),
                                 )
-                                .fill(accept_wash)
-                                .stroke(Stroke::new(0.9_f32, accept_border))
-                                .corner_radius(egui::CornerRadius::same(5))
-                                .min_size(egui::vec2(0.0_f32, 22.0_f32))
-                                .small(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(
-                                "Record operator acceptance or request changes for this edition.",
-                            )
-                            .clicked()
-                        {
-                            right_action = Some(CmdAction::AcceptReview);
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    "Update or revisit your recorded acceptance verdict for this edition.",
+                                )
+                                .clicked()
+                            {
+                                right_action = Some(CmdAction::AcceptReview);
+                            }
+                        } else {
+                            let (fill, hover, active, ink) = if colors.dark {
+                                (
+                                    Color32::from_rgb(232, 180, 104),
+                                    Color32::from_rgb(242, 194, 122),
+                                    Color32::from_rgb(214, 162, 86),
+                                    Color32::from_rgb(22, 18, 14),
+                                )
+                            } else {
+                                (
+                                    Color32::from_rgb(158, 66, 36),
+                                    Color32::from_rgb(142, 56, 28),
+                                    Color32::from_rgb(124, 46, 22),
+                                    Color32::from_rgb(252, 250, 245),
+                                )
+                            };
+                            let clicked = ui
+                                .scope(|ui| {
+                                    let w = &mut ui.visuals_mut().widgets;
+                                    w.inactive.weak_bg_fill = fill;
+                                    w.inactive.bg_fill = fill;
+                                    w.inactive.bg_stroke = Stroke::new(1.0_f32, fill);
+                                    w.inactive.fg_stroke = Stroke::new(1.0_f32, ink);
+                                    w.hovered.weak_bg_fill = hover;
+                                    w.hovered.bg_fill = hover;
+                                    w.hovered.bg_stroke = Stroke::new(1.0_f32, colors.text);
+                                    w.hovered.fg_stroke = Stroke::new(1.0_f32, ink);
+                                    w.active.weak_bg_fill = active;
+                                    w.active.bg_fill = active;
+                                    w.active.bg_stroke = Stroke::new(1.5_f32, colors.text);
+                                    w.active.fg_stroke = Stroke::new(1.0_f32, ink);
+                                    ui.add(
+                                        egui::Button::new(
+                                            design::semibold("Accept", 11.5_f32).color(ink),
+                                        )
+                                        .corner_radius(egui::CornerRadius::same(5))
+                                        .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .small(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(
+                                        "Record operator acceptance or request changes for this edition.",
+                                    )
+                                    .clicked()
+                                })
+                                .inner;
+                            if clicked {
+                                right_action = Some(CmdAction::AcceptReview);
+                            }
                         }
                     },
                 );
-                ui.add_space(4.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
-                    if status_pill_button(ui, &checks_label, checks_col, false, &checks_hover) {
-                        left_action = Some(CmdAction::OpenChecks);
-                    }
-                    if status_pill_button(ui, &peer_label, peer_col, false, &peer_hover) {
-                        left_action = Some(CmdAction::OpenChecks);
-                    }
-                    if status_pill_button(ui, &human_label, human_col, false, &human_hover) {
-                        left_action = Some(CmdAction::OpenChecks);
-                    }
-                    if let Some(drift_msg) = &brief_drift {
-                        status_pill(
-                            ui,
-                            &format!("! {drift_msg}"),
-                            theme::ACCENT,
-                            "The activity brief was amended after this edition was issued or reviewed",
-                        );
-                    }
-                    if retired_prior_passes > 0 {
-                        let tip = if retired_prior_details.is_empty() {
-                            "Peer passes from earlier editions or file revisions were retired after files changed."
-                                .to_owned()
-                        } else {
-                            retired_prior_details.join("\n")
-                        };
+                if !single_row_bar {
+                    ui.add_space(4.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
                         if status_pill_button(
                             ui,
-                            &format!(
-                                "! {} prior peer {} retired",
-                                retired_prior_passes,
-                                if retired_prior_passes == 1 {
-                                    "pass"
-                                } else {
-                                    "passes"
-                                }
-                            ),
-                            theme::ACCENT,
+                            checks_label,
+                            *checks_col,
                             false,
-                            &tip,
+                            checks_hover,
                         ) {
                             left_action = Some(CmdAction::OpenChecks);
                         }
-                    }
-                });
+                        if status_pill_button(ui, peer_label, *peer_col, false, peer_hover) {
+                            left_action = Some(CmdAction::OpenChecks);
+                        }
+                        if status_pill_button(ui, human_label, *human_col, false, human_hover) {
+                            left_action = Some(CmdAction::OpenChecks);
+                        }
+                        if let Some(drift_msg) = brief_drift {
+                            status_pill(
+                                ui,
+                                &format!("! {drift_msg}"),
+                                theme::ACCENT,
+                                "The activity brief was amended after this edition was issued or reviewed",
+                            );
+                        }
+                        if retired_prior_passes > 0 {
+                            let tip = if retired_prior_details.is_empty() {
+                                "Peer passes from earlier editions or file revisions were retired after files changed."
+                                    .to_owned()
+                            } else {
+                                retired_prior_details.join("\n")
+                            };
+                            if status_pill_button(
+                                ui,
+                                &format!(
+                                    "! {} prior peer {} retired",
+                                    retired_prior_passes,
+                                    if retired_prior_passes == 1 {
+                                        "pass"
+                                    } else {
+                                        "passes"
+                                    }
+                                ),
+                                theme::ACCENT,
+                                false,
+                                &tip,
+                            ) {
+                                left_action = Some(CmdAction::OpenChecks);
+                            }
+                        }
+                    });
+                }
             });
 
         let cmd_action = left_action.or(right_action);
@@ -3215,13 +3372,13 @@ impl App {
         }
     }
 
-    fn drawer_tab_signals(&self, p: &Package) -> DrawerTabSignals {
+    fn drawer_tab_signals(
+        &self,
+        p: &Package,
+        updates_stamp: updates::UpdatesStamp,
+        operator_accepted: Option<bool>,
+    ) -> DrawerTabSignals {
         let check_tally = self.cached_active_check_tally(&p.reference);
-        let review_n = self.snapshot.status["delivery_reviews"][&p.reference]["decision_count"]
-            .as_u64()
-            .unwrap_or(0) as usize;
-        let operator_accepted =
-            self.snapshot.status["delivery_reviews"][&p.reference]["accepted"].as_bool();
         let cited = cited_reviews(&p.body);
         let cited_concerns = cited
             .iter()
@@ -3233,11 +3390,12 @@ impl App {
         let updates_summary = self
             .delivery_desk
             .updates
-            .summary(&p.reference, self.updates_stamp());
+            .summary(&p.reference, updates_stamp);
         let total_concerns = updates_summary.concerns + cited_concerns;
-        let checks_total = check_tally.total + review_n + cited.len() + updates_summary.total;
+        let check_or_peer_count = check_tally.total + cited.len() + updates_summary.total;
         let checks_has_issue =
             total_concerns > 0 || check_tally.issues > 0 || operator_accepted == Some(false);
+        // Never show a checkmark/pass indicator on the `Checks` tab when 0 automated checks ran.
         let checks_dot = if total_concerns > 0
             || (check_tally.issues > 0 && check_tally.passed == 0)
             || operator_accepted == Some(false)
@@ -3247,8 +3405,6 @@ impl App {
             Some(theme::ACCENT)
         } else if check_tally.all_passed() {
             Some(theme::GREEN)
-        } else if operator_accepted == Some(true) {
-            Some(theme::BLUE)
         } else {
             None
         };
@@ -3261,12 +3417,10 @@ impl App {
             Some((format!("!{}", check_tally.issues), theme::ACCENT))
         } else if check_tally.all_passed() {
             Some((format!("✓{}", check_tally.total), theme::GREEN))
-        } else if operator_accepted == Some(true) {
-            Some(("✓".to_owned(), theme::BLUE))
         } else if operator_accepted == Some(false) {
             Some(("!".to_owned(), widgets::PEER_CONCERN_COLOR))
-        } else if checks_total > 0 {
-            Some((checks_total.to_string(), TEAL))
+        } else if check_or_peer_count > 0 {
+            Some((check_or_peer_count.to_string(), TEAL))
         } else {
             None
         };
@@ -3379,6 +3533,21 @@ impl App {
         );
         self.ensure_cited_review_index();
         self.ensure_asset_index();
+        self.ensure_retired_prior_peer_passes(&p);
+
+        let colors = theme::palette(ui);
+        let (retired_prior_passes, retired_prior_details) = self.retired_prior_peer_passes(&p);
+        let header_signals = DeliveryHeaderSignals {
+            operator_accepted: self.snapshot.status["delivery_reviews"][&p.reference]["accepted"]
+                .as_bool(),
+            checks_badge: self.delivery_checks_badge(&p.reference, colors.muted),
+            peer_badge: self.peer_review_badge(&p.reference, &p.body, colors.muted),
+            human_badge: self.human_acceptance_badge(&p.reference, colors.muted),
+            brief_drift: self.brief_drift_warning(&p.reference),
+            retired_prior_passes,
+            retired_prior_details,
+            updates_stamp,
+        };
 
         let avail_w = ui.available_width();
         let wide_workbench = !compact && !p.files.is_empty() && avail_w >= 880.0_f32;
@@ -3394,9 +3563,9 @@ impl App {
             }
 
             // Canvas-First Engineering Workbench:
-            // Top single-line 32px command bar + Collapsible Left Folio Drawer (296-356px or 36px icon rail)
+            // Top single-line command bar + Collapsible Left Folio Drawer (296-356px or 36px icon rail)
             // + Full-Height Edge-to-Edge Preview Viewport (70%+ open, 95%+ collapsed).
-            self.workbench_command_bar(ui, &p);
+            self.workbench_command_bar(ui, &p, &header_signals);
             ui.add_space(4.0_f32);
 
             let pane_h = (ui.available_height() - 2.0_f32).max(260.0_f32);
@@ -3409,14 +3578,14 @@ impl App {
             };
             let right_w = (avail_w - gap - left_w).max(420.0_f32);
             let spacing_x = ui.spacing().item_spacing.x;
-            let signals = self.drawer_tab_signals(&p);
-            let colors = theme::palette(ui);
+            let signals =
+                self.drawer_tab_signals(&p, header_signals.updates_stamp, header_signals.operator_accepted);
 
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
 
                 if drawer_open {
-                    // Open Left Folio Drawer: compact 1-row edition identity strip + 4-tab switcher.
+                    // Open Left Folio Drawer: compact provenance identity strip + 4-tab switcher.
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.x = spacing_x;
                         ui.set_width(left_w);
@@ -3426,6 +3595,7 @@ impl App {
                         let dark = ui.visuals().dark_mode;
                         let owner = s(&p.body, "owner");
                         let work = s(&p.body, "work");
+                        let work_title = (!work.is_empty()).then(|| self.work_name(work));
                         let owner_label = self.label(owner).to_owned();
                         let owner_ink = if owner.starts_with("operator:") {
                             colors.text
@@ -3434,21 +3604,11 @@ impl App {
                         };
                         let total_bytes: u64 = p.files.iter().filter_map(|f| f.bytes).sum();
                         let has_any_bytes = p.files.iter().any(|f| f.bytes.is_some());
-                        let open_items: Vec<&str> = strings(&p.body["remaining"]).collect();
-                        let open_n = open_items.len();
-                        let operator_accepted =
-                            self.snapshot.status["delivery_reviews"][&p.reference]["accepted"]
-                                .as_bool();
-                        let mut meta_suffix = String::new();
-                        if let Some(rev) = revision(&p.reference) {
-                            meta_suffix.push_str(&format!("· Rev {rev}"));
-                        }
-                        if has_any_bytes {
-                            if !meta_suffix.is_empty() {
-                                meta_suffix.push(' ');
-                            }
-                            meta_suffix.push_str(&format!("· {}", size(total_bytes)));
-                        }
+                        let issued_suffix = match &p.issued {
+                            Some(utc) => format!("· Issued {}", short_utc(utc)),
+                            None if has_any_bytes => format!("· {}", size(total_bytes)),
+                            None => String::new(),
+                        };
                         let mut meta_hover = format!(
                             "Issued by {owner_label} ({owner})\n{}",
                             p.reference
@@ -3463,25 +3623,16 @@ impl App {
                         if let Some(utc) = &p.issued {
                             meta_hover.push_str(&format!("\nIssued {}", short_utc(utc)));
                         }
-                        let (review_lbl, review_col, review_hover) = match operator_accepted {
-                            Some(true) => (
-                                "Accepted",
-                                colors.ink(theme::BLUE),
-                                "Operator verdict: Accepted · Click to open Checks & reviews",
-                            ),
-                            Some(false) => (
-                                "Changes req.",
-                                colors.ink(widgets::PEER_CONCERN_COLOR),
-                                "Operator requested changes · Click to open Checks & reviews",
-                            ),
-                            None => (
-                                "Pending human acceptance",
-                                colors.muted,
-                                "No human operator acceptance verdict recorded yet · Click to open Checks & reviews",
-                            ),
-                        };
+                        let brief_rev_tag = p
+                            .briefs
+                            .last()
+                            .and_then(|&idx| self.records("work").get(idx))
+                            .and_then(|rec| {
+                                let handle = inbox::handle(rec);
+                                revision(&handle).map(|r| format!("r{r}"))
+                            });
                         let mut open_issuer: Option<String> = None;
-                        let mut strip_pane_jump: Option<DrawerPane> = None;
+                        let mut open_work: Option<String> = None;
 
                         let id_strip_resp = egui::Frame::new()
                             .fill(colors.panel)
@@ -3529,11 +3680,12 @@ impl App {
                                         if issuer_resp.clicked() {
                                             open_issuer = Some(owner.to_owned());
                                         }
-                                        if !meta_suffix.is_empty() {
+                                        if !issued_suffix.is_empty() {
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(&meta_suffix)
-                                                        .size(10.5_f32)
+                                                    RichText::new(&issued_suffix)
+                                                        .monospace()
+                                                        .size(10.0_f32)
                                                         .color(colors.muted),
                                                 )
                                                 .truncate(),
@@ -3543,46 +3695,16 @@ impl App {
                                     },
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0_f32;
-                                        // Right side is RTL: rightmost item first.
-                                        let rev_resp = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    design::medium(review_lbl, 10.5_f32)
-                                                        .color(review_col),
-                                                )
-                                                .selectable(false)
-                                                .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(review_hover);
-                                        if rev_resp.clicked() {
-                                            strip_pane_jump = Some(DrawerPane::ChecksAndReviews);
-                                        }
-                                        if open_n > 0 {
-                                            ui.label(
-                                                RichText::new("·")
-                                                    .size(10.5_f32)
-                                                    .color(colors.muted),
-                                            );
-                                            let open_lbl = format!("! {open_n} open");
-                                            let mut open_hover =
-                                                "Open items recorded by the issuer at release:"
-                                                    .to_owned();
-                                            for item in open_items.iter().take(4) {
-                                                open_hover.push_str("\n• ");
-                                                open_hover.push_str(item);
-                                            }
-                                            if open_n > 4 {
-                                                open_hover
-                                                    .push_str(&format!("\n… +{} more", open_n - 4));
-                                            }
-                                            let wash =
-                                                widgets::dual_wash(colors, dark, theme::ACCENT);
-                                            let ink = colors.ink_on(theme::ACCENT, wash);
-                                            let border =
-                                                widgets::dual_border(colors, dark, theme::ACCENT);
+                                        if let Some(act_name) = &work_title {
+                                            let chip_lbl = match &brief_rev_tag {
+                                                Some(r) => format!("Work {r} ↗"),
+                                                None => "Work ↗".to_owned(),
+                                            };
+                                            let wash = widgets::dual_wash(colors, dark, TEAL);
+                                            let ink = colors.ink_on(TEAL, wash);
+                                            let border = widgets::dual_border(colors, dark, TEAL);
                                             let galley = egui::WidgetText::from(
-                                                design::semibold(&open_lbl, 10.0_f32),
+                                                design::semibold(&chip_lbl, 10.0_f32),
                                             )
                                             .into_galley(
                                                 ui,
@@ -3590,7 +3712,7 @@ impl App {
                                                 f32::INFINITY,
                                                 egui::TextStyle::Small,
                                             );
-                                            let pad = egui::vec2(4.5_f32, 1.5_f32);
+                                            let pad = egui::vec2(5.0_f32, 1.5_f32);
                                             let sz = galley.size() + pad * 2.0_f32;
                                             let (pill_r, pill_resp) =
                                                 ui.allocate_exact_size(sz, egui::Sense::click());
@@ -3616,10 +3738,12 @@ impl App {
                                             );
                                             if pill_resp
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_text(&open_hover)
+                                                .on_hover_text(format!(
+                                                    "Open linked activity: {act_name}\n{work}"
+                                                ))
                                                 .clicked()
                                             {
-                                                strip_pane_jump = Some(DrawerPane::UseAndLimits);
+                                                open_work = Some(work.to_owned());
                                             }
                                         }
                                     },
@@ -3629,20 +3753,8 @@ impl App {
                         if let Some(person) = open_issuer {
                             self.show_person(&person);
                         }
-                        if let Some(target_pane) = strip_pane_jump {
-                            self.delivery_desk.drawer_pane = target_pane;
-                            match target_pane {
-                                DrawerPane::ChecksAndReviews => {
-                                    self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
-                                }
-                                DrawerPane::UseAndLimits => {
-                                    self.delivery_desk.detail_tab = DetailTab::UseAndLimits;
-                                }
-                                DrawerPane::Provenance => {
-                                    self.delivery_desk.detail_tab = DetailTab::Provenance;
-                                }
-                                DrawerPane::Files => {}
-                            }
+                        if let Some(target_work) = open_work {
+                            self.open_home_activity(&target_work);
                         }
                         ui.add_space(4.0_f32);
 
@@ -3758,7 +3870,12 @@ impl App {
                                 |ui| {
                                     ui.set_width(left_w);
                                     ui.set_max_width(left_w);
-                                    self.package_file_explorer(ui, &p, true);
+                                    self.package_file_explorer(
+                                        ui,
+                                        &p,
+                                        true,
+                                        Some(&header_signals),
+                                    );
                                 },
                             );
                         } else {
@@ -3865,12 +3982,13 @@ impl App {
                 }
 
                 // Right Pane: Full-Height Edge-to-Edge CAD / Gerber / KiCad / SPICE / Document Viewport.
-                // Do not wrap self-scrolling views in an outer ScrollArea (avoids nested scroll trapping).
+                // Enforce exact `pane_h` max height so the rounded bottom 1px border aligns flush with the drawer.
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing_x;
                     ui.set_width(right_w);
                     ui.set_max_width(right_w);
                     ui.set_min_height(pane_h);
+                    ui.set_max_height(pane_h);
                     if self.delivery_desk.inline.self_scrolls() {
                         ui.allocate_ui_with_layout(
                             egui::vec2(right_w, pane_h),
@@ -3878,6 +3996,7 @@ impl App {
                             |ui| {
                                 ui.set_width(right_w);
                                 ui.set_max_width(right_w);
+                                ui.set_max_height(pane_h);
                                 self.package_preview(ui, &p, true, Some(pane_h));
                             },
                         );
@@ -3924,7 +4043,7 @@ impl App {
                     if !p.files.is_empty() {
                         self.package_preview(ui, &p, false, None);
                         ui.add_space(10.0_f32);
-                        self.package_file_explorer(ui, &p, false);
+                        self.package_file_explorer(ui, &p, false, Some(&header_signals));
                         ui.add_space(12.0_f32);
                     }
                     if jump.is_some() {
@@ -3940,7 +4059,13 @@ impl App {
         self.cam_overlay_window(ui.ctx(), &p);
     }
 
-    fn package_file_explorer(&mut self, ui: &mut Ui, p: &Package, compact_pane: bool) {
+    fn package_file_explorer(
+        &mut self,
+        ui: &mut Ui,
+        p: &Package,
+        compact_pane: bool,
+        header: Option<&DeliveryHeaderSignals>,
+    ) {
         let colors = theme::palette(ui);
         if p.files.is_empty() {
             return;
@@ -3977,28 +4102,34 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(rev) = revision(&file.reference) {
+                            let meta_str = match (revision(&file.reference), file.bytes) {
+                                (Some(rev), Some(n)) => format!("v{rev} · {}", size(n)),
+                                (Some(rev), None) => format!("v{rev}"),
+                                (None, Some(n)) => size(n),
+                                (None, None) => String::new(),
+                            };
+                            if !meta_str.is_empty() {
                                 ui.label(
-                                    RichText::new(format!("v{rev}"))
-                                        .monospace()
-                                        .size(10.5_f32)
-                                        .color(colors.muted),
-                                );
-                            }
-                            if let Some(n) = file.bytes {
-                                ui.label(
-                                    RichText::new(size(n))
+                                    RichText::new(meta_str)
                                         .monospace()
                                         .size(10.5_f32)
                                         .color(colors.muted),
                                 );
                             }
                             if !file.qualifications.is_empty() {
+                                let q_tip = format!(
+                                    "{}",
+                                    counted(
+                                        file.qualifications.len() as u64,
+                                        "file qualification",
+                                        "file qualifications"
+                                    )
+                                );
                                 status_pill(
                                     ui,
-                                    &format!("! {} qual.", file.qualifications.len()),
+                                    &format!("! {}", file.qualifications.len()),
                                     theme::ACCENT,
-                                    "Per-file qualifications recorded by the author",
+                                    &q_tip,
                                 );
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -4031,14 +4162,31 @@ impl App {
                 .cached_active_check_tally(&p.reference)
                 .latest_detail
                 .clone();
-            let (checks_lbl, checks_col, checks_hover) =
-                self.delivery_checks_badge(&p.reference, colors.muted);
-            let (peer_lbl, peer_col, peer_hover) =
-                self.peer_review_badge(&p.reference, &p.body, colors.muted);
-            let (human_lbl, human_col, human_hover) =
-                self.human_acceptance_badge(&p.reference, colors.muted);
-            let brief_drift = self.brief_drift_warning(&p.reference);
-            let (retired_prior, retired_details) = self.retired_prior_peer_passes(p);
+            let brief_drift_owned;
+            let brief_drift = match header {
+                Some(h) => h.brief_drift.as_deref(),
+                None => {
+                    brief_drift_owned = self.brief_drift_warning(&p.reference);
+                    brief_drift_owned.as_deref()
+                }
+            };
+            let (retired_prior, retired_details) = match header {
+                Some(h) => (h.retired_prior_passes, Arc::clone(&h.retired_prior_details)),
+                None => self.retired_prior_peer_passes(p),
+            };
+            let brief_rev = p
+                .briefs
+                .last()
+                .and_then(|&idx| self.records("work").get(idx))
+                .and_then(|rec| {
+                    let handle = inbox::handle(rec);
+                    revision(&handle).map(str::to_owned)
+                });
+            let snap_body_col = if ui.visuals().dark_mode {
+                Color32::from_rgb(0xD6, 0xDA, 0xE0)
+            } else {
+                colors.text
+            };
             let snap_max_h = (ui.available_height() - 6.0_f32).max(120.0_f32);
             egui::ScrollArea::vertical()
                 .id_salt(("single-archive-snapshot", &p.reference))
@@ -4055,7 +4203,7 @@ impl App {
                             eyebrow(ui, "PACKAGE SNAPSHOT");
                             ui.add_space(5.0_f32);
 
-                            if let Some(drift_msg) = &brief_drift {
+                            if let Some(drift_msg) = brief_drift {
                                 let wash = colors.wash(theme::ACCENT);
                                 let ink = colors.ink_on(theme::ACCENT, wash);
                                 egui::Frame::new()
@@ -4114,7 +4262,7 @@ impl App {
                                 ui.add_space(6.0_f32);
                             }
 
-                            // Supported Use excerpt
+                            // Supported Use (full wrapped text up to 480 chars before overflow link)
                             ui.label(design::semibold("Supported use", 11.5_f32).color(colors.muted));
                             ui.add_space(2.0_f32);
                             if use_text.is_empty() {
@@ -4124,15 +4272,30 @@ impl App {
                                         .color(colors.muted),
                                 );
                             } else {
-                                let excerpt = widgets::short_text(use_text, 240);
+                                let use_clipped = use_text.chars().count() > 480;
+                                let excerpt = if use_clipped {
+                                    widgets::short_text(use_text, 480)
+                                } else {
+                                    use_text.to_owned()
+                                };
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(excerpt)
                                             .size(12.0_f32)
-                                            .color(colors.text),
+                                            .color(snap_body_col),
                                     )
                                     .wrap(),
                                 );
+                                if use_clipped
+                                    && ui
+                                        .link(
+                                            RichText::new("Read full use & limits →")
+                                                .size(11.0_f32),
+                                        )
+                                        .clicked()
+                                {
+                                    snapshot_jump = Some(DrawerPane::UseAndLimits);
+                                }
                             }
 
                             // Per-file qualifications (surfaced inline even in single-file mode)
@@ -4163,7 +4326,7 @@ impl App {
                                         egui::Label::new(
                                             RichText::new(format!("• {q}"))
                                                 .size(11.5_f32)
-                                                .color(colors.text),
+                                                .color(snap_body_col),
                                         )
                                         .wrap(),
                                     );
@@ -4174,7 +4337,7 @@ impl App {
                             design::divider_h(ui);
                             ui.add_space(6.0_f32);
 
-                            // Open caveats
+                            // Open caveats: full wrapped text for first 3 caveats (zero 96-char truncation!)
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                 ui.label(
@@ -4199,25 +4362,22 @@ impl App {
                             });
                             if !open_items.is_empty() {
                                 ui.add_space(3.0_f32);
-                                for item in open_items.iter().take(2) {
+                                for item in open_items.iter().take(3) {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(format!(
-                                                "• {}",
-                                                widgets::short_text(item, 96)
-                                            ))
-                                            .size(11.5_f32)
-                                            .color(colors.text),
+                                            RichText::new(format!("• {item}"))
+                                                .size(11.5_f32)
+                                                .color(snap_body_col),
                                         )
                                         .wrap(),
                                     );
                                 }
-                                if open_items.len() > 2 {
+                                if open_items.len() > 3 {
                                     if ui
                                         .link(
                                             RichText::new(format!(
                                                 "+{} more in Use & limits →",
-                                                open_items.len() - 2
+                                                open_items.len() - 3
                                             ))
                                             .size(11.0_f32),
                                         )
@@ -4232,63 +4392,60 @@ impl App {
                             design::divider_h(ui);
                             ui.add_space(6.0_f32);
 
-                            // 3 strictly separate, non-masking verification signals
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                ui.label(
-                                    design::semibold("Checks", 11.5_f32).color(colors.muted),
-                                );
-                                if status_pill_button(
-                                    ui,
-                                    &checks_lbl,
-                                    checks_col,
-                                    false,
-                                    &checks_hover,
-                                ) {
-                                    snapshot_jump = Some(DrawerPane::ChecksAndReviews);
-                                }
-                            });
-                            ui.add_space(4.0_f32);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                ui.label(
-                                    design::semibold("Peer review", 11.5_f32).color(colors.muted),
-                                );
-                                if status_pill_button(ui, &peer_lbl, peer_col, false, &peer_hover) {
-                                    snapshot_jump = Some(DrawerPane::ChecksAndReviews);
-                                }
-                            });
-                            ui.add_space(4.0_f32);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                ui.label(
-                                    design::semibold("Human acceptance", 11.5_f32)
-                                        .color(colors.muted),
-                                );
-                                if status_pill_button(
-                                    ui,
-                                    &human_lbl,
-                                    human_col,
-                                    false,
-                                    &human_hover,
-                                ) {
-                                    snapshot_jump = Some(DrawerPane::ChecksAndReviews);
-                                }
-                            });
+                            // Byte-bound provenance footer (Checks/Peer/Human live permanently in Command Bar above)
                             if let Some(detail) = &latest_detail {
                                 if !detail.is_empty() {
-                                    ui.add_space(3.0_f32);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(widgets::short_text(detail, 120))
+                                            RichText::new(widgets::short_text(detail, 140))
                                                 .size(11.5_f32)
                                                 .color(colors.text),
                                         )
                                         .wrap(),
                                     );
+                                    ui.add_space(5.0_f32);
                                 }
                             }
-                            ui.add_space(6.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                if let Some(digest) =
+                                    file.digest.as_deref().or(p.digest.as_deref())
+                                {
+                                    let short_hash = digest
+                                        .strip_prefix("sha256:")
+                                        .unwrap_or(digest);
+                                    let preview = if short_hash.len() > 12 {
+                                        format!("sha256:{}…", &short_hash[..12])
+                                    } else {
+                                        format!("sha256:{short_hash}")
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(preview)
+                                                    .monospace()
+                                                    .size(10.5_f32)
+                                                    .color(colors.ink(TEAL)),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!("Click to copy full digest:\n{digest}"))
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(digest.to_owned());
+                                    }
+                                }
+                                if let Some(rev) = &brief_rev {
+                                    ui.label(
+                                        RichText::new(format!("· Brief r{rev}"))
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(colors.muted),
+                                    );
+                                }
+                            });
+                            ui.add_space(5.0_f32);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0_f32;
                                 if ui
@@ -4302,6 +4459,12 @@ impl App {
                                     .clicked()
                                 {
                                     snapshot_jump = Some(DrawerPane::UseAndLimits);
+                                }
+                                if ui
+                                    .link(RichText::new("Provenance →").size(11.0_f32))
+                                    .clicked()
+                                {
+                                    snapshot_jump = Some(DrawerPane::Provenance);
                                 }
                             });
                         });
@@ -4822,8 +4985,11 @@ impl App {
             .show(ui, |ui| {
                 let inner_top = ui.cursor().top();
                 ui.set_width(ui.available_width());
-                if let Some(h) = pane_height {
-                    ui.set_min_height((h - 2.0_f32).max(240.0_f32));
+                ui.spacing_mut().item_spacing.y = 0.0_f32;
+                let frame_inner_h = pane_height.map(|h| (h - 2.0_f32).max(200.0_f32));
+                if let Some(h) = frame_inner_h {
+                    ui.set_min_height(h);
+                    ui.set_max_height(h);
                 }
                 desk.selected = desk.selected.min(p.files.len().saturating_sub(1));
                 // Sync preview worker before drawing header so verified provenance, PDF detection & CAM probe are live.
@@ -5324,8 +5490,10 @@ impl App {
                 }
 
                 let file = &p.files[desk.selected];
-                let header_used = (ui.cursor().top() - inner_top).max(0.0_f32);
-                let stage_height = pane_height.map(|h| (h - header_used - 2.0_f32).max(220.0_f32));
+                let stage_height = frame_inner_h.map(|h| {
+                    let frame_bottom = inner_top + h;
+                    (frame_bottom - ui.cursor().top() - 2.0_f32).max(180.0_f32)
+                });
                 if let Some((path, reference)) = desk.inline.show(
                     ui,
                     &self.root,
@@ -6246,19 +6414,16 @@ fn drawer_tab_chip(
     });
     let hovered = resp.hovered() || resp.has_focus();
     if selected {
-        let fill = p.panel.lerp_to_gamma(p.selection, 0.60_f32);
-        ui.painter().rect(
-            rect,
-            egui::CornerRadius::same(5),
-            fill,
-            Stroke::new(0.85_f32, p.border.lerp_to_gamma(p.accent, 0.50_f32)),
-            egui::StrokeKind::Inside,
+        let fill = p.panel.lerp_to_gamma(
+            p.accent,
+            if dark { 0.18_f32 } else { 0.11_f32 },
         );
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(5), fill);
         let underline = egui::Rect::from_min_max(
             egui::pos2(rect.left() + 6.0_f32, rect.bottom() - 2.0_f32),
-            egui::pos2(rect.right() - 6.0_f32, rect.bottom() - 0.5_f32),
+            egui::pos2(rect.right() - 6.0_f32, rect.bottom()),
         );
-        ui.painter().rect_filled(underline, 1, p.accent);
+        ui.painter().rect_filled(underline, 1, p.ink_on(p.accent, fill));
     } else if hovered {
         ui.painter().rect(
             rect,

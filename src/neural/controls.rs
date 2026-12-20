@@ -222,6 +222,7 @@ fn supersede_pending_outbox_for_cancel(
 
 /// Call within the same transaction as the action causing the control change.
 /// Record the observed previous row without asserting who originally wrote it.
+/// Callers must notify runners (`runner::notify_control_change(root)`) after commit.
 pub fn change(
     db: &Connection,
     scope: &str,
@@ -267,14 +268,6 @@ pub fn change(
     }
     if state == "canceled" {
         supersede_pending_outbox_for_cancel(db, scope, &reference.handle(), reason)?;
-    }
-    if let Some(root) = db
-        .path()
-        .filter(|p| !p.is_empty())
-        .and_then(|p| std::path::Path::new(p).parent())
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        super::runner::notify_control_change(root);
     }
     Ok(reference)
 }

@@ -124,6 +124,13 @@ pub enum CallFilter {
     Cached,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SankeyMode {
+    #[default]
+    ByPurpose,
+    ByPersona,
+}
+
 /// Memoized filter results for the Calls & Quotas tab so steady-state frames do O(1) work.
 #[derive(Default)]
 pub struct CallFilterCache {
@@ -135,6 +142,26 @@ pub struct CallFilterCache {
     pub heights: Vec<f32>,
     pub prefix_y: Vec<f32>,
     pub prefix_dirty: bool,
+}
+
+/// Memoized settled geometry for the Persona Cost & Efficiency Constellation
+/// so idle, hover, and scroll frames skip the 28-iteration overlap-separation pass.
+#[derive(Default)]
+pub struct ConstellationLayoutCache {
+    pub rollup_seq: u64,
+    pub persona_count: usize,
+    pub size_bits: [u32; 2],
+    pub y_max: f64,
+    /// `(persona_idx, settled_offset, orig_offset, radius, color, cache_opt, cost_per_call)`
+    pub nodes: Vec<(
+        usize,
+        egui::Vec2,
+        egui::Vec2,
+        f32,
+        egui::Color32,
+        Option<f64>,
+        f64,
+    )>,
 }
 
 /// Actions emitted by the LLM API Tracker UI for its host (Stage or Library) to execute.
@@ -874,9 +901,11 @@ pub struct TrackerController {
     pub tab: TrackerTab,
     pub econ_tab: EconomicsSubTab,
     pub breakdown: BreakdownKind,
+    pub sankey_mode: SankeyMode,
     pub call_filter: CallFilter,
     pub call_search: String,
     pub call_filter_cache: CallFilterCache,
+    pub constellation_cache: ConstellationLayoutCache,
     pub model_search: String,
     /// Interactive cross-filter set by clicking an Account node in the Flow Ribbon or Accounts tab.
     pub filter_account: Option<String>,
@@ -938,6 +967,7 @@ pub struct TrackerController {
     quota_in_flight: bool,
     codex_account_in_flight: bool,
     colab_account_in_flight: bool,
+    colab_probe_started: Option<Instant>,
     vitals_in_flight: bool,
     last_scan: Option<Instant>,
     last_pricing_attempt: Option<Instant>,
@@ -1015,9 +1045,11 @@ impl TrackerController {
             tab: TrackerTab::Overview,
             econ_tab: EconomicsSubTab::Overview,
             breakdown: BreakdownKind::Tasks,
+            sankey_mode: SankeyMode::ByPurpose,
             call_filter: CallFilter::All,
             call_search: String::new(),
             call_filter_cache: CallFilterCache::default(),
+            constellation_cache: ConstellationLayoutCache::default(),
             model_search: String::new(),
             filter_account: None,
             filter_day_utc: None,
@@ -1068,6 +1100,7 @@ impl TrackerController {
             quota_in_flight: false,
             codex_account_in_flight: false,
             colab_account_in_flight: false,
+            colab_probe_started: None,
             vitals_in_flight: false,
             last_scan: None,
             last_pricing_attempt: None,
@@ -1203,6 +1236,32 @@ impl TrackerController {
             || !self.seen_colab_routes.is_empty()
             || !self.seen_colab_account_hashes.is_empty()
             || self.workspaces.iter().any(|w| w.is_colab_cli_configured)
+    }
+
+    pub fn is_colab_probe_in_flight(&self) -> bool {
+        self.colab_account_in_flight
+    }
+
+    pub fn colab_probe_elapsed_secs(&self) -> u64 {
+        self.colab_probe_started
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0)
+    }
+
+    /// True when a managed Google Colab runtime is locally live or live `colab usage`
+    /// reports active assignments / non-zero hourly CU burn.
+    pub fn is_colab_runtime_running(&self) -> bool {
+        if ai_personas::colab_cli::load_live_colab_state()
+            .is_some_and(|s| s.status.eq_ignore_ascii_case("running"))
+        {
+            return true;
+        }
+        self.colab_live.as_ref().is_some_and(|s| {
+            s.connected
+                && (s.active_assignments.is_some_and(|n| n > 0)
+                    || s.consumption_rate_hourly
+                        .is_some_and(|r| r.is_finite() && r > 0.0))
+        })
     }
 
     fn record_colab_workspace(&mut self, ws: &WorkspaceTelemetry) -> bool {
@@ -1495,6 +1554,7 @@ impl TrackerController {
                 }
                 WorkerEvent::ColabAccountLoaded(maybe_snap) => {
                     self.colab_account_in_flight = false;
+                    self.colab_probe_started = None;
                     self.last_colab_fetch = Some(Instant::now());
                     if let Some(mut snap) = maybe_snap {
                         if snap.connected {
@@ -1866,6 +1926,7 @@ impl TrackerController {
             return;
         }
         self.colab_account_in_flight = true;
+        self.colab_probe_started = Some(Instant::now());
         self.last_colab_fetch = Some(Instant::now());
         let active_route = self
             .current_workspace
@@ -2162,6 +2223,42 @@ fn normalize_unknown_usage_counts(
                     .unwrap_or((0, 0)),
                 _ => (0, 0),
             }
+        };
+        node.unreported_token_calls = ut;
+        node.unreported_cost_calls = uc;
+    }
+    for node in &mut rollup.flow_by_persona.accounts {
+        let (ut, uc) = if by_account.is_empty() {
+            (0, 0)
+        } else {
+            by_account
+                .get(node.id.as_str())
+                .copied()
+                .unwrap_or((0, 0))
+        };
+        node.unreported_token_calls = ut;
+        node.unreported_cost_calls = uc;
+    }
+    for node in &mut rollup.flow_by_persona.models {
+        let (ut, uc) = if by_flow_model.is_empty() {
+            (0, 0)
+        } else {
+            by_flow_model
+                .get(node.id.as_str())
+                .copied()
+                .unwrap_or((0, 0))
+        };
+        node.unreported_token_calls = ut;
+        node.unreported_cost_calls = uc;
+    }
+    for node in &mut rollup.flow_by_persona.purposes {
+        let (ut, uc) = if by_persona.is_empty() {
+            (0, 0)
+        } else {
+            node.actor_key
+                .as_ref()
+                .and_then(|a| by_persona.get(&(node.subtitle.clone(), a.clone())).copied())
+                .unwrap_or((0, 0))
         };
         node.unreported_token_calls = ut;
         node.unreported_cost_calls = uc;

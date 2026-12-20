@@ -196,7 +196,14 @@ pub(in crate::neural) fn origin(
         else {
             return Ok(None);
         };
-        let occurrences: i64 = db.query_row("SELECT count(*) FROM events e JOIN objects b ON e.digest=b.digest WHERE e.invocation=?1 AND e.kind='tool_result' AND json_extract(CAST(b.bytes AS TEXT),'$.operation')=?2", params![call, op["id"].as_str()], |r| r.get(0))?;
+        let occurrences: i64 = {
+            let mut stmt = db.prepare_cached(
+                "SELECT count(*) FROM events e JOIN objects b ON e.digest=b.digest
+                 WHERE e.invocation=?1 AND e.kind='tool_result'
+                   AND CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.operation') END=?2",
+            )?;
+            stmt.query_row(params![call, op["id"].as_str()], |r| r.get(0))?
+        };
         if occurrences != 1 || envelope["effect"].is_string() != crate::neural::tools::is_external(op["tool"].as_str().unwrap_or("")) {
             return Ok(None);
         }
@@ -209,7 +216,17 @@ pub(in crate::neural) fn origin(
             {
                 return Ok(None);
             }
-            let queued: Option<(i64,String)> = db.query_row("SELECT ordinal,operation FROM outbox WHERE id=?1 AND invocation=?2 AND actor=?3 AND work=?4 AND state='completed' AND 'object:'||result=?5", params![effect,call,owner,work,envelope["result"].as_str()], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let queued: Option<(i64, String)> = {
+                let mut stmt = db.prepare_cached(
+                    "SELECT ordinal,operation FROM outbox
+                     WHERE id=?1 AND invocation=?2 AND actor=?3 AND work=?4 AND state='completed' AND 'object:'||result=?5",
+                )?;
+                stmt.query_row(
+                    params![effect, call, owner, work, envelope["result"].as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+            };
             let Some((ordinal,digest)) = queued else { return Ok(None); };
             let command: Value = store::object(db, &digest)?;
             if command["id"] != op["id"] || command["tool"] != op["tool"] ||

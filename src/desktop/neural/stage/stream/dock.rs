@@ -5,7 +5,7 @@
 use super::super::super::{widgets, TEAL};
 use super::super::{
     clock,
-    model::{clip, PersonaNow},
+    model::{clip, NowState, PersonaNow},
     Action, Actions, Focus, View,
 };
 use super::{
@@ -27,7 +27,7 @@ use crate::desktop::{
     delta::{
         self,
         service::{DeltaService, Priority},
-        DeltaResult, DeltaVisual, FileRevision, FileRevisionLedger, RevisionSource,
+        ChangeKind, DeltaResult, DeltaVisual, FileRevision, FileRevisionLedger, RevisionSource,
     },
     design, theme,
 };
@@ -108,6 +108,7 @@ pub(crate) fn show_live_dock(
                         ui,
                         view,
                         state,
+                        timeline_state,
                         ledger,
                         delta_service,
                         focus,
@@ -129,7 +130,7 @@ pub(crate) fn show_live_dock(
                 .frame(
                     egui::Frame::new()
                         .fill(bg)
-                        .inner_margin(Margin::symmetric(14, 7)),
+                        .inner_margin(Margin::symmetric(12, 5)),
                 )
                 .show(ctx, |ui| {
                     let (_, body_rect) =
@@ -236,15 +237,47 @@ fn scoped_persona_revision_count(
 
 const LATEST_CHANGES_COLLAPSED_ID: &str = "stage-dock-latest-changes-collapsed";
 
-fn is_latest_changes_collapsed(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<bool>(egui::Id::new(LATEST_CHANGES_COLLAPSED_ID))
-            .unwrap_or(false)
-    })
+fn latest_changes_collapsed_override(ctx: &egui::Context) -> Option<bool> {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(LATEST_CHANGES_COLLAPSED_ID)))
 }
 
 fn set_latest_changes_collapsed(ctx: &egui::Context, collapsed: bool) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(LATEST_CHANGES_COLLAPSED_ID), collapsed));
+}
+
+/// Stationary 3-state Dock size segmented control rendered in invariant left-to-right
+/// order (`Ticker | Dock | Full`), highlighting ONLY the currently active mode.
+/// Note: callers lay out right-to-left (`Layout::right_to_left` or `Sides` right slot),
+/// so buttons are added in reverse order (`Full`, `Dock`, `Ticker`) to stay pixel-stationary.
+fn paint_dock_size_segmented_rtl(
+    ui: &mut Ui,
+    current_size: DockSize,
+    any_live: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> Option<DockSize> {
+    let active_tone = if any_live { TEAL } else { p.accent };
+    let mut picked: Option<DockSize> = None;
+    let items = [
+        (
+            DockSize::Expanded,
+            "Full",
+            "Expand Live Dock into Stage Canvas",
+        ),
+        (DockSize::Docked, "Dock", "Show resizable Always-Live Bottom Dock"),
+        (DockSize::Ticker, "Ticker", "Collapse to 34px bottom live ticker"),
+    ];
+    for (sz, label, tip) in items {
+        let active = current_size == sz;
+        if theater_pill_btn(ui, label, active, active_tone, p, dark)
+            .on_hover_text(tip)
+            .clicked()
+            && !active
+        {
+            picked = Some(sz);
+        }
+    }
+    picked
 }
 
 fn scoped_total_bps(ordered: &[&PersonaNow], state: &StreamMonitorState) -> f32 {
@@ -299,16 +332,10 @@ fn paint_live_overflow_header_pill(
         .clicked()
 }
 
+/// Preserve canonical Stage persona order so cards NEVER jump slots mid-stream
+/// when live drafts or phases transition.
 fn ordered_personas<'a>(view: &View<'a>) -> Vec<&'a PersonaNow> {
-    let mut ordered = scoped_personas(view);
-    ordered.sort_by(|a, b| {
-        (!a.state.is_live())
-            .cmp(&(!b.state.is_live()))
-            .then_with(|| a.live_draft.is_none().cmp(&b.live_draft.is_none()))
-            .then_with(|| a.state.cmp(&b.state))
-            .then_with(|| a.label.cmp(&b.label))
-    });
-    ordered
+    scoped_personas(view)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -316,6 +343,7 @@ fn show_ticker_bar(
     ui: &mut Ui,
     view: &View,
     state: &mut StreamMonitorState,
+    timeline_state: &mut super::super::timeline::State,
     ledger: &FileRevisionLedger,
     delta_service: &mut DeltaService,
     focus: &mut Focus,
@@ -339,8 +367,29 @@ fn show_ticker_bar(
     let rev_count = scoped_revision_count(view, ledger);
     let latest_rev = latest_scoped_revision(view, ledger);
     let flow_count = scoped_flow_count(view);
+    let (raw_log_ev_n, raw_log_err_n) =
+        super::super::timeline::raw_log_header_stats(view, timeline_state);
     let hottest_handoff = view.flow.hottest_for_work(view.scope_work);
-    let hottest_live = ordered.first().copied().filter(|pr| pr.state.is_live());
+    let hottest_live = ordered
+        .iter()
+        .copied()
+        .filter(|pr| pr.state.is_live())
+        .max_by(|a, b| {
+            let a_draft = a.live_reply.is_some()
+                || a.live_peer_text.is_some()
+                || a.live_reasoning.is_some()
+                || a.live_draft.is_some();
+            let b_draft = b.live_reply.is_some()
+                || b.live_peer_text.is_some()
+                || b.live_reasoning.is_some()
+                || b.live_draft.is_some();
+            let a_bps = state.trace(&a.id).map_or(0.0_f32, |t| t.bytes_per_sec);
+            let b_bps = state.trace(&b.id).map_or(0.0_f32, |t| t.bytes_per_sec);
+            a_draft
+                .cmp(&b_draft)
+                .then_with(|| a_bps.total_cmp(&b_bps))
+                .then_with(|| a.stream_bytes.cmp(&b.stream_bytes))
+        });
     let total_bps = scoped_total_bps(&ordered, state);
     let total_stream_bytes: u64 = ordered
         .iter()
@@ -352,7 +401,6 @@ fn show_ticker_bar(
         .map(|t| t.bytes_per_sec)
         .filter(|v| v.is_finite() && *v > 0.0_f32)
         .unwrap_or(0.0_f32);
-    let current_mode = state.mode;
     let total_w = ui.available_width();
     let ultra_tabs = total_w < 680.0_f32;
     let compact_tabs = total_w < 980.0_f32;
@@ -405,12 +453,24 @@ fn show_ticker_bar(
                 } else {
                     "Delta Sequence".to_owned()
                 };
-                let log_tab_lbl = if compact_tabs { "Log" } else { "Raw Log" };
+                let log_tab_lbl = if compact_tabs {
+                    if raw_log_ev_n > 0 {
+                        format!("Log ({raw_log_ev_n})")
+                    } else {
+                        "Log".to_owned()
+                    }
+                } else if raw_log_ev_n > 0 {
+                    format!("Raw Log ({raw_log_ev_n})")
+                } else {
+                    "Raw Log".to_owned()
+                };
 
+                // In collapsed Ticker mode, none of the dock body tabs are highlighted active;
+                // only `[Ticker]` in the stationary size control is highlighted active.
                 if dock_tab_btn(
                     ui,
                     live_tab_lbl,
-                    current_mode == DockMode::LiveAndChanges,
+                    false,
                     if any_live { TEAL } else { p.accent },
                     p,
                     dark,
@@ -421,47 +481,59 @@ fn show_ticker_bar(
                 {
                     left_open_mode = Some(DockMode::LiveAndChanges);
                 }
-                if dock_tab_btn(
-                    ui,
-                    &flow_tab_lbl,
-                    current_mode == DockMode::FlowAndOutputs,
-                    p.blue,
-                    p,
-                    dark,
-                    bg,
-                )
-                .on_hover_text("Open interactive Signal-Flow Relay & Command Output Inspector")
-                .clicked()
+                if dock_tab_btn(ui, &flow_tab_lbl, false, p.blue, p, dark, bg)
+                    .on_hover_text("Open interactive Signal-Flow Relay & Turn Inspector")
+                    .clicked()
                 {
                     left_open_mode = Some(DockMode::FlowAndOutputs);
                 }
-                if dock_tab_btn(
-                    ui,
-                    &delta_tab_lbl,
-                    current_mode == DockMode::DeltaSequence,
-                    p.amber,
-                    p,
-                    dark,
-                    bg,
-                )
-                .on_hover_text("Open visual Delta Sequence filmstrip")
-                .clicked()
+                if dock_tab_btn(ui, &delta_tab_lbl, false, p.amber, p, dark, bg)
+                    .on_hover_text("Open visual Delta Sequence filmstrip")
+                    .clicked()
                 {
                     left_open_mode = Some(DockMode::DeltaSequence);
                 }
-                if dock_tab_btn(
-                    ui,
-                    log_tab_lbl,
-                    current_mode == DockMode::RawLog,
-                    p.muted,
-                    p,
-                    dark,
-                    bg,
-                )
-                .on_hover_text("Open Raw Activity Log")
-                .clicked()
+                if dock_tab_btn(ui, &log_tab_lbl, false, p.muted, p, dark, bg)
+                    .on_hover_text("Open Raw Activity Log")
+                    .clicked()
                 {
                     left_open_mode = Some(DockMode::RawLog);
+                }
+                if raw_log_err_n > 0 && ui.available_width() >= 48.0_f32 {
+                    let err_fill = widgets::dual_wash(p, dark, CORAL);
+                    let err_ink = p.ink_on(CORAL, err_fill);
+                    let err_lbl = format!("{raw_log_err_n} err");
+                    let eg = WidgetText::from(design::mono_bold(&err_lbl, 9.2_f32).color(err_ink))
+                        .into_galley(
+                            ui,
+                            Some(TextWrapMode::Extend),
+                            f32::INFINITY,
+                            TextStyle::Small,
+                        );
+                    let esz = eg.size();
+                    let (er, eresp) = ui.allocate_exact_size(
+                        vec2((esz.x + 10.0_f32).ceil(), 17.0_f32),
+                        Sense::click(),
+                    );
+                    ui.painter().rect(
+                        er,
+                        CornerRadius::same(6),
+                        err_fill,
+                        Stroke::new(0.75_f32, widgets::dual_border(p, dark, CORAL)),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().galley(
+                        pos2(er.center().x - esz.x * 0.5_f32, er.center().y - esz.y * 0.5_f32),
+                        eg,
+                        err_ink,
+                    );
+                    if eresp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(format!("{raw_log_err_n} errors in Raw Log · Click to inspect"))
+                        .clicked()
+                    {
+                        left_open_mode = Some(DockMode::RawLog);
+                    }
                 }
 
                 // Vertical divider between tabs and live snippet
@@ -586,26 +658,26 @@ fn show_ticker_bar(
                         left_open_mode = Some(DockMode::LiveAndChanges);
                     }
 
-                    let snippet_text = if let Some(draft) = person
-                        .live_draft
+                    let active_text = person
+                        .live_reply
                         .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        live_tail_one_line(draft, 54)
-                    } else if let Some((chip_txt, _)) = format_tool_activity_chip(person, 54) {
+                        .or(person.live_peer_text.as_deref())
+                        .or(person.live_reasoning.as_deref())
+                        .or(person.live_draft.as_deref())
+                        .filter(|s| !s.trim().is_empty());
+                    let snippet_text = if let Some(draft) = active_text {
+                        live_tail_one_line(draft, 240)
+                    } else if let Some((chip_txt, _)) = format_tool_activity_chip(person, 240) {
                         strip_workspace_prefixes(&chip_txt, view.root)
                     } else if !person.doing.trim().is_empty() {
-                        let cleaned = sanitize_single_line_preview(
-                            &strip_workspace_prefixes(person.doing.trim(), view.root),
-                        );
-                        clip(&cleaned, 54)
+                        sanitize_single_line_preview(&strip_workspace_prefixes(
+                            person.doing.trim(),
+                            view.root,
+                        ))
                     } else {
                         person.state.label().to_owned()
                     };
-                    let is_streaming_draft = person
-                        .live_draft
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty());
+                    let is_streaming_draft = active_text.is_some();
                     let snip_resp = if is_streaming_draft {
                         let mut job = egui::text::LayoutJob::default();
                         job.append(
@@ -670,10 +742,10 @@ fn show_ticker_bar(
                 } else if prefer_handoff {
                     if let Some(hh) = hottest_handoff {
                         let from_lbl = actor_display_name(view, &hh.from, false);
-                        let to_lbl = if view.model.persona(&hh.to).is_some() {
-                            view.model.label(&hh.to).to_owned()
+                        let to_lbl = if hh.to == "*" {
+                            "Everyone".to_owned()
                         } else {
-                            hh.to.clone()
+                            actor_display_name(view, &hh.to, false)
                         };
                         let from_hue = actor_tone(view, &hh.from, false, p);
                         let (dot_r, _) =
@@ -684,7 +756,12 @@ fn show_ticker_bar(
                         let clean_snip = sanitize_single_line_preview(
                             &strip_workspace_prefixes(&hh.snippet, view.root),
                         );
-                        let body_txt = format!("· {}", clip(&clean_snip, 54));
+                        let ts_prefix = if hh.created > 0 {
+                            format!("{} · ", clock(hh.created))
+                        } else {
+                            String::new()
+                        };
+                        let body_txt = format!("· {ts_prefix}{clean_snip}");
                         let r1 = ui
                             .add(
                                 egui::Label::new(
@@ -776,7 +853,12 @@ fn show_ticker_bar(
                     ));
                     let badge = rev.rev_badge();
                     let short_name = elide_filename_middle_chars(rev.short_name(), 28);
-                    let label_txt = format!("{short_name} {badge} · {}", clip(&headline, 54));
+                    let ts_prefix = if rev.created > 0 {
+                        format!("{} · ", clock(rev.created))
+                    } else {
+                        String::new()
+                    };
+                    let label_txt = format!("{short_name} {badge} · {ts_prefix}{headline}");
                     let lbl_resp = ui
                         .add(
                             egui::Label::new(
@@ -815,25 +897,11 @@ fn show_ticker_bar(
                 }
             },
             |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0_f32;
-                if theater_pill_btn(ui, "Expand ↗", false, p.accent, p, dark)
-                    .on_hover_text("Expand Live Dock to full Stage view")
-                    .clicked()
+                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                if let Some(sz) =
+                    paint_dock_size_segmented_rtl(ui, DockSize::Ticker, any_live, p, dark)
                 {
-                    right_size = Some(DockSize::Expanded);
-                }
-                if theater_pill_btn(
-                    ui,
-                    "▴ Dock",
-                    true,
-                    if any_live { TEAL } else { p.accent },
-                    p,
-                    dark,
-                )
-                .on_hover_text("Restore Always-Live Bottom Dock")
-                .clicked()
-                {
-                    right_size = Some(DockSize::Docked);
+                    right_size = Some(sz);
                 }
             },
         );
@@ -936,7 +1004,7 @@ fn show_live_dock_body(
     // clip left-side tabs & status inside the guaranteed remaining `left_w` so left
     // tabs and right buttons can NEVER overlap even on narrow viewports (`780×560`).
     let hdr_bar_w = ui.available_width().max(200.0_f32);
-    let hdr_bar_h = 26.0_f32;
+    let hdr_bar_h = 24.0_f32;
     let mut inline_persona_chips = false;
 
     let mut next_mode: Option<DockMode> = None;
@@ -954,34 +1022,15 @@ fn show_live_dock_body(
             ui.set_width(hdr_bar_w);
             ui.set_min_height(hdr_bar_h);
             ui.set_max_height(hdr_bar_h);
-            ui.spacing_mut().item_spacing.x = 5.0_f32;
+            ui.spacing_mut().item_spacing.x = 4.0_f32;
 
-            if in_central_panel {
-                if theater_pill_btn(ui, "Ticker ▾", false, p.muted, p, dark)
-                    .on_hover_text("Minimize to 34px bottom ticker")
-                    .clicked()
-                {
-                    next_size = Some(DockSize::Ticker);
-                }
-                if theater_pill_btn(ui, "↙ Dock", true, p.accent, p, dark)
-                    .on_hover_text("Return dock to bottom strip & show Stage Canvas")
-                    .clicked()
-                {
-                    next_size = Some(DockSize::Docked);
-                }
+            let current_sz = if in_central_panel {
+                DockSize::Expanded
             } else {
-                if theater_pill_btn(ui, "Expand ↗", false, p.accent, p, dark)
-                    .on_hover_text("Expand Live Dock into Stage Canvas (no popup)")
-                    .clicked()
-                {
-                    next_size = Some(DockSize::Expanded);
-                }
-                if theater_pill_btn(ui, "Ticker ▾", false, p.muted, p, dark)
-                    .on_hover_text("Collapse to 34px bottom live ticker")
-                    .clicked()
-                {
-                    next_size = Some(DockSize::Ticker);
-                }
+                DockSize::Docked
+            };
+            if let Some(sz) = paint_dock_size_segmented_rtl(ui, current_sz, any_live, p, dark) {
+                next_size = Some(sz);
             }
 
             // Secondary mode filter/order pills only when the bar has enough breathing room.
@@ -1192,67 +1241,63 @@ fn show_live_dock_body(
                             next_mode = Some(DockMode::RawLog);
                         }
 
-                        // Live throughput / flow / visual changes meta readout when space remains
-                        let meta_min_w = if live_n > 0 { 76.0_f32 } else { 112.0_f32 };
+                        // Live throughput / flow / error meta readout (zero duplicate counts or boss jargon!)
+                        let meta_min_w = if live_n > 0 { 76.0_f32 } else { 96.0_f32 };
                         if ui.available_width() >= meta_min_w {
-                            let (status_meta, status_col) =
+                            let status_meta_opt: Option<(String, Color32)> =
                                 if live_n > 0 && total_bps > 0.0_f32 {
-                                    (
+                                    Some((
                                         format!(
                                             "{live_n} live · {}",
                                             format_rate(total_bps.max(1.0_f32))
                                         ),
                                         p.ink_on(TEAL, bg),
-                                    )
+                                    ))
                                 } else if live_n > 0 {
-                                    (format!("{live_n} live"), p.ink_on(TEAL, bg))
+                                    Some((format!("{live_n} live"), p.ink_on(TEAL, bg)))
                                 } else if state.mode == DockMode::FlowAndOutputs {
-                                    (
+                                    let ops_n = view.flow.total_commands;
+                                    let txt = if ops_n > 0 {
                                         format!(
-                                            "{} cmd · {} pass",
-                                            view.flow.total_commands, view.flow.total_passing
-                                        ),
-                                        p.ink_on(p.blue, bg),
-                                    )
-                                } else if state.mode == DockMode::RawLog {
-                                    let (ev_n, err_n) = (raw_log_ev_n, raw_log_err_n);
-                                    let ev_word = if ev_n == 1 { "event" } else { "events" };
-                                    if err_n > 0 {
-                                        let err_word = if err_n == 1 { "error" } else { "errors" };
-                                        (
-                                            format!("{ev_n} {ev_word} · {err_n} {err_word}"),
-                                            p.ink_on(CORAL, bg),
+                                            "{scoped_flow_n} {} · {ops_n} {}",
+                                            if scoped_flow_n == 1 { "exchange" } else { "exchanges" },
+                                            if ops_n == 1 { "op" } else { "ops" }
                                         )
                                     } else {
-                                        (format!("{ev_n} {ev_word}"), p.muted)
-                                    }
-                                } else if scoped_rev_count > 0 {
-                                    (
                                         format!(
-                                            "{scoped_rev_count} visual {}",
-                                            if scoped_rev_count == 1 {
-                                                "change"
-                                            } else {
-                                                "changes"
-                                            }
-                                        ),
-                                        p.muted,
-                                    )
+                                            "{scoped_flow_n} {}",
+                                            if scoped_flow_n == 1 { "exchange" } else { "exchanges" }
+                                        )
+                                    };
+                                    Some((txt, p.ink_on(p.blue, bg)))
+                                } else if state.mode == DockMode::RawLog {
+                                    (raw_log_err_n > 0).then(|| {
+                                        let err_word =
+                                            if raw_log_err_n == 1 { "error" } else { "errors" };
+                                        (
+                                            format!("{raw_log_err_n} {err_word}"),
+                                            p.ink_on(CORAL, bg),
+                                        )
+                                    })
+                                } else if state.mode == DockMode::LiveAndChanges {
+                                    None
                                 } else if ordered.len() == 1 {
-                                    ("1 mind · quiet".to_owned(), p.muted)
+                                    Some(("1 mind · quiet".to_owned(), p.muted))
                                 } else {
-                                    (format!("{} minds · quiet", ordered.len()), p.muted)
+                                    Some((format!("{} minds · quiet", ordered.len()), p.muted))
                                 };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(status_meta)
-                                        .monospace()
-                                        .size(10.0_f32)
-                                        .color(status_col),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
+                            if let Some((status_meta, status_col)) = status_meta_opt {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(status_meta)
+                                            .monospace()
+                                            .size(10.0_f32)
+                                            .color(status_col),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            }
                         }
 
                         // Inline persona filter chips when wide in DeltaSequence
@@ -1278,6 +1323,7 @@ fn show_live_dock_body(
                                 scoped_rev_count,
                                 &delta_persona_items,
                                 false,
+                                true,
                                 p,
                                 dark,
                             ) {
@@ -1338,6 +1384,7 @@ fn show_live_dock_body(
                         scoped_rev_count,
                         &delta_persona_items,
                         hdr_bar_w < 780.0_f32,
+                        true,
                         p,
                         dark,
                     );
@@ -1348,7 +1395,7 @@ fn show_live_dock_body(
         }
     }
 
-    ui.add_space(5.0_f32);
+    ui.add_space(3.0_f32);
 
     match state.mode {
         DockMode::LiveAndChanges => {
@@ -1813,14 +1860,6 @@ impl LatestChangeSourceTag {
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Shared => "Shared",
-            Self::Asset => "Asset",
-            Self::SharedAndAsset => "Shared + Asset",
-        }
-    }
-
     fn tooltip_label(self) -> &'static str {
         match self {
             Self::Shared => "Shared workspace",
@@ -1828,14 +1867,80 @@ impl LatestChangeSourceTag {
             Self::SharedAndAsset => "Shared workspace + Registered asset",
         }
     }
+}
 
-    fn tone(self, p: theme::Palette) -> Color32 {
-        match self {
-            Self::Shared => p.blue,
-            Self::Asset => p.amber,
-            Self::SharedAndAsset => TEAL,
+fn is_noop_metadata_change(rev: &FileRevision) -> bool {
+    rev.change_kind == ChangeKind::MetadataOnly
+        || (rev.previous.is_some() && rev.byte_delta() == Some(0))
+}
+
+fn paint_shared_pause_pill(
+    ui: &mut Ui,
+    reason: &str,
+    ts: Option<i64>,
+    root: &Path,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let cleaned = sanitize_single_line_preview(&strip_workspace_prefixes(reason, root));
+    let pill_txt = match ts {
+        Some(t) => format!("Paused · {} · {}", clip(&cleaned, 44), clock(t)),
+        None => format!("Paused · {}", clip(&cleaned, 48)),
+    };
+    let pf = widgets::dual_wash(p, dark, p.amber);
+    let pi = p.ink_on(p.amber, pf);
+    let pg = WidgetText::from(design::mono_bold(&pill_txt, 9.0_f32).color(pi)).into_galley(
+        ui,
+        Some(TextWrapMode::Truncate),
+        (ui.available_width() - 8.0_f32).max(60.0_f32),
+        TextStyle::Small,
+    );
+    let psz = pg.size();
+    let (pr, presp) =
+        ui.allocate_exact_size(vec2((psz.x + 10.0_f32).ceil(), 15.0_f32), Sense::hover());
+    ui.painter().rect(
+        pr,
+        CornerRadius::same(6),
+        pf,
+        Stroke::new(0.7_f32, widgets::dual_border(p, dark, p.amber)),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(
+            pr.center().x - psz.x * 0.5_f32,
+            pr.center().y - psz.y * 0.5_f32,
+        ),
+        pg,
+        pi,
+    );
+    presp.on_hover_text(format!("All minds paused · {reason}"));
+}
+
+fn compute_shared_pause<'a>(visible: &[&'a PersonaNow]) -> Option<(&'a str, Option<i64>)> {
+    if visible.len() < 2 {
+        return None;
+    }
+    let mut shared_reason: Option<&'a str> = None;
+    let mut latest_ts: Option<i64> = None;
+    for &pr in visible {
+        if pr.state != NowState::Paused {
+            return None;
+        }
+        let reason = pr
+            .pause_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())?;
+        match shared_reason {
+            None => shared_reason = Some(reason),
+            Some(prev) if prev.eq_ignore_ascii_case(reason) => {}
+            Some(_) => return None,
+        }
+        if let Some(ts) = pr.paused_at.filter(|&t| t > 0) {
+            latest_ts = Some(latest_ts.map_or(ts, |prev| prev.max(ts)));
         }
     }
+    shared_reason.map(|r| (r, latest_ts))
 }
 
 struct LatestChangeCard<'a> {
@@ -1929,7 +2034,13 @@ fn collapse_latest_change_pairs<'a>(
         }
     }
 
-    (cards, merged_pairs)
+    // Prioritize real content diffs ahead of `0 B` metadata no-ops while preserving recency within each tier.
+    let (mut real_diffs, noop_diffs): (Vec<_>, Vec<_>) = cards
+        .into_iter()
+        .partition(|c| !is_noop_metadata_change(c.rev));
+    real_diffs.extend(noop_diffs);
+
+    (real_diffs, merged_pairs)
 }
 
 fn measure_delta_micro_pill_w(ui: &Ui, text: &str) -> f32 {
@@ -2167,8 +2278,6 @@ fn paint_latest_change_card(
 
     let (fmt_tag, fmt_tone) = widgets::format_pill(&rev.current.path);
     let rev_badge = rev.rev_badge();
-    let src_label = card.source_tag.label();
-    let src_tone = card.source_tag.tone(p);
     let ts_label = format_change_timestamp(rev.created, now_unix);
     let headline = revision_headline_text(rev, delta.as_deref());
 
@@ -2193,7 +2302,8 @@ fn paint_latest_change_card(
                     ui.set_max_height(inner_h);
                     ui.spacing_mut().item_spacing.y = gap_y;
 
-                    // Row 1 (20px): Persona dot + name + format pill + rev_badge + source tag | timestamp
+                    // Row 1 (20px): Persona dot + name + format pill + rev_badge | timestamp
+                    // (storage origin `Asset`/`Shared` lives cleanly in hover tooltip!).
                     egui::Sides::new()
                         .height(row1_h)
                         .spacing(6.0_f32)
@@ -2219,61 +2329,15 @@ fn paint_latest_change_card(
                                 };
                                 let fmt_w = measure_delta_micro_pill_w(ui, fmt_tag);
                                 let rev_w = measure_delta_micro_pill_w(ui, &rev_badge);
-                                let src_w = measure_delta_micro_pill_w(ui, src_label);
                                 let rem_after_dot = ui.available_width();
-
-                                let (show_rev_pill, show_src_pill, eff_src_label): (
-                                    bool,
-                                    bool,
-                                    String,
-                                ) = {
-                                    let full_w = fmt_w + rev_w + src_w + 10.5_f32;
-                                    let combined_w = fmt_w + src_w + 7.0_f32;
-                                    match card.source_tag {
-                                        LatestChangeSourceTag::Shared
-                                        | LatestChangeSourceTag::Asset => {
-                                            if rem_after_dot - full_w >= 54.0_f32 {
-                                                (true, true, src_label.to_owned())
-                                            } else if rem_after_dot - combined_w >= 54.0_f32 {
-                                                (false, true, src_label.to_owned())
-                                            } else {
-                                                (false, false, String::new())
-                                            }
-                                        }
-                                        LatestChangeSourceTag::SharedAndAsset => {
-                                            if rem_after_dot - full_w >= 56.0_f32 {
-                                                (true, true, src_label.to_owned())
-                                            } else if rem_after_dot - combined_w >= 54.0_f32 {
-                                                (false, true, src_label.to_owned())
-                                            } else {
-                                                let compact_src = "Shared+";
-                                                let compact_src_w =
-                                                    measure_delta_micro_pill_w(ui, compact_src);
-                                                if rem_after_dot
-                                                    - (fmt_w + compact_src_w + 7.0_f32)
-                                                    >= 54.0_f32
-                                                {
-                                                    (false, true, compact_src.to_owned())
-                                                } else {
-                                                    (false, false, String::new())
-                                                }
-                                            }
-                                        }
-                                    }
-                                };
-                                let eff_src_w = if !show_src_pill {
-                                    0.0_f32
-                                } else if eff_src_label == src_label {
-                                    src_w
-                                } else {
-                                    measure_delta_micro_pill_w(ui, &eff_src_label)
-                                };
+                                let show_rev_pill =
+                                    rem_after_dot - (fmt_w + rev_w + 7.0_f32) >= 48.0_f32;
                                 let pills_reserve = fmt_w
                                     + if show_rev_pill { rev_w + 3.5_f32 } else { 0.0_f32 }
-                                    + if show_src_pill { eff_src_w + 3.5_f32 } else { 0.0_f32 }
                                     + 3.5_f32;
-                                let name_cap = (rem_after_dot - pills_reserve)
-                                    .max(48.0_f32.min((rem_after_dot - fmt_w - 3.5_f32).max(28.0_f32)));
+                                let name_cap = (rem_after_dot - pills_reserve).max(
+                                    44.0_f32.min((rem_after_dot - fmt_w - 3.5_f32).max(28.0_f32)),
+                                );
                                 paint_bounded_change_label(
                                     ui,
                                     design::medium(name_disp, 11.0_f32).color(p.text),
@@ -2285,9 +2349,6 @@ fn paint_latest_change_card(
                                 paint_delta_micro_pill(ui, fmt_tag, fmt_tone, p);
                                 if show_rev_pill {
                                     paint_delta_micro_pill(ui, &rev_badge, p.muted, p);
-                                }
-                                if show_src_pill {
-                                    paint_delta_micro_pill(ui, &eff_src_label, src_tone, p);
                                 }
                             },
                             |ui| {
@@ -2351,7 +2412,39 @@ fn paint_latest_change_card(
                             },
                         );
 
-                    // Row 4 (16px): Plain-English delta headline truncated cleanly
+                    // Row 4 (16px): Avoid duplicating line-1 diff text already visible inside the preview box!
+                    let preview_shows_lines = delta.as_deref().is_some_and(|d| {
+                        matches!(d.visual, DeltaVisual::Code(_) | DeltaVisual::Document(_))
+                    });
+                    let subtitle = if preview_shows_lines
+                        || headline.starts_with('+')
+                        || headline.starts_with('-')
+                    {
+                        let size_part = rev
+                            .current
+                            .bytes
+                            .map(format_bytes)
+                            .unwrap_or_default();
+                        let line_part = delta.as_deref().and_then(|d| match &d.visual {
+                            DeltaVisual::Code(c) if c.added_lines + c.removed_lines > 0 => {
+                                Some(format!("+{} −{} lines", c.added_lines, c.removed_lines))
+                            }
+                            DeltaVisual::Document(doc)
+                                if doc.added_lines + doc.removed_lines > 0 =>
+                            {
+                                Some(format!("+{} −{} lines", doc.added_lines, doc.removed_lines))
+                            }
+                            _ => None,
+                        });
+                        match (size_part.is_empty(), line_part) {
+                            (false, Some(lp)) => format!("{size_part} · {lp} · Click to inspect"),
+                            (false, None) => format!("{size_part} · Click to inspect diff"),
+                            (true, Some(lp)) => format!("{lp} · Click to inspect"),
+                            (true, None) => "Click to inspect diff".to_owned(),
+                        }
+                    } else {
+                        headline.clone()
+                    };
                     ui.allocate_ui_with_layout(
                         vec2(inner_w, row4_h),
                         egui::Layout::left_to_right(Align::Center),
@@ -2359,7 +2452,7 @@ fn paint_latest_change_card(
                             ui.set_width(inner_w);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&headline).size(11.0_f32).color(p.muted),
+                                    RichText::new(&subtitle).size(10.5_f32).color(p.muted),
                                 )
                                 .truncate()
                                 .selectable(false),
@@ -2444,7 +2537,10 @@ fn show_mode_live_and_changes(
     } else {
         ordered.to_vec()
     };
-    let (latest_cards, merged_pairs): (Vec<LatestChangeCard<'_>>, usize) = {
+    let _ = scoped_rev_count;
+    let shared_pause = compute_shared_pause(&visible);
+    let shared_pause_reason = shared_pause.map(|(r, _)| r);
+    let (latest_cards, _merged_pairs): (Vec<LatestChangeCard<'_>>, usize) = {
         let cache_hit = state.latest_changes_cache.as_ref().is_some_and(|c| {
             c.ledger_gen == ledger.generation
                 && c.revisions_len == ledger.revisions.len()
@@ -2452,10 +2548,10 @@ fn show_mode_live_and_changes(
         });
         if !cache_hit {
             let raw_latest_revs: Vec<&FileRevision> = match view.scope_work {
-                Some(wid) => ledger.latest_for_work(wid, 48),
-                None => ledger.latest_revisions(48),
+                Some(wid) => ledger.latest_for_work(wid, usize::MAX),
+                None => ledger.latest_revisions(usize::MAX),
             };
-            let (cards, merged_pairs) = collapse_latest_change_pairs(&raw_latest_revs, 24);
+            let (cards, merged_pairs) = collapse_latest_change_pairs(&raw_latest_revs, usize::MAX);
             let entries = cards
                 .iter()
                 .map(|card| CachedLatestChangeEntry {
@@ -2491,9 +2587,8 @@ fn show_mode_live_and_changes(
             (cards, cache.merged_pairs)
         }
     };
-    let latest_changes_count = scoped_rev_count
-        .saturating_sub(merged_pairs)
-        .max(latest_cards.len());
+    // Exact count invariant: `visible + hidden_left + hidden_right == latest_changes_count`.
+    let latest_changes_count = latest_cards.len();
     let active_selected_rev = selected_rev_id.or(state.selected_delta_rev);
 
     if visible.is_empty() && latest_cards.is_empty() {
@@ -2512,27 +2607,30 @@ fn show_mode_live_and_changes(
         ui.available_height().max(1.0_f32)
     };
     let live_n = visible.iter().filter(|pr| pr.state.is_live()).count();
-    let total_bps = scoped_total_bps(&visible, state);
     let use_split = avail_w >= 960.0_f32 && !latest_cards.is_empty() && !visible.is_empty();
     let mut card_interactions: Vec<(String, MindCardInteraction)> = Vec::new();
 
     if use_split {
-        let changes_collapsed = is_latest_changes_collapsed(ui.ctx());
-        let mut toggle_changes_collapsed = false;
         let sep_w = 11.0_f32;
         let collapsed_rail_w = 34.0_f32;
+        let usable_split_w = (avail_w - sep_w).max(520.0_f32);
+        let all_changes_noop = !latest_cards.is_empty()
+            && latest_cards.iter().all(|c| is_noop_metadata_change(c.rev));
+        // Priority for all 4 living minds: auto-tuck `CHANGES` to its sleek rail when all diffs
+        // are `0 B` metadata no-ops OR when split width is too tight to show all 4 minds + CHANGES.
+        let four_minds_min_w = 4.0_f32 * 184.0_f32 + 3.0_f32 * 8.0_f32 + 4.0_f32; // 764px
+        let default_collapse = all_changes_noop
+            || (visible.len() == 4 && usable_split_w < four_minds_min_w + 188.0_f32);
+        let changes_collapsed =
+            latest_changes_collapsed_override(ui.ctx()).unwrap_or(default_collapse);
+        let mut toggle_changes_collapsed = false;
         let (left_w, right_w) = if changes_collapsed {
             let lw = (avail_w - sep_w - collapsed_rail_w).max(320.0_f32);
             (lw, (avail_w - lw - sep_w).max(28.0_f32))
         } else {
-            let usable_split_w = (avail_w - sep_w).max(520.0_f32);
             let card_count = visible.len().max(live_n);
             let left_frac = if card_count >= 4 {
-                if live_n >= 4 {
-                    0.72_f32
-                } else {
-                    0.70_f32
-                }
+                0.76_f32
             } else if card_count == 3 {
                 if live_n >= 3 {
                     0.70_f32
@@ -2544,12 +2642,18 @@ fn show_mode_live_and_changes(
             } else {
                 0.54_f32
             };
-            let right_min = if card_count >= 3 { 258.0_f32 } else { 268.0_f32 };
+            let right_min = if card_count >= 4 {
+                188.0_f32
+            } else if card_count == 3 {
+                232.0_f32
+            } else {
+                256.0_f32
+            };
             let target_cols = card_count.clamp(1, 4);
-            let per_card_target = if target_cols >= 4 { 200.0_f32 } else { 208.0_f32 };
+            let per_card_target = if target_cols >= 4 { 184.0_f32 } else { 204.0_f32 };
             let cards_min_left = (target_cols as f32) * per_card_target
                 + (target_cols.saturating_sub(1) as f32) * 8.0_f32
-                + 10.0_f32;
+                + 4.0_f32;
             let max_left = (usable_split_w - right_min).max(320.0_f32);
             let base_left = usable_split_w * left_frac;
             let desired_left = if cards_min_left <= max_left {
@@ -2561,7 +2665,7 @@ fn show_mode_live_and_changes(
             let rw = (usable_split_w - lw).max(180.0_f32);
             (lw, rw)
         };
-        let sub_hdr_h = 20.0_f32;
+        let sub_hdr_h = 16.0_f32;
         let mut jump_to_sequence = false;
 
         ui.allocate_ui_with_layout(
@@ -2570,7 +2674,7 @@ fn show_mode_live_and_changes(
             |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0_f32;
 
-                // Left pane: Adaptive live-weighted Live Persona Streams (up to ~95% when Latest Changes collapsed)
+                // Left pane: Adaptive live-weighted Mind Streams (fits all 4 minds simultaneously!)
                 ui.allocate_ui_with_layout(
                     vec2(left_w, avail_h),
                     egui::Layout::top_down(Align::Min),
@@ -2578,15 +2682,15 @@ fn show_mode_live_and_changes(
                         ui.set_width(left_w);
                         ui.set_min_height(avail_h);
                         ui.set_max_height(avail_h);
-                        ui.spacing_mut().item_spacing.y = 4.0_f32;
+                        ui.spacing_mut().item_spacing.y = 2.0_f32;
 
-                        let est_pane_scroll_h = (avail_h - sub_hdr_h - 4.0_f32).max(0.0_f32);
+                        let est_pane_scroll_h = (avail_h - sub_hdr_h - 2.0_f32).max(0.0_f32);
                         let expanded_vgrid = in_central_panel && est_pane_scroll_h >= 320.0_f32;
-                        let expanded_cols: usize = if visible.len() >= 4 && left_w >= 818.0_f32 {
+                        let expanded_cols: usize = if visible.len() >= 4 && left_w >= 764.0_f32 {
                             4
-                        } else if visible.len() >= 3 && left_w >= 614.0_f32 {
+                        } else if visible.len() >= 3 && left_w >= 572.0_f32 {
                             3
-                        } else if visible.len() >= 2 && left_w >= 410.0_f32 {
+                        } else if visible.len() >= 2 && left_w >= 380.0_f32 {
                             2
                         } else {
                             1
@@ -2637,7 +2741,7 @@ fn show_mode_live_and_changes(
                             avail_w: left_w,
                             desired_start: minds_saved_start,
                             anchor_to_end: false,
-                            min_card_w: 196.0_f32,
+                            min_card_w: 184.0_f32,
                             max_card_w: minds_max_w,
                             gap: minds_gap,
                             edge_pad_x: minds_edge_pad,
@@ -2665,14 +2769,10 @@ fn show_mode_live_and_changes(
                                 ui,
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                    let minds_lbl = if live_n > 0 && total_bps > 0.0_f32 {
-                                        format!(
-                                            "LIVE MINDS · {} · {}",
-                                            visible.len(),
-                                            format_rate(total_bps.max(1.0_f32))
-                                        )
-                                    } else {
+                                    let minds_lbl = if live_n > 0 {
                                         format!("LIVE MINDS · {}", visible.len())
+                                    } else {
+                                        format!("MINDS · {}", visible.len())
                                     };
                                     ui.label(
                                         design::mono_bold(minds_lbl, 9.5_f32)
@@ -2683,6 +2783,10 @@ fn show_mode_live_and_changes(
                                                 p.muted
                                             }),
                                     );
+                                    // Deduplicated dock-level shared pause pill (replaces 4× coral card banners!)
+                                    if let Some((reason, ts)) = shared_pause {
+                                        paint_shared_pause_pill(ui, reason, ts, view.root, p, dark);
+                                    }
                                 },
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0_f32;
@@ -2707,6 +2811,12 @@ fn show_mode_live_and_changes(
                                         if minds_win.hidden_right > 0 {
                                             let r_lbl = if hidden_live_right > 0 {
                                                 format!("+{hidden_live_right} live ›")
+                                            } else if minds_win.hidden_right == 1 {
+                                                if let Some(hidden_p) = visible.get(minds_vis_end) {
+                                                    format!("+1: {} ›", clip(&hidden_p.label, 12))
+                                                } else {
+                                                    "+1 more ›".to_owned()
+                                                }
                                             } else if left_w < 380.0_f32 {
                                                 format!("+{} ›", minds_win.hidden_right)
                                             } else {
@@ -2772,7 +2882,7 @@ fn show_mode_live_and_changes(
                                 - gap_x * cols.saturating_sub(1) as f32)
                                 / cols.max(1) as f32)
                                 .floor()
-                                .max(196.0_f32);
+                                .max(184.0_f32);
                             let mut vscroll = egui::ScrollArea::vertical()
                                 .id_salt("stage-live-minds-expanded-vscroll")
                                 .max_height(pane_scroll_h)
@@ -2820,6 +2930,7 @@ fn show_mode_live_and_changes(
                                                 rev_cnt,
                                                 Some(delta_service),
                                                 pref,
+                                                shared_pause_reason,
                                                 card_w,
                                                 card_h,
                                                 true,
@@ -2838,7 +2949,7 @@ fn show_mode_live_and_changes(
                                 d.insert_temp(expanded_voff_id, vscroll_out.state.offset.y);
                             });
                         } else {
-                            let card_h = (pane_scroll_h - 4.0_f32).max(80.0_f32).min(pane_scroll_h);
+                            let card_h = (pane_scroll_h - 1.0_f32).max(80.0_f32).min(pane_scroll_h);
                             let card_w = minds_win.card_w;
                             let card_expanded = in_central_panel && card_h >= 196.0_f32;
                             let strip_rect = Rect::from_min_size(
@@ -2885,6 +2996,7 @@ fn show_mode_live_and_changes(
                                             rev_cnt,
                                             Some(delta_service),
                                             pref,
+                                            shared_pause_reason,
                                             card_w,
                                             card_h,
                                             card_expanded,
@@ -3026,9 +3138,9 @@ fn show_mode_live_and_changes(
                             ui.set_width(right_w);
                             ui.set_min_height(avail_h);
                             ui.set_max_height(avail_h);
-                            ui.spacing_mut().item_spacing.y = 4.0_f32;
+                            ui.spacing_mut().item_spacing.y = 2.0_f32;
 
-                            let est_changes_h = (avail_h - sub_hdr_h - 4.0_f32).max(0.0_f32);
+                            let est_changes_h = (avail_h - sub_hdr_h - 2.0_f32).max(0.0_f32);
                             let changes_vgrid = in_central_panel && est_changes_h >= 360.0_f32;
                             let changes_gap = 8.0_f32;
                             let changes_edge_pad = 2.0_f32;
@@ -3044,7 +3156,7 @@ fn show_mode_live_and_changes(
                                 avail_w: right_w,
                                 desired_start: changes_saved_start,
                                 anchor_to_end: false,
-                                min_card_w: 216.0_f32,
+                                min_card_w: 184.0_f32,
                                 max_card_w: 420.0_f32,
                                 gap: changes_gap,
                                 edge_pad_x: changes_edge_pad,
@@ -3213,36 +3325,45 @@ fn show_mode_live_and_changes(
                                     / cols.max(1) as f32)
                                     .max(180.0_f32);
                                 let card_h = 176.0_f32;
-                                egui::ScrollArea::vertical()
-                                    .id_salt("stage-latest-changes-expanded-vscroll")
-                                    .max_height(pane_scroll_h)
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        ui.spacing_mut().item_spacing.y = 8.0_f32;
-                                        for chunk in latest_cards.chunks(cols.max(1)) {
-                                            ui.horizontal_top(|ui| {
-                                                ui.spacing_mut().item_spacing.x = gap_x;
-                                                for card in chunk {
-                                                    paint_latest_change_card(
-                                                        ui,
-                                                        view,
-                                                        card,
-                                                        delta_service,
-                                                        card.is_selected(active_selected_rev),
-                                                        card_w,
-                                                        card_h,
-                                                        now_unix,
-                                                        focus,
-                                                        output,
-                                                        p,
-                                                        dark,
-                                                    );
+                                let total_rows = latest_cards.len().div_ceil(cols.max(1));
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 8.0_f32;
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("stage-latest-changes-expanded-vscroll")
+                                        .max_height(pane_scroll_h)
+                                        .auto_shrink([false, false])
+                                        .show_rows(ui, card_h, total_rows, |ui, row_range| {
+                                            for row_idx in row_range {
+                                                let start = row_idx.saturating_mul(cols.max(1));
+                                                let end =
+                                                    (start + cols.max(1)).min(latest_cards.len());
+                                                if start >= end {
+                                                    continue;
                                                 }
-                                            });
-                                        }
-                                    });
+                                                ui.horizontal_top(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = gap_x;
+                                                    for card in &latest_cards[start..end] {
+                                                        paint_latest_change_card(
+                                                            ui,
+                                                            view,
+                                                            card,
+                                                            delta_service,
+                                                            card.is_selected(active_selected_rev),
+                                                            card_w,
+                                                            card_h,
+                                                            now_unix,
+                                                            focus,
+                                                            output,
+                                                            p,
+                                                            dark,
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                        });
+                                });
                             } else {
-                                let card_h = (pane_scroll_h - 4.0_f32).max(0.0_f32);
+                                let card_h = (pane_scroll_h - 1.0_f32).max(0.0_f32);
                                 let card_w = changes_win.card_w;
                                 let vis_end = changes_win
                                     .start_idx
@@ -3398,15 +3519,7 @@ fn show_mode_live_and_changes(
                 .show(
                     ui,
                     |ui| {
-                        let lbl = if total_bps > 0.0_f32 {
-                            format!(
-                                "LIVE MINDS · {} · {}",
-                                visible.len(),
-                                format_rate(total_bps.max(1.0_f32))
-                            )
-                        } else {
-                            format!("LIVE MINDS · {}", visible.len())
-                        };
+                        let lbl = format!("LIVE MINDS · {}", visible.len());
                         ui.label(
                             design::mono_bold(lbl, 9.5_f32)
                                 .extra_letter_spacing(0.8_f32)
@@ -3464,6 +3577,7 @@ fn show_mode_live_and_changes(
                                 rev_cnt,
                                 Some(delta_service),
                                 pref,
+                                shared_pause_reason,
                                 mind_card_w,
                                 card_h,
                                 true,
@@ -3490,27 +3604,45 @@ fn show_mode_live_and_changes(
                         .extra_letter_spacing(0.8_f32)
                         .color(p.ink_on(p.amber, bg)),
                     );
-                    for chunk in latest_cards.chunks(delta_cols.max(1)) {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap_x;
-                            for card in chunk {
-                                paint_latest_change_card(
-                                    ui,
-                                    view,
-                                    card,
-                                    delta_service,
-                                    card.is_selected(active_selected_rev),
-                                    delta_card_w,
-                                    delta_card_h,
-                                    now_unix,
-                                    focus,
-                                    output,
-                                    p,
-                                    dark,
-                                );
-                            }
-                        });
-                    }
+                    let total_delta_rows = latest_cards.len().div_ceil(delta_cols.max(1));
+                    let delta_grid_h = ((total_delta_rows as f32) * (delta_card_h + 8.0_f32))
+                        .min(scroll_h.max(200.0_f32));
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0_f32;
+                        egui::ScrollArea::vertical()
+                            .id_salt("stage-live-unified-delta-rows")
+                            .max_height(delta_grid_h)
+                            .auto_shrink([false, true])
+                            .show_rows(ui, delta_card_h, total_delta_rows, |ui, row_range| {
+                                for row_idx in row_range {
+                                    let start = row_idx.saturating_mul(delta_cols.max(1));
+                                    let end =
+                                        (start + delta_cols.max(1)).min(latest_cards.len());
+                                    if start >= end {
+                                        continue;
+                                    }
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap_x;
+                                        for card in &latest_cards[start..end] {
+                                            paint_latest_change_card(
+                                                ui,
+                                                view,
+                                                card,
+                                                delta_service,
+                                                card.is_selected(active_selected_rev),
+                                                delta_card_w,
+                                                delta_card_h,
+                                                now_unix,
+                                                focus,
+                                                output,
+                                                p,
+                                                dark,
+                                            );
+                                        }
+                                    });
+                                }
+                            });
+                    });
                 }
             });
         ui.ctx().data_mut(|d| {
@@ -3535,11 +3667,7 @@ fn show_mode_live_and_changes(
     } else {
         404.0_f32
     };
-    let unified_min_w = if latest_cards.is_empty() {
-        196.0_f32
-    } else {
-        216.0_f32
-    };
+    let unified_min_w = 184.0_f32;
     let unified_win_id = egui::Id::new((
         "stage-live-unified-start",
         view.scope_work,
@@ -3572,7 +3700,7 @@ fn show_mode_live_and_changes(
         .filter(|&(i, pr)| pr.state.is_live() && i >= unified_vis_end)
         .count();
 
-    if unified_win.hidden_left > 0 || unified_win.hidden_right > 0 {
+    if unified_win.hidden_left > 0 || unified_win.hidden_right > 0 || shared_pause.is_some() {
         let nav_tone = if visible.is_empty() {
             p.amber
         } else if any_live {
@@ -3583,17 +3711,24 @@ fn show_mode_live_and_changes(
         let hdr_title = if visible.is_empty() {
             format!("LATEST CHANGES · {latest_changes_count}")
         } else if latest_cards.is_empty() {
-            format!("LIVE MINDS · {}", visible.len())
-        } else {
+            if any_live {
+                format!("LIVE MINDS · {}", visible.len())
+            } else {
+                format!("MINDS · {}", visible.len())
+            }
+        } else if any_live {
             format!("LIVE ({}) · CHANGES ({latest_changes_count})", visible.len())
+        } else {
+            format!("MINDS ({}) · CHANGES ({latest_changes_count})", visible.len())
         };
         egui::Sides::new()
-            .height(18.0_f32)
+            .height(16.0_f32)
             .spacing(6.0_f32)
             .shrink_left()
             .show(
                 ui,
                 |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
                     ui.label(
                         design::mono_bold(hdr_title, 9.5_f32)
                             .extra_letter_spacing(0.8_f32)
@@ -3605,6 +3740,9 @@ fn show_mode_live_and_changes(
                                 p.muted
                             }),
                     );
+                    if let Some((reason, ts)) = shared_pause {
+                        paint_shared_pause_pill(ui, reason, ts, view.root, p, dark);
+                    }
                 },
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0_f32;
@@ -3654,11 +3792,11 @@ fn show_mode_live_and_changes(
                     }
                 },
             );
-        ui.add_space(4.0_f32);
+        ui.add_space(2.0_f32);
     }
 
     let strip_h = ui.available_height().max(1.0_f32);
-    let card_h = (strip_h - 4.0_f32).max(80.0_f32).min(strip_h);
+    let card_h = (strip_h - 1.0_f32).max(80.0_f32).min(strip_h);
     let card_w = unified_win.card_w;
     let strip_rect = Rect::from_min_size(ui.cursor().min, vec2(avail_w, strip_h));
 
@@ -3690,6 +3828,7 @@ fn show_mode_live_and_changes(
                         rev_cnt,
                         Some(delta_service),
                         pref,
+                        shared_pause_reason,
                         card_w,
                         card_h,
                         false,

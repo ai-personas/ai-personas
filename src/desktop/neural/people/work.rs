@@ -553,7 +553,7 @@ impl App {
             } else if paused_open_activities > 0 {
                 format!("{paused_open_activities} paused")
             } else {
-                "idle".to_owned()
+                "quiet".to_owned()
             };
             (format!("{open_activities} open"), sub)
         } else if total_activities > 0 {
@@ -602,10 +602,18 @@ impl App {
         let dev_val = counted(decisions_count as u64, "decision", "decisions");
         let mut dev_sub_parts = Vec::new();
         if open_questions > 0 {
-            dev_sub_parts.push(format!("{open_questions}Q"));
+            dev_sub_parts.push(counted(
+                open_questions as u64,
+                "open question",
+                "open questions",
+            ));
         }
         if trials_count > 0 {
-            dev_sub_parts.push(format!("{trials_count}Δ"));
+            dev_sub_parts.push(counted(
+                trials_count as u64,
+                "character shift",
+                "character shifts",
+            ));
         }
         let dev_sub = dev_sub_parts.join(" · ");
         let dev_tint = if open_questions > 0 || trials_count > 0 {
@@ -1066,6 +1074,22 @@ impl App {
                     }
                 }
             }
+            let scoped_part = (!self.work.is_empty())
+                .then(|| other.iter().copied().find(|p| s(p, "work") == self.work))
+                .flatten();
+            let scoped_cont = scoped_part
+                .map(|p| s(&p["continuation"], "kind"))
+                .unwrap_or("");
+            let any_waiting = other.iter().any(|p| {
+                p["departure"].is_null()
+                    && p["closed_by_activity"].is_null()
+                    && matches!(s(&p["continuation"], "kind"), "wait" | "waiting")
+            });
+            let any_stopped = other.iter().any(|p| {
+                p["departure"].is_null()
+                    && p["closed_by_activity"].is_null()
+                    && s(&p["continuation"], "kind") == "stop"
+            });
             let (badge_label, badge_tint, badge_tip) = if matches!(
                 self.runner_observation,
                 RunnerObservation::Unavailable { .. }
@@ -1093,9 +1117,33 @@ impl App {
                     p.amber,
                     "Scheduling is currently paused on this persona’s active scope",
                 )
+            } else if scoped_cont == "stop" {
+                (
+                    "☾ Stopped · stays asleep",
+                    p.muted,
+                    "Stopped on this task · messages alone won't wake a stopped persona",
+                )
+            } else if matches!(scoped_cont, "wait" | "waiting") {
+                (
+                    "◔ Waiting on this task",
+                    theme::ACCENT,
+                    "Waiting on an explicit trigger or human reply in the scoped task",
+                )
+            } else if any_waiting {
+                (
+                    "◔ Waiting",
+                    theme::ACCENT,
+                    "Waiting on a recorded trigger in an open activity",
+                )
+            } else if any_stopped {
+                (
+                    "☾ Stopped · stays asleep",
+                    p.muted,
+                    "Explicitly stopped · stays asleep until woken on a task",
+                )
             } else {
                 (
-                    "Idle",
+                    "Quiet · no active run",
                     p.muted,
                     "No active runner work observed right now",
                 )
@@ -1104,6 +1152,16 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                 ui.label(design::caption("Live work", p.muted));
                 status_pill(ui, badge_label, badge_tint, false, badge_tip);
+                if other.len() > 1 && !self.work.is_empty() {
+                    ui.label(
+                        RichText::new(format!(
+                            "· 0 active · {}",
+                            counted((other.len() - 1) as u64, "other work", "other works")
+                        ))
+                        .size(11.0_f32)
+                        .color(p.muted),
+                    );
+                }
             });
             ui.add_space(3.0_f32);
         } else {
@@ -1441,7 +1499,13 @@ impl App {
             return;
         }
         let p = theme::palette(ui);
-        let heading = format!("Latest deliveries by {person_name}");
+        let shows_other_works = !self.work.is_empty()
+            && recent.iter().any(|d| s(&d["body"], "work") != self.work);
+        let heading = if shows_other_works {
+            format!("Latest deliveries by {person_name} · All works")
+        } else {
+            format!("Latest deliveries by {person_name}")
+        };
         let all_label = if ui.available_width() >= 500.0_f32 {
             format!("Delivered packages ({}) →", owned_delivery_indices.len())
         } else {

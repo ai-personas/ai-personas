@@ -11,10 +11,26 @@ mod mind_card;
 mod prose;
 
 pub(crate) use dock::{paint_hscroll_overflow_controls, show_live_dock, HScrollOverflowSpec};
+#[allow(unused_imports)]
 pub(crate) use prose::{
     paint_cadence_wave, paint_live_snippet_line, paint_micro_cadence_spark, paint_phase_stepper,
     paint_streaming_draft_well, paint_tool_trail,
 };
+
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) fn paint_cadence_wave_bars_only(
+    ui: &mut Ui,
+    trace: Option<&PersonaStreamTrace>,
+    person: &PersonaNow,
+    hue: Color32,
+    time: f64,
+    width: f32,
+    height: f32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    prose::paint_cadence_wave_bars_only(ui, trace, person, hue, time, width, height, p, dark);
+}
 
 use self::dock::LatestChangeSourceTag;
 use super::super::{widgets, TEAL};
@@ -79,11 +95,23 @@ impl MindPhase {
         {
             Some(Self::Acting)
         } else if person.state == NowState::Thinking {
-            if person.live_draft.is_some()
-                && person
-                    .active_phase_detail
+            let has_outward = person
+                .live_reply
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || person
+                    .live_peer_text
                     .as_deref()
-                    .is_none_or(|d| d == "Streaming response")
+                    .is_some_and(|s| !s.trim().is_empty())
+                || person.live_kind == Some(ai_personas::neural::live::LivePreviewKind::PeerMessage)
+                || matches!(
+                    person.active_phase_detail.as_deref(),
+                    Some("Streaming response" | "Composing" | "To Peer")
+                );
+            if has_outward
+                || (person.live_draft.is_some()
+                    && person.live_reasoning.is_none()
+                    && person.active_phase_detail.is_none())
             {
                 Some(Self::Composing)
             } else {
@@ -451,53 +479,80 @@ pub(super) enum CardStripKind {
 enum FlowKindFilter {
     #[default]
     All,
-    Commands,
-    Passing,
-    Responses,
-    Reviews,
-    Agreements,
+    Dialogue,
+    Invites,
+    CraftAndOps,
+    Deliveries,
+    Compass,
 }
 
 impl FlowKindFilter {
     const ALL: [Self; 6] = [
         Self::All,
-        Self::Commands,
-        Self::Passing,
-        Self::Responses,
-        Self::Reviews,
-        Self::Agreements,
+        Self::Dialogue,
+        Self::Invites,
+        Self::CraftAndOps,
+        Self::Deliveries,
+        Self::Compass,
     ];
 
     fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Commands => "Commands",
-            Self::Passing => "Passing",
-            Self::Responses => "Responses",
-            Self::Reviews => "Reviews",
-            Self::Agreements => "Agreements",
+            Self::Dialogue => "Dialogue",
+            Self::Invites => "Invites",
+            Self::CraftAndOps => "Craft & Ops",
+            Self::Deliveries => "Deliveries",
+            Self::Compass => "Compass",
         }
     }
 
     fn short_label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Commands => "Cmd",
-            Self::Passing => "Pass",
-            Self::Responses => "Resp",
-            Self::Reviews => "Rev",
-            Self::Agreements => "Agree",
+            Self::Dialogue => "Talk",
+            Self::Invites => "Invites",
+            Self::CraftAndOps => "Craft",
+            Self::Deliveries => "Deliv",
+            Self::Compass => "Compass",
         }
     }
 
     fn matches(self, relay: &FlowRelay) -> bool {
         match self {
             Self::All => true,
-            Self::Commands => relay.kind == FlowRelayKind::Command,
-            Self::Passing => !relay.is_self_loop,
-            Self::Responses => relay.response.is_some(),
-            Self::Reviews => matches!(relay.kind, FlowRelayKind::Review | FlowRelayKind::Delivery),
-            Self::Agreements => relay.kind == FlowRelayKind::Agreement,
+            Self::Dialogue => {
+                relay.kind == FlowRelayKind::Message
+                    || relay.response.as_ref().is_some_and(|r| {
+                        r.reply
+                            .as_deref()
+                            .is_some_and(|txt| !txt.trim().is_empty())
+                    })
+            }
+            Self::Invites => matches!(relay.kind, FlowRelayKind::Handoff | FlowRelayKind::Agreement),
+            Self::CraftAndOps => {
+                matches!(relay.kind, FlowRelayKind::Command | FlowRelayKind::FileHandoff)
+            }
+            Self::Deliveries => {
+                matches!(relay.kind, FlowRelayKind::Delivery | FlowRelayKind::Review)
+            }
+            Self::Compass => {
+                relay.kind == FlowRelayKind::Agreement
+                    || relay.response.as_ref().is_some_and(|r| {
+                        r.appraisal_choice
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                            || r.maintenance_summary
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty())
+                            || r.next_model_summary
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty())
+                            || r.stance_effect
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty())
+                    })
+            }
         }
     }
 }
@@ -807,10 +862,15 @@ impl StreamMonitorState {
             if !p.state.is_live() {
                 return false;
             }
-            let has_draft = p
-                .live_draft
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
+            let has_draft = [
+                p.live_draft.as_deref(),
+                p.live_reasoning.as_deref(),
+                p.live_peer_text.as_deref(),
+                p.live_reply.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|s| !s.trim().is_empty());
             let recent_bytes = self
                 .personas
                 .get(p.id.as_str())
@@ -982,32 +1042,142 @@ fn short_target_leaf(target: &str) -> &str {
     fmt::short_path_leaf(target)
 }
 
-fn format_tool_activity_chip(person: &PersonaNow, max_total_chars: usize) -> Option<(String, String)> {
-    let active_tool = person
+/// Map internal RPC tool names (e.g. `asset.save`, `result.deliver`, `peer.respond`)
+/// into crisp past-tense human studio craft verbs for Mind Card tool trails.
+pub(super) fn human_tool_verb(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed {
+        "asset.save" => "Saved file".to_owned(),
+        "asset.read" => "Read file".to_owned(),
+        "asset.list" => "Listed files".to_owned(),
+        "asset.delete" | "asset.retire" => "Retired file".to_owned(),
+        "result.deliver" => "Delivered".to_owned(),
+        "result.review" => "Reviewed".to_owned(),
+        "result.verify" | "result.check" => "Checked".to_owned(),
+        "peer.message" => "Messaged peer".to_owned(),
+        "peer.respond" => "Replied to peer".to_owned(),
+        "peer.invite" => "Invited peer".to_owned(),
+        "persona.initialize" => "Forged M0".to_owned(),
+        "persona.maintain" | "persona.update" => "Tuned compass".to_owned(),
+        "workspace.write" | "file.write" => "Wrote file".to_owned(),
+        "workspace.read" | "file.read" => "Read file".to_owned(),
+        "workspace.edit" | "file.edit" => "Edited file".to_owned(),
+        "workspace.list" | "file.list" => "Listed workspace".to_owned(),
+        "command.run" | "shell.run" | "exec" => "Ran command".to_owned(),
+        "agreement.propose" => "Proposed compact".to_owned(),
+        "agreement.respond" => "Answered compact".to_owned(),
+        "outcome.create" | "outcome.update" => "Updated outcome".to_owned(),
+        other => {
+            if let Some((_, tail)) = other.rsplit_once('.') {
+                let words = tail.replace('_', " ");
+                let mut chars = words.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => other.to_owned(),
+                }
+            } else {
+                other.to_owned()
+            }
+        }
+    }
+}
+
+/// Active present-participle studio verb for an in-flight tool call.
+pub(super) fn human_tool_verb_active(raw: &str, queued: bool) -> String {
+    let trimmed = raw.trim();
+    if queued {
+        return format!("Queued {}", human_tool_verb(trimmed).to_ascii_lowercase());
+    }
+    match trimmed {
+        "asset.save" => "Saving file".to_owned(),
+        "asset.read" => "Reading file".to_owned(),
+        "asset.list" => "Listing files".to_owned(),
+        "result.deliver" => "Delivering".to_owned(),
+        "result.review" => "Reviewing".to_owned(),
+        "result.verify" | "result.check" => "Checking".to_owned(),
+        "peer.message" => "Messaging peer".to_owned(),
+        "peer.respond" => "Replying to peer".to_owned(),
+        "peer.invite" => "Inviting peer".to_owned(),
+        "persona.initialize" => "Forging M0".to_owned(),
+        "persona.maintain" | "persona.update" => "Tuning compass".to_owned(),
+        "workspace.write" | "file.write" => "Writing file".to_owned(),
+        "workspace.read" | "file.read" => "Reading file".to_owned(),
+        "workspace.edit" | "file.edit" => "Editing file".to_owned(),
+        "command.run" | "shell.run" | "exec" => "Running command".to_owned(),
+        "agreement.propose" => "Proposing compact".to_owned(),
+        "agreement.respond" => "Answering compact".to_owned(),
+        "outcome.create" | "outcome.update" => "Updating outcome".to_owned(),
+        other => format!("Running {}", human_tool_verb(other)),
+    }
+}
+
+/// Word-boundary string clipping that never slices mid-word (`Data integrit...`, `Git-ba...`).
+pub(super) fn clip_words(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let max_chars = max_chars.max(8);
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let budget = max_chars.saturating_sub(1);
+    let mut byte_end = trimmed.len();
+    for (idx, (bi, _)) in trimmed.char_indices().enumerate() {
+        if idx == budget {
+            byte_end = bi;
+            break;
+        }
+    }
+    let slice = &trimmed[..byte_end];
+    let clean = if let Some((head, _)) = slice.rsplit_once(char::is_whitespace) {
+        let h = head.trim_end_matches([
+            '…', ',', ';', ':', '.', '—', '–', '-', '(', '[', '"', '\'', ' ',
+        ]);
+        if !h.is_empty() && h.chars().count() >= 4 {
+            h
+        } else {
+            slice.trim_end()
+        }
+    } else {
+        slice.trim_end()
+    };
+    format!("{clean}…")
+}
+
+/// Active tool chip strictly for real in-flight tools (`person.tool.is_some()`),
+/// never falling back to `active_phase_detail` (`"Streaming decision"`).
+pub(super) fn format_active_tool_only_chip(
+    person: &PersonaNow,
+    max_total_chars: usize,
+) -> Option<(String, String)> {
+    let tool = person
         .tool
         .as_deref()
         .map(str::trim)
-        .filter(|t| !t.is_empty());
+        .filter(|t| !t.is_empty())?;
     let target_raw = person
         .tool_target
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty());
+    let verb = human_tool_verb_active(tool, person.tool_queued);
+    let (label, tip) = if let Some(tgt) = target_raw {
+        let leaf = short_target_leaf(tgt);
+        let combined = format!("{verb} · {leaf}");
+        (
+            clip_words(&combined, max_total_chars),
+            format!("{verb} ({tool})\nTarget: {tgt}"),
+        )
+    } else {
+        (
+            clip_words(&verb, max_total_chars),
+            format!("{verb} ({tool})"),
+        )
+    };
+    Some((label, tip))
+}
 
-    if let Some(tool) = active_tool {
-        let verb = if person.tool_queued { "Queued" } else { "Running" };
-        let (label, tip) = if let Some(tgt) = target_raw {
-            let leaf = short_target_leaf(tgt);
-            let combined = format!("{verb} {tool} · {leaf}");
-            (
-                clip(&combined, max_total_chars),
-                format!("{verb} {tool}\nTarget: {tgt}"),
-            )
-        } else {
-            let combined = format!("{verb} {tool}");
-            (clip(&combined, max_total_chars), format!("{verb} tool: {tool}"))
-        };
-        return Some((label, tip));
+fn format_tool_activity_chip(person: &PersonaNow, max_total_chars: usize) -> Option<(String, String)> {
+    if let Some(chip) = format_active_tool_only_chip(person, max_total_chars) {
+        return Some(chip);
     }
 
     if person.state.is_live() {
@@ -1017,7 +1187,7 @@ fn format_tool_activity_chip(person: &PersonaNow, max_total_chars: usize) -> Opt
             .map(str::trim)
             .filter(|d| !d.is_empty())
         {
-            return Some((clip(detail, max_total_chars), detail.to_owned()));
+            return Some((clip_words(detail, max_total_chars), detail.to_owned()));
         }
     }
     None
@@ -1115,6 +1285,7 @@ pub(super) fn paint_filter_chip(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_persona_filter_chips(
     ui: &mut Ui,
     view: &View,
@@ -1122,20 +1293,34 @@ fn paint_persona_filter_chips(
     total_count: usize,
     items: &[(String, String, usize)],
     compact: bool,
+    show_all_chip: bool,
     p: theme::Palette,
     dark: bool,
 ) -> Option<Option<String>> {
     let mut picked: Option<Option<String>> = None;
-    let all_active = current_filter.is_none();
-    let all_lbl = if compact {
-        "All".to_owned()
-    } else {
-        format!("All ({total_count})")
-    };
-    if paint_filter_chip(ui, &all_lbl, all_active, p.accent, None, p, dark).clicked()
-        && !all_active
-    {
-        picked = Some(None);
+    if show_all_chip {
+        let all_active = current_filter.is_none();
+        let all_lbl = if compact {
+            "All".to_owned()
+        } else {
+            format!("All ({total_count})")
+        };
+        if paint_filter_chip(ui, &all_lbl, all_active, p.accent, None, p, dark).clicked()
+            && !all_active
+        {
+            picked = Some(None);
+        }
+    } else if !compact {
+        ui.add(
+            egui::Label::new(
+                RichText::new("Involving:")
+                    .monospace()
+                    .size(9.6_f32)
+                    .color(p.muted),
+            )
+            .extend()
+            .selectable(false),
+        );
     }
     let name_cap = if compact { 8 } else { 14 };
     for (pid, label, cnt) in items {
@@ -1646,8 +1831,9 @@ fn trim_before_ellipsis(s: &str) -> &str {
     }
 }
 
-/// Character-capped middle elision for filenames that preserves `.ext` and avoids
-/// producing `….ext` / `....` (4-dot truncation).
+/// Character-capped middle elision for filenames that preserves `.ext`, prefers
+/// snapping to `-`/`_` token boundaries instead of ugly single-letter fragments
+/// (`03-refined-r…ation.md` → `03-refined…md`), and avoids `….ext` / `....`.
 pub(crate) fn elide_filename_middle_chars(filename: &str, max_chars: usize) -> String {
     let max_chars = max_chars.max(4);
     if filename.chars().count() <= max_chars {
@@ -1657,19 +1843,24 @@ pub(crate) fn elide_filename_middle_chars(filename: &str, max_chars: usize) -> S
     let stem_chars: Vec<char> = stem.chars().collect();
     let ext_len = ext.chars().count();
 
-    if !ext.is_empty() && max_chars >= ext_len + 3 && stem_chars.len() >= 3 {
-        let tail_n = if max_chars >= ext_len + 9 && stem_chars.len() >= 6 {
-            2
+    if !ext.is_empty() && max_chars >= ext_len + 4 && stem_chars.len() >= 4 {
+        let prefix_budget = max_chars.saturating_sub(ext_len + 1).max(2);
+        let raw_prefix: String = stem_chars.iter().take(prefix_budget).collect();
+        // Snap prefix back to a `-`/`_` token boundary if we only lose <= 4 chars
+        // (prevents dangling single-letter stubs like `03-refined-r…`).
+        let snapped_prefix = if let Some(sep_idx) = raw_prefix.rfind(['-', '_']) {
+            let kept = &raw_prefix[..sep_idx];
+            let tail_stub_len = raw_prefix[sep_idx + 1..].chars().count();
+            if kept.chars().count() >= 4 && tail_stub_len <= 4 {
+                kept
+            } else {
+                raw_prefix.as_str()
+            }
         } else {
-            1
+            raw_prefix.as_str()
         };
-        let prefix_budget = max_chars.saturating_sub(ext_len + tail_n + 1).max(1);
-        let prefix_raw: String = stem_chars.iter().take(prefix_budget).collect();
-        let prefix = trim_before_ellipsis(&prefix_raw);
-        let tail: String = stem_chars[stem_chars.len().saturating_sub(tail_n)..]
-            .iter()
-            .collect();
-        return format!("{prefix}…{tail}{ext}");
+        let prefix = trim_before_ellipsis(snapped_prefix);
+        return format!("{prefix}…{ext}");
     }
 
     let chars: Vec<char> = filename.chars().collect();

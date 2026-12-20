@@ -21,7 +21,7 @@ pub(super) mod control;
 pub(super) use control::Subject;
 mod encounter;
 
-pub(super) const REPLAY_PROJECTION: u64 = 18;
+pub(super) const REPLAY_PROJECTION: u64 = 19;
 
 /// Deterministic wire key order for isolated assessment arms: place shared
 /// case fields (`output_meanings`, `situation`, `resources`) FIRST so all arms
@@ -32,7 +32,6 @@ pub(crate) fn arm_data_order(data: &Value) -> Vec<String> {
         "output_meanings",
         "situation",
         "resources",
-        "character",
         "compass",
     ];
     let Some(fields) = data.as_object() else {
@@ -409,7 +408,7 @@ fn verify_case(
     fixed: &Value,
 ) -> Result<()> {
     let probe = &request.input.probes[index];
-    let contract = FeatureContract::standard();
+    let contract = FeatureContract::standard_ref();
     let schema_ref = fixed["output_schema"]
         .as_str()
         .and_then(|s| s.strip_prefix("object:"))
@@ -528,7 +527,7 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
     let subject = &request.subject;
     let mut calls = BTreeSet::new();
     let mut matched_outputs = 0usize;
-    let contract = FeatureContract::standard();
+    let contract = FeatureContract::standard_ref();
     for (index, case) in cases.iter().enumerate() {
         let reference = case["matched_input"]
             .as_str()
@@ -545,6 +544,7 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
             .filter(|a| a.len() == ordered_conditions.len())
             .ok_or_else(|| failure("A requested comparison arm is missing"))?;
         let mut case_temperature: Option<Option<f64>> = None;
+        let mut case_presence_penalty: Option<Option<f64>> = None;
         let mut case_instructions_sha256: Option<String> = None;
         for (arm, condition) in arms.iter().zip(ordered_conditions) {
             let name = condition.name();
@@ -576,6 +576,16 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
             } else {
                 case_temperature = Some(arm_temp);
             }
+            let arm_presence_penalty = audit["presence_penalty"].as_f64();
+            if let Some(prev_penalty) = case_presence_penalty {
+                if !control::opt_f64_eq(prev_penalty, arm_presence_penalty) {
+                    return Err(failure(
+                        "Comparison arms in the same case used mismatched provider presence penalties",
+                    ));
+                }
+            } else {
+                case_presence_penalty = Some(arm_presence_penalty);
+            }
             if let Some(instr_hash) = audit["instructions_sha256"].as_str() {
                 if let Some(prev_instr) = &case_instructions_sha256 {
                     if prev_instr != instr_hash {
@@ -590,6 +600,11 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
             if !control::opt_f64_eq(fixed["temperature"].as_f64(), arm_temp) {
                 return Err(failure(
                     "Comparison arm provider temperature differs from the frozen control descriptor",
+                ));
+            }
+            if !control::opt_f64_eq(fixed["presence_penalty"].as_f64(), arm_presence_penalty) {
+                return Err(failure(
+                    "Comparison arm provider presence_penalty differs from the frozen control descriptor",
                 ));
             }
             store::verify_completion(
@@ -641,7 +656,7 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
             };
             let numbers = arm::Numerics::evaluate(
                 condition,
-                &contract,
+                contract,
                 package.as_ref(),
                 &appraisal,
             )?;
@@ -730,10 +745,10 @@ pub fn inspect(db: &Connection, actor: &str, query: super::tools::ReplayInput) -
     let (case, pair) = if query.own_baseline {
         let case = Subject::ContextualResponse.prepare(db, &persona, &probe)?;
         let package = context::model(db, &persona)?;
-        let contract = FeatureContract::standard();
+        let contract = FeatureContract::standard_ref();
         let mut pair = json!({"scope":"Preview only; no samples requested. Both retain the recorded facts and blinded twin compass outputs."});
         for &condition in Subject::ContextualResponse.arms(false)? {
-            let numbers = case.numerics(condition, &contract, Some(&package))?;
+            let numbers = case.numerics(condition, contract, Some(&package))?;
             pair[condition.name()] = numbers.data(&json!({}));
         }
         (case, Some(pair))
@@ -892,7 +907,7 @@ fn prepare(
                 .ok_or_else(|| failure("Missing active model on replay snapshot"))?;
             let package = super::character_paths::package(db, model, &snapshot.actor)?;
             let base_eval = package
-                .evaluate(&FeatureContract::standard(), &Appraisal::default())
+                .evaluate(FeatureContract::standard_ref(), &Appraisal::default())
                 .map_err(failure)?;
             let base_digest = crate::persona_model::digest(&base_eval).map_err(failure)?;
             (

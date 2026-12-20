@@ -38,30 +38,15 @@ pub(super) fn decision_schema(active: bool) -> super::Result<Value> {
         obj.remove("title");
     }
     if !active {
-        let defs_key = if schema.get("$defs").is_some() {
-            "$defs"
-        } else {
-            "definitions"
-        };
         if let Some(props) = schema
-            .get_mut(defs_key)
+            .get_mut("$defs")
             .and_then(|d| d.get_mut("NextContext"))
             .and_then(|c| c.get_mut("properties"))
             .and_then(Value::as_object_mut)
         {
-            props.insert(
-                "appraisal".into(),
-                json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["kind"],
-                    "properties": {
-                        "kind": {"const": "keep"}
-                    }
-                }),
-            );
+            props.insert("appraisal".into(), static_keep_appraisal_schema());
         }
-        prune_unreachable_defs(&mut schema, defs_key);
+        prune_unreachable_defs(&mut schema);
     }
     Ok(schema)
 }
@@ -69,24 +54,6 @@ pub(super) fn decision_schema(active: bool) -> super::Result<Value> {
 fn strip_gbnf_annotations(value: &mut Value) {
     match value {
         Value::Object(map) => {
-            if !map.contains_key("$ref") {
-                if let Some(ref_val) = map
-                    .get("allOf")
-                    .and_then(Value::as_array)
-                    .filter(|arr| arr.len() == 1)
-                    .and_then(|arr| arr[0].as_object())
-                    .filter(|obj| {
-                        obj.keys().all(|k| {
-                            matches!(k.as_str(), "$ref" | "description" | "title" | "$comment")
-                        })
-                    })
-                    .and_then(|obj| obj.get("$ref"))
-                    .filter(|v| v.is_string())
-                    .cloned()
-                {
-                    map.insert("$ref".into(), ref_val);
-                }
-            }
             for key in [
                 "if",
                 "then",
@@ -107,7 +74,7 @@ fn strip_gbnf_annotations(value: &mut Value) {
                 map.remove(key);
             }
             for (k, v) in map.iter_mut() {
-                if matches!(k.as_str(), "properties" | "$defs" | "definitions") {
+                if matches!(k.as_str(), "properties" | "$defs") {
                     if let Some(inner) = v.as_object_mut() {
                         for prop_schema in inner.values_mut() {
                             strip_gbnf_annotations(prop_schema);
@@ -127,79 +94,44 @@ fn strip_gbnf_annotations(value: &mut Value) {
     }
 }
 
-fn collect_def_refs(value: &Value, ref_prefix: &str, out: &mut std::collections::BTreeSet<String>) {
+fn collect_def_refs(value: &Value, out: &mut BTreeSet<String>) {
     match value {
         Value::Object(map) => {
             if let Some(target) = map.get("$ref").and_then(Value::as_str) {
-                if let Some(name) = target.strip_prefix(ref_prefix) {
+                if let Some(name) = target.strip_prefix("#/$defs/") {
                     out.insert(name.to_owned());
                 }
             }
             for (k, v) in map {
-                if k != "$defs" && k != "definitions" {
-                    collect_def_refs(v, ref_prefix, out);
+                if k != "$defs" {
+                    collect_def_refs(v, out);
                 }
             }
         }
         Value::Array(items) => {
             for v in items {
-                collect_def_refs(v, ref_prefix, out);
+                collect_def_refs(v, out);
             }
         }
         _ => {}
     }
 }
 
-fn collect_local_ref_names(value: &Value, out: &mut BTreeSet<String>) {
-    match value {
-        Value::Object(map) => {
-            if let Some(target) = map.get("$ref").and_then(Value::as_str) {
-                for base in ["#/$defs/", "#/definitions/"] {
-                    if let Some(name) = target.strip_prefix(base) {
-                        out.insert(name.to_owned());
-                        break;
-                    }
-                }
-            }
-            for (k, v) in map {
-                if k != "$defs" && k != "definitions" {
-                    collect_local_ref_names(v, out);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_local_ref_names(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn rewrite_tool_schema_refs_map(
-    value: &mut Value,
-    defs_key: &str,
-    remap: &BTreeMap<String, String>,
-) {
+fn rewrite_tool_schema_refs_map(value: &mut Value, remap: &BTreeMap<String, String>) {
     match value {
         Value::Object(map) => {
             if let Some(Value::String(r)) = map.get_mut("$ref") {
-                let replacement = ["#/$defs/", "#/definitions/"].into_iter().find_map(|base| {
-                    let name = r.strip_prefix(base)?;
-                    let mapped = remap.get(name)?;
-                    Some(format!("#/{defs_key}/{mapped}"))
-                });
-                if let Some(next_ref) = replacement {
-                    *r = next_ref;
+                if let Some(mapped) = r.strip_prefix("#/$defs/").and_then(|name| remap.get(name)) {
+                    *r = format!("#/$defs/{mapped}");
                 }
             }
             for child in map.values_mut() {
-                rewrite_tool_schema_refs_map(child, defs_key, remap);
+                rewrite_tool_schema_refs_map(child, remap);
             }
         }
         Value::Array(items) => {
             for item in items {
-                rewrite_tool_schema_refs_map(item, defs_key, remap);
+                rewrite_tool_schema_refs_map(item, remap);
             }
         }
         _ => {}
@@ -209,44 +141,44 @@ fn rewrite_tool_schema_refs_map(
 fn is_reserved_top_level_def(name: &str) -> bool {
     matches!(
         name,
-        "Handle"
+        "OpId"
+            | "Handle"
             | "HandleOrAlias"
             | "PersonaId"
             | "Candidate"
             | "AssetOrAlias"
             | "Sha256"
+            | "ObjectOrSha256"
+            | "OptUnix"
+            | "Experience"
+            | "ExperienceEvent"
+            | "Participation"
+            | "Development"
             | "WorkJudgment"
             | "Operation"
+            | "PeerRespondOperation"
             | "ContextResource"
             | "Revisit"
             | "PersonalMaintenance"
-            | "ArchiveMaintenance"
             | "MaintenanceSlot"
             | "NextModel"
-            | "PatchNamedEdit"
             | "AppraisalReconsideration"
             | "Appraisal"
-            | "AssessProbe"
             | "AppraisalChoice"
             | "NextContext"
+            | "WaitContinuation"
             | "Continuation"
-            | "NamedEdit"
-            | "InitOperation"
-            | "BirthMaintenance"
-            | "BirthNextContext"
-            | "BirthContinuation"
     )
 }
 
-fn prune_unreachable_defs(schema: &mut Value, defs_key: &str) {
-    let ref_prefix = format!("#/{defs_key}/");
-    let mut reachable = std::collections::BTreeSet::new();
-    collect_def_refs(schema, &ref_prefix, &mut reachable);
+fn prune_unreachable_defs(schema: &mut Value) {
+    let mut reachable = BTreeSet::new();
+    collect_def_refs(schema, &mut reachable);
     let mut queue: Vec<String> = reachable.iter().cloned().collect();
     while let Some(name) = queue.pop() {
-        if let Some(def_val) = schema.get(defs_key).and_then(|d| d.get(&name)) {
-            let mut found = std::collections::BTreeSet::new();
-            collect_def_refs(def_val, &ref_prefix, &mut found);
+        if let Some(def_val) = schema.get("$defs").and_then(|d| d.get(&name)) {
+            let mut found = BTreeSet::new();
+            collect_def_refs(def_val, &mut found);
             for next in found {
                 if reachable.insert(next.clone()) {
                     queue.push(next);
@@ -254,7 +186,7 @@ fn prune_unreachable_defs(schema: &mut Value, defs_key: &str) {
             }
         }
     }
-    if let Some(defs) = schema.get_mut(defs_key).and_then(Value::as_object_mut) {
+    if let Some(defs) = schema.get_mut("$defs").and_then(Value::as_object_mut) {
         defs.retain(|k, _| reachable.contains(k));
     }
 }
@@ -368,69 +300,34 @@ fn ensure_required_field(obj: &mut Value, field: &str) {
 }
 
 fn set_resource_sources_ref(inp: &mut Value, ref_path: &str) {
-    for defs_key in ["$defs", "definitions"] {
-        if let Some(res_def) = inp.get_mut(defs_key).and_then(|d| d.get_mut("Resource")) {
-            set_array_items_ref(res_def, "sources", ref_path);
-        }
-    }
-    if let Some(res_prop) = inp
-        .get_mut("properties")
-        .and_then(|p| p.get_mut("resource"))
-    {
-        set_array_items_ref(res_prop, "sources", ref_path);
-        if let Some(variants) = res_prop.get_mut("anyOf").and_then(Value::as_array_mut) {
-            for variant in variants {
-                set_array_items_ref(variant, "sources", ref_path);
-            }
-        }
+    if let Some(res_def) = inp.get_mut("$defs").and_then(|d| d.get_mut("Resource")) {
+        set_array_items_ref(res_def, "sources", ref_path);
     }
 }
 
-fn set_pegboard_constraints(inp: &mut Value, defs_key: &str) {
-    let asset_or_alias_ref = format!("#/{defs_key}/AssetOrAlias");
-    for sub_defs_key in ["$defs", "definitions"] {
-        if let Some(peg_def) = inp
-            .get_mut(sub_defs_key)
-            .and_then(|d| d.get_mut("PegboardMeta"))
-        {
-            set_string_min_length(peg_def, "purpose", 1);
-            set_nullable_ref(peg_def, "adapted_from", &asset_or_alias_ref);
-        }
-    }
-    if let Some(peg_prop) = inp
-        .get_mut("properties")
-        .and_then(|p| p.get_mut("pegboard"))
-    {
-        set_string_min_length(peg_prop, "purpose", 1);
-        set_nullable_ref(peg_prop, "adapted_from", &asset_or_alias_ref);
-        if let Some(variants) = peg_prop.get_mut("anyOf").and_then(Value::as_array_mut) {
-            for variant in variants {
-                set_string_min_length(variant, "purpose", 1);
-                set_nullable_ref(variant, "adapted_from", &asset_or_alias_ref);
-            }
-        }
+fn set_pegboard_constraints(inp: &mut Value) {
+    if let Some(peg_def) = inp.get_mut("$defs").and_then(|d| d.get_mut("PegboardMeta")) {
+        set_string_min_length(peg_def, "purpose", 1);
+        set_nullable_ref(peg_def, "adapted_from", "#/$defs/AssetOrAlias");
     }
 }
 
-fn apply_hot_tool_regex_constraints(name: &str, defs_key: &str, inp: &mut Value) {
-    let handle_or_alias_ref = format!("#/{defs_key}/HandleOrAlias");
-    let asset_or_alias_ref = format!("#/{defs_key}/AssetOrAlias");
-    let persona_id_ref = format!("#/{defs_key}/PersonaId");
-    let candidate_ref = format!("#/{defs_key}/Candidate");
-    let sha256_ref = format!("#/{defs_key}/Sha256");
+fn apply_hot_tool_regex_constraints(name: &str, inp: &mut Value) {
     match name {
-        "human.request" => {
-            set_array_items_pattern(inp, "deliveries", STATIC_DELIVERY_OR_ALIAS_PATTERN);
-            set_array_items_ref(inp, "artifacts", &asset_or_alias_ref);
-        }
         "result.deliver" => {
             set_string_min_length(inp, "title", 1);
             set_string_min_length(inp, "supported_use", 1);
-            set_array_items_ref(inp, "artifacts", &asset_or_alias_ref);
+            set_array_items_ref(inp, "artifacts", "#/$defs/AssetOrAlias");
             set_array_min_items(inp, "artifacts", 1);
-            set_array_items_ref(inp, "review_inputs", &handle_or_alias_ref);
+            set_array_items_ref(inp, "review_inputs", "#/$defs/HandleOrAlias");
             set_array_items_pattern(inp, "reviews", STATIC_PACKAGE_REVIEW_OR_ALIAS_PATTERN);
-            set_array_items_ref(inp, "evidence", &handle_or_alias_ref);
+            set_array_items_ref(inp, "evidence", "#/$defs/HandleOrAlias");
+            if let Some(dispatch_def) = inp.get_mut("$defs").and_then(|d| d.get_mut("Dispatch")) {
+                set_string_min_length(dispatch_def, "recipient", 1);
+                set_string_min_length(dispatch_def, "instructions", 1);
+                set_array_items_ref(dispatch_def, "artifacts", "#/$defs/AssetOrAlias");
+                set_array_min_items(dispatch_def, "artifacts", 1);
+            }
         }
         "result.review" => {
             if let Some(subject) = inp
@@ -455,11 +352,11 @@ fn apply_hot_tool_regex_constraints(name: &str, defs_key: &str, inp: &mut Value)
                                 "artifacts": {
                                     "type": "array",
                                     "minItems": 1,
-                                    "items": {"$ref": &asset_or_alias_ref}
+                                    "items": {"$ref": "#/$defs/AssetOrAlias"}
                                 },
                                 "inputs": {
                                     "type": "array",
-                                    "items": {"$ref": &handle_or_alias_ref}
+                                    "items": {"$ref": "#/$defs/HandleOrAlias"}
                                 }
                             }
                         }
@@ -467,12 +364,12 @@ fn apply_hot_tool_regex_constraints(name: &str, defs_key: &str, inp: &mut Value)
                 });
             }
             set_nullable_string_pattern(inp, "expected_mandate", STATIC_WORK_PATTERN);
-            set_array_items_ref(inp, "evidence", &handle_or_alias_ref);
+            set_array_items_ref(inp, "evidence", "#/$defs/HandleOrAlias");
             set_string_min_length(inp, "criterion", 1);
             set_string_min_length(inp, "finding", 1);
         }
         "peer.invite" => {
-            set_string_ref(inp, "persona", &persona_id_ref);
+            set_string_ref(inp, "persona", "#/$defs/PersonaId");
             set_string_min_length(inp, "contribution", 1);
         }
         "peer.respond" => {
@@ -488,244 +385,75 @@ fn apply_hot_tool_regex_constraints(name: &str, defs_key: &str, inp: &mut Value)
         "peer.message" => {
             set_string_pattern_with_min_length(inp, "to", STATIC_MESSAGE_TO_PATTERN, 1);
             set_string_min_length(inp, "text", 1);
-            set_array_items_ref(inp, "references", &handle_or_alias_ref);
-            set_nullable_string_pattern(inp, "reply_to", STATIC_EXPERIENCE_EVENT_PATTERN);
+            set_array_items_ref(inp, "references", "#/$defs/HandleOrAlias");
+            set_nullable_ref(inp, "reply_to", "#/$defs/ExperienceEvent");
         }
         "work.leave" => {
             set_string_min_length(inp, "reason", 1);
             set_array_items_min_length(inp, "additional_remaining", 1);
         }
-        "work.propose_agreement" => {
-            set_string_pattern(inp, "brief", STATIC_WORK_PATTERN);
-            set_nullable_string_pattern(inp, "base", STATIC_AGREEMENT_OR_ALIAS_PATTERN);
-            set_string_min_length(inp, "title", 1);
-            set_string_min_length(inp, "scope", 1);
-            set_string_min_length(inp, "terms", 1);
-        }
-        "work.agreement_position" => {
-            set_string_pattern(inp, "agreement", STATIC_AGREEMENT_OR_ALIAS_PATTERN);
-            set_nullable_string_pattern(inp, "previous", STATIC_AGREEMENT_POSITION_OR_ALIAS_PATTERN);
-            set_string_min_length(inp, "reason", 1);
-        }
-        "work.handoff" => {
-            for branch_key in ["oneOf", "anyOf"] {
-                if let Some(branches) = inp.get_mut(branch_key).and_then(Value::as_array_mut) {
-                    for branch in branches {
-                        set_string_pattern(branch, "outcome", STATIC_OUTCOME_OR_ALIAS_PATTERN);
-                        set_string_pattern(branch, "offer", STATIC_HANDOFF_PATTERN);
-                        set_string_min_length(branch, "to", 1);
-                        set_string_min_length(branch, "reason", 1);
-                    }
-                }
-            }
-        }
-        "work.commitment" => {
-            set_string_min_length(inp, "commitment", 1);
-            set_string_min_length(inp, "reason", 1);
-        }
         "work.outcome" => {
-            set_array_items_ref(inp, "artifacts", &asset_or_alias_ref);
-            set_array_items_ref(inp, "evidence", &handle_or_alias_ref);
+            set_string_min_length(inp, "description", 1);
+            set_array_items_ref(inp, "artifacts", "#/$defs/AssetOrAlias");
+            set_array_items_ref(inp, "evidence", "#/$defs/HandleOrAlias");
+        }
+        "asset.read" => {
+            set_string_ref(inp, "reference", "#/$defs/HandleOrAlias");
+        }
+        "asset.find" => {
+            set_string_ref(inp, "reference", "#/$defs/HandleOrAlias");
+            set_string_min_length(inp, "query", 1);
         }
         "asset.feedback" => {
             if let Some(prop) = inp.get_mut("properties").and_then(|p| p.get_mut("kind")) {
                 *prop = json!({"type": "string", "enum": ["warning", "note", "resolved"]});
             }
-            set_string_ref(inp, "reference", &asset_or_alias_ref);
-            set_array_items_ref(inp, "evidence", &handle_or_alias_ref);
+            set_string_ref(inp, "reference", "#/$defs/AssetOrAlias");
+            set_array_items_ref(inp, "evidence", "#/$defs/HandleOrAlias");
             set_nullable_string_pattern(inp, "reply_to", STATIC_ASSET_FEEDBACK_OR_ALIAS_PATTERN);
             set_string_min_length(inp, "text", 1);
         }
         "asset.save" | "asset.register" => {
-            set_nullable_ref(inp, "base", &asset_or_alias_ref);
-            set_resource_sources_ref(inp, &handle_or_alias_ref);
-            set_pegboard_constraints(inp, defs_key);
-        }
-        "development.update" => {
-            set_nullable_string_pattern(inp, "base", STATIC_DEVELOPMENT_OR_ALIAS_PATTERN);
-            set_string_min_length(inp, "question", 1);
-            set_string_min_length(inp, "interpretation", 1);
-            set_string_min_length(inp, "prediction", 1);
-            set_string_min_length(inp, "alternatives", 1);
-            set_array_items_pattern(inp, "evidence", STATIC_EXPERIENCE_PATTERN);
-            set_array_min_items(inp, "evidence", 1);
-            set_array_items_pattern(inp, "contrary_evidence", STATIC_EXPERIENCE_PATTERN);
-            set_array_items_min_length(inp, "protected_non_goals", 1);
-            for sub_defs_key in ["$defs", "definitions"] {
-                if let Some(cr_def) = inp
-                    .get_mut(sub_defs_key)
-                    .and_then(|d| d.get_mut("CandidateReview"))
-                {
-                    set_string_ref(cr_def, "candidate", &candidate_ref);
-                    set_nullable_string_pattern(cr_def, "assessment", STATIC_ASSESSMENT_PATTERN);
-                    set_string_min_length(cr_def, "reason", 1);
-                    set_string_min_length(cr_def, "scope", 1);
-                }
-                if let Some(fu_def) = inp
-                    .get_mut(sub_defs_key)
-                    .and_then(|d| d.get_mut("FollowUp"))
-                {
-                    set_string_pattern(fu_def, "character_use", STATIC_CHARACTER_USE_PATTERN);
-                    set_string_pattern(fu_def, "outcome", STATIC_EXPERIENCE_PATTERN);
-                    set_string_min_length(fu_def, "observed_behavior", 1);
-                    set_string_min_length(fu_def, "scope", 1);
-                    set_string_min_length(fu_def, "retained_strengths", 1);
-                }
+            set_string_min_length(inp, "path", 1);
+            if name == "asset.register" {
+                set_string_pattern(inp, "reference", STATIC_OBJECT_PATTERN);
             }
+            set_nullable_ref(inp, "base", "#/$defs/AssetOrAlias");
+            set_resource_sources_ref(inp, "#/$defs/HandleOrAlias");
+            set_pegboard_constraints(inp);
         }
-        "development.close" => {
-            set_string_pattern(inp, "base", STATIC_DEVELOPMENT_OR_ALIAS_PATTERN);
-            set_string_min_length(inp, "reason", 1);
-            set_array_items_pattern(inp, "evidence", STATIC_EXPERIENCE_PATTERN);
+        "workspace.list" => {
+            set_string_min_length(inp, "directory", 1);
         }
-        "workspace.write" | "workspace.edit" => {
-            set_nullable_ref(inp, "expected_sha256", &sha256_ref);
+        "workspace.write" => {
+            set_string_min_length(inp, "path", 1);
+            set_nullable_ref(inp, "expected_sha256", "#/$defs/ObjectOrSha256");
         }
-        "workspace.find" => {
+        "workspace.edit" => {
+            set_string_min_length(inp, "path", 1);
+            set_string_min_length(inp, "old_text", 1);
+            set_nullable_ref(inp, "expected_sha256", "#/$defs/ObjectOrSha256");
+        }
+        "workspace.find" | "web.search" => {
             set_string_min_length(inp, "query", 1);
+        }
+        "web.browse" | "web.fetch" => {
+            set_string_pattern(inp, "url", STATIC_HTTP_URL_PATTERN);
         }
         _ => {}
     }
 }
 
-fn build_custom_hot_tool_input(name: &str, defs_key: &str) -> Option<Value> {
-    match name {
-        "persona.patch" => {
-            let appraisal_ref = format!("#/{defs_key}/Appraisal");
-            let patch_edit_ref = format!("#/{defs_key}/PatchNamedEdit");
-            let sha256_ref = format!("#/{defs_key}/Sha256");
-            let handle_or_alias_ref = format!("#/{defs_key}/HandleOrAlias");
-            Some(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["development", "patch", "probes"],
-                "properties": {
-                    "development": {"type": "string", "pattern": STATIC_DEVELOPMENT_OR_ALIAS_PATTERN},
-                    "patch": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["expected_model", "edits", "reason", "evidence"],
-                        "properties": {
-                            "expected_model": {"$ref": &sha256_ref},
-                            "hidden_units": {
-                                "anyOf": [
-                                    {"type": "null"},
-                                    {"type": "integer", "minimum": 0, "maximum": 6}
-                                ]
-                            },
-                            "edits": {
-                                "type": "array",
-                                "minItems": 1,
-                                "maxItems": 32,
-                                "items": {"$ref": &patch_edit_ref}
-                            },
-                            "reason": {"type": "string", "minLength": 1},
-                            "evidence": {
-                                "type": "array",
-                                "minItems": 1,
-                                "maxItems": 8,
-                                "items": {"$ref": &handle_or_alias_ref}
-                            }
-                        }
-                    },
-                    "probes": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 6,
-                        "items": {"$ref": &appraisal_ref}
-                    },
-                    "non_goals": {
-                        "type": "array",
-                        "maxItems": 8,
-                        "items": {"type": "string", "minLength": 1}
-                    }
-                }
-            }))
-        }
-        "persona.assess" => {
-            let assess_probe_ref = format!("#/{defs_key}/AssessProbe");
-            Some(json!({
-                "oneOf": [
-                    {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["candidate", "probes"],
-                        "properties": {
-                            "candidate": {"type": "string", "pattern": STATIC_CANDIDATE_OR_ALIAS_PATTERN},
-                            "probes": {
-                                "type": "array",
-                                "minItems": 1,
-                                "maxItems": 6,
-                                "items": {"$ref": &assess_probe_ref}
-                            }
-                        }
-                    },
-                    {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["active_model", "probes"],
-                        "properties": {
-                            "active_model": {"type": "string", "pattern": STATIC_ACTIVE_MODEL_PATTERN},
-                            "control": {
-                                "anyOf": [
-                                    {"type": "null"},
-                                    {"type": "string", "enum": ["omit_inclinations", "own_baseline"]}
-                                ]
-                            },
-                            "probes": {
-                                "type": "array",
-                                "minItems": 1,
-                                "maxItems": 6,
-                                "items": {"$ref": &assess_probe_ref}
-                            }
-                        }
-                    }
-                ]
-            }))
-        }
-        _ => None,
-    }
-}
-
-fn apply_post_rewrite_hot_tool_refs(name: &str, defs_key: &str, inp: &mut Value) {
-    if name == "development.update" {
-        if let Some(revisit) = inp
-            .get_mut("properties")
-            .and_then(|p| p.get_mut("revisit"))
-        {
-            *revisit = json!({
-                "anyOf": [
-                    {"type": "null"},
-                    {"$ref": format!("#/{defs_key}/Revisit")}
-                ]
-            });
-        }
-    }
-}
-
 fn build_one_tool_branch(
     name: &str,
-    defs_key: &str,
     hoisted_defs: &mut serde_json::Map<String, Value>,
 ) -> Value {
-    if let Some(custom_inp) = build_custom_hot_tool_input(name, defs_key) {
-        return json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["id", "tool", "input"],
-            "properties": {
-                "id": {"type": "string", "minLength": 1},
-                "tool": {"const": name},
-                "input": custom_inp
-            }
-        });
-    }
     let mut inp = super::tools::describe_cached_ref(name)
         .ok()
         .and_then(|desc| desc.get("inputs").cloned())
         .unwrap_or_else(|| json!({"type": "object"}));
     strip_gbnf_annotations(&mut inp);
-    apply_hot_tool_regex_constraints(name, defs_key, &mut inp);
+    apply_hot_tool_regex_constraints(name, &mut inp);
     let prefix = format!(
         "tool_{}",
         name.chars()
@@ -733,13 +461,9 @@ fn build_one_tool_branch(
             .collect::<String>()
     );
     let mut local_defs: BTreeMap<String, Value> = BTreeMap::new();
-    if let Some(obj) = inp.as_object_mut() {
-        for sub_key in ["$defs", "definitions"] {
-            if let Some(Value::Object(sub_defs)) = obj.remove(sub_key) {
-                for (k, v) in sub_defs {
-                    local_defs.insert(k, v);
-                }
-            }
+    if let Some(Value::Object(sub_defs)) = inp.as_object_mut().and_then(|obj| obj.remove("$defs")) {
+        for (k, v) in sub_defs {
+            local_defs.insert(k, v);
         }
     }
     let mut remap: BTreeMap<String, String> = BTreeMap::new();
@@ -751,7 +475,7 @@ fn build_one_tool_branch(
             .iter()
             .filter_map(|(k, v)| {
                 let mut deps = BTreeSet::new();
-                collect_local_ref_names(v, &mut deps);
+                collect_def_refs(v, &mut deps);
                 let all_resolved = deps
                     .iter()
                     .all(|dep| dep == k || !pending.contains_key(dep));
@@ -761,7 +485,7 @@ fn build_one_tool_branch(
         for k in ready_keys {
             if let Some(mut v) = pending.remove(&k) {
                 progress = true;
-                rewrite_tool_schema_refs_map(&mut v, defs_key, &remap);
+                rewrite_tool_schema_refs_map(&mut v, &remap);
                 let existing_name = hoisted_defs
                     .iter()
                     .find_map(|(hk, hv)| (hv == &v).then(|| hk.clone()));
@@ -788,7 +512,7 @@ fn build_one_tool_branch(
             remap.insert(k.clone(), format!("{prefix}__{k}"));
         }
         for (k, mut v) in pending {
-            rewrite_tool_schema_refs_map(&mut v, defs_key, &remap);
+            rewrite_tool_schema_refs_map(&mut v, &remap);
             let target = remap
                 .get(&k)
                 .cloned()
@@ -796,40 +520,29 @@ fn build_one_tool_branch(
             hoisted_defs.insert(target, v);
         }
     }
-    rewrite_tool_schema_refs_map(&mut inp, defs_key, &remap);
-    apply_post_rewrite_hot_tool_refs(name, defs_key, &mut inp);
+    rewrite_tool_schema_refs_map(&mut inp, &remap);
     json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["id", "tool", "input"],
         "properties": {
-            "id": {"type": "string", "minLength": 1},
+            "id": static_op_id_schema(),
             "tool": {"const": name},
             "input": inp
         }
     })
 }
 
-/// Static Unix-second bounds for GBNF/llguidance/xgrammar grammar cacheability.
-const STATIC_UNIX_SECONDS_MIN: i64 = 1_700_000_000;
-const STATIC_UNIX_SECONDS_MAX: i64 = 3_999_999_999;
-
-/// Hot-path active tools receiving full typed schemas inside `ACTIVE_SCHEMA`.
+/// Hot-path active tools receiving full typed schemas inside `ACTIVE_ACCEPTED_SCHEMA`.
 /// Every other discoverable tool in `tools::NAMES` is accepted via one disjoint
 /// generic fallback branch (`{"id", "tool", "input": object}`).
 const ACTIVE_HOT_TYPED_TOOLS: &[&str] = &[
-    "peer.respond",
     "peer.message",
     "peer.invite",
-    "human.request",
     "work.outcome",
-    "work.propose_agreement",
-    "work.agreement_position",
-    "work.handoff",
-    "work.commitment",
     "work.leave",
     "result.review",
-    "result.reviews",
+    "result.deliver",
     "asset.read",
     "asset.find",
     "asset.search",
@@ -845,19 +558,13 @@ const ACTIVE_HOT_TYPED_TOOLS: &[&str] = &[
     "web.search",
     "web.browse",
     "web.fetch",
-    "result.deliver",
-    "persona.read",
-    "development.update",
-    "development.close",
-    "persona.patch",
-    "persona.assess",
     "tools.search",
     "tools.describe",
 ];
 
 /// Compact social/fellowship typed tool subset for Evening Tea (`ACTIVE_SOCIAL_SCHEMA`),
-/// cutting social room wire schemas from ~48 KB down to ~12–15 KB while still accepting
-/// voluntary use of other active tools via the disjoint generic fallback branch.
+/// cutting social room wire schemas down to ~8–10 KB while still accepting voluntary
+/// use of other active tools via the disjoint generic fallback branch.
 const ACTIVE_SOCIAL_TYPED_TOOLS: &[&str] = &[
     "peer.message",
     "peer.invite",
@@ -866,11 +573,7 @@ const ACTIVE_SOCIAL_TYPED_TOOLS: &[&str] = &[
     "asset.find",
     "asset.search",
     "asset.save",
-    "persona.read",
-    "persona.patch",
-    "persona.assess",
-    "development.update",
-    "development.close",
+    "asset.feedback",
     "tools.search",
     "tools.describe",
 ];
@@ -965,7 +668,7 @@ pub fn local_llm_decision_schema_for_mode(
 ) -> Value {
     if ctx.active && !ctx.context_recovery && ctx.accepted && is_social {
         return ACTIVE_SOCIAL_SCHEMA
-            .get_or_init(|| build_active_schema_with_typed_tools(true, ACTIVE_SOCIAL_TYPED_TOOLS))
+            .get_or_init(|| build_active_schema_with_typed_tools(ACTIVE_SOCIAL_TYPED_TOOLS))
             .clone();
     }
     local_llm_decision_schema(ctx)
@@ -980,8 +683,10 @@ pub fn local_llm_decision_schema_for_mode(
 /// - `active_unaccepted_schema` (`ctx.active && !ctx.accepted`)
 /// - `active_accepted_schema` (`ctx.active && ctx.accepted`, omits `peer.respond`)
 ///
-/// Zero per-turn dynamic enums and zero per-turn `invocation` constants so
-/// llama.cpp / vLLM / SGLang compile each grammar once with 100% cache hits.
+/// Zero per-turn dynamic enums; callers stamp per-call `invocation` via
+/// [`stamp_invocation_const`], which `chat_completions::normalize_schema_for_cache`
+/// and `kernel_proxy._normalize_rf_for_cache` normalize to a constant sentinel
+/// so llama.cpp / vLLM / SGLang compile each grammar once with 100% cache hits.
 pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext) -> Value {
     if !ctx.active {
         if ctx.has_birth_candidate {
@@ -1005,23 +710,70 @@ pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext) -> Value {
         }
     } else if ctx.accepted {
         ACTIVE_ACCEPTED_SCHEMA
-            .get_or_init(|| build_active_schema(true))
+            .get_or_init(build_active_schema)
             .clone()
     } else {
         ACTIVE_UNACCEPTED_SCHEMA
-            .get_or_init(|| build_active_schema(false))
+            .get_or_init(build_active_unaccepted_schema)
             .clone()
     }
 }
 
-/// Static regex for retained exact handles (`object:<64hex>` or `<valid_kind>:<id>@<rev>`).
-/// 100% static so GBNF/llguidance caches once while physically preventing prose sentences
-/// or invented handle kinds (like `initial_seed:solis@1`) on 4B–14B local/Colab models.
-const STATIC_HANDLE_PATTERN: &str = r"^(object:[0-9a-f]{64}|(persona|work|asset|candidate|assessment|delivery|outcome|agreement|agreement_position|development|experience|package_review|human_request|human_task_role|departure|dissolution|character_use|decision_effects|relationship|command_run|asset_feedback|handoff|acceptance|responsibility_acceptance|installation|participation|project_view|adoption):[A-Za-z0-9_./-]+@[0-9]+)$";
-const STATIC_HANDLE_OR_ALIAS_PATTERN: &str = r"^(\$[A-Za-z0-9_-]+|object:[0-9a-f]{64}|(persona|work|asset|candidate|assessment|delivery|outcome|agreement|agreement_position|development|experience|package_review|human_request|human_task_role|departure|dissolution|character_use|decision_effects|relationship|command_run|asset_feedback|handoff|acceptance|responsibility_acceptance|installation|participation|project_view|adoption):[A-Za-z0-9_./-]+@[0-9]+)$";
-const STATIC_CANDIDATE_PATTERN: &str = r"^candidate:candidate-[0-9a-f]{12}@[0-9]+$";
-const STATIC_CANDIDATE_OR_ALIAS_PATTERN: &str =
-    r"^(\$[A-Za-z0-9_-]+|candidate:candidate-[0-9a-f]{12}@[0-9]+)$";
+/// Stamp the exact per-call `invocation` constant onto a DecisionV4 wire schema
+/// (on root `properties.invocation` and any root `oneOf`/`anyOf` branches).
+/// Replaces the entire property object with `{"const": invocation}` (removing
+/// `"minLength"` / `"type"`) so `chat_completions::normalize_schema_for_cache`
+/// and `kernel_proxy._normalize_rf_for_cache` achieve 100% grammar cache hits.
+pub fn stamp_invocation_const(schema: &mut Value, invocation: &str) {
+    fn stamp_object(obj: &mut serde_json::Map<String, Value>, invocation: &str) {
+        if let Some(inv_slot) = obj
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+            .and_then(|props| props.get_mut("invocation"))
+        {
+            *inv_slot = json!({"const": invocation});
+        }
+    }
+
+    let Some(root) = schema.as_object_mut() else {
+        return;
+    };
+    stamp_object(root, invocation);
+    for branch_key in ["oneOf", "anyOf"] {
+        if let Some(branches) = root.get_mut(branch_key).and_then(Value::as_array_mut) {
+            for branch in branches {
+                if let Some(branch_obj) = branch.as_object_mut() {
+                    stamp_object(branch_obj, invocation);
+                }
+            }
+        }
+    }
+}
+
+macro_rules! handle_kinds_body {
+    () => {
+        "o(bject:[0-9a-f]+|(perator_render|utcome):[A-Za-z0-9_./-]+@[0-9]+)|(\
+a(cceptance|doption|greement(_position)?|sse(ssment|t(_feedback)?))|\
+c(andidate|haracter_use|ommand_run)|\
+d(e(cision_effects|livery|parture|velopment)|issolution)|\
+experience|\
+h(andoff|uman_(request|task_role))|\
+installation|\
+p(a(ckage_review|rticipation)|ersona|roject_view)|\
+re(lationship|sponsibility_acceptance)|\
+work\
+):[A-Za-z0-9_./-]+@[0-9]+"
+    };
+}
+
+/// 100% LL(1) prefix-factored trie covering all 30 persona-accessible handle kinds
+/// (blocks prose, workspace paths, missing `@rev`, and invented snapshot-section kinds
+/// such as `tray_participation:...` or `initial_seed:...`).
+const STATIC_HANDLE_PATTERN: &str = concat!(r"^(", handle_kinds_body!(), r")$");
+const STATIC_HANDLE_OR_ALIAS_PATTERN: &str =
+    concat!(r"^(\$[A-Za-z0-9_-]+|", handle_kinds_body!(), r")$");
+const STATIC_OBJECT_PATTERN: &str = r"^object:[0-9a-f]+$";
+const STATIC_CANDIDATE_PATTERN: &str = r"^candidate:candidate-[0-9a-f]+@[0-9]+$";
 const STATIC_DELIVERY_OR_ALIAS_PATTERN: &str =
     r"^(\$[A-Za-z0-9_-]+|delivery:[A-Za-z0-9_./-]+@[0-9]+)$";
 const STATIC_ASSET_OR_ALIAS_PATTERN: &str =
@@ -1029,28 +781,27 @@ const STATIC_ASSET_OR_ALIAS_PATTERN: &str =
 const STATIC_PACKAGE_REVIEW_OR_ALIAS_PATTERN: &str =
     r"^(\$[A-Za-z0-9_-]+|package_review:[A-Za-z0-9_./-]+@[0-9]+)$";
 const STATIC_WORK_PATTERN: &str = r"^work:[A-Za-z0-9_./-]+@[0-9]+$";
-const STATIC_AGREEMENT_OR_ALIAS_PATTERN: &str =
-    r"^(\$[A-Za-z0-9_-]+|agreement:[A-Za-z0-9_./-]+@[0-9]+)$";
-const STATIC_AGREEMENT_POSITION_OR_ALIAS_PATTERN: &str =
-    r"^(\$[A-Za-z0-9_-]+|agreement_position:[A-Za-z0-9_./-]+@[0-9]+)$";
-const STATIC_OUTCOME_OR_ALIAS_PATTERN: &str =
-    r"^(\$[A-Za-z0-9_-]+|outcome:[A-Za-z0-9_./-]+@[0-9]+)$";
-const STATIC_HANDOFF_PATTERN: &str = r"^handoff:[A-Za-z0-9_./-]+@[0-9]+$";
 const STATIC_ASSET_FEEDBACK_OR_ALIAS_PATTERN: &str =
     r"^(\$[A-Za-z0-9_-]+|asset_feedback:[A-Za-z0-9_./-]+@[0-9]+)$";
-const STATIC_DEVELOPMENT_OR_ALIAS_PATTERN: &str =
-    r"^(\$[A-Za-z0-9_-]+|development:[A-Za-z0-9_./-]+@[0-9]+)$";
+const STATIC_DEVELOPMENT_PATTERN: &str = r"^development:[A-Za-z0-9_./-]+@[0-9]+$";
 const STATIC_EXPERIENCE_PATTERN: &str = r"^experience:[A-Za-z0-9_./-]+@[0-9]+$";
 const STATIC_EXPERIENCE_EVENT_PATTERN: &str = r"^experience:event-[0-9]+@1$";
 const STATIC_PARTICIPATION_PATTERN: &str = r"^participation:[A-Za-z0-9_./-]+@[0-9]+$";
-const STATIC_ASSESSMENT_PATTERN: &str = r"^assessment:[A-Za-z0-9_./-]+@[0-9]+$";
-const STATIC_CHARACTER_USE_PATTERN: &str = r"^character_use:[A-Za-z0-9_./-]+@[0-9]+$";
-const STATIC_ACTIVE_MODEL_PATTERN: &str = r"^(object:)?[0-9a-f]{64}$";
 const STATIC_PERSONA_ID_PATTERN: &str = r"^[a-z0-9][a-z0-9_-]*$";
-const STATIC_MESSAGE_TO_PATTERN: &str = r"^[^*\s][^\s]*$";
-const STATIC_SHA256_PATTERN: &str = r"^[0-9a-f]{64}$";
+/// Zero-lookahead DFA matching lowercase persona IDs (`^[a-z0-9][a-z0-9_-]*$`)
+/// excluding literal `"user"`.
+const STATIC_MESSAGE_TO_PATTERN: &str =
+    r"^([a-tv-z0-9][a-z0-9_-]*|u([a-rt-z0-9_-][a-z0-9_-]*|s([a-df-z0-9_-][a-z0-9_-]*|e([a-qs-z0-9_-][a-z0-9_-]*|r[a-z0-9_-]+)?)?)?)$";
+const STATIC_SHA256_PATTERN: &str = r"^[0-9a-f]+$";
+const STATIC_OBJECT_OR_SHA256_PATTERN: &str = r"^(object:)?[0-9a-f]+$";
+const STATIC_HTTP_URL_PATTERN: &str = r"^https?://.+$";
+const STATIC_OP_ID_PATTERN: &str = r"^[A-Za-z0-9][A-Za-z0-9_-]*$";
 
 fn insert_common_pattern_defs(defs: &mut serde_json::Map<String, Value>) {
+    defs.insert(
+        "OpId".into(),
+        json!({"type": "string", "pattern": STATIC_OP_ID_PATTERN}),
+    );
     defs.insert(
         "Handle".into(),
         json!({"type": "string", "pattern": STATIC_HANDLE_PATTERN}),
@@ -1075,6 +826,34 @@ fn insert_common_pattern_defs(defs: &mut serde_json::Map<String, Value>) {
         "Sha256".into(),
         json!({"type": "string", "pattern": STATIC_SHA256_PATTERN}),
     );
+    defs.insert(
+        "ObjectOrSha256".into(),
+        json!({"type": "string", "pattern": STATIC_OBJECT_OR_SHA256_PATTERN}),
+    );
+    defs.insert(
+        "OptUnix".into(),
+        json!({"anyOf": [{"type": "null"}, {"type": "integer"}]}),
+    );
+    defs.insert(
+        "Experience".into(),
+        json!({"type": "string", "pattern": STATIC_EXPERIENCE_PATTERN}),
+    );
+    defs.insert(
+        "ExperienceEvent".into(),
+        json!({"type": "string", "pattern": STATIC_EXPERIENCE_EVENT_PATTERN}),
+    );
+    defs.insert(
+        "Participation".into(),
+        json!({"type": "string", "pattern": STATIC_PARTICIPATION_PATTERN}),
+    );
+    defs.insert(
+        "Development".into(),
+        json!({"type": "string", "pattern": STATIC_DEVELOPMENT_PATTERN}),
+    );
+}
+
+fn static_op_id_schema() -> Value {
+    json!({"$ref": "#/$defs/OpId"})
 }
 
 fn static_handle_schema() -> Value {
@@ -1097,6 +876,10 @@ fn static_sha256_schema() -> Value {
     json!({"$ref": "#/$defs/Sha256"})
 }
 
+fn static_object_or_sha256_schema() -> Value {
+    json!({"$ref": "#/$defs/ObjectOrSha256"})
+}
+
 fn static_work_judgment_schema() -> Value {
     json!({
         "type": "object",
@@ -1116,12 +899,12 @@ fn static_work_judgment_schema() -> Value {
             "reason": {"type": "string", "minLength": 1},
             "evidence": {
                 "type": "array",
-                "maxItems": 16,
+                "maxItems": 8,
                 "items": static_handle_schema()
             },
             "remaining": {
                 "type": "array",
-                "maxItems": 16,
+                "maxItems": 8,
                 "items": {"type": "string"}
             }
         }
@@ -1161,26 +944,17 @@ fn static_context_resource_schema() -> Value {
 }
 
 fn static_unix_opt_schema() -> Value {
-    json!({
-        "anyOf": [
-            {"type": "null"},
-            {
-                "type": "integer",
-                "minimum": STATIC_UNIX_SECONDS_MIN,
-                "maximum": STATIC_UNIX_SECONDS_MAX
-            }
-        ]
-    })
+    json!({"$ref": "#/$defs/OptUnix"})
 }
 
-fn static_continuation_schema(include_peer_waits: bool) -> Value {
+fn static_wait_continuation_schema(include_peer_waits: bool) -> Value {
     let mut wait_props = json!({
         "kind": {"const": "wait"},
         "reason": {"type": "string", "minLength": 1},
         "wake_at_unix": static_unix_opt_schema(),
         "on_events": {
             "type": "array",
-            "maxItems": 12,
+            "maxItems": 6,
             "items": {"type": "string", "minLength": 1}
         }
     });
@@ -1190,21 +964,21 @@ fn static_continuation_schema(include_peer_waits: bool) -> Value {
                 "on_peer_settled".into(),
                 json!({
                     "type": "array",
-                    "maxItems": 6,
-                    "items": {"type": "string", "pattern": STATIC_PARTICIPATION_PATTERN}
+                    "maxItems": 4,
+                    "items": {"$ref": "#/$defs/Participation"}
                 }),
             );
             obj.insert(
                 "on_peer_publication".into(),
                 json!({
                     "type": "array",
-                    "maxItems": 6,
+                    "maxItems": 4,
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
                         "required": ["peer", "kind"],
                         "properties": {
-                            "peer": {"type": "string", "minLength": 1},
+                            "peer": static_persona_id_schema(),
                             "kind": {"type": "string", "enum": ["delivery", "package_review"]}
                         }
                     }
@@ -1213,22 +987,30 @@ fn static_continuation_schema(include_peer_waits: bool) -> Value {
         }
     }
     json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "reason"],
+        "properties": wait_props
+    })
+}
+
+fn static_ready_continuation_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "purpose"],
+        "properties": {
+            "kind": {"const": "ready"},
+            "purpose": {"type": "string", "minLength": 1}
+        }
+    })
+}
+
+fn static_continuation_schema() -> Value {
+    json!({
         "oneOf": [
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["kind", "purpose"],
-                "properties": {
-                    "kind": {"const": "ready"},
-                    "purpose": {"type": "string", "minLength": 1}
-                }
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["kind", "reason", "wake_at_unix"],
-                "properties": wait_props
-            },
+            static_ready_continuation_schema(),
+            {"$ref": "#/$defs/WaitContinuation"},
             {
                 "type": "object",
                 "additionalProperties": false,
@@ -1242,86 +1024,13 @@ fn static_continuation_schema(include_peer_waits: bool) -> Value {
     })
 }
 
-fn static_named_edit_schema(
-    in_axes: &[&str],
-    out_axes: &[&str],
-    require_expected: bool,
-) -> Value {
-    let mut schema = json!({
-        "oneOf": [
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["bias", "value"],
-                "properties": {
-                    "bias": {"type": "string", "enum": out_axes},
-                    "value": {"type": "number"}
-                }
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["output", "input", "value"],
-                "properties": {
-                    "output": {"type": "string", "enum": out_axes},
-                    "input": {"type": "string", "enum": in_axes},
-                    "channel": {"type": "string", "enum": ["value", "known"]},
-                    "value": {"type": "number"}
-                }
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["hidden_unit", "input", "value"],
-                "properties": {
-                    "hidden_unit": {"type": "integer", "minimum": 0, "maximum": 5},
-                    "input": {"type": "string", "enum": in_axes},
-                    "channel": {"type": "string", "enum": ["value", "known"]},
-                    "value": {"type": "number"}
-                }
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["hidden_bias", "value"],
-                "properties": {
-                    "hidden_bias": {"type": "integer", "minimum": 0, "maximum": 5},
-                    "value": {"type": "number"}
-                }
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["output", "hidden_unit", "value"],
-                "properties": {
-                    "output": {"type": "string", "enum": out_axes},
-                    "hidden_unit": {"type": "integer", "minimum": 0, "maximum": 5},
-                    "value": {"type": "number"}
-                }
-            }
-        ]
-    });
-    if require_expected {
-        if let Some(branches) = schema.get_mut("oneOf").and_then(Value::as_array_mut) {
-            for branch in branches {
-                if let Some(props) = branch.get_mut("properties").and_then(Value::as_object_mut) {
-                    props.insert("expected".into(), json!({"type": "number"}));
-                }
-                ensure_required_field(branch, "expected");
-            }
-        }
-    }
-    schema
-}
-
 fn static_no_change_slot_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["kind"],
         "properties": {
-            "kind": {"const": "no_change"},
-            "reason": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
+            "kind": {"const": "no_change"}
         }
     })
 }
@@ -1337,76 +1046,224 @@ fn static_preserve_model_schema() -> Value {
     })
 }
 
-fn build_birth_schema(has_birth_candidate: bool) -> Value {
-    let contract = FeatureContract::standard_ref();
-    let in_axes: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
-    let out_axes: Vec<&str> = contract.outputs.iter().map(|a| a.id.as_str()).collect();
-    let contract_digest = FeatureContract::standard_digest();
+fn static_keep_appraisal_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind"],
+        "properties": {
+            "kind": {"const": "keep"}
+        }
+    })
+}
 
+fn static_baseline_appraisal_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "reason"],
+        "properties": {
+            "kind": {"const": "baseline"},
+            "reason": {"type": "string", "minLength": 1}
+        }
+    })
+}
+
+fn static_keep_or_baseline_appraisal_schema() -> Value {
+    json!({
+        "oneOf": [
+            static_keep_appraisal_schema(),
+            static_baseline_appraisal_schema()
+        ]
+    })
+}
+
+fn selectable_active_tools() -> Vec<&'static str> {
+    super::tools::NAMES
+        .iter()
+        .map(|(n, _)| *n)
+        .filter(|n| *n != "persona.initialize" && *n != "peer.respond")
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_decision_envelope(
+    work: Value,
+    operations: Value,
+    maintenance: Value,
+    next_model: Value,
+    next_context: Value,
+    continuation: Value,
+    reply: Value,
+    include_reply_to: bool,
+    defs: serde_json::Map<String, Value>,
+) -> Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert("version".into(), json!({"const": 4}));
+    properties.insert("invocation".into(), json!({"type": "string", "minLength": 1}));
+    properties.insert("work".into(), work);
+    properties.insert("operations".into(), operations);
+    properties.insert("maintenance".into(), maintenance);
+    properties.insert("next_model".into(), next_model);
+    properties.insert("next_context".into(), next_context);
+    properties.insert("continuation".into(), continuation);
+    properties.insert("reply".into(), reply);
+    if include_reply_to {
+        properties.insert(
+            "reply_to".into(),
+            json!({"anyOf": [{"type": "null"}, {"$ref": "#/$defs/ExperienceEvent"}]}),
+        );
+    }
+    let mut schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "version",
+            "invocation",
+            "work",
+            "operations",
+            "maintenance",
+            "next_model",
+            "next_context",
+            "continuation",
+            "reply"
+        ],
+        "properties": Value::Object(properties),
+        "$defs": Value::Object(defs)
+    });
+    prune_unreachable_defs(&mut schema);
+    schema
+}
+
+fn build_birth_schema(has_birth_candidate: bool) -> Value {
     let mut defs = serde_json::Map::new();
     insert_common_pattern_defs(&mut defs);
-    defs.insert("WorkJudgment".into(), static_work_judgment_schema());
+
+    let evidence_schema = if has_birth_candidate {
+        json!({
+            "type": "array",
+            "maxItems": 1,
+            "items": static_candidate_schema()
+        })
+    } else {
+        json!({"type": "array", "maxItems": 0})
+    };
     defs.insert(
-        "NamedEdit".into(),
-        static_named_edit_schema(&in_axes, &out_axes, false),
-    );
-    defs.insert(
-        "InitOperation".into(),
+        "BirthWorkJudgment".into(),
         json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["id", "tool", "input"],
+            "required": ["status", "reason", "evidence", "remaining"],
             "properties": {
-                "id": {"type": "string", "minLength": 1},
-                "tool": {"const": "persona.initialize"},
-                "input": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["package", "named_parameters"],
-                    "properties": {
-                        "package": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": [
-                                "version",
-                                "persona",
-                                "contract",
-                                "predecessor",
-                                "hidden_units",
-                                "intent",
-                                "evidence"
-                            ],
-                            "properties": {
-                                "version": {"const": 1},
-                                "persona": static_persona_id_schema(),
-                                "contract": {"const": contract_digest},
-                                "predecessor": {"type": "null"},
-                                "hidden_units": {"type": "integer", "minimum": 0, "maximum": 6},
-                                "intent": {"type": "string", "minLength": 1},
-                                "evidence": {
-                                    "type": "array",
-                                    "maxItems": 4,
-                                    "items": static_handle_schema()
-                                }
-                            }
-                        },
-                        "named_parameters": {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 64,
-                            "items": {"$ref": "#/$defs/NamedEdit"}
-                        }
-                    }
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "ongoing",
+                        "blocked",
+                        "partial",
+                        "individual_sufficient",
+                        "shared_sufficient"
+                    ]
+                },
+                "reason": {"type": "string", "minLength": 1},
+                "evidence": evidence_schema,
+                "remaining": {
+                    "type": "array",
+                    "maxItems": 3,
+                    "items": {"type": "string", "minLength": 1}
                 }
             }
         }),
     );
+
+    if !has_birth_candidate {
+        let contract = FeatureContract::standard_ref();
+        let in_axes: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
+        let out_axes: Vec<&str> = contract.outputs.iter().map(|a| a.id.as_str()).collect();
+        let contract_digest = FeatureContract::standard_digest();
+
+        let mut bias_props = serde_json::Map::with_capacity(out_axes.len());
+        for &axis in &out_axes {
+            bias_props.insert(axis.to_owned(), json!({"type": "number"}));
+        }
+        defs.insert(
+            "BirthBiases".into(),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": &out_axes,
+                "properties": Value::Object(bias_props)
+            }),
+        );
+        defs.insert(
+            "DirectBirthEdit".into(),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["output", "input", "value"],
+                "properties": {
+                    "output": {"type": "string", "enum": &out_axes},
+                    "input": {"type": "string", "enum": &in_axes},
+                    "value": {"type": "number"}
+                }
+            }),
+        );
+        defs.insert(
+            "InitOperation".into(),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "tool", "input"],
+                "properties": {
+                    "id": static_op_id_schema(),
+                    "tool": {"const": "persona.initialize"},
+                    "input": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["package", "biases", "named_parameters"],
+                        "properties": {
+                            "package": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                    "version",
+                                    "hidden_units",
+                                    "persona",
+                                    "contract",
+                                    "predecessor",
+                                    "intent",
+                                    "evidence"
+                                ],
+                                "properties": {
+                                    "version": {"const": 1},
+                                    "hidden_units": {"const": 0},
+                                    "persona": static_persona_id_schema(),
+                                    "contract": {"const": contract_digest},
+                                    "predecessor": {"type": "null"},
+                                    "intent": {"type": "string", "minLength": 1},
+                                    "evidence": {"type": "array", "maxItems": 0}
+                                }
+                            },
+                            "biases": {"$ref": "#/$defs/BirthBiases"},
+                            "named_parameters": {
+                                "type": "array",
+                                "minItems": 4,
+                                "maxItems": 16,
+                                "items": {"$ref": "#/$defs/DirectBirthEdit"}
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+    }
+
     defs.insert(
         "BirthMaintenance".into(),
         json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["kind", "character", "archive"],
+            "required": ["kind", "character"],
             "properties": {
                 "kind": {"const": "detailed"},
                 "character": {
@@ -1415,15 +1272,9 @@ fn build_birth_schema(has_birth_candidate: bool) -> Value {
                     "required": ["kind", "reason"],
                     "properties": {
                         "kind": {"const": "change"},
-                        "considered_experience": {
-                            "type": "array",
-                            "maxItems": 4,
-                            "items": static_handle_schema()
-                        },
                         "reason": {"type": "string", "minLength": 1}
                     }
-                },
-                "archive": static_no_change_slot_schema()
+                }
             }
         }),
     );
@@ -1434,195 +1285,94 @@ fn build_birth_schema(has_birth_candidate: bool) -> Value {
             "additionalProperties": false,
             "required": ["appraisal", "references", "tools", "working_note"],
             "properties": {
-                "appraisal": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["kind"],
-                    "properties": {
-                        "kind": {"const": "keep"}
-                    }
-                },
-                "references": {
-                    "type": "array",
-                    "maxItems": 0
-                },
-                "tools": {
-                    "type": "array",
-                    "maxItems": 0
-                },
-                "working_note": {"type": "string"},
-                "reason": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
+                "appraisal": static_keep_appraisal_schema(),
+                "references": {"type": "array", "maxItems": 0},
+                "tools": {"type": "array", "maxItems": 0},
+                "working_note": {"type": "string"}
             }
         }),
     );
-    defs.insert(
-        "BirthContinuation".into(),
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["kind", "purpose"],
-            "properties": {
-                "kind": {"const": "ready"},
-                "purpose": {"type": "string", "minLength": 1}
-            }
-        }),
-    );
+    defs.insert("BirthContinuation".into(), static_ready_continuation_schema());
 
-    let init_branch = json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-            "version",
-            "invocation",
-            "work",
-            "operations",
-            "maintenance",
-            "next_model",
-            "next_context",
-            "continuation",
-            "reply"
-        ],
-        "properties": {
-            "version": {"const": 4},
-            "invocation": {"type": "string", "minLength": 1},
-            "work": {"$ref": "#/$defs/WorkJudgment"},
-            "operations": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 1,
-                "items": {"$ref": "#/$defs/InitOperation"}
-            },
-            "maintenance": {"$ref": "#/$defs/BirthMaintenance"},
-            "next_model": static_preserve_model_schema(),
-            "next_context": {"$ref": "#/$defs/BirthNextContext"},
-            "continuation": {"$ref": "#/$defs/BirthContinuation"},
-            "reply": {"type": "null"},
-            "reply_to": {"type": "null"}
-        }
-    });
-
-    let adoption_branch = json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-            "version",
-            "invocation",
-            "work",
-            "operations",
-            "maintenance",
-            "next_model",
-            "next_context",
-            "continuation",
-            "reply"
-        ],
-        "properties": {
-            "version": {"const": 4},
-            "invocation": {"type": "string", "minLength": 1},
-            "work": {"$ref": "#/$defs/WorkJudgment"},
-            "operations": {"type": "array", "maxItems": 0},
-            "maintenance": {"$ref": "#/$defs/BirthMaintenance"},
-            "next_model": {
+    let (operations, next_model) = if has_birth_candidate {
+        (
+            json!({"type": "array", "maxItems": 0}),
+            json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["kind", "candidate", "expected_model", "reason"],
                 "properties": {
                     "kind": {"const": "activate"},
                     "candidate": static_candidate_schema(),
-                    "current_development": {"type": "null"},
-                    "follow_up": {"type": "null"},
                     "expected_model": {"type": "null"},
                     "reason": {"type": "string", "minLength": 1}
                 }
-            },
-            "next_context": {"$ref": "#/$defs/BirthNextContext"},
-            "continuation": {"$ref": "#/$defs/BirthContinuation"},
-            "reply": {"type": "null"},
-            "reply_to": {"type": "null"}
-        }
-    });
-
-    let mut schema = if has_birth_candidate {
-        json!({
-            "oneOf": [adoption_branch, init_branch],
-            "$defs": Value::Object(defs)
-        })
+            }),
+        )
     } else {
-        let mut root = init_branch;
-        if let Some(obj) = root.as_object_mut() {
-            obj.insert("$defs".into(), Value::Object(defs));
-        }
-        root
+        (
+            json!({
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 1,
+                "items": {"$ref": "#/$defs/InitOperation"}
+            }),
+            static_preserve_model_schema(),
+        )
     };
-    prune_unreachable_defs(&mut schema, "$defs");
-    schema
+
+    build_decision_envelope(
+        json!({"$ref": "#/$defs/BirthWorkJudgment"}),
+        operations,
+        json!({"$ref": "#/$defs/BirthMaintenance"}),
+        next_model,
+        json!({"$ref": "#/$defs/BirthNextContext"}),
+        json!({"$ref": "#/$defs/BirthContinuation"}),
+        json!({"type": "null"}),
+        false,
+        defs,
+    )
 }
 
-fn build_active_schema(accepted: bool) -> Value {
-    build_active_schema_with_typed_tools(accepted, ACTIVE_HOT_TYPED_TOOLS)
+fn build_active_schema() -> Value {
+    build_active_schema_with_typed_tools(ACTIVE_HOT_TYPED_TOOLS)
 }
 
-fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> Value {
+fn build_active_schema_with_typed_tools(typed_pool: &[&str]) -> Value {
     let mut defs = serde_json::Map::new();
     insert_common_pattern_defs(&mut defs);
 
-    // Hot typed branches + 1 disjoint generic fallback branch.
-    // When `accepted == true`, omit `peer.respond` completely so active participants
-    // never re-answer their invitation. When `accepted == false`, restrict operations
-    // to the unaccepted-allowed inspection/messaging/respond subset (with `peer.respond`
-    // offered cleanly as a typed branch and `minItems: 0` so invitees can inspect scope,
-    // ask a side question, or run an operation-free `appraisal: refresh` before deciding).
+    // Hot typed branches + 1 disjoint generic fallback branch for accepted active turns.
+    // Always omit `peer.respond` so accepted participants never re-answer their invitation.
     let mut op_branches = Vec::with_capacity(typed_pool.len() + 1);
     let mut typed_tools: Vec<&str> = Vec::with_capacity(typed_pool.len());
     for &tool in typed_pool {
-        let include = if accepted {
-            tool != "peer.respond"
-        } else {
-            UNACCEPTED_ALLOWED_TOOLS.contains(&tool)
-        };
-        if include {
+        if tool != "peer.respond" {
             typed_tools.push(tool);
-            op_branches.push(build_one_tool_branch(tool, "$defs", &mut defs));
+            op_branches.push(build_one_tool_branch(tool, &mut defs));
         }
     }
-    let other_tools: Vec<&str> = if accepted {
-        super::tools::NAMES
-            .iter()
-            .map(|(n, _)| *n)
-            .filter(|n| {
-                *n != "persona.initialize"
-                    && *n != "peer.respond"
-                    && !typed_tools.contains(n)
-            })
-            .collect()
-    } else {
-        UNACCEPTED_ALLOWED_TOOLS
-            .iter()
-            .copied()
-            .filter(|n| !typed_tools.contains(n))
-            .collect()
-    };
+    let other_tools: Vec<&str> = super::tools::NAMES
+        .iter()
+        .map(|(n, _)| *n)
+        .filter(|n| {
+            *n != "persona.initialize" && *n != "peer.respond" && !typed_tools.contains(n)
+        })
+        .collect();
     if !other_tools.is_empty() {
         op_branches.push(json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["id", "tool", "input"],
             "properties": {
-                "id": {"type": "string", "minLength": 1},
+                "id": static_op_id_schema(),
                 "tool": {"type": "string", "enum": other_tools},
                 "input": {"type": "object"}
             }
         }));
     }
 
-    let selectable_tools: Vec<&str> = if accepted {
-        super::tools::NAMES
-            .iter()
-            .map(|(n, _)| *n)
-            .filter(|n| *n != "persona.initialize" && *n != "peer.respond")
-            .collect()
-    } else {
-        UNACCEPTED_ALLOWED_TOOLS.to_vec()
-    };
+    let selectable_tools = selectable_active_tools();
 
     defs.insert("WorkJudgment".into(), static_work_judgment_schema());
     defs.insert("Operation".into(), json!({"oneOf": op_branches}));
@@ -1640,7 +1390,7 @@ fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> 
                 "event_kind": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
                 "on_events": {
                     "type": "array",
-                    "maxItems": 12,
+                    "maxItems": 6,
                     "items": {"type": "string", "minLength": 1}
                 },
                 "work": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
@@ -1660,12 +1410,12 @@ fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> 
                     "properties": {
                         "kind": {"const": "defer"},
                         "question": {"type": "string", "minLength": 1},
-                        "base": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
+                        "base": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Development"}]},
                         "revisit": {"$ref": "#/$defs/Revisit"},
                         "considered_experience": {
                             "type": "array",
-                            "maxItems": 8,
-                            "items": static_handle_schema()
+                            "maxItems": 4,
+                            "items": {"$ref": "#/$defs/Experience"}
                         },
                         "reason": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
                     }
@@ -1678,42 +1428,14 @@ fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> 
                         "kind": {"const": "change"},
                         "considered_experience": {
                             "type": "array",
-                            "maxItems": 8,
-                            "items": static_handle_schema()
+                            "maxItems": 4,
+                            "items": {"$ref": "#/$defs/Experience"}
                         },
                         "reason": {"type": "string", "minLength": 1}
                     }
                 }
             ]
         }),
-    );
-
-    let mut archive_branches = vec![
-        static_no_change_slot_schema(),
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["kind", "reason"],
-            "properties": {
-                "kind": {"const": "defer"},
-                "reason": {"type": "string", "minLength": 1}
-            }
-        }),
-    ];
-    if accepted {
-        archive_branches.push(json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["kind", "reason"],
-            "properties": {
-                "kind": {"const": "change"},
-                "reason": {"type": "string", "minLength": 1}
-            }
-        }));
-    }
-    defs.insert(
-        "ArchiveMaintenance".into(),
-        json!({"oneOf": archive_branches}),
     );
 
     defs.insert(
@@ -1724,11 +1446,10 @@ fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> 
                 {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["kind", "character", "archive"],
+                    "required": ["kind", "character"],
                     "properties": {
                         "kind": {"const": "detailed"},
-                        "character": {"$ref": "#/$defs/PersonalMaintenance"},
-                        "archive": {"$ref": "#/$defs/ArchiveMaintenance"}
+                        "character": {"$ref": "#/$defs/PersonalMaintenance"}
                     }
                 }
             ]
@@ -1743,12 +1464,12 @@ fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> 
                 {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["kind", "candidate", "expected_model", "reason"],
+                    "required": ["kind", "candidate", "follow_up", "expected_model", "reason"],
                     "properties": {
                         "kind": {"const": "activate"},
                         "candidate": static_candidate_schema(),
-                        "current_development": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
-                        "follow_up": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
+                        "current_development": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Development"}]},
+                        "follow_up": {"type": "string", "minLength": 1},
                         "expected_model": static_sha256_schema(),
                         "reason": {"type": "string", "minLength": 1}
                     }
@@ -1759,13 +1480,13 @@ fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> 
                     "required": ["kind", "model", "expected_model", "reason", "evidence"],
                     "properties": {
                         "kind": {"const": "rollback"},
-                        "model": {"type": "string", "minLength": 1},
-                        "expected_model": {"type": "string", "minLength": 1},
+                        "model": static_object_or_sha256_schema(),
+                        "expected_model": static_object_or_sha256_schema(),
                         "reason": {"type": "string", "minLength": 1},
                         "evidence": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 6,
+                            "maxItems": 4,
                             "items": static_handle_schema()
                         }
                     }
@@ -1776,12 +1497,6 @@ fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> 
 
     let contract = FeatureContract::standard_ref();
     let in_axes: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
-    let out_axes: Vec<&str> = contract.outputs.iter().map(|a| a.id.as_str()).collect();
-
-    defs.insert(
-        "PatchNamedEdit".into(),
-        static_named_edit_schema(&in_axes, &out_axes, true),
-    );
 
     defs.insert(
         "AppraisalReconsideration".into(),
@@ -1807,7 +1522,7 @@ fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> 
                 "features": {
                     "type": "array",
                     "minItems": 1,
-                    "maxItems": 18,
+                    "maxItems": 8,
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
@@ -1818,7 +1533,7 @@ fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> 
                             "evidence": {
                                 "type": "array",
                                 "minItems": 1,
-                                "maxItems": 8,
+                                "maxItems": 4,
                                 "items": static_handle_schema()
                             },
                             "interpretation": {"type": "string", "minLength": 1}
@@ -1836,81 +1551,11 @@ fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> 
     );
 
     defs.insert(
-        "AssessProbe".into(),
-        json!({
-            "oneOf": [
-                {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["situation", "appraisal"],
-                    "properties": {
-                        "situation": {"type": "string", "minLength": 1},
-                        "appraisal": {"$ref": "#/$defs/Appraisal"},
-                        "references": {
-                            "type": "array",
-                            "maxItems": 8,
-                            "items": static_handle_or_alias_schema()
-                        },
-                        "include_no_character": {"type": "boolean"},
-                        "probe_role": {
-                            "anyOf": [
-                                {"type": "null"},
-                                {"type": "string", "enum": ["target_case", "counterexample_non_goal"]}
-                            ]
-                        }
-                    }
-                },
-                {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["replay_decision"],
-                    "properties": {
-                        "replay_decision": {"type": "string", "pattern": STATIC_EXPERIENCE_PATTERN},
-                        "reappraisal": {
-                            "anyOf": [
-                                {"type": "null"},
-                                {"$ref": "#/$defs/Appraisal"}
-                            ]
-                        },
-                        "references": {
-                            "type": "array",
-                            "maxItems": 8,
-                            "items": static_handle_or_alias_schema()
-                        },
-                        "include_no_character": {"type": "boolean"},
-                        "probe_role": {
-                            "anyOf": [
-                                {"type": "null"},
-                                {"type": "string", "enum": ["target_case", "counterexample_non_goal"]}
-                            ]
-                        }
-                    }
-                }
-            ]
-        }),
-    );
-
-    defs.insert(
         "AppraisalChoice".into(),
         json!({
             "oneOf": [
-                {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["kind"],
-                    "properties": {
-                        "kind": {"const": "keep"}
-                    }
-                },
-                {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["kind", "reason"],
-                    "properties": {
-                        "kind": {"const": "baseline"},
-                        "reason": {"type": "string", "minLength": 1}
-                    }
-                },
+                static_keep_appraisal_schema(),
+                static_baseline_appraisal_schema(),
                 {
                     "type": "object",
                     "additionalProperties": false,
@@ -1945,12 +1590,12 @@ fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> 
                 "appraisal": {"$ref": "#/$defs/AppraisalChoice"},
                 "references": {
                     "type": "array",
-                    "maxItems": 16,
+                    "maxItems": 8,
                     "items": {"$ref": "#/$defs/ContextResource"}
                 },
                 "tools": {
                     "type": "array",
-                    "maxItems": 16,
+                    "maxItems": 6,
                     "items": {"type": "string", "enum": selectable_tools}
                 },
                 "working_note": {"type": "string"},
@@ -1959,45 +1604,79 @@ fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> 
         }),
     );
 
-    defs.insert("Continuation".into(), static_continuation_schema(true));
+    defs.insert(
+        "WaitContinuation".into(),
+        static_wait_continuation_schema(true),
+    );
+    defs.insert("Continuation".into(), static_continuation_schema());
 
-    let operations_schema = json!({
-        "type": "array",
-        "minItems": 0,
-        "maxItems": 12,
-        "items": {"$ref": "#/$defs/Operation"}
-    });
+    build_decision_envelope(
+        json!({"$ref": "#/$defs/WorkJudgment"}),
+        json!({
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 6,
+            "items": {"$ref": "#/$defs/Operation"}
+        }),
+        json!({"$ref": "#/$defs/MaintenanceSlot"}),
+        json!({"$ref": "#/$defs/NextModel"}),
+        json!({"$ref": "#/$defs/NextContext"}),
+        json!({"$ref": "#/$defs/Continuation"}),
+        json!({"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}),
+        true,
+        defs,
+    )
+}
 
-    let mut schema = json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-            "version",
-            "invocation",
-            "work",
-            "operations",
-            "maintenance",
-            "next_model",
-            "next_context",
-            "continuation",
-            "reply"
-        ],
-        "properties": {
-            "version": {"const": 4},
-            "invocation": {"type": "string", "minLength": 1},
-            "work": {"$ref": "#/$defs/WorkJudgment"},
-            "operations": operations_schema,
-            "maintenance": {"$ref": "#/$defs/MaintenanceSlot"},
-            "next_model": {"$ref": "#/$defs/NextModel"},
-            "next_context": {"$ref": "#/$defs/NextContext"},
-            "continuation": {"$ref": "#/$defs/Continuation"},
-            "reply": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
-            "reply_to": {"anyOf": [{"type": "null"}, {"type": "string", "pattern": "^experience:event-[0-9]+@1$"}]}
-        },
-        "$defs": Value::Object(defs)
-    });
-    prune_unreachable_defs(&mut schema, "$defs");
-    schema
+/// Flat zero-root-`oneOf` wire schema for active `!accepted` invitation turns:
+/// requires a single typed `peer.respond` operation with flat `no_change` maintenance,
+/// flat `preserve` model, lean `next_context`, and non-peer `Continuation`.
+fn build_active_unaccepted_schema() -> Value {
+    let mut defs = serde_json::Map::new();
+    insert_common_pattern_defs(&mut defs);
+
+    let peer_respond_op = build_one_tool_branch("peer.respond", &mut defs);
+
+    defs.insert("WorkJudgment".into(), static_work_judgment_schema());
+    defs.insert("PeerRespondOperation".into(), peer_respond_op);
+    defs.insert("ContextResource".into(), static_context_resource_schema());
+    defs.insert(
+        "WaitContinuation".into(),
+        static_wait_continuation_schema(false),
+    );
+    defs.insert("Continuation".into(), static_continuation_schema());
+
+    build_decision_envelope(
+        json!({"$ref": "#/$defs/WorkJudgment"}),
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1,
+            "items": {"$ref": "#/$defs/PeerRespondOperation"}
+        }),
+        static_no_change_slot_schema(),
+        static_preserve_model_schema(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["appraisal", "references", "tools", "working_note"],
+            "properties": {
+                "appraisal": static_keep_or_baseline_appraisal_schema(),
+                "references": {
+                    "type": "array",
+                    "maxItems": 4,
+                    "items": {"$ref": "#/$defs/ContextResource"}
+                },
+                "tools": {"type": "array", "maxItems": 0},
+                "working_note": {"type": "string"},
+                "reason": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
+            }
+        }),
+        json!({"$ref": "#/$defs/Continuation"}),
+        json!({"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}),
+        true,
+        defs,
+    )
 }
 
 fn build_recovery_schema(accepted: bool) -> Value {
@@ -2010,15 +1689,11 @@ fn build_recovery_schema(accepted: bool) -> Value {
     };
     let mut op_branches = Vec::with_capacity(typed_tools.len());
     for &tool in typed_tools {
-        op_branches.push(build_one_tool_branch(tool, "$defs", &mut defs));
+        op_branches.push(build_one_tool_branch(tool, &mut defs));
     }
 
     let selectable_tools: Vec<&str> = if accepted {
-        super::tools::NAMES
-            .iter()
-            .map(|(n, _)| *n)
-            .filter(|n| *n != "persona.initialize" && *n != "peer.respond")
-            .collect()
+        selectable_active_tools()
     } else {
         UNACCEPTED_ALLOWED_TOOLS.to_vec()
     };
@@ -2026,82 +1701,47 @@ fn build_recovery_schema(accepted: bool) -> Value {
     defs.insert("WorkJudgment".into(), static_work_judgment_schema());
     defs.insert("Operation".into(), json!({"oneOf": op_branches}));
     defs.insert("ContextResource".into(), static_context_resource_schema());
-    defs.insert("Continuation".into(), static_continuation_schema(false));
+    defs.insert(
+        "WaitContinuation".into(),
+        static_wait_continuation_schema(false),
+    );
+    defs.insert("Continuation".into(), static_continuation_schema());
 
-    let mut schema = json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-            "version",
-            "invocation",
-            "work",
-            "operations",
-            "maintenance",
-            "next_model",
-            "next_context",
-            "continuation",
-            "reply"
-        ],
-        "properties": {
-            "version": {"const": 4},
-            "invocation": {"type": "string", "minLength": 1},
-            "work": {"$ref": "#/$defs/WorkJudgment"},
-            "operations": {
-                "type": "array",
-                "minItems": 0,
-                "maxItems": 4,
-                "items": {"$ref": "#/$defs/Operation"}
-            },
-            "maintenance": static_no_change_slot_schema(),
-            "next_model": static_preserve_model_schema(),
-            "next_context": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["appraisal", "references", "tools", "working_note"],
-                "properties": {
-                    "appraisal": {
-                        "oneOf": [
-                            {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["kind"],
-                                "properties": {
-                                    "kind": {"const": "keep"}
-                                }
-                            },
-                            {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["kind", "reason"],
-                                "properties": {
-                                    "kind": {"const": "baseline"},
-                                    "reason": {"type": "string", "minLength": 1}
-                                }
-                            }
-                        ]
-                    },
-                    "references": {
-                        "type": "array",
-                        "maxItems": 16,
-                        "items": {"$ref": "#/$defs/ContextResource"}
-                    },
-                    "tools": {
-                        "type": "array",
-                        "maxItems": 16,
-                        "items": {"type": "string", "enum": selectable_tools}
-                    },
-                    "working_note": {"type": "string"},
-                    "reason": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
-                }
-            },
-            "continuation": {"$ref": "#/$defs/Continuation"},
-            "reply": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
-            "reply_to": {"anyOf": [{"type": "null"}, {"type": "string", "pattern": "^experience:event-[0-9]+@1$"}]}
-        },
-        "$defs": Value::Object(defs)
-    });
-    prune_unreachable_defs(&mut schema, "$defs");
-    schema
+    build_decision_envelope(
+        json!({"$ref": "#/$defs/WorkJudgment"}),
+        json!({
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 4,
+            "items": {"$ref": "#/$defs/Operation"}
+        }),
+        static_no_change_slot_schema(),
+        static_preserve_model_schema(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["appraisal", "references", "tools", "working_note"],
+            "properties": {
+                "appraisal": static_keep_or_baseline_appraisal_schema(),
+                "references": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {"$ref": "#/$defs/ContextResource"}
+                },
+                "tools": {
+                    "type": "array",
+                    "maxItems": 6,
+                    "items": {"type": "string", "enum": selectable_tools}
+                },
+                "working_note": {"type": "string"},
+                "reason": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
+            }
+        }),
+        json!({"$ref": "#/$defs/Continuation"}),
+        json!({"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}),
+        true,
+        defs,
+    )
 }
 
 /// Preserve duplicate-key rejection and identify the failing decision field.
@@ -2140,7 +1780,7 @@ pub enum Judgment {
     SharedSufficient,
 }
 
-/// Combined character + archive maintenance slot (`no_change` fast-path or `detailed`).
+/// Character maintenance slot (`no_change` fast-path or `detailed`).
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MaintenanceSlot {
@@ -2150,7 +1790,10 @@ pub enum MaintenanceSlot {
     },
     Detailed {
         character: PersonalMaintenance,
-        archive: ArchiveMaintenance,
+        /// Retained only for backward-compatible deserialization of historical SQLite decisions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(skip)]
+        archive: Option<ArchiveMaintenance>,
     },
 }
 
@@ -2164,12 +1807,11 @@ impl MaintenanceSlot {
         }
     }
 
-    pub fn archive(&self) -> ArchiveMaintenance {
+    #[allow(dead_code)]
+    pub fn archive(&self) -> Option<&ArchiveMaintenance> {
         match self {
-            Self::NoChange { reason } => ArchiveMaintenance::NoChange {
-                reason: reason.clone(),
-            },
-            Self::Detailed { archive, .. } => archive.clone(),
+            Self::NoChange { .. } => None,
+            Self::Detailed { archive, .. } => archive.as_ref(),
         }
     }
 
@@ -2192,6 +1834,7 @@ impl MaintenanceSlot {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ArchiveMaintenance {
@@ -2377,7 +2020,8 @@ pub enum Continuation {
     /// Pause until a chosen event, peer trigger, or optional future Unix-second timer.
     Wait {
         reason: String,
-        /// Set to null when waiting for user/peer events (NEVER copy now_unix or a past timestamp; only set a future Unix timestamp strictly > now_unix if you intentionally want a timed reminder).
+        /// Omit (or set to null) when waiting for user/peer events; NEVER copy now_unix. Only pass a future Unix timestamp > now_unix + 10 for an intentional timed reminder.
+        #[serde(default)]
         wake_at_unix: Option<i64>,
         /// Event kinds or open human_request handles that wake this wait (empty = any arrival).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2407,25 +2051,73 @@ pub struct Operation {
 #[serde(deny_unknown_fields)]
 pub struct InitializeModel {
     pub package: ModelPackage,
+    /// Optional map of output axis name -> baseline bias (merged into `Tensor::Bias`; exact 0.0 entries are canonicalized out).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub biases: BTreeMap<String, f64>,
     /// Named-axis parameters merged into package.parameters (bias, output<-input, hidden_unit<-input, hidden_bias, output<-hidden_unit).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_parameters: Vec<crate::persona_model::Edit>,
 }
 
+pub struct ResolvePackageReport {
+    pub package: ModelPackage,
+    pub deduplicated_coordinates: Vec<String>,
+    pub pruned_hidden_units: Vec<usize>,
+}
+
 impl InitializeModel {
-    /// Resolve any readable `named_parameters` alongside raw `package.parameters`
+    /// Resolve any readable `biases` and `named_parameters` alongside raw `package.parameters`
     /// into one canonical, validated `ModelPackage`.
     pub fn resolve_package(
         &self,
         contract: &crate::persona_model::FeatureContract,
     ) -> crate::persona_model::Result<ModelPackage> {
+        Ok(self.resolve_package_with_report(contract)?.package)
+    }
+
+    /// Deterministic resolution with diagnostics:
+    /// - Validates raw `package` header and raw `package.parameters` first.
+    /// - Merges `package.parameters`, `biases`, and `named_parameters` with bounds/finiteness
+    ///   checks and deterministic last-write-wins deduplication for repeated coordinates.
+    /// - Prunes strictly zero-effect hidden units (`!has_output || (!has_input && hidden_bias <= 0.0)`)
+    ///   and densely remaps surviving units `0..K`, preserving the exact forward
+    ///   function `y(v)` bit-for-bit across every input.
+    pub fn resolve_package_with_report(
+        &self,
+        contract: &crate::persona_model::FeatureContract,
+    ) -> crate::persona_model::Result<ResolvePackageReport> {
+        use crate::persona_model::{Parameter, Tensor};
+
         let mut package = self.package.clone();
-        if !self.named_parameters.is_empty() {
-            let mut seen: std::collections::BTreeSet<_> = package
+        package.validate(contract)?;
+
+        let mut deduplicated_coordinates: Vec<String> = Vec::new();
+        if !self.biases.is_empty() || !self.named_parameters.is_empty() {
+            let mut coords: BTreeMap<(Tensor, usize, usize), f64> = package
                 .parameters
                 .iter()
-                .map(|p| (p.tensor, p.row, p.column))
+                .map(|p| ((p.tensor, p.row, p.column), p.value))
                 .collect();
+            for (axis, &value) in &self.biases {
+                if !value.is_finite() {
+                    return Err(format!("nonfinite bias value for output axis \"{axis}\""));
+                }
+                let row = contract
+                    .outputs
+                    .iter()
+                    .position(|a| a.id == *axis)
+                    .ok_or_else(|| format!("unknown output axis '{axis}'"))?;
+                package.check_coordinate(contract, Tensor::Bias, row, 0)?;
+                let key = (Tensor::Bias, row, 0);
+                if coords.insert(key, value).is_some() {
+                    deduplicated_coordinates.push(describe_parameter_coordinate(
+                        contract,
+                        Tensor::Bias,
+                        row,
+                        0,
+                    ));
+                }
+            }
             for edit in &self.named_parameters {
                 let resolved = edit.resolve(contract)?;
                 if !resolved.value.is_finite()
@@ -2433,31 +2125,99 @@ impl InitializeModel {
                 {
                     return Err("nonfinite value in named_parameters".into());
                 }
+                package.check_coordinate(
+                    contract,
+                    resolved.tensor,
+                    resolved.row,
+                    resolved.column,
+                )?;
                 let key = (resolved.tensor, resolved.row, resolved.column);
-                if !seen.insert(key) {
-                    let coord = describe_parameter_coordinate(
+                if coords.insert(key, resolved.value).is_some() {
+                    deduplicated_coordinates.push(describe_parameter_coordinate(
                         contract,
                         resolved.tensor,
                         resolved.row,
                         resolved.column,
-                    );
-                    return Err(format!(
-                        "duplicate {coord} in persona.initialize — each coordinate may appear at most once"
                     ));
                 }
-                package.parameters.push(crate::persona_model::Parameter {
-                    tensor: resolved.tensor,
-                    row: resolved.row,
-                    column: resolved.column,
-                    value: resolved.value,
-                });
             }
+            package.parameters = coords
+                .into_iter()
+                .map(|((tensor, row, column), value)| Parameter {
+                    tensor,
+                    row,
+                    column,
+                    value,
+                })
+                .collect();
         }
-        // Validate raw coordinates and uniqueness BEFORE stripping zeros so out-of-bounds
-        // or duplicate zero-valued parameters are cleanly rejected rather than silently dropped.
+        // Validate raw coordinates before stripping exact zeros.
         package.validate(contract)?;
         package.canonicalize();
-        Ok(package)
+
+        // Compact strictly zero-effect hidden units (bit-for-bit identical f(v)).
+        // A unit with `!has_input && has_output && hidden_bias > 0.0` is NOT zero-effect
+        // and is left intact for `persona.initialize`'s disconnected-unit guard to reject.
+        let mut pruned_hidden_units: Vec<usize> = Vec::new();
+        if package.hidden_units > 0 {
+            let mut kept_units: Vec<usize> = Vec::with_capacity(package.hidden_units);
+            for unit in 0..package.hidden_units {
+                let has_input = package
+                    .parameters
+                    .iter()
+                    .any(|p| p.tensor == Tensor::Hidden && p.row == unit && p.value != 0.0);
+                let has_output = package
+                    .parameters
+                    .iter()
+                    .any(|p| p.tensor == Tensor::Output && p.column == unit && p.value != 0.0);
+                let hidden_bias = package
+                    .parameters
+                    .iter()
+                    .find(|p| p.tensor == Tensor::HiddenBias && p.row == unit)
+                    .map(|p| p.value)
+                    .unwrap_or(0.0);
+                if !has_output || (!has_input && hidden_bias <= 0.0) {
+                    pruned_hidden_units.push(unit);
+                } else {
+                    kept_units.push(unit);
+                }
+            }
+            if !pruned_hidden_units.is_empty() {
+                let remap: BTreeMap<usize, usize> = kept_units
+                    .iter()
+                    .enumerate()
+                    .map(|(new_idx, &old_idx)| (old_idx, new_idx))
+                    .collect();
+                let mut compacted = Vec::with_capacity(package.parameters.len());
+                for mut p in package.parameters {
+                    match p.tensor {
+                        Tensor::Hidden | Tensor::HiddenBias => {
+                            if let Some(&new_row) = remap.get(&p.row) {
+                                p.row = new_row;
+                                compacted.push(p);
+                            }
+                        }
+                        Tensor::Output => {
+                            if let Some(&new_col) = remap.get(&p.column) {
+                                p.column = new_col;
+                                compacted.push(p);
+                            }
+                        }
+                        Tensor::Bias | Tensor::Direct => compacted.push(p),
+                    }
+                }
+                package.hidden_units = kept_units.len();
+                package.parameters = compacted;
+                package.canonicalize();
+                package.validate(contract)?;
+            }
+        }
+
+        Ok(ResolvePackageReport {
+            package,
+            deduplicated_coordinates,
+            pruned_hidden_units,
+        })
     }
 }
 
@@ -2527,6 +2287,7 @@ pub struct Persona {
     pub label: String,
     pub seed: String,
     pub seed_author: String,
+    #[serde(default)]
     pub origin: PersonaOrigin,
     pub model: Option<String>,
     pub epoch: u64,
@@ -2555,6 +2316,10 @@ pub struct Participation {
     /// Edition watermarks for the peer outside steps in this wait, separate from the inbox cursor.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub peer_request_cursors: std::collections::BTreeMap<String, i64>,
+    /// Observed peer participation revision watermarks for `on_peer_publication`
+    /// waits at adoption time, avoiding snapshot reads during wait-signal polls.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub peer_publication_bases: std::collections::BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_resume: Option<PendingResume>,
     pub cursor: i64,
@@ -2570,6 +2335,7 @@ pub struct Participation {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Work {
     pub id: String,
+    #[serde(default)]
     pub kind: ActivityKind,
     pub original_need: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

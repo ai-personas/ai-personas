@@ -315,20 +315,35 @@ impl RunnerSig {
         }
     }
 }
-type StreamSig = Vec<(String, u64, i64, Option<(String, bool)>, Option<String>)>;
+#[derive(PartialEq, Eq)]
+struct StreamSigEntry {
+    id: String,
+    stream_bytes: u64,
+    observed_at: i64,
+    reply_draft: Option<(String, bool)>,
+    live_preview: Option<String>,
+    live_reasoning: Option<String>,
+    live_peer_target: Option<String>,
+    live_peer_text: Option<String>,
+    live_kind: Option<ai_personas::neural::live::LivePreviewKind>,
+}
+type StreamSig = Vec<StreamSigEntry>;
 fn stream_sigs(streams: &BTreeMap<String, ai_personas::neural::live::Progress>) -> StreamSig {
     streams
         .iter()
-        .map(|(id, p)| {
-            (
-                id.clone(),
-                p.stream_bytes,
-                p.observed_at,
-                p.reply_draft
-                    .as_ref()
-                    .map(|d| (d.text.clone(), d.truncated)),
-                p.live_preview.clone(),
-            )
+        .map(|(id, p)| StreamSigEntry {
+            id: id.clone(),
+            stream_bytes: p.stream_bytes,
+            observed_at: p.observed_at,
+            reply_draft: p
+                .reply_draft
+                .as_ref()
+                .map(|d| (d.text.clone(), d.truncated)),
+            live_preview: p.live_preview.clone(),
+            live_reasoning: p.live_reasoning.clone(),
+            live_peer_target: p.live_peer_target.clone(),
+            live_peer_text: p.live_peer_text.clone(),
+            live_kind: p.live_kind,
         })
         .collect()
 }
@@ -469,6 +484,9 @@ pub struct App {
     export_generation: u64,
 }
 fn operator_call(root:&std::path::Path,operator:&str,command:Command,request:Option<&str>)->Result<Value,String>{
+    if cli::is_mutation_command(&command) {
+        return cli::execute_mutation_sync(root, operator, command, request).map_err(|e| e.to_string());
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1513,10 +1531,18 @@ impl App {
         }
         let start_workspace = match &command {
             Command::Message { work, persona, .. } => {
-                let target_persona =
-                    (!persona.is_empty() && persona != "*").then_some(persona.as_str());
-                self.paused_controls_for_target(work, target_persona)
-                    .is_empty()
+                if persona.is_empty() || persona == "*" {
+                    self.paused_controls_for_target(work, None).is_empty()
+                        && self.stage.model.work(work).is_none_or(|w| {
+                            w.members.is_empty()
+                                || w.members.iter().any(|m| {
+                                    self.paused_controls_for_target(work, Some(m)).is_empty()
+                                })
+                        })
+                } else {
+                    self.paused_controls_for_target(work, Some(persona.as_str()))
+                        .is_empty()
+                }
             }
             _ => start_workspace,
         };
@@ -2024,6 +2050,10 @@ impl App {
                     if let Some(fields) = call.as_object_mut() {
                         fields.remove("reply_draft");
                         fields.remove("live_preview");
+                        fields.remove("live_reasoning");
+                        fields.remove("live_peer_target");
+                        fields.remove("live_peer_text");
+                        fields.remove("live_kind");
                     }
                 }
                 app.error = Some(e);
@@ -2039,6 +2069,10 @@ impl App {
                         if let Some(fields) = call.as_object_mut() {
                             fields.remove("reply_draft");
                             fields.remove("live_preview");
+                            fields.remove("live_reasoning");
+                            fields.remove("live_peer_target");
+                            fields.remove("live_peer_text");
+                            fields.remove("live_kind");
                         }
                         if let Some(progress) = streams.get(s(call, "id")) {
                             call["stream_bytes"] = serde_json::json!(progress.stream_bytes);
@@ -2048,6 +2082,18 @@ impl App {
                             }
                             if let Some(preview) = &progress.live_preview {
                                 call["live_preview"] = serde_json::json!(preview);
+                            }
+                            if let Some(reasoning) = &progress.live_reasoning {
+                                call["live_reasoning"] = serde_json::json!(reasoning);
+                            }
+                            if let Some(peer_target) = &progress.live_peer_target {
+                                call["live_peer_target"] = serde_json::json!(peer_target);
+                            }
+                            if let Some(peer_text) = &progress.live_peer_text {
+                                call["live_peer_text"] = serde_json::json!(peer_text);
+                            }
+                            if let Some(kind) = &progress.live_kind {
+                                call["live_kind"] = serde_json::json!(kind);
                             }
                         }
                     }
@@ -2237,6 +2283,7 @@ impl App {
                                 }
                             }
                             let succeeded = result.is_ok();
+                            self.stage.finish_stage_request(succeeded);
                             let is_resume = result.as_ref().is_ok_and(|v| {
                                 v["decision_requests"].is_array() || v["resumed"].is_string()
                             });
@@ -2514,6 +2561,20 @@ impl App {
                     format!("Amendment saved · brief {}", brief_terms::revision(brief))
                 } else if let Some(state) = v["state"].as_str() {
                     format!("Scheduling {state}")
+                } else if v["broadcast"] == true
+                    && (v["event"].is_i64() || v["events"].is_array())
+                {
+                    let count = v["recipients"]
+                        .as_array()
+                        .map(|a| a.len())
+                        .filter(|&n| n > 0)
+                        .or_else(|| v["events"].as_array().map(|a| a.len()))
+                        .unwrap_or(0);
+                    if count > 1 {
+                        format!("Message sent to {count} colleagues")
+                    } else {
+                        "Message sent".into()
+                    }
                 } else if v["event"].is_i64() && v["stopped_participation_resumed"].is_boolean() {
                     "Message sent".into()
                 } else {
@@ -2551,7 +2612,11 @@ impl App {
         self.home_index.activity(&self.work).map(|a| a.title.as_str()).unwrap_or("Your workspace")
     }
     fn color(&self, id: &str) -> Color32 {
-        persona_color(id)
+        self.stage
+            .model
+            .persona(id)
+            .map(|p| p.color)
+            .unwrap_or_else(|| theme::persona_color(id))
     }
     pub(super) fn persona_sigil_spec(
         &self,
@@ -2711,7 +2776,7 @@ impl App {
             return;
         }
         let spec = self.persona_sigil_spec(id, work_filter);
-        design::persona_sigil(ui, rect, self.label(id), persona_color(id), &spec);
+        design::persona_sigil(ui, rect, self.label(id), self.color(id), &spec);
     }
     pub(super) fn persona_avatar(
         &self,
@@ -2791,6 +2856,9 @@ impl eframe::App for App {
             }
             for (key, detail) in details {
                 self.flow_details.insert(key, detail);
+            }
+            if !self.flow_worker.is_alive() {
+                self.flow_details.clear_in_flight();
             }
         }
         self.find_shortcut(ctx);
@@ -3059,57 +3127,7 @@ fn persona_label<'a>(status: &'a Value, id: &'a str) -> &'a str {
         .and_then(|p| p["body"]["label"].as_str()).unwrap_or(id)
 }
 
-fn linear_to_srgb_u8(linear: f32) -> u8 {
-    let c = linear.clamp(0.0_f32, 1.0_f32);
-    let encoded = if c <= 0.003_130_8_f32 {
-        12.92_f32 * c
-    } else {
-        1.055_f32 * c.powf(1.0_f32 / 2.4_f32) - 0.055_f32
-    };
-    (encoded * 255.0_f32).round().clamp(0.0_f32, 255.0_f32) as u8
-}
-
-fn oklch_to_srgb(l: f32, c: f32, hue_deg: f32) -> Color32 {
-    let h = hue_deg.to_radians();
-    let a = c * h.cos();
-    let b = c * h.sin();
-
-    let l_ = l + 0.396_337_78_f32 * a + 0.215_803_76_f32 * b;
-    let m_ = l - 0.105_561_35_f32 * a - 0.063_854_17_f32 * b;
-    let s_ = l - 0.089_484_18_f32 * a - 1.291_485_5_f32 * b;
-
-    let l3 = l_ * l_ * l_;
-    let m3 = m_ * m_ * m_;
-    let s3 = s_ * s_ * s_;
-
-    let r_lin = 4.076_741_7_f32 * l3 - 3.307_711_6_f32 * m3 + 0.230_969_94_f32 * s3;
-    let g_lin = -1.268_438_0_f32 * l3 + 2.609_757_4_f32 * m3 - 0.341_319_40_f32 * s3;
-    let b_lin = -0.004_196_086_f32 * l3 - 0.703_418_60_f32 * m3 + 1.707_614_7_f32 * s3;
-
-    Color32::from_rgb(
-        linear_to_srgb_u8(r_lin),
-        linear_to_srgb_u8(g_lin),
-        linear_to_srgb_u8(b_lin),
-    )
-}
-
-/// Analytical OKLCH optical-glass hue engine spanning the 302° jewel arc
-/// (skipping muddy olive/chartreuse `[88°..146°]`) with uniform lightness
-/// (`L = 0.76, C = 0.115`), zero sRGB gamut clipping, and WCAG AA+ legibility.
-pub(super) fn persona_color(id: &str) -> Color32 {
-    let mut hash = id.bytes().fold(0x811c_9dc5_u32, |h, byte| {
-        (h ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-    });
-    hash ^= hash >> 16;
-    hash = hash.wrapping_mul(0x85eb_ca6b);
-    hash ^= hash >> 13;
-    hash = hash.wrapping_mul(0xc2b2_ae35);
-    hash ^= hash >> 16;
-
-    let t = ((hash >> 8) as f32) / 16_777_216.0_f32;
-    let hue_deg = (146.0_f32 + t * 302.0_f32) % 360.0_f32;
-    oklch_to_srgb(0.76_f32, 0.115_f32, hue_deg)
-}
+pub(super) use theme::persona_color;
 fn eyebrow(ui: &mut Ui, text: &str) {
     ui.label(
         RichText::new(text.to_uppercase())

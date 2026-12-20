@@ -73,9 +73,13 @@ pub fn commission(data: &Value) -> Option<&Map<String, Value>> {
     data.get("tray_2_commission").and_then(Value::as_object)
 }
 
-/// Look up `key` inside `tray_2_commission`, returning `&Value::Null` when absent.
+/// Look up `key` inside `tray_2_commission`, falling back to `shared_commission`,
+/// returning `&Value::Null` when absent from both.
 pub fn commission_field<'a>(data: &'a Value, key: &str) -> &'a Value {
-    &data["tray_2_commission"][key]
+    data.get("tray_2_commission")
+        .and_then(|t| t.get(key))
+        .or_else(|| data.get("shared_commission").and_then(|s| s.get(key)))
+        .unwrap_or(&Value::Null)
 }
 
 /// Return `tray_2_commission.new_events` as an optional slice, distinguishing
@@ -253,12 +257,14 @@ pub const SQL_DECISION_CONSIDERED_EXPERIENCE_JSON: &str = "(CASE \
         THEN json_extract(CAST(reply.bytes AS TEXT),'$.maintenance.character.considered_experience') \
     ELSE '[]' END)";
 
-/// SQLite JSON array expression yielding `tray_2_commission.human_task_roles`
-/// (always `'[]'` when absent or non-JSON) for `json_each(...)`.
-/// Expects snapshot `objects` table alias `s`.
+/// SQLite JSON array expression yielding `human_task_roles` from either
+/// `tray_2_commission` or `shared_commission` (always `'[]'` when absent or non-JSON)
+/// for `json_each(...)`. Expects snapshot `objects` table alias `s`.
 pub const SQL_SNAP_HUMAN_TASK_ROLES_JSON: &str = "(CASE \
     WHEN json_valid(CAST(s.bytes AS TEXT)) AND json_type(CAST(s.bytes AS TEXT),'$.data.tray_2_commission.human_task_roles')='array' \
         THEN json_extract(CAST(s.bytes AS TEXT),'$.data.tray_2_commission.human_task_roles') \
+    WHEN json_valid(CAST(s.bytes AS TEXT)) AND json_type(CAST(s.bytes AS TEXT),'$.data.shared_commission.human_task_roles')='array' \
+        THEN json_extract(CAST(s.bytes AS TEXT),'$.data.shared_commission.human_task_roles') \
     ELSE '[]' END)";
 
 /// SQLite expression extracting the pending-resume event handle from

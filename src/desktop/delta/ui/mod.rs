@@ -114,11 +114,18 @@ enum ArchiveVirtualRow {
     UnchangedFooter { count: usize },
 }
 
+#[derive(Clone, Copy)]
+enum HunkVirtualRow {
+    Line(usize),
+    Gap { skipped: u32 },
+}
+
 #[derive(Default)]
 struct FilteredListCache {
     key: Option<(u64, FilterCacheKind, usize, String)>,
     indices: Vec<usize>,
     archive_rows: Vec<ArchiveVirtualRow>,
+    hunk_rows: Vec<HunkVirtualRow>,
     /// Widest filtered diff line in monospace cells (wide glyphs count as two),
     /// used to size the horizontally scrollable hunk viewer.
     max_line_cells: usize,
@@ -129,6 +136,7 @@ impl FilteredListCache {
         self.key = None;
         self.indices.clear();
         self.archive_rows.clear();
+        self.hunk_rows.clear();
         self.max_line_cells = 0;
     }
 

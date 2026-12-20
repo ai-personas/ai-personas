@@ -89,22 +89,30 @@ fn same_body(a: &Value, b: &Value) -> bool {
 
 /// Only substitute a complete body present in this very input. Preserve all
 /// the other read-time evidence (feedback, source, range, role, etc.) verbatim.
+/// Also suppress inline lead-only `text_excerpt` fields in `new_events` when
+/// the exact same `object:<sha256>` is already supplied in full in
+/// `selected_resources` or via `asset.read`/`persona.read` in the same turn.
 pub(super) fn share_bodies(events: &mut [Value], selected: &[Value], work: Option<&Record>) {
-    let mut reads = events
-        .iter_mut()
-        .filter(|e| {
-            e["kind"] == "tool_result"
-                && matches!(
-                    e["body"]["tool"].as_str(),
-                    Some("asset.read" | "persona.read")
-                )
-                && e["supplied_result"]["reference"].is_string()
-        })
-        .peekable();
-    if reads.peek().is_none() {
+    let has_reads = events.iter().any(|e| {
+        e["kind"] == "tool_result"
+            && matches!(
+                e["body"]["tool"].as_str(),
+                Some("asset.read" | "persona.read")
+            )
+            && e["supplied_result"]["reference"].is_string()
+    });
+    let has_excerpts = events.iter().any(|e| {
+        e["kind"] == "tool_result"
+            && (e["supplied_result"]["text_excerpt"].is_string()
+                || e["supplied_result"]["result"]["stdout"]["text_excerpt"].is_string()
+                || e["supplied_result"]["result"]["stderr"]["text_excerpt"].is_string())
+    });
+    if !has_reads && !has_excerpts {
         return;
     }
+
     let mut sources: BTreeMap<&str, Vec<(&Value, String)>> = BTreeMap::new();
+    let mut full_object_pointers: BTreeMap<String, String> = BTreeMap::new();
     let brief = work
         .filter(|w| w.body.is_object())
         .map(|w| (w.reference.handle(), &w.body));
@@ -116,32 +124,108 @@ pub(super) fn share_bodies(events: &mut [Value], selected: &[Value], work: Optio
     }
     for (i, view) in selected.iter().enumerate() {
         if let Some(field) = ReadBody::from_result(view).and_then(ReadBody::whole_field) {
+            let reference = view["reference"].as_str().expect("read reference");
+            let pointer = format!("/tray_3_chosen_pages/selected_resources/{i}/{field}");
             sources
-                .entry(view["reference"].as_str().expect("read reference"))
+                .entry(reference)
                 .or_default()
-                .push((&view[field], format!("/tray_3_chosen_pages/selected_resources/{i}/{field}")));
+                .push((&view[field], pointer.clone()));
+            if reference.starts_with("object:") {
+                full_object_pointers
+                    .entry(reference.to_owned())
+                    .or_insert(pointer);
+            }
         }
     }
-    for event in reads {
-        let view = &event["supplied_result"];
-        let Some(field) = ReadBody::from_result(view).and_then(ReadBody::whole_field) else {
+
+    if has_reads {
+        for (ev_idx, event) in events.iter_mut().enumerate() {
+            if !(event["kind"] == "tool_result"
+                && matches!(
+                    event["body"]["tool"].as_str(),
+                    Some("asset.read" | "persona.read")
+                )
+                && event["supplied_result"]["reference"].is_string())
+            {
+                continue;
+            }
+            let view = &event["supplied_result"];
+            let Some(field) = ReadBody::from_result(view).and_then(ReadBody::whole_field) else {
+                continue;
+            };
+            let reference = view["reference"]
+                .as_str()
+                .expect("read reference")
+                .to_owned();
+            let dedup_pointer = sources
+                .get(reference.as_str())
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|(other, _)| same_body(other, &view[field]))
+                })
+                .map(|(_, pointer)| pointer.clone());
+            if let Some(pointer) = dedup_pointer {
+                let result = event["supplied_result"].as_object_mut().expect("read body");
+                let marker = format!("{field}_supplied_at");
+                if !result.contains_key(&marker) {
+                    result.remove(field);
+                    result.insert(marker, Value::String(pointer.clone()));
+                }
+                if reference.starts_with("object:") {
+                    full_object_pointers.entry(reference).or_insert(pointer);
+                }
+            } else if reference.starts_with("object:") {
+                full_object_pointers.entry(reference).or_insert_with(|| {
+                    format!("/tray_2_commission/new_events/{ev_idx}/supplied_result/{field}")
+                });
+            }
+        }
+    }
+
+    if !has_excerpts || full_object_pointers.is_empty() {
+        return;
+    }
+    for event in events.iter_mut() {
+        if event["kind"] != "tool_result" {
+            continue;
+        }
+        let Some(result) = event["supplied_result"].as_object_mut() else {
             continue;
         };
-        let Some((_, pointer)) = view["reference"]
-            .as_str()
-            .and_then(|r| sources.get(r))
-            .and_then(|rows| {
-                rows.iter()
-                    .find(|(other, _)| same_body(other, &view[field]))
-            })
-        else {
-            continue;
-        };
-        let result = event["supplied_result"].as_object_mut().expect("read body");
-        let marker = format!("{field}_supplied_at");
-        if !result.contains_key(&marker) {
-            result.remove(field);
-            result.insert(marker, Value::String(pointer.clone()));
+        if result.get("text_excerpt").is_some_and(Value::is_string)
+            && !result.contains_key("text_excerpt_supplied_at")
+        {
+            if let Some(pointer) = result
+                .get("reference")
+                .and_then(Value::as_str)
+                .filter(|r| r.starts_with("object:"))
+                .and_then(|r| full_object_pointers.get(r))
+                .cloned()
+            {
+                result.remove("text_excerpt");
+                result.insert("text_excerpt_supplied_at".into(), Value::String(pointer));
+            }
+        }
+        if let Some(run) = result.get_mut("result").and_then(Value::as_object_mut) {
+            for stream in ["stdout", "stderr"] {
+                let Some(s_obj) = run.get_mut(stream).and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                if s_obj.get("text_excerpt").is_some_and(Value::is_string)
+                    && !s_obj.contains_key("text_excerpt_supplied_at")
+                {
+                    if let Some(pointer) = s_obj
+                        .get("object")
+                        .and_then(Value::as_str)
+                        .filter(|r| r.starts_with("object:"))
+                        .and_then(|r| full_object_pointers.get(r))
+                        .cloned()
+                    {
+                        s_obj.remove("text_excerpt");
+                        s_obj.insert("text_excerpt_supplied_at".into(), Value::String(pointer));
+                    }
+                }
+            }
         }
     }
 }

@@ -468,18 +468,38 @@ impl Messages {
             last_thinking_preview_block: None,
         }
     }
+    fn flush_final_reasoning_preview(&mut self) {
+        if let Some(idx) = self.last_thinking_preview_block {
+            if let Some(buf) = self.thinking_buffers.get(&idx).filter(|s| !s.is_empty()) {
+                self.live_preview
+                    .capture_reasoning_tail(&self.cancellation, buf);
+                return;
+            }
+        }
+        if let Some(idx) = self.last_text_preview_block {
+            if let Some(buf) = self.text_buffers.get(&idx).filter(|s| !s.is_empty()) {
+                self.live_preview
+                    .capture_reasoning_tail(&self.cancellation, buf);
+            }
+        }
+    }
+
     fn update_live_preview(&mut self) {
         let has_active_reply = self
             .public_reply
             .as_ref()
             .is_some_and(super::reply_progress::Projection::has_active_reply);
         if has_active_reply {
+            self.flush_final_reasoning_preview();
             self.live_preview.note_reply_streaming(&self.cancellation);
             return;
         }
         if let Some(idx) = self.last_json_preview_block {
-            if let Some(buf) = self.partial.get(&idx).filter(|s| !s.is_empty()) {
-                self.live_preview.observe_json(&self.cancellation, buf);
+            if self.partial.get(&idx).is_some_and(|s| !s.is_empty()) {
+                self.flush_final_reasoning_preview();
+                if let Some(buf) = self.partial.get(&idx) {
+                    self.live_preview.observe_json(&self.cancellation, buf);
+                }
                 return;
             }
         }
@@ -867,15 +887,27 @@ impl Messages {
             }
             "content_block_stop" => {
                 let index = v["index"].as_u64().ok_or(Failure::Protocol)?;
+                let has_thinking_block = self.blocks.values().any(|b| b["type"] == "thinking");
                 let block = self.blocks.get_mut(&index).ok_or(Failure::Protocol)?;
                 if !self.closed.insert(index) { return Err(Failure::Protocol); }
                 self.partial_rep_check.remove(&index);
                 self.text_rep_check.remove(&index);
                 self.thinking_rep_check.remove(&index);
                 if let Some(text) = self.text_buffers.remove(&index) {
+                    if self.last_text_preview_block == Some(index)
+                        && !has_thinking_block
+                        && !text.is_empty()
+                    {
+                        self.live_preview
+                            .capture_reasoning_tail(&self.cancellation, &text);
+                    }
                     block["text"] = Value::String(text);
                 }
                 if let Some(thinking) = self.thinking_buffers.remove(&index) {
+                    if !thinking.is_empty() {
+                        self.live_preview
+                            .capture_reasoning_tail(&self.cancellation, &thinking);
+                    }
                     block["thinking"] = Value::String(thinking);
                 }
                 if let Some(signature) = self.signature_buffers.remove(&index) {

@@ -15,9 +15,23 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// Typed adoption error returned when a concurrent operator event arrived
+/// mid-flight while the persona was deciding to stop, allowing the runner to
+/// cancel the invocation cleanly without a rejection penalty.
+#[derive(Debug)]
+pub(super) struct ConcurrentOperatorEvent(pub String);
+
+impl std::fmt::Display for ConcurrentOperatorEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConcurrentOperatorEvent {}
 
 fn decode<T: DeserializeOwned>(value: &Value) -> Result<T> {
     Ok(serde_json::from_value(value.clone())?)
@@ -34,16 +48,25 @@ pub fn check_references(db: &Connection, refs: &[String]) -> Result<()> {
 pub(super) fn check_shared_evidence(db:&Connection, actor:Option<&str>, references:&[String])->Result<()>{
     for reference in references {
         if let Some(digest) = reference.strip_prefix("object:") {
-            store::bytes(db, digest)?;
+            context::read_scope::object(db, actor, digest, reference)?;
+            let mut stmt = db.prepare_cached("SELECT 1 FROM objects WHERE digest=?1")?;
+            if !stmt.exists([digest])? {
+                return Err(failure(format!("Missing retained object: object:{digest}")));
+            }
         } else if reference.starts_with("experience:") {
-            super::experience::metadata(db, actor, reference)?;
+            if !super::experience::exists(db, actor, reference)? {
+                return Err(failure(format!(
+                    "Experience {reference} is unavailable in this read scope. Use experience.search or history.search to discover an accessible handle, or ask a peer to share the relevant evidence."
+                )));
+            }
         } else if reference.starts_with("package_review:") {
             super::package_review::check_reference(db, reference)?;
         } else {
+            context::read_scope::lookup(db, actor, reference)?;
             let record = store::exact(db, reference).map_err(|error| {
                 if let Some(hint) = object_as_asset_handle_hint(db, reference, false) {
                     failure(format!("{error} {hint}"))
-                } else if let Some(hint) = invented_asset_handle_hint(reference) {
+                } else if let Some(hint) = invented_asset_handle_hint(reference, &[]) {
                     failure(format!("{error} {hint}"))
                 } else {
                     error
@@ -54,6 +77,7 @@ pub(super) fn check_shared_evidence(db:&Connection, actor:Option<&str>, referenc
                     "Use the canonical exact reference handle returned by the workspace",
                 ));
             }
+            context::read_scope::record(db, actor, &record)?;
         }
     }
     Ok(())
@@ -128,7 +152,7 @@ fn looks_like_workspace_path(reference: &str) -> bool {
 
 fn workspace_path_asset_hint(reference: &str) -> String {
     format!(
-        "Invalid asset reference {reference:?}: reference requires kind:id@revision (cannot pass a workspace file path directly where an asset:<id>@<rev> handle is required). To publish and deliver text in one turn, chain asset.save(id:\"a1\", path:..., text:..., cues:[...]) (with maintenance:{{\"kind\":\"detailed\",\"character\":{{\"kind\":\"no_change\"}},\"archive\":{{\"kind\":\"change\",\"reason\":\"...\"}}}}) -> result.deliver(artifacts:[\"$a1\"], ...). To deliver a host workspace file, wait for workspace.write's receipt (object:<sha256>) on the next turn and call asset.register, or call asset.import(id:\"imp1\", host_path:{reference:?}, path:...) and deliver its returned asset:<id>@1 handle on the next turn."
+        "Invalid asset reference {reference:?}: reference requires kind:id@revision (cannot pass a workspace file path directly where an asset:<id>@<rev> handle is required). To publish and deliver text in one turn, chain asset.save(id:\"a1\", path:..., text:..., cues:[...]) -> result.deliver(artifacts:[\"$a1\"], ...). To deliver a host workspace file, wait for workspace.write's receipt (object:<sha256>) on the next turn and call asset.register, or call asset.import(id:\"imp1\", host_path:{reference:?}, path:...) and deliver its returned asset:<id>@1 handle on the next turn."
     )
 }
 
@@ -161,7 +185,10 @@ fn object_as_asset_handle_hint(db: &Connection, reference: &str, for_base: bool)
     }
 }
 
-fn invented_asset_handle_hint(reference: &str) -> Option<String> {
+fn invented_asset_handle_hint(reference: &str, aliasable_op_ids: &[&str]) -> Option<String> {
+    if aliasable_op_ids.is_empty() {
+        return None;
+    }
     let rest = reference.trim().strip_prefix("asset:")?;
     let slug = rest.strip_suffix("@1")?;
     if slug.is_empty() {
@@ -171,12 +198,28 @@ fn invented_asset_handle_hint(reference: &str) -> Option<String> {
     if op_id.is_empty() {
         return None;
     }
+    if aliasable_op_ids.contains(&op_id) {
+        return Some(format!(
+            "To reference the asset saved in this turn by operation {op_id:?}, use \"${op_id}\" instead of inventing \"asset:{slug}@1\"."
+        ));
+    }
+    if aliasable_op_ids.contains(&slug) {
+        return Some(format!(
+            "To reference the asset saved in this turn by operation {slug:?}, use \"${slug}\" instead of inventing \"asset:{slug}@1\"."
+        ));
+    }
+    let available: Vec<String> = aliasable_op_ids.iter().map(|id| format!("${id}")).collect();
     Some(format!(
-        "If referencing an asset saved in the same turn with id \"{op_id}\", use \"${op_id}\" instead of inventing \"asset:{op_id}@1\"."
+        "Do not invent \"asset:{slug}@1\"; available same-turn aliasable operation IDs in this decision are {} (or pass an exact existing asset:<id>@<rev> handle).",
+        available.join(", ")
     ))
 }
 
-fn check_delivery_evidence(db: &Connection, refs: &[String]) -> Result<()> {
+fn check_delivery_evidence(
+    db: &Connection,
+    refs: &[String],
+    aliasable_op_ids: &[&str],
+) -> Result<()> {
     for r in refs {
         if looks_like_workspace_path(r) {
             return Err(failure(format!(
@@ -187,7 +230,7 @@ fn check_delivery_evidence(db: &Connection, refs: &[String]) -> Result<()> {
             if let Some(hint) = object_as_asset_handle_hint(db, r, false) {
                 return Err(failure(format!("{error} {hint}")));
             }
-            if let Some(hint) = invented_asset_handle_hint(r) {
+            if let Some(hint) = invented_asset_handle_hint(r, aliasable_op_ids) {
                 return Err(failure(format!("{error} {hint}")));
             }
             return Err(error);
@@ -202,6 +245,14 @@ pub fn package_paths(
     db: &Connection,
     references: &[String],
 ) -> Result<BTreeMap<std::path::PathBuf, String>> {
+    package_paths_with_aliases(db, references, &[])
+}
+
+fn package_paths_with_aliases(
+    db: &Connection,
+    references: &[String],
+    aliasable_op_ids: &[&str],
+) -> Result<BTreeMap<std::path::PathBuf, String>> {
     use std::path::PathBuf;
     let mut paths = BTreeMap::<PathBuf, String>::new();
     for reference in references {
@@ -210,11 +261,11 @@ pub fn package_paths(
                 failure(workspace_path_asset_hint(reference))
             } else if reference.trim().starts_with("object:") {
                 failure(format!(
-                    "Invalid asset reference {reference:?}: reference requires an exact revision — object:<sha256> is a raw byte object, not a registered asset:<id>@<rev> handle. Register it via asset.register(id:\"a1\", reference:{reference:?}, path:..., cues:[...]) (with maintenance.archive kind=\"change\") BEFORE result.deliver(artifacts:[\"$a1\"], ...)."
+                    "Invalid asset reference {reference:?}: reference requires an exact revision — object:<sha256> is a raw byte object, not a registered asset:<id>@<rev> handle. Register it via asset.register(id:\"a1\", reference:{reference:?}, path:..., cues:[...]) BEFORE result.deliver(artifacts:[\"$a1\"], ...)."
                 ))
             } else if let Some(hint) = object_as_asset_handle_hint(db, reference, false) {
                 failure(format!("{error} {hint}"))
-            } else if let Some(hint) = invented_asset_handle_hint(reference) {
+            } else if let Some(hint) = invented_asset_handle_hint(reference, aliasable_op_ids) {
                 failure(format!("{error} {hint}"))
             } else {
                 error
@@ -611,7 +662,7 @@ pub(super) fn apply_organization(body: &mut Value, previous: &str, actor: &str, 
     }
 }
 
-/// Strict all-or-nothing validation for the unified `MaintenanceSlot`.
+/// Strict all-or-nothing validation for the character-vault `MaintenanceSlot`.
 /// Never silently rewrites or fills in missing maintenance declarations.
 fn validate_maintenance_slot(
     slot: &MaintenanceSlot,
@@ -623,13 +674,7 @@ fn validate_maintenance_slot(
         .filter(|op| tools::Channel::PersonaMaintenance.required(&op.tool))
         .map(|op| (op.id.as_str(), op.tool.as_str()))
         .collect();
-    let archive_ops: BTreeMap<&str, &str> = operations
-        .iter()
-        .filter(|op| tools::Channel::AssetMaintenance.required(&op.tool))
-        .map(|op| (op.id.as_str(), op.tool.as_str()))
-        .collect();
     let has_character_op = switching || !character_ops.is_empty();
-    let has_archive_op = !archive_ops.is_empty();
 
     match slot.character() {
         PersonalMaintenance::Change { reason, .. } => {
@@ -672,71 +717,6 @@ fn validate_maintenance_slot(
             if base.is_none() && question.trim().is_empty() {
                 return Err(failure(
                     "maintenance.character: defer requires a nonblank question describing what to revisit",
-                ));
-            }
-        }
-    }
-
-    match slot.archive() {
-        ArchiveMaintenance::Change { reason } => {
-            if reason.trim().is_empty() {
-                return Err(failure(
-                    "maintenance.archive: provide a nonblank reason when kind is \"change\"",
-                ));
-            }
-            if !has_archive_op {
-                let active_craft_ops: Vec<&str> = operations
-                    .iter()
-                    .map(|op| op.tool.as_str())
-                    .filter(|t| {
-                        !tools::Channel::AssetMaintenance.required(t)
-                            && !tools::Channel::PersonaMaintenance.required(t)
-                    })
-                    .collect();
-                let has_workspace_craft = active_craft_ops
-                    .iter()
-                    .any(|t| matches!(*t, "workspace.write" | "workspace.edit"));
-                if has_workspace_craft {
-                    return Err(failure(format!(
-                        "maintenance.archive: kind \"change\" is invalid alongside {} — workspace.write / workspace.edit are active craft operations, NOT archive mutations. Use maintenance: {{\"kind\":\"no_change\"}} (or archive: {{\"kind\":\"no_change\"}}) for active craft; reserve archive.kind=\"change\" strictly for library/pegboard operations (asset.save, asset.register, asset.organize, asset.import, asset.feedback, relationship.record, relationship.retire, geometry.install, command.install).",
-                        active_craft_ops.join(", ")
-                    )));
-                }
-                if !active_craft_ops.is_empty() {
-                    return Err(failure(format!(
-                        "maintenance.archive: kind \"change\" is invalid alongside active craft operations ({}) without an archive/pegboard mutation. Use maintenance: {{\"kind\":\"no_change\"}} (or archive: {{\"kind\":\"no_change\"}}) for active craft; reserve archive.kind=\"change\" strictly for asset.save, asset.register, asset.organize, asset.import, asset.feedback, relationship.record, relationship.retire, geometry.install, or command.install.",
-                        active_craft_ops.join(", ")
-                    )));
-                }
-                return Err(failure(
-                    "maintenance.archive: kind \"change\" requires an archive or pegboard operation (asset.save, asset.register, asset.import, asset.organize, asset.feedback, relationship.record, relationship.retire, geometry.install, command.install); use \"no_change\" or \"defer\" instead",
-                ));
-            }
-        }
-        ArchiveMaintenance::NoChange { .. } => {
-            if !archive_ops.is_empty() {
-                let char_snippet = match slot.character() {
-                    PersonalMaintenance::NoChange { .. } => {
-                        r#"{"kind":"no_change"}"#.to_owned()
-                    }
-                    other => serde_json::to_string(&other)?,
-                };
-                return Err(failure(format!(
-                    "maintenance.archive: archive/pegboard operations {} require maintenance: {{\"kind\":\"detailed\",\"character\":{char_snippet},\"archive\":{{\"kind\":\"change\",\"reason\":\"...\"}}}}",
-                    serde_json::to_string(&archive_ops)?
-                )));
-            }
-        }
-        ArchiveMaintenance::Defer { reason } => {
-            if !archive_ops.is_empty() {
-                return Err(failure(format!(
-                    "maintenance.archive: archive/pegboard operations {} require maintenance.kind=\"detailed\" with archive.kind=\"change\" (cannot defer on the same turn)",
-                    serde_json::to_string(&archive_ops)?
-                )));
-            }
-            if reason.trim().is_empty() {
-                return Err(failure(
-                    "maintenance.archive: defer requires a nonblank reason",
                 ));
             }
         }
@@ -1390,9 +1370,13 @@ fn prepare_workspace_file_claim(
                     |r| r.get(0),
                 )?;
                 if active {
+                    let pending_by = head
+                        .pending_author
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(head.author.as_str());
                     return Err(failure(format!(
-                        "Workspace file conflict on {norm_path:?}: an in-flight write/edit ({in_flight}) by {} is already pending for this path; wait for it to finish and re-read before modifying",
-                        head.author
+                        "Workspace file conflict on {norm_path:?}: an in-flight write/edit ({in_flight}) by {pending_by} is already pending for this path; wait for it to finish and re-read before modifying"
                     )));
                 }
             }
@@ -1467,6 +1451,7 @@ fn prepare_workspace_file_claim(
             operation: op.id.clone(),
             outbox_id: Some(effect_id.to_owned()),
             updated: now(),
+            pending_author: Some(snapshot.actor.clone()),
         }));
     }
 
@@ -1579,6 +1564,7 @@ fn prepare_workspace_file_claim(
         operation: op.id.clone(),
         outbox_id: Some(effect_id.to_owned()),
         updated: now(),
+        pending_author: Some(snapshot.actor.clone()),
     }))
 }
 
@@ -1694,6 +1680,11 @@ fn is_ignored_url(parsed: &url::Url) -> bool {
     false
 }
 
+fn is_benign_tracking_param(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.starts_with("utm_") || matches!(lower.as_str(), "ref" | "fbclid" | "gclid")
+}
+
 fn normalize_external_url(raw: &str) -> Option<(NormalizedUrl, String)> {
     let cleaned = trim_extracted_url(raw);
     let parsed = url::Url::parse(&cleaned).ok()?;
@@ -1707,10 +1698,21 @@ fn normalize_external_url(raw: &str) -> Option<(NormalizedUrl, String)> {
         None => base_host.to_owned(),
     };
     let path = parsed.path().trim_end_matches('/').to_owned();
-    let query = parsed
-        .query()
-        .filter(|q| !q.is_empty())
-        .map(str::to_owned);
+    let query = parsed.query().and_then(|q| {
+        if q.is_empty() {
+            return None;
+        }
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        let mut kept = false;
+        for (k, v) in parsed.query_pairs() {
+            if is_benign_tracking_param(k.as_ref()) {
+                continue;
+            }
+            ser.append_pair(k.as_ref(), v.as_ref());
+            kept = true;
+        }
+        kept.then(|| ser.finish())
+    });
     Some((NormalizedUrl { host, path, query }, cleaned))
 }
 
@@ -1809,6 +1811,7 @@ fn scan_object_digest_urls(
 fn collect_grounded_work_urls(
     db: &Connection,
     work: &str,
+    actor: &str,
     fully_read_archive_assets: &BTreeSet<String>,
 ) -> Result<(BTreeSet<NormalizedUrl>, BTreeSet<(String, String)>)> {
     let mut full_map = BTreeMap::<NormalizedUrl, String>::new();
@@ -1836,17 +1839,19 @@ fn collect_grounded_work_urls(
         }
     }
 
-    // 2. Operator messages, requirement amendments, acceptances, and human request reports in this work.
+    // 2. Operator messages, requirement amendments, acceptances, and human request reports visible to this actor.
     {
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare_cached(
             "SELECT o.bytes
              FROM events e
              JOIN objects o ON o.digest = e.digest
              WHERE e.work = ?1
-               AND e.kind IN ('user_message', 'requirements_amended', 'user_acceptance', 'human_request_progress')",
+               AND e.target IN (?2, '*')
+               AND e.kind IN ('user_message', 'requirements_amended', 'user_acceptance', 'human_request_progress')
+             ORDER BY e.seq DESC",
         )?;
         let rows = stmt
-            .query_map([work], |r| r.get::<_, Vec<u8>>(0))?
+            .query_map(params![work, actor], |r| r.get::<_, Vec<u8>>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         for raw in rows {
             if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
@@ -1875,13 +1880,14 @@ fn collect_grounded_work_urls(
 
     // 3. Completed web.search / web.browse / web.fetch / command.local receipts & retained objects in this work.
     {
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare_cached(
             "SELECT op.bytes, res.bytes
              FROM outbox o
              JOIN objects op ON op.digest = o.operation
              JOIN objects res ON res.digest = o.result
              WHERE o.work = ?1
-               AND o.state = 'completed'",
+               AND o.state = 'completed'
+             ORDER BY o.rowid DESC",
         )?;
         let rows = stmt
             .query_map([work], |r| {
@@ -1987,6 +1993,396 @@ fn collect_grounded_work_urls(
     Ok((full_set, base_set))
 }
 
+struct PreloadedSnapshotObservations {
+    max_accepted_rowid: i64,
+    fully_observed: BTreeSet<String>,
+    lead_only_seen: BTreeSet<String>,
+    fully_read_assets: BTreeSet<String>,
+    lead_only_promotable: Vec<(String, String)>,
+}
+
+struct PreloadedGroundedUrls {
+    work_handle: String,
+    max_event_seq: i64,
+    completed_outbox_count: i64,
+    max_completed_outbox_rowid: i64,
+    prior_snapshot_observations: PreloadedSnapshotObservations,
+    fully_read_archive_assets: BTreeSet<String>,
+    full_set: BTreeSet<NormalizedUrl>,
+    base_set: BTreeSet<(String, String)>,
+}
+
+fn scan_snapshot_observations(
+    actor: &str,
+    snap_invocation: &str,
+    has_model: bool,
+    data: &Value,
+    fully_observed: &mut BTreeSet<String>,
+    lead_only_seen: &mut BTreeSet<String>,
+    fully_read_assets: &mut BTreeSet<String>,
+    lead_only_promotable: &mut Vec<(String, String)>,
+) {
+    if !has_model || tray::has_context_recovery(data) {
+        return;
+    }
+    fully_observed.insert(format!("experience:{snap_invocation}@1"));
+    if let Some(work_ref) = data["work"]["reference"].as_str() {
+        fully_observed.insert(work_ref.to_owned());
+    }
+
+    for source in context::supplied_resources(data) {
+        let val = source.value;
+        let is_lead_only = val["lead_only_not_full_read"] == true
+            || val["truncated"] == true
+            || val["body_complete"] == false
+            || val["body_not_supplied"] == true;
+        if is_lead_only {
+            if let Some(r) = val["reference"].as_str() {
+                lead_only_seen.insert(r.to_owned());
+            }
+            continue;
+        }
+        // Binary metadata stubs (`asset.read` on non-UTF-8 files without visual
+        // image bytes) never supply content and must not grant read credit.
+        if val["binary"] == true && !val["image_blob"].is_string() {
+            continue;
+        }
+        if let Some(r) = val["reference"].as_str() {
+            fully_observed.insert(r.to_owned());
+            if r.starts_with("asset:") {
+                fully_read_assets.insert(r.to_owned());
+            }
+        }
+        if let Some(b) = val["metadata"]["blob"].as_str() {
+            fully_observed.insert(format!("object:{b}"));
+        }
+        if let Some(b) = val["image_blob"].as_str() {
+            fully_observed.insert(format!("object:{b}"));
+        }
+        if let Some(r) = val["record"]["reference"].as_str() {
+            fully_observed.insert(r.to_owned());
+        }
+    }
+
+    for event in tray::new_events(data) {
+        if event["omitted"] == true {
+            continue;
+        }
+        let exp_ref = event["experience"].as_str();
+        if event["kind"] == "tool_result"
+            && event["actor"] == actor
+            && event["target"] == actor
+        {
+            let tool = event["body"]["tool"].as_str().unwrap_or("");
+            let receipt_ref = event["body"]["result"].as_str();
+            let res = &event["supplied_result"];
+            if !res.is_object() {
+                continue;
+            }
+            if matches!(tool, "web.browse" | "web.fetch") {
+                let body_truncated = res["body_complete"] != true
+                    || res["text_truncated"] == true
+                    || (tool == "web.fetch"
+                        && (res["inline_complete"] == false
+                            || (res["inline_complete"] != true
+                                && res["lead_only_not_full_read"] == true)));
+                let body_ref = res["reference"].as_str();
+                if body_truncated {
+                    if let Some(r) = body_ref {
+                        lead_only_seen.insert(r.to_owned());
+                    }
+                    if let Some(r) = receipt_ref {
+                        lead_only_seen.insert(r.to_owned());
+                        if let Some(b) = body_ref {
+                            lead_only_promotable.push((r.to_owned(), b.to_owned()));
+                        }
+                    }
+                    if let Some(e) = exp_ref {
+                        lead_only_seen.insert(e.to_owned());
+                        if let Some(b) = body_ref {
+                            lead_only_promotable.push((e.to_owned(), b.to_owned()));
+                        }
+                    }
+                } else {
+                    if let Some(e) = exp_ref {
+                        fully_observed.insert(e.to_owned());
+                    }
+                    if let Some(r) = receipt_ref {
+                        fully_observed.insert(r.to_owned());
+                    }
+                    if let Some(r) = body_ref {
+                        fully_observed.insert(r.to_owned());
+                    }
+                }
+                if let Some(links_ref) = res["links_reference"].as_str() {
+                    if res["links_complete"] == true {
+                        fully_observed.insert(links_ref.to_owned());
+                    } else {
+                        lead_only_seen.insert(links_ref.to_owned());
+                    }
+                }
+            } else if tool == "web.search" {
+                if let Some(e) = exp_ref {
+                    fully_observed.insert(e.to_owned());
+                }
+                if let Some(r) = receipt_ref {
+                    fully_observed.insert(r.to_owned());
+                }
+                if let Some(r) = res["reference"].as_str() {
+                    if res["results_truncated"] == true {
+                        lead_only_seen.insert(r.to_owned());
+                    } else {
+                        fully_observed.insert(r.to_owned());
+                    }
+                }
+            } else if matches!(tool, "command.local" | "command.run") {
+                if let Some(e) = exp_ref {
+                    fully_observed.insert(e.to_owned());
+                }
+                if let Some(r) = receipt_ref {
+                    fully_observed.insert(r.to_owned());
+                }
+                if let Some(r) = res["receipt"].as_str() {
+                    fully_observed.insert(r.to_owned());
+                }
+                for stream in [
+                    &res["result"]["stdout"],
+                    &res["result"]["stderr"],
+                    &res["stdout"],
+                    &res["stderr"],
+                ] {
+                    if !stream.is_object() {
+                        continue;
+                    }
+                    let s_ref = stream["object"]
+                        .as_str()
+                        .or_else(|| stream["reference"].as_str());
+                    let s_lead_only = stream["lead_only_not_full_read"] == true
+                        || stream["truncated"] == true
+                        || stream["body_complete"] == false
+                        || stream["excerpt_complete"] == false;
+                    if let Some(sr) = s_ref {
+                        if s_lead_only {
+                            lead_only_seen.insert(sr.to_owned());
+                        } else if stream["text"].is_string()
+                            || stream["excerpt"].is_string()
+                            || stream["body_complete"] == true
+                        {
+                            fully_observed.insert(sr.to_owned());
+                        }
+                    }
+                }
+            } else {
+                if let Some(e) = exp_ref {
+                    fully_observed.insert(e.to_owned());
+                }
+                if let Some(r) = receipt_ref {
+                    fully_observed.insert(r.to_owned());
+                }
+                match tool {
+                    "workspace.write" | "workspace.edit" => {
+                        if let Some(r) = res["object"]
+                            .as_str()
+                            .or_else(|| res["reference"].as_str())
+                        {
+                            fully_observed.insert(r.to_owned());
+                        }
+                    }
+                    "asset.save" => {
+                        if let Some(r) = res["reference"].as_str() {
+                            fully_observed.insert(r.to_owned());
+                        }
+                        if let Some(b) = res["blob"].as_str() {
+                            fully_observed.insert(format!("object:{b}"));
+                        }
+                    }
+                    "work.outcome"
+                    | "result.review"
+                    | "result.deliver"
+                    | "human.request"
+                    | "human.issue_packet"
+                    | "human.withdraw"
+                    | "work.propose_agreement"
+                    | "work.agreement_position"
+                    | "asset.feedback" => {
+                        if let Some(r) = res["reference"].as_str() {
+                            fully_observed.insert(r.to_owned());
+                        }
+                    }
+                    "image.read" | "geometry.render" => {
+                        if let Some(b) = res["image_blob"].as_str() {
+                            fully_observed.insert(format!("object:{b}"));
+                        }
+                        if let Some(r) = res["reference"].as_str() {
+                            fully_observed.insert(r.to_owned());
+                        }
+                    }
+                    "image.render_svg" if res["image_blob"].is_string() => {
+                        if let Some(b) = res["image_blob"].as_str() {
+                            fully_observed.insert(format!("object:{b}"));
+                        }
+                        if let Some(r) = res["reference"].as_str() {
+                            fully_observed.insert(r.to_owned());
+                        }
+                        if let Some(s) = res["source"].as_str() {
+                            fully_observed.insert(s.to_owned());
+                        }
+                        if let Some(s) = res["source_bytes"].as_str() {
+                            fully_observed.insert(s.to_owned());
+                        }
+                    }
+                    "document.render_pdf"
+                        if res["success"] == true && res["image_blob"].is_string() =>
+                    {
+                        if let Some(b) = res["image_blob"].as_str() {
+                            fully_observed.insert(format!("object:{b}"));
+                        }
+                        if let Some(r) = res["reference"].as_str() {
+                            fully_observed.insert(r.to_owned());
+                        }
+                        if let Some(s) = res["source"].as_str() {
+                            fully_observed.insert(s.to_owned());
+                        }
+                        if let Some(s) = res["source_bytes"].as_str() {
+                            fully_observed.insert(s.to_owned());
+                        }
+                    }
+                    "asset.read_zip_text" if res["text_supplied"] == true => {
+                        if let Some(r) = res["archive"]["reference"].as_str() {
+                            fully_observed.insert(r.to_owned());
+                        }
+                        if let Some(s) = res["archive"]["sha256"].as_str() {
+                            fully_observed.insert(format!("object:{s}"));
+                        }
+                    }
+                    "geometry.inspect_stl" | "geometry.profile_stl"
+                        if res["error"].is_null() && res["mesh"].is_string() =>
+                    {
+                        if let Some(r) = res["reference"].as_str() {
+                            fully_observed.insert(r.to_owned());
+                        }
+                        if let Some(m) = res["mesh"].as_str() {
+                            fully_observed.insert(m.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            if let Some(e) = exp_ref {
+                fully_observed.insert(e.to_owned());
+            }
+            if event["kind"] == "package_review" && event["body"]["published_record"].is_string() {
+                if let Some(r) = event["body"]["reference"].as_str() {
+                    fully_observed.insert(r.to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// Scan every prior accepted snapshot for `(work, actor)` once in Phase 1
+/// (`BEGIN DEFERRED`) so Phase 2 (`BEGIN IMMEDIATE`) never rehydrates 150-500 KB
+/// snapshots under the SQLite write lock.
+fn preload_prior_snapshot_observations(
+    db: &Connection,
+    work: &str,
+    actor: &str,
+    after_rowid: i64,
+) -> Result<PreloadedSnapshotObservations> {
+    let mut fully_observed = BTreeSet::<String>::new();
+    let mut lead_only_seen = BTreeSet::<String>::new();
+    let mut fully_read_assets = BTreeSet::<String>::new();
+    let mut lead_only_promotable: Vec<(String, String)> = Vec::new();
+    let mut max_accepted_rowid = after_rowid;
+
+    let snaps: Vec<(i64, String, String)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT rowid, id, snapshot FROM invocations
+             WHERE work = ?1 AND actor = ?2 AND state = 'accepted' AND rowid > ?3
+             ORDER BY rowid ASC",
+        )?;
+        let collected = stmt
+            .query_map(params![work, actor, after_rowid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    };
+    for (rowid, snap_call, digest) in snaps {
+        if rowid > max_accepted_rowid {
+            max_accepted_rowid = rowid;
+        }
+        let snap: Value = store::object(db, &digest)?;
+        scan_snapshot_observations(
+            actor,
+            &snap_call,
+            !snap["model"].is_null(),
+            &snap["data"],
+            &mut fully_observed,
+            &mut lead_only_seen,
+            &mut fully_read_assets,
+            &mut lead_only_promotable,
+        );
+    }
+
+    Ok(PreloadedSnapshotObservations {
+        max_accepted_rowid,
+        fully_observed,
+        lead_only_seen,
+        fully_read_assets,
+        lead_only_promotable,
+    })
+}
+
+fn preload_grounded_work_urls(
+    db: &Connection,
+    work: &str,
+    actor: &str,
+    snapshot: &Snapshot,
+) -> Result<PreloadedGroundedUrls> {
+    let work_handle = store::required(db, "work", work)?.reference.handle();
+    let max_event_seq: i64 = db.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM events WHERE work = ?1",
+        [work],
+        |r| r.get(0),
+    )?;
+    let (completed_outbox_count, max_completed_outbox_rowid): (i64, i64) = db.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(rowid), 0)
+         FROM outbox
+         WHERE work = ?1 AND state = 'completed'",
+        [work],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let prior_snapshot_observations = preload_prior_snapshot_observations(db, work, actor, 0)?;
+    let mut fully_read_archive_assets = prior_snapshot_observations.fully_read_assets.clone();
+    let mut cur_observed = BTreeSet::new();
+    let mut cur_lead_only = BTreeSet::new();
+    let mut cur_promotable = Vec::new();
+    scan_snapshot_observations(
+        actor,
+        &snapshot.invocation,
+        snapshot.model.is_some(),
+        &snapshot.data,
+        &mut cur_observed,
+        &mut cur_lead_only,
+        &mut fully_read_archive_assets,
+        &mut cur_promotable,
+    );
+    let (full_set, base_set) =
+        collect_grounded_work_urls(db, work, actor, &fully_read_archive_assets)?;
+    Ok(PreloadedGroundedUrls {
+        work_handle,
+        max_event_seq,
+        completed_outbox_count,
+        max_completed_outbox_rowid,
+        prior_snapshot_observations,
+        fully_read_archive_assets,
+        full_set,
+        base_set,
+    })
+}
+
 /// Returns `true` when an asset's content was retained via `asset.import`
 /// (outbox) or `asset.register` (`events` `tool_result`) rather than authored
 /// directly by the actor (e.g. `asset.save`). Neither grants self-authorship
@@ -2033,6 +2429,7 @@ fn collect_actor_observed_evidence(
     actor: &str,
     call: &str,
     current_snapshot: &Snapshot,
+    preloaded_prior: Option<&PreloadedSnapshotObservations>,
 ) -> Result<(
     BTreeSet<String>,
     BTreeSet<String>,
@@ -2046,22 +2443,25 @@ fn collect_actor_observed_evidence(
 
     // 1. Records and events written earlier in this same turn by this decision.
     {
-        let mut stmt = db.prepare(
-            "SELECT v.kind, v.id, v.revision, o.bytes
-             FROM versions v
-             JOIN objects o ON o.digest = v.digest
-             WHERE v.invocation = ?1",
-        )?;
-        let rows = stmt
-            .query_map([call], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let rows: Vec<(String, String, i64, Vec<u8>)> = {
+            let mut stmt = db.prepare_cached(
+                "SELECT v.kind, v.id, v.revision, o.bytes
+                 FROM versions v
+                 JOIN objects o ON o.digest = v.digest
+                 WHERE v.invocation = ?1",
+            )?;
+            let collected = stmt
+                .query_map([call], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collected
+        };
         for (kind, rec_id, rev, raw) in rows {
             let handle = format!("{kind}:{rec_id}@{rev}");
             if kind == "asset" {
@@ -2079,7 +2479,7 @@ fn collect_actor_observed_evidence(
             }
         }
         let mut ev_stmt =
-            db.prepare("SELECT seq FROM events WHERE invocation = ?1 AND actor = ?2")?;
+            db.prepare_cached("SELECT seq FROM events WHERE invocation = ?1 AND actor = ?2")?;
         for seq in ev_stmt.query_map(params![call, actor], |r| r.get::<_, i64>(0))? {
             fully_observed.insert(format!("experience:event-{}@1", seq?));
         }
@@ -2087,24 +2487,27 @@ fn collect_actor_observed_evidence(
 
     // 2. Non-imported records authored directly by this actor in this work.
     {
-        let mut stmt = db.prepare(
-            "SELECT v.kind, v.id, v.revision, o.bytes
-             FROM versions v
-             JOIN objects o ON o.digest = v.digest
-             WHERE v.kind IN ('asset', 'package_review', 'outcome', 'delivery', 'human_request', 'asset_feedback')
-               AND json_valid(CAST(o.bytes AS TEXT))
-               AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1",
-        )?;
-        let rows = stmt
-            .query_map([work], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let rows: Vec<(String, String, i64, Vec<u8>)> = {
+            let mut stmt = db.prepare_cached(
+                "SELECT v.kind, v.id, v.revision, o.bytes
+                 FROM versions v
+                 JOIN objects o ON o.digest = v.digest
+                 WHERE v.kind IN ('asset', 'package_review', 'outcome', 'delivery', 'human_request', 'asset_feedback')
+                   AND json_valid(CAST(o.bytes AS TEXT))
+                   AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1",
+            )?;
+            let collected = stmt
+                .query_map([work], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collected
+        };
         for (kind, rec_id, rev, raw) in rows {
             let Ok(body) = serde_json::from_slice::<Value>(&raw) else {
                 continue;
@@ -2132,286 +2535,41 @@ fn collect_actor_observed_evidence(
         }
     }
 
-    let mut scan_snapshot = |snap_invocation: &str, has_model: bool, data: &Value| {
-        if !has_model || tray::has_context_recovery(data) {
-            return;
-        }
-        fully_observed.insert(format!("experience:{snap_invocation}@1"));
-        if let Some(work_ref) = data["work"]["reference"].as_str() {
-            fully_observed.insert(work_ref.to_owned());
-        }
-
-        for source in context::supplied_resources(data) {
-            let val = source.value;
-            let is_lead_only = val["lead_only_not_full_read"] == true
-                || val["truncated"] == true
-                || val["body_complete"] == false
-                || val["body_not_supplied"] == true;
-            if is_lead_only {
-                if let Some(r) = val["reference"].as_str() {
-                    lead_only_seen.insert(r.to_owned());
-                }
-                continue;
-            }
-            // Binary metadata stubs (`asset.read` on non-UTF-8 files without visual
-            // image bytes) never supply content and must not grant read credit.
-            if val["binary"] == true && !val["image_blob"].is_string() {
-                continue;
-            }
-            if let Some(r) = val["reference"].as_str() {
-                fully_observed.insert(r.to_owned());
-                if r.starts_with("asset:") {
-                    fully_read_assets.insert(r.to_owned());
-                }
-            }
-            if let Some(b) = val["metadata"]["blob"].as_str() {
-                fully_observed.insert(format!("object:{b}"));
-            }
-            if let Some(b) = val["image_blob"].as_str() {
-                fully_observed.insert(format!("object:{b}"));
-            }
-            if let Some(r) = val["record"]["reference"].as_str() {
-                fully_observed.insert(r.to_owned());
-            }
-        }
-
-        for event in tray::new_events(data) {
-            if event["omitted"] == true {
-                continue;
-            }
-            let exp_ref = event["experience"].as_str();
-            if event["kind"] == "tool_result"
-                && event["actor"] == actor
-                && event["target"] == actor
-            {
-                let tool = event["body"]["tool"].as_str().unwrap_or("");
-                let receipt_ref = event["body"]["result"].as_str();
-                let res = &event["supplied_result"];
-                if !res.is_object() {
-                    continue;
-                }
-                if matches!(tool, "web.browse" | "web.fetch") {
-                    let body_truncated = res["body_complete"] != true
-                        || res["text_truncated"] == true
-                        || (tool == "web.fetch"
-                            && (res["inline_complete"] == false
-                                || (res["inline_complete"] != true
-                                    && res["lead_only_not_full_read"] == true)));
-                    let body_ref = res["reference"].as_str();
-                    if body_truncated {
-                        if let Some(r) = body_ref {
-                            lead_only_seen.insert(r.to_owned());
-                        }
-                        if let Some(r) = receipt_ref {
-                            lead_only_seen.insert(r.to_owned());
-                            if let Some(b) = body_ref {
-                                lead_only_promotable.push((r.to_owned(), b.to_owned()));
-                            }
-                        }
-                        if let Some(e) = exp_ref {
-                            lead_only_seen.insert(e.to_owned());
-                            if let Some(b) = body_ref {
-                                lead_only_promotable.push((e.to_owned(), b.to_owned()));
-                            }
-                        }
-                    } else {
-                        if let Some(e) = exp_ref {
-                            fully_observed.insert(e.to_owned());
-                        }
-                        if let Some(r) = receipt_ref {
-                            fully_observed.insert(r.to_owned());
-                        }
-                        if let Some(r) = body_ref {
-                            fully_observed.insert(r.to_owned());
-                        }
-                    }
-                    if let Some(links_ref) = res["links_reference"].as_str() {
-                        if res["links_complete"] == true {
-                            fully_observed.insert(links_ref.to_owned());
-                        } else {
-                            lead_only_seen.insert(links_ref.to_owned());
-                        }
-                    }
-                } else if tool == "web.search" {
-                    if let Some(e) = exp_ref {
-                        fully_observed.insert(e.to_owned());
-                    }
-                    if let Some(r) = receipt_ref {
-                        fully_observed.insert(r.to_owned());
-                    }
-                    if let Some(r) = res["reference"].as_str() {
-                        if res["results_truncated"] == true {
-                            lead_only_seen.insert(r.to_owned());
-                        } else {
-                            fully_observed.insert(r.to_owned());
-                        }
-                    }
-                } else if matches!(tool, "command.local" | "command.run") {
-                    if let Some(e) = exp_ref {
-                        fully_observed.insert(e.to_owned());
-                    }
-                    if let Some(r) = receipt_ref {
-                        fully_observed.insert(r.to_owned());
-                    }
-                    if let Some(r) = res["receipt"].as_str() {
-                        fully_observed.insert(r.to_owned());
-                    }
-                    for stream in [
-                        &res["result"]["stdout"],
-                        &res["result"]["stderr"],
-                        &res["stdout"],
-                        &res["stderr"],
-                    ] {
-                        if !stream.is_object() {
-                            continue;
-                        }
-                        let s_ref = stream["object"]
-                            .as_str()
-                            .or_else(|| stream["reference"].as_str());
-                        let s_lead_only = stream["lead_only_not_full_read"] == true
-                            || stream["truncated"] == true
-                            || stream["body_complete"] == false
-                            || stream["excerpt_complete"] == false;
-                        if let Some(sr) = s_ref {
-                            if s_lead_only {
-                                lead_only_seen.insert(sr.to_owned());
-                            } else if stream["text"].is_string()
-                                || stream["excerpt"].is_string()
-                                || stream["body_complete"] == true
-                            {
-                                fully_observed.insert(sr.to_owned());
-                            }
-                        }
-                    }
-                } else {
-                    if let Some(e) = exp_ref {
-                        fully_observed.insert(e.to_owned());
-                    }
-                    if let Some(r) = receipt_ref {
-                        fully_observed.insert(r.to_owned());
-                    }
-                    match tool {
-                        "workspace.write" | "workspace.edit" => {
-                            if let Some(r) = res["object"]
-                                .as_str()
-                                .or_else(|| res["reference"].as_str())
-                            {
-                                fully_observed.insert(r.to_owned());
-                            }
-                        }
-                        "asset.save" => {
-                            if let Some(r) = res["reference"].as_str() {
-                                fully_observed.insert(r.to_owned());
-                            }
-                            if let Some(b) = res["blob"].as_str() {
-                                fully_observed.insert(format!("object:{b}"));
-                            }
-                        }
-                        "work.outcome"
-                        | "result.review"
-                        | "result.deliver"
-                        | "human.request"
-                        | "human.issue_packet"
-                        | "human.withdraw"
-                        | "work.propose_agreement"
-                        | "work.agreement_position"
-                        | "asset.feedback" => {
-                            if let Some(r) = res["reference"].as_str() {
-                                fully_observed.insert(r.to_owned());
-                            }
-                        }
-                        "image.read" | "geometry.render" => {
-                            if let Some(b) = res["image_blob"].as_str() {
-                                fully_observed.insert(format!("object:{b}"));
-                            }
-                            if let Some(r) = res["reference"].as_str() {
-                                fully_observed.insert(r.to_owned());
-                            }
-                        }
-                        "image.render_svg" if res["image_blob"].is_string() => {
-                            if let Some(b) = res["image_blob"].as_str() {
-                                fully_observed.insert(format!("object:{b}"));
-                            }
-                            if let Some(r) = res["reference"].as_str() {
-                                fully_observed.insert(r.to_owned());
-                            }
-                            if let Some(s) = res["source"].as_str() {
-                                fully_observed.insert(s.to_owned());
-                            }
-                            if let Some(s) = res["source_bytes"].as_str() {
-                                fully_observed.insert(s.to_owned());
-                            }
-                        }
-                        "document.render_pdf"
-                            if res["success"] == true && res["image_blob"].is_string() =>
-                        {
-                            if let Some(b) = res["image_blob"].as_str() {
-                                fully_observed.insert(format!("object:{b}"));
-                            }
-                            if let Some(r) = res["reference"].as_str() {
-                                fully_observed.insert(r.to_owned());
-                            }
-                            if let Some(s) = res["source"].as_str() {
-                                fully_observed.insert(s.to_owned());
-                            }
-                            if let Some(s) = res["source_bytes"].as_str() {
-                                fully_observed.insert(s.to_owned());
-                            }
-                        }
-                        "asset.read_zip_text" if res["text_supplied"] == true => {
-                            if let Some(r) = res["archive"]["reference"].as_str() {
-                                fully_observed.insert(r.to_owned());
-                            }
-                            if let Some(s) = res["archive"]["sha256"].as_str() {
-                                fully_observed.insert(format!("object:{s}"));
-                            }
-                        }
-                        "geometry.inspect_stl" | "geometry.profile_stl"
-                            if res["error"].is_null() && res["mesh"].is_string() =>
-                        {
-                            if let Some(r) = res["reference"].as_str() {
-                                fully_observed.insert(r.to_owned());
-                            }
-                            if let Some(m) = res["mesh"].as_str() {
-                                fully_observed.insert(m.to_owned());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            } else {
-                if let Some(e) = exp_ref {
-                    fully_observed.insert(e.to_owned());
-                }
-                if event["kind"] == "package_review" && event["body"]["published_record"].is_string()
-                {
-                    if let Some(r) = event["body"]["reference"].as_str() {
-                        fully_observed.insert(r.to_owned());
-                    }
-                }
-            }
-        }
-    };
-
-    // 3. Scan accepted snapshots in this work plus the current decision snapshot.
-    {
+    // 3. Reuse Phase-1 preloaded prior accepted snapshot observations (only scanning
+    //    any delta rowids if an accepted invocation landed between Phase 1 and Phase 2),
+    //    then scan the in-memory current decision snapshot.
+    let cur_max_accepted_rowid: i64 = {
         let mut stmt = db.prepare_cached(
-            "SELECT id, snapshot FROM invocations
-             WHERE work = ?1 AND actor = ?2 AND state = 'accepted'
-             ORDER BY rowid ASC",
+            "SELECT COALESCE(MAX(rowid), 0) FROM invocations
+             WHERE work = ?1 AND actor = ?2 AND state = 'accepted'",
         )?;
-        let snaps: Vec<(String, String)> = stmt
-            .query_map(params![work, actor], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for (snap_call, digest) in snaps {
-            let snap: Value = store::object(db, &digest)?;
-            scan_snapshot(&snap_call, !snap["model"].is_null(), &snap["data"]);
-        }
+        stmt.query_row(params![work, actor], |r| r.get(0))?
+    };
+    let delta_after_rowid = if let Some(pre) = preloaded_prior {
+        fully_observed.extend(pre.fully_observed.iter().cloned());
+        lead_only_seen.extend(pre.lead_only_seen.iter().cloned());
+        fully_read_assets.extend(pre.fully_read_assets.iter().cloned());
+        lead_only_promotable.extend(pre.lead_only_promotable.iter().cloned());
+        pre.max_accepted_rowid
+    } else {
+        0
+    };
+    if cur_max_accepted_rowid > delta_after_rowid {
+        let extra = preload_prior_snapshot_observations(db, work, actor, delta_after_rowid)?;
+        fully_observed.extend(extra.fully_observed);
+        lead_only_seen.extend(extra.lead_only_seen);
+        fully_read_assets.extend(extra.fully_read_assets);
+        lead_only_promotable.extend(extra.lead_only_promotable);
     }
-    scan_snapshot(
+    scan_snapshot_observations(
+        actor,
         &current_snapshot.invocation,
         current_snapshot.model.is_some(),
         &current_snapshot.data,
+        &mut fully_observed,
+        &mut lead_only_seen,
+        &mut fully_read_assets,
+        &mut lead_only_promotable,
     );
 
     let mut lead_only_targets = BTreeMap::<String, String>::new();
@@ -2467,6 +2625,8 @@ fn validate_grounded_delivery(
     db: &Connection,
     snapshot: &Snapshot,
     declared: &tools::Deliver,
+    preloaded_grounded_urls: Option<&PreloadedGroundedUrls>,
+    aliasable_asset_op_ids: &[&str],
 ) -> Result<DeliveryVerificationMeta> {
     let work = &snapshot.work;
     let actor = &snapshot.actor;
@@ -2491,7 +2651,7 @@ fn validate_grounded_delivery(
         ));
     }
 
-    // 2. Partial deliveries must explicitly state what remains.
+    // 2. Partial deliveries must state what remains; claimed_complete deliveries must not.
     if matches!(declared.scope, tools::DeliveryScope::Partial)
         && !declared.remaining.iter().any(|r| !r.trim().is_empty())
     {
@@ -2499,9 +2659,16 @@ fn validate_grounded_delivery(
             "A partial delivery (scope: \"partial\") must include at least one nonblank item in remaining describing what is still unfinished",
         ));
     }
+    if matches!(declared.scope, tools::DeliveryScope::ClaimedComplete)
+        && declared.remaining.iter().any(|r| !r.trim().is_empty())
+    {
+        return Err(failure(
+            "A claimed_complete delivery (scope: \"claimed_complete\") must have an empty remaining list (use scope: \"partial\" while work remains)",
+        ));
+    }
 
     // Resolve candidate artifacts -> (path -> blob_sha256) and exact revisions.
-    let candidate_paths = package_paths(db, &declared.artifacts)?;
+    let candidate_paths = package_paths_with_aliases(db, &declared.artifacts, aliasable_asset_op_ids)?;
     let mut candidate_path_blobs = BTreeMap::<String, String>::new();
     let mut candidate_revisions = BTreeSet::<String>::new();
     for (path, asset_ref) in &candidate_paths {
@@ -2515,10 +2682,7 @@ fn validate_grounded_delivery(
     }
 
     // 3. Reject exact duplicate (path -> blob_sha256) deliveries in this work.
-    for prior in store::list(db, "delivery")?
-        .into_iter()
-        .filter(|r| r.body["work"] == *work)
-    {
+    for prior in store::in_work(db, "delivery", work)? {
         let mut prior_path_blobs = BTreeMap::<String, String>::new();
         let mut valid_prior = true;
         for art in prior.body["artifacts"]
@@ -2596,7 +2760,7 @@ fn validate_grounded_delivery(
     }
 
     {
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare_cached(
             "SELECT v.id, v.revision, o.bytes
              FROM versions v
              JOIN objects o ON o.digest = v.digest
@@ -2656,7 +2820,14 @@ fn validate_grounded_delivery(
     // 5. Leads != Read Pages: every delivered artifact and cited evidence handle
     //    must have been authored directly (asset.save) or genuinely observed/read.
     let (fully_observed, lead_only_seen, fully_read_assets, lead_only_targets) =
-        collect_actor_observed_evidence(db, work, actor, call, snapshot)?;
+        collect_actor_observed_evidence(
+            db,
+            work,
+            actor,
+            call,
+            snapshot,
+            preloaded_grounded_urls.map(|p| &p.prior_snapshot_observations),
+        )?;
     for (path, asset_ref) in &candidate_paths {
         let path_str = path.to_string_lossy();
         let blob_ref = candidate_path_blobs
@@ -2668,7 +2839,7 @@ fn validate_grounded_delivery(
                 .is_some_and(|b| fully_observed.contains(b));
         if !artifact_observed {
             return Err(failure(format!(
-                "Delivered artifact {asset_ref:?} ({path_str}) was neither authored directly via asset.save nor observed/read by you in this activity (unread asset.import, asset.register, peer assets, and binary metadata stubs do not count as read). Inspect its actual content first (asset.read for text/images, document.render_pdf for PDFs, asset.read_zip_text for ZIPs, or geometry.inspect_stl/profile_stl for STLs) before delivering it."
+                "Delivered artifact {asset_ref:?} ({path_str}) was neither authored directly via asset.save nor observed/read by you in an earlier turn of this activity (unread asset.import, asset.register, peer assets, and binary metadata stubs do not count as read, and same-turn asset.read outputs arrive on the next turn). Inspect its actual content in an earlier turn first (asset.read for text/images, document.render_pdf for PDFs, asset.read_zip_text for ZIPs, or geometry.inspect_stl/profile_stl for STLs) before delivering it."
             )));
         }
     }
@@ -2686,16 +2857,16 @@ fn validate_grounded_delivery(
         if !fully_observed.contains(ev) && !asset_blob_observed {
             if let Some(body_ref) = lead_only_targets.get(ev) {
                 return Err(failure(format!(
-                    "Evidence handle {ev:?} is a truncated lead/preview (lead_only_not_full_read: true). Do NOT call asset.read on {ev:?} (that returns only the event/receipt metadata envelope); read its full retained body via asset.read({{\"reference\": {body_ref:?}}}) (or add {body_ref:?} to next_context.references) before citing {body_ref:?} (or {ev:?}) in result.deliver.evidence."
+                    "Evidence handle {ev:?} is a truncated lead/preview (lead_only_not_full_read: true). Do NOT call asset.read on {ev:?} (that returns only the event/receipt metadata envelope); read its full retained body via asset.read({{\"reference\": {body_ref:?}}}) (or add {body_ref:?} to next_context.references) in an earlier turn (same-turn asset.read outputs arrive on the next turn) before citing {body_ref:?} (or {ev:?}) in result.deliver.evidence."
                 )));
             }
             if lead_only_seen.contains(ev) {
                 return Err(failure(format!(
-                    "Evidence handle {ev:?} was only observed as a truncated lead/preview (lead_only_not_full_read: true), not read in full; inspect its full retained content via asset.read or next_context.references before citing it in result.deliver.evidence"
+                    "Evidence handle {ev:?} was only observed as a truncated lead/preview (lead_only_not_full_read: true), not read in full; inspect its full retained content via asset.read or next_context.references in an earlier turn (same-turn asset.read outputs arrive on the next turn) before citing it in result.deliver.evidence"
                 )));
             }
             return Err(failure(format!(
-                "Evidence handle {ev:?} was never observed or read by you in this activity (unopened handles, directory listings, peer leads, and metadata stubs are not read evidence); read it via asset.read or next_context.references first, or remove it from result.deliver.evidence"
+                "Evidence handle {ev:?} was never observed or read by you in an earlier turn of this activity (unopened handles, directory listings, peer leads, and metadata stubs are not read evidence, and same-turn asset.read outputs arrive on the next turn); read it via asset.read or next_context.references in an earlier turn first, or remove it from result.deliver.evidence"
             )));
         }
     }
@@ -2719,35 +2890,82 @@ fn validate_grounded_delivery(
         }
     }
 
-    let (grounded_full, grounded_base) =
-        collect_grounded_work_urls(db, work, &fully_read_assets)?;
-    let mut ungrounded = Vec::<String>::new();
-    for (norm, raw) in &delivered_urls {
-        let ok = if norm.query.is_some() {
-            grounded_full.contains(norm)
-        } else {
-            grounded_base.contains(&(norm.host.clone(), norm.path.clone()))
+    if !delivered_urls.is_empty() {
+        let find_ungrounded = |full: &BTreeSet<NormalizedUrl>,
+                               base: &BTreeSet<(String, String)>|
+         -> Vec<String> {
+            let mut missing = Vec::new();
+            for (norm, raw) in &delivered_urls {
+                let ok = if norm.query.is_some() {
+                    full.contains(norm)
+                } else {
+                    base.contains(&(norm.host.clone(), norm.path.clone()))
+                };
+                if !ok {
+                    missing.push(raw.clone());
+                }
+            }
+            missing
         };
-        if !ok {
-            ungrounded.push(raw.clone());
+
+        let ungrounded = if let Some(pre) = preloaded_grounded_urls.filter(|pre| {
+            pre.fully_read_archive_assets == fully_read_assets
+                && store::required(db, "work", work)
+                    .ok()
+                    .is_some_and(|w| w.reference.handle() == pre.work_handle)
+        }) {
+            let initial_missing = find_ungrounded(&pre.full_set, &pre.base_set);
+            if initial_missing.is_empty() {
+                initial_missing
+            } else {
+                // Only re-scan under the write lock if a concurrent event or
+                // completed outbox row landed between Phase 1 and Phase 2.
+                let cur_max_event_seq: i64 = db.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM events WHERE work = ?1",
+                    [work],
+                    |r| r.get(0),
+                )?;
+                let (cur_completed_count, cur_max_completed_rowid): (i64, i64) = db.query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(rowid), 0)
+                     FROM outbox
+                     WHERE work = ?1 AND state = 'completed'",
+                    [work],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if cur_max_event_seq == pre.max_event_seq
+                    && cur_completed_count == pre.completed_outbox_count
+                    && cur_max_completed_rowid == pre.max_completed_outbox_rowid
+                {
+                    initial_missing
+                } else {
+                    let (grounded_full, grounded_base) =
+                        collect_grounded_work_urls(db, work, actor, &fully_read_assets)?;
+                    find_ungrounded(&grounded_full, &grounded_base)
+                }
+            }
+        } else {
+            let (grounded_full, grounded_base) =
+                collect_grounded_work_urls(db, work, actor, &fully_read_assets)?;
+            find_ungrounded(&grounded_full, &grounded_base)
+        };
+
+        if !ungrounded.is_empty() {
+            let sample: Vec<&str> = ungrounded.iter().take(5).map(String::as_str).collect();
+            let more = if ungrounded.len() > 5 {
+                format!(" (+{} more)", ungrounded.len() - 5)
+            } else {
+                String::new()
+            };
+            return Err(failure(format!(
+                "Delivered artifact(s) contain unverified external URL(s) not grounded in this work's brief, operator messages, fully-read cross-project archive assets, or completed web/command receipts: {}{more}. Verify each URL with web.browse/web.fetch, remove unverified URLs, or mark unverified lines with [unverified premise].",
+                sample.join(", ")
+            )));
         }
-    }
-    if !ungrounded.is_empty() {
-        let sample: Vec<&str> = ungrounded.iter().take(5).map(String::as_str).collect();
-        let more = if ungrounded.len() > 5 {
-            format!(" (+{} more)", ungrounded.len() - 5)
-        } else {
-            String::new()
-        };
-        return Err(failure(format!(
-            "Delivered artifact(s) contain unverified external URL(s) not grounded in this work's brief, operator messages, fully-read cross-project archive assets, or completed web/command receipts: {}{more}. Verify each URL with web.browse/web.fetch, remove unverified URLs, or mark unverified lines with [unverified premise].",
-            sample.join(", ")
-        )));
-    }
-    if declared.evidence.is_empty() && !delivered_urls.is_empty() {
-        return Err(failure(
-            "result.deliver requires non-empty evidence citing the observed retained handles (such as object:<sha256>, experience:event-<seq>@1, or asset:<id>@<rev>) whenever external URLs appear in the delivered artifacts",
-        ));
+        if declared.evidence.is_empty() {
+            return Err(failure(
+                "result.deliver requires non-empty evidence citing the observed retained handles (such as object:<sha256>, experience:event-<seq>@1, or asset:<id>@<rev>) whenever external URLs appear in the delivered artifacts",
+            ));
+        }
     }
 
     // 7. Secret hygiene gate: scan delivery prose, dispatch slips, URL userinfo,
@@ -2807,18 +3025,43 @@ fn validate_grounded_delivery(
     Ok(verification)
 }
 
-fn normalize_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Language-agnostic Unicode text normalizer: lowercases Unicode characters,
+/// strips inline markdown emphasis/code delimiters (`*`, `_`, `` ` ``), and
+/// collapses whitespace into single ASCII spaces.
+fn normalize_reply_unicode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_was_space = true;
+    for ch in text.chars() {
+        if matches!(ch, '*' | '_' | '`') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+        } else {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            last_was_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
-/// Deterministic voice-separation guard: reject verbatim peer echoes (len >= 40
-/// against the last 20 peer reply/message events in the same work) and
-/// self-addressing openings (`"<own_label>,"` / `"<own_id>,"` / `"<own_label>:"`
-/// / `"<own_id>:"`, case-insensitive).
+/// Deterministic voice-separation guard: reject self-addressing openings
+/// (`"<own_label>,"` / `"<own_id>,"` / `"<own_label>:"` / `"<own_id>:"`) and
+/// normalized verbatim echoes (len >= 40) of visible peer messages or the
+/// actor's own unanswered replies to `recipient`.
 fn check_voice_echo_and_self_address(
     db: &Connection,
     work: &str,
     persona: &Persona,
+    recipient: &str,
     text: &str,
     surface: &str,
 ) -> Result<()> {
@@ -2837,14 +3080,15 @@ fn check_voice_echo_and_self_address(
             persona.label, persona.id, persona.label
         )));
     }
-    let normalized = normalize_whitespace(text);
+    let normalized = normalize_reply_unicode(text);
     if normalized.len() >= 40 {
-        let recent: Vec<(String, String)> = {
+        let recent_peers: Vec<(String, String)> = {
             let mut stmt = db.prepare_cached(
                 "SELECT e.actor, e.digest
                  FROM events e
                  WHERE e.work = ?1
                    AND e.actor != ?2
+                   AND e.target IN (?2, 'user', '*')
                    AND e.kind IN ('reply', 'message')
                  ORDER BY e.seq DESC
                  LIMIT 20",
@@ -2856,13 +3100,73 @@ fn check_voice_echo_and_self_address(
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             rows
         };
-        for (peer_actor, digest) in recent {
+        for (peer_actor, digest) in recent_peers {
             if let Ok(body) = store::object::<Value>(db, &digest) {
                 if let Some(peer_text) = body["text"].as_str() {
-                    if normalize_whitespace(peer_text) == normalized {
+                    if normalize_reply_unicode(peer_text) == normalized {
                         return Err(failure(format!(
                             "{surface} rejected: verbatim echo of peer {peer_actor}'s recent message. Write in your own voice as {} (id: {}), or set reply: null if you have nothing new to add.",
                             persona.label, persona.id
+                        )));
+                    }
+                }
+            }
+        }
+        let latest_inbound_seq: i64 = if recipient == "user" {
+            let mut stmt = db.prepare_cached(
+                "SELECT COALESCE(MAX(seq), 0) FROM events
+                 WHERE work = ?1
+                   AND target IN (?2, '*')
+                   AND kind IN (
+                       'user_message',
+                       'requirements_amended',
+                       'user_acceptance',
+                       'explicit_resume',
+                       'human_request_progress',
+                       'activity_reopened'
+                   )",
+            )?;
+            stmt.query_row(params![work, persona.id], |r| r.get(0))?
+        } else {
+            let mut stmt = db.prepare_cached(
+                "SELECT COALESCE(MAX(seq), 0) FROM events
+                 WHERE work = ?1
+                   AND (
+                       (actor = ?3 AND target IN (?2, '*'))
+                       OR (
+                           target IN (?2, '*')
+                           AND kind IN ('user_message', 'requirements_amended', 'explicit_resume')
+                       )
+                   )",
+            )?;
+            stmt.query_row(params![work, persona.id, recipient], |r| r.get(0))?
+        };
+        let own_unanswered: Vec<String> = {
+            let mut stmt = db.prepare_cached(
+                "SELECT e.digest
+                 FROM events e
+                 WHERE e.work = ?1
+                   AND e.actor = ?2
+                   AND e.target = ?3
+                   AND e.seq > ?4
+                   AND e.kind IN ('reply', 'message')
+                 ORDER BY e.seq DESC
+                 LIMIT 20",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![work, persona.id, recipient, latest_inbound_seq],
+                    |r| r.get::<_, String>(0),
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        for digest in own_unanswered {
+            if let Ok(body) = store::object::<Value>(db, &digest) {
+                if let Some(own_text) = body["text"].as_str() {
+                    if normalize_reply_unicode(own_text) == normalized {
+                        return Err(failure(format!(
+                            "{surface} rejected: verbatim echo of your own unanswered message to {recipient}. Set reply: null if you have nothing new to add, or write a genuinely new update."
                         )));
                     }
                 }
@@ -2878,6 +3182,8 @@ fn internal(
     persona: &mut Persona,
     part: &mut Participation,
     operation: &Operation,
+    operations: &[Operation],
+    preloaded_grounded_urls: Option<&PreloadedGroundedUrls>,
 ) -> Result<Value> {
     let input = &operation.input;
     let actor = &snapshot.actor;
@@ -2933,7 +3239,7 @@ fn internal(
         "history.search" => {
             let query: tools::Search = decode(input)?;
             let acceptance_seq = store::latest_acceptance_seq(db, work, actor)?;
-            let mut statement = db.prepare(
+            let mut statement = db.prepare_cached(
                 "SELECT e.seq,e.actor,e.target,e.kind,e.digest,e.invocation,e.created,i.snapshot,i.response,i.receipt
                  FROM events e
                  LEFT JOIN invocations i ON i.id=e.invocation AND i.actor=?2
@@ -2941,6 +3247,12 @@ fn internal(
                    AND (
                      e.actor=?2
                      OR e.target=?2
+                     OR (
+                       e.target='user'
+                       AND e.kind IN ('reply','message')
+                       AND e.invocation IS NOT NULL
+                       AND EXISTS(SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?2 AND j.kind='invitation')
+                     )
                      OR (
                        e.target='*'
                        AND EXISTS(SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?2 AND j.kind='invitation' AND j.seq<=e.seq)
@@ -3147,6 +3459,35 @@ fn internal(
                     "persona.initialize is only for an uninitialized persona (your identity already has an active model); use persona.patch to propose revisions",
                 ));
             }
+            // Strict 2-beat birth gate: once an unadopted initial (predecessor == null)
+            // birth candidate exists for this persona, reject any further
+            // persona.initialize calls and direct Beat 2 straight to activation.
+            let existing_initial = {
+                let mut existing: Vec<(i64, store::Record)> = store::list(db, "candidate")?
+                    .into_iter()
+                    .filter(|rec| {
+                        rec.body["owner"] == *actor && rec.body["predecessor"].is_null()
+                    })
+                    .map(|rec| {
+                        let rowid = db
+                            .query_row(
+                                "SELECT rowid FROM versions WHERE kind='candidate' AND id=?1 AND revision=?2",
+                                params![rec.reference.id, rec.reference.revision],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .unwrap_or(0);
+                        (rowid, rec)
+                    })
+                    .collect();
+                existing.sort_by_key(|(rowid, _)| *rowid);
+                existing.pop().map(|(_, rec)| rec)
+            };
+            if let Some(existing) = existing_initial {
+                let existing_handle = existing.reference.handle();
+                return Err(failure(format!(
+                    "Initial birth candidate {existing_handle} already exists for {actor}; do not call persona.initialize again. Complete Beat 2 in an operation-free activation turn with operations: [], reply: null, next_model: {{\"kind\":\"activate\",\"candidate\":\"{existing_handle}\",\"expected_model\":null,\"reason\":\"...\"}} (use persona.patch only after activation if later evidence warrants a character revision)."
+                )));
+            }
             if x.package.persona != *actor {
                 return Err(failure(format!(
                     "package.persona must be your bare identity.id \"{actor}\" (not handle \"persona:{actor}@1\"); got {:?}",
@@ -3158,38 +3499,9 @@ fn internal(
                     "initial model package.predecessor must be null (no predecessor on initial birth)",
                 ));
             }
-            let mut package = x.resolve_package(&contract).map_err(failure)?;
+            let resolved = x.resolve_package_with_report(&contract).map_err(failure)?;
+            let mut package = resolved.package;
             check_references(db, &package.evidence)?;
-            // Birth idempotency: if an unadopted initial (predecessor == None) candidate
-            // already exists for this owner, return it idempotently instead of minting duplicates.
-            if let Some(existing) = store::list(db, "candidate")?
-                .into_iter()
-                .filter(|rec| rec.body["owner"] == *actor && rec.body["predecessor"].is_null())
-                .max_by_key(|rec| {
-                    db.query_row(
-                        "SELECT rowid FROM versions WHERE kind='candidate' AND id=?1 AND revision=?2",
-                        params![rec.reference.id, rec.reference.revision],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .unwrap_or(0)
-                })
-            {
-                let existing_handle = existing.reference.handle();
-                let existing_model = existing.body["model"].as_str().unwrap_or_default();
-                return Ok(json!({
-                    "candidate": existing_handle,
-                    "model": existing_model,
-                    "numerical": existing.body["numerical"],
-                    "numerical_change": existing.body["numerical_change"],
-                    "model_object": format!("object:{existing_model}"),
-                    "probes": existing.body["probes"],
-                    "active": false,
-                    "idempotent_reuse": true,
-                    "note": format!(
-                        "Initial birth candidate {existing_handle} already exists for {actor}; returning it idempotently instead of minting a duplicate. Activate it in an operation-free turn with next_model: {{\"kind\":\"activate\",\"candidate\":\"{existing_handle}\",\"expected_model\":null,\"reason\":\"...\"}}."
-                    ),
-                }));
-            }
             package.validate(&contract).map_err(failure)?;
             package.canonicalize();
             let disconnected_hidden_units: Vec<usize> = (0..package.hidden_units)
@@ -3209,7 +3521,7 @@ fn internal(
                 .collect();
             if !disconnected_hidden_units.is_empty() {
                 return Err(failure(format!(
-                    "persona.initialize rejected disconnected_hidden_units {disconnected_hidden_units:?}: every hidden unit in 0..{} must have at least one nonzero input weight (hidden_unit + input) and at least one nonzero output weight (output + hidden_unit), or lower hidden_units so no unit is left disconnected.",
+                    "persona.initialize rejected disconnected_hidden_units {disconnected_hidden_units:?}: every hidden unit in 0..{} must have at least one nonzero input weight (hidden_unit + input) and at least one nonzero output weight (output + hidden_unit), or set hidden_units: 0 with biases + direct output<-input entries so no unit is left disconnected.",
                     package.hidden_units
                 )));
             }
@@ -3227,7 +3539,7 @@ fn internal(
                 .collect();
             if nonzero_bias_axes < 3 || distinct_bias_values.len() < 3 {
                 return Err(failure(
-                    "persona.initialize requires a non-degenerate initial compass with at least 3 distinct output biases (at least 3 nonzero output bias axes and at least 3 distinct bias values across your outputs; e.g. {\"bias\":\"<output_axis>\",\"value\":<weight>} in named_parameters) rather than a flat or nearly-zero compass.",
+                    "persona.initialize requires a non-degenerate initial compass with at least 3 distinct output biases (at least 3 nonzero output bias axes and at least 3 distinct bias values across your outputs; supply them via the biases map or {\"bias\":\"<output_axis>\",\"value\":<weight>} in named_parameters) rather than a flat or nearly-zero compass.",
                 ));
             }
             let wired_inputs = package.appraisal_connections(&contract).map_err(failure)?;
@@ -3316,6 +3628,9 @@ fn internal(
                 "weight_digest": weight_digest,
                 "hidden_units": package.hidden_units,
                 "disconnected_hidden_units": disconnected_hidden_units,
+                "pruned_zero_effect_hidden_units": resolved.pruned_hidden_units,
+                "trimmed_unused_hidden_units": x.package.hidden_units.saturating_sub(package.hidden_units),
+                "deduplicated_coordinates": resolved.deduplicated_coordinates,
                 "dead_hidden_units": dead_hidden_units,
                 "saturated_axes": saturated_axes,
             });
@@ -3500,7 +3815,7 @@ fn internal(
                     "Use top-level reply (and optional reply_to) to speak to the user; reserve peer.message strictly for peer persona IDs.",
                 ));
             }
-            check_voice_echo_and_self_address(db, work, persona, &x.text, "peer.message")?;
+            check_voice_echo_and_self_address(db, work, persona, &x.to, &x.text, "peer.message")?;
             check_references(db, &x.references)?;
             let requester = origin.as_ref().filter(|o| o.requester == x.to);
             if x.to == *actor && requester.is_none() {
@@ -3590,7 +3905,7 @@ fn internal(
         "work.outcomes" => {
             let query: tools::Search = decode(input)?;
             let mut order = BTreeMap::<String, i64>::new();
-            let mut q = db.prepare("SELECT id, MAX(rowid) FROM versions WHERE kind='outcome' GROUP BY id")?;
+            let mut q = db.prepare_cached("SELECT id, MAX(rowid) FROM versions WHERE kind='outcome' GROUP BY id")?;
             for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
                 let (oid, rowid) = row?;
                 order.insert(oid, rowid);
@@ -3638,7 +3953,7 @@ fn internal(
         "work.deliveries" => {
             let query: tools::Search = decode(input)?;
             let mut order = BTreeMap::<String, i64>::new();
-            let mut q = db.prepare("SELECT id, MAX(rowid) FROM versions WHERE kind='delivery' GROUP BY id")?;
+            let mut q = db.prepare_cached("SELECT id, MAX(rowid) FROM versions WHERE kind='delivery' GROUP BY id")?;
             for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
                 let (did, rowid) = row?;
                 order.insert(did, rowid);
@@ -3646,7 +3961,7 @@ fn internal(
             let reviews = store::delivery_reviews(db)?;
             let peer_reviews = store::delivery_package_reviews(db)?;
             let mandates = store::delivery_mandates(db, Some(work))?;
-            let mut records: Vec<_> = store::list(db, "delivery")?.into_iter().filter(|r| r.body["work"] == *work).collect();
+            let mut records = store::in_work(db, "delivery", work)?;
             records.sort_by(|a, b| {
                 order.get(&b.reference.id).copied().unwrap_or(0)
                     .cmp(&order.get(&a.reference.id).copied().unwrap_or(0))
@@ -3710,12 +4025,34 @@ fn internal(
                     "delivery requires a non-empty title, at least one artifact reference, and non-empty supported_use",
                 ));
             }
-            check_delivery_evidence(db, &x.evidence)?;
+            let aliasable_evidence_ids: Vec<&str> = operations
+                .iter()
+                .filter(|o| o.id != operation.id && returns_alias(&o.tool))
+                .map(|o| o.id.as_str())
+                .collect();
+            let aliasable_asset_ids: Vec<&str> = operations
+                .iter()
+                .filter(|o| {
+                    o.id != operation.id
+                        && matches!(
+                            o.tool.as_str(),
+                            "asset.save" | "asset.register" | "asset.organize"
+                        )
+                })
+                .map(|o| o.id.as_str())
+                .collect();
+            check_delivery_evidence(db, &x.evidence, &aliasable_evidence_ids)?;
             x.validate_dispatches()?;
             super::human_requests::files(db, &x.artifacts)?;
             check_shared_evidence(db, Some(actor), &x.review_inputs)
                 .map_err(|error| failure(format!("result.deliver.review_inputs: {error}")))?;
-            let verification = validate_grounded_delivery(db, snapshot, &x)?;
+            let verification = validate_grounded_delivery(
+                db,
+                snapshot,
+                &x,
+                preloaded_grounded_urls,
+                &aliasable_asset_ids,
+            )?;
             if !x.reviews.is_empty() {
                 let mandate=snapshot.data["work"]["reference"].as_str().ok_or_else(||failure("Missing delivery mandate"))?;
                 super::package_review::check_reliance(db,&x.artifacts,mandate,&x.review_inputs,&x.reviews,call)?;
@@ -3858,13 +4195,14 @@ pub fn invite(
         member.appraisal_use=None;
         member.pending_resume=None;
         member.peer_request_cursors.clear();
+        member.peer_publication_bases.clear();
         member.continuation=Continuation::Ready{purpose:"Consider the new invitation".into()};
         (member,existing.reference.revision,Some(existing.reference.handle()),departure,closure)
     } else {
         let cursor=db.query_row("SELECT COALESCE(MAX(seq),0) FROM events",[],|r|r.get(0))?;
         let member=Participation {persona:actor.into(),work:work.into(),accepted:false,declined:false,departure:None,closed_by_activity:None,
             continuation:Continuation::Ready{purpose:"Consider the invitation and initialize my character if needed".into()},
-            peer_request_cursors:BTreeMap::new(),pending_resume:None,cursor,turn:0,context:vec![],tools:vec![],last_judgment:None,last_evaluation:None,appraisal_use:None};
+            peer_request_cursors:BTreeMap::new(),peer_publication_bases:BTreeMap::new(),pending_resume:None,cursor,turn:0,context:vec![],tools:vec![],last_judgment:None,last_evaluation:None,appraisal_use:None};
         (member,0,None,None,None)
     };
     store::write(db,"participation",&key,expected,&part,invocation)?;
@@ -4272,7 +4610,40 @@ fn switch_model(
     if let Some(reference) = current_eval {
         invalidated.push(json!({"work": part.work, "evaluation": reference}));
     }
-    for record in store::list(db, "participation")? {
+    let other_participations: Vec<store::Record> = {
+        let refs: Vec<Reference> = {
+            let mut stmt = db.prepare_cached(
+                "SELECT h.id, h.revision, h.digest
+                 FROM heads h
+                 JOIN objects o ON o.digest = h.digest
+                 WHERE h.kind = 'participation'
+                   AND json_valid(CAST(o.bytes AS TEXT))
+                   AND json_extract(CAST(o.bytes AS TEXT), '$.persona') = ?1
+                   AND json_extract(CAST(o.bytes AS TEXT), '$.work') != ?2
+                 ORDER BY h.id",
+            )?;
+            let collected = stmt
+                .query_map(params![persona.id, snapshot.work], |row| {
+                    Ok(Reference {
+                        kind: "participation".into(),
+                        id: row.get(0)?,
+                        revision: row.get(1)?,
+                        digest: row.get(2)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collected
+        };
+        refs.into_iter()
+            .map(|reference| {
+                Ok(store::Record {
+                    body: store::object(db, &reference.digest)?,
+                    reference,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    for record in other_participations {
         if record.body["persona"] != persona.id || record.body["work"] == snapshot.work {
             continue;
         }
@@ -4440,84 +4811,116 @@ fn enrich_result_reviews_validation_error(
     None
 }
 
-fn is_substantive_progress_tool(tool: &str) -> bool {
+fn is_user_facing_milestone_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "result.deliver"
-            | "result.review"
-            | "peer.respond"
-            | "peer.invite"
-            | "work.commitment"
-            | "work.outcome"
-            | "work.propose_agreement"
-            | "work.agreement_position"
-            | "work.leave"
-            | "work.assume"
-            | "work.handoff"
-            | "work.request"
-            | "work.respond"
-            | "human.request"
-            | "human.issue_packet"
-            | "human.withdraw"
-            | "asset.save"
-            | "asset.register"
-            | "asset.import"
-            | "asset.organize"
-            | "asset.feedback"
-            | "workspace.write"
-            | "workspace.edit"
-            | "workspace.bundle"
-            | "command.local"
-            | "command.run"
-            | "command.install"
-            | "compute.run"
-            | "web.search"
-            | "web.browse"
-            | "web.fetch"
-            | "geometry.install"
-            | "geometry.render"
-            | "document.print_html"
-            | "persona.create"
-            | "persona.initialize"
-            | "persona.patch"
-            | "persona.assess"
-            | "development.update"
-            | "development.close"
-            | "relationship.record"
-            | "relationship.retire"
+        "result.deliver" | "human.request" | "human.issue_packet" | "work.leave"
     )
 }
 
-fn is_substantive_turn_op_for_user_reply(op: &Operation) -> bool {
-    is_substantive_progress_tool(&op.tool)
+fn unicode_char_5grams(normalized: &str) -> HashSet<[char; 5]> {
+    let chars: Vec<char> = normalized.chars().collect();
+    if chars.len() < 5 {
+        return HashSet::new();
+    }
+    chars
+        .windows(5)
+        .map(|w| [w[0], w[1], w[2], w[3], w[4]])
+        .collect()
 }
 
-fn is_substantive_tool_result_for_user_reply(tool: &str, empty_op_ready: bool) -> bool {
-    if empty_op_ready && matches!(tool, "workspace.write" | "workspace.edit") {
+fn collect_work_prompt_5grams(
+    db: &Connection,
+    work: &str,
+    actor: &str,
+    work_body: &Value,
+) -> Result<HashSet<[char; 5]>> {
+    let mut grams = HashSet::new();
+    if let Some(need) = work_body["original_need"].as_str() {
+        grams.extend(unicode_char_5grams(&normalize_reply_unicode(need)));
+    }
+    let digests: Vec<String> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT digest FROM events
+             WHERE work = ?1
+               AND target IN (?2, '*')
+               AND kind IN ('user_message', 'requirements_amended')
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![work, actor], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    for digest in digests {
+        let Ok(body) = store::object::<Value>(db, &digest) else {
+            continue;
+        };
+        for field in ["text", "amendment", "reason"] {
+            if let Some(text) = body[field].as_str().filter(|s| !s.trim().is_empty()) {
+                grams.extend(unicode_char_5grams(&normalize_reply_unicode(text)));
+            }
+        }
+    }
+    Ok(grams)
+}
+
+fn ensure_prompt_5grams<'a>(
+    cache: &'a mut Option<HashSet<[char; 5]>>,
+    db: &Connection,
+    work: &str,
+    actor: &str,
+    work_body: &Value,
+) -> Result<&'a HashSet<[char; 5]>> {
+    if cache.is_none() {
+        *cache = Some(collect_work_prompt_5grams(db, work, actor, work_body)?);
+    }
+    Ok(cache.as_ref().expect("prompt_5grams initialized"))
+}
+
+fn is_unicode_echo_or_near_duplicate(
+    candidate: &str,
+    existing: &str,
+    prompt_5grams: &HashSet<[char; 5]>,
+) -> bool {
+    let cand_norm = normalize_reply_unicode(candidate);
+    let exist_norm = normalize_reply_unicode(existing);
+    if cand_norm.is_empty() || exist_norm.is_empty() {
         return false;
     }
-    is_substantive_progress_tool(tool)
-        || matches!(
-            tool,
-            "geometry.inspect_stl"
-                | "geometry.profile_stl"
-                | "document.render_pdf"
-                | "image.read"
-                | "image.render_svg"
-        )
+    if cand_norm == exist_norm {
+        return true;
+    }
+    if cand_norm.chars().count() < 24 || exist_norm.chars().count() < 24 {
+        return false;
+    }
+    let cand_grams: HashSet<[char; 5]> = unicode_char_5grams(&cand_norm)
+        .into_iter()
+        .filter(|g| !prompt_5grams.contains(g))
+        .collect();
+    let exist_grams: HashSet<[char; 5]> = unicode_char_5grams(&exist_norm)
+        .into_iter()
+        .filter(|g| !prompt_5grams.contains(g))
+        .collect();
+    if cand_grams.len() < 10 || exist_grams.len() < 10 {
+        return false;
+    }
+    let overlap = cand_grams.intersection(&exist_grams).count();
+    let dice = (2.0 * overlap as f64) / (cand_grams.len() + exist_grams.len()) as f64;
+    dice >= 0.55
 }
 
-/// Prevent back-to-back user replies (across `ready`, `wait`, `stop`, read-only
-/// lookups, and `peer.message(to="user")`) when no new user message, visible peer
-/// event, or substantive workspace/delivery/execution progress occurred since the
-/// actor's previous reply to `"user"`.
+/// Prevent duplicate unanswered user-facing replies from the same actor or
+/// across peers (including `peer.message(to="user")`). Exploratory/internal
+/// operations never bypass this gate; only user-facing milestone operations
+/// (`result.deliver`, `human.request`, `human.issue_packet`, `work.leave`) do.
 fn check_duplicate_user_reply(
     db: &Connection,
     snapshot: &Snapshot,
     part: &Participation,
     decision: &DecisionV4,
+    work_body: &Value,
     is_social: bool,
-    empty_op_ready: bool,
 ) -> Result<()> {
     if snapshot.model.is_none() {
         return Ok(());
@@ -4543,145 +4946,232 @@ fn check_duplicate_user_reply(
     } else {
         false
     };
-    let peer_msg_targets_user = origin.is_some()
-        && decision.operations.iter().any(|op| {
-            op.tool == "peer.message"
-                && op.input["to"].as_str() == Some("user")
-                && op.input["text"]
-                    .as_str()
-                    .is_some_and(|t| !t.trim().is_empty())
-        });
+    let peer_msg_to_user_texts: Vec<&str> = if origin.is_some() {
+        decision
+            .operations
+            .iter()
+            .filter_map(|op| {
+                (op.tool == "peer.message" && op.input["to"].as_str() == Some("user"))
+                    .then(|| op.input["text"].as_str())
+                    .flatten()
+                    .filter(|t| !t.trim().is_empty())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let peer_msg_targets_user = !peer_msg_to_user_texts.is_empty();
     if !reply_targets_user && !peer_msg_targets_user {
         return Ok(());
     }
     if decision
         .operations
         .iter()
-        .any(is_substantive_turn_op_for_user_reply)
+        .any(|op| is_user_facing_milestone_tool(&op.tool))
     {
         return Ok(());
     }
-    let last_own_user_reply_seq: i64 = db.query_row(
-        "SELECT COALESCE(MAX(seq), 0) FROM events
-         WHERE work=?1 AND actor=?2 AND target='user' AND kind IN ('reply','message')",
-        params![snapshot.work, snapshot.actor],
-        |r| r.get(0),
-    )?;
-    if last_own_user_reply_seq == 0 {
-        return Ok(());
+    let mut user_reply_texts: Vec<&str> = Vec::new();
+    if reply_targets_user {
+        if let Some(reply_text) = decision.reply.as_deref() {
+            user_reply_texts.push(reply_text);
+        }
     }
-    let user_or_lifecycle_since: bool = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM events
-            WHERE work=?1 AND seq>?2
-              AND target IN (?3, '*')
-              AND kind IN (
-                  'user_message',
-                  'requirements_amended',
-                  'user_acceptance',
-                  'explicit_resume',
-                  'human_request_progress',
-                  'activity_reopened',
-                  'invitation'
-              )
-        )",
-        params![snapshot.work, last_own_user_reply_seq, snapshot.actor],
-        |r| r.get(0),
-    )?;
-    if user_or_lifecycle_since {
-        return Ok(());
-    }
-    let accepted_flag: i64 = if part.accepted { 1 } else { 0 };
-    let peer_signal_since: bool = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM events
-            WHERE work=?1 AND seq>?2
-              AND actor != ?3
-              AND (
-                  target = ?3
-                  OR (target = '*' AND (?4 = 1 OR kind IN ('invitation_response', 'activity_reopened')))
-              )
-              AND kind IN (
-                  'message',
-                  'reply',
-                  'delivery',
-                  'package_review',
-                  'invitation_response',
-                  'agreement_proposed',
-                  'agreement_response',
-                  'handoff_offered',
-                  'handoff_resolved',
-                  'contribution_proposal',
-                  'commitment_changed',
-                  'outcome_changed',
-                  'participation_left',
-                  'responsibility_accepted',
-                  'asset_feedback',
-                  'request_reply',
-                  'request_delivery',
-                  'requester_message',
-                  'requester_review',
-                  'request_declined',
-                  'request_left',
-                  'request_joined'
-              )
-        )",
-        params![
-            snapshot.work,
-            last_own_user_reply_seq,
-            snapshot.actor,
-            accepted_flag
-        ],
-        |r| r.get(0),
-    )?;
-    if peer_signal_since {
-        return Ok(());
-    }
-    let tool_digests: Vec<String> = {
-        let mut tr_stmt = db.prepare_cached(
-            "SELECT digest FROM events
-             WHERE work=?1 AND seq>?2 AND actor=?3 AND kind='tool_result'",
+    user_reply_texts.extend(peer_msg_to_user_texts);
+
+    let latest_user_seq: i64 = {
+        let mut stmt = db.prepare_cached(
+            "SELECT COALESCE(MAX(seq), 0) FROM events
+             WHERE work = ?1
+               AND target IN (?2, '*')
+               AND kind IN (
+                   'user_message',
+                   'requirements_amended',
+                   'user_acceptance',
+                   'human_request_progress',
+                   'activity_reopened'
+               )",
         )?;
-        let collected = tr_stmt
+        stmt.query_row(params![snapshot.work, snapshot.actor], |r| r.get(0))?
+    };
+    let latest_own_reset_seq: i64 = {
+        let mut stmt = db.prepare_cached(
+            "SELECT COALESCE(MAX(seq), 0) FROM events
+             WHERE work = ?1
+               AND target IN (?2, '*')
+               AND kind IN (
+                   'user_message',
+                   'requirements_amended',
+                   'user_acceptance',
+                   'explicit_resume',
+                   'human_request_progress',
+                   'activity_reopened',
+                   'invitation'
+               )",
+        )?;
+        stmt.query_row(params![snapshot.work, snapshot.actor], |r| r.get(0))?
+    };
+
+    let mut prompt_5grams: Option<HashSet<[char; 5]>> = None;
+
+    // 1. Structural same-actor gate: an actor with an unanswered user reply
+    //    since the last user input cannot send another non-milestone reply
+    //    unless a direct peer message or peer delivery/review arrived since
+    //    their previous reply (and even then, never echoing their own reply).
+    let own_unanswered: Vec<(i64, String)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT seq, digest FROM events
+             WHERE work = ?1
+               AND seq > ?2
+               AND actor = ?3
+               AND target = 'user'
+               AND kind IN ('reply', 'message')
+             ORDER BY seq DESC
+             LIMIT 10",
+        )?;
+        let collected = stmt
             .query_map(
-                params![snapshot.work, last_own_user_reply_seq, snapshot.actor],
-                |r| r.get(0),
+                params![snapshot.work, latest_own_reset_seq, snapshot.actor],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         collected
     };
-    let substantive_tool_since = tool_digests.iter().any(|digest| {
-        store::object::<Value>(db, digest)
-            .ok()
-            .and_then(|body| body["tool"].as_str().map(str::to_owned))
-            .is_some_and(|tool| is_substantive_tool_result_for_user_reply(&tool, empty_op_ready))
-    });
-    if substantive_tool_since {
-        return Ok(());
-    }
-    if !part.accepted {
-        return Err(failure(
-            "You already replied to the user with no new user message, peer message, or substantive progress since. Set reply: null to avoid duplicate user replies. Your invitation is still pending — only YOU can call peer.respond({\"accept\": true, \"commitment\": \"...\", \"reason\": \"...\"}) or accept: false with maintenance: {\"kind\": \"no_change\"}; the user cannot accept on your behalf.",
-        ));
-    }
-    if empty_op_ready {
-        if is_social {
+    if let Some(&(last_own_user_reply_seq, _)) = own_unanswered.first() {
+        let accepted_flag: i64 = if part.accepted { 1 } else { 0 };
+        let peer_signal_since: bool = {
+            let mut stmt = db.prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM events
+                    WHERE work = ?1 AND seq > ?2 AND seq <= ?5
+                      AND actor != ?3
+                      AND (
+                          (
+                              target = ?3
+                              AND kind IN (
+                                  'message',
+                                  'reply',
+                                  'handoff_offered',
+                                  'contribution_proposal',
+                                  'asset_feedback',
+                                  'request_reply',
+                                  'request_delivery',
+                                  'requester_message',
+                                  'requester_review',
+                                  'request_declined',
+                                  'request_left',
+                                  'request_joined'
+                              )
+                          )
+                          OR (
+                              target = '*'
+                              AND ?4 = 1
+                              AND kind IN ('delivery', 'package_review')
+                          )
+                      )
+                )",
+            )?;
+            stmt.query_row(
+                params![
+                    snapshot.work,
+                    last_own_user_reply_seq,
+                    snapshot.actor,
+                    accepted_flag,
+                    snapshot.observation_through
+                ],
+                |r| r.get(0),
+            )?
+        };
+        if !peer_signal_since {
+            if is_social {
+                return Err(failure(
+                    "You already have an unanswered message to the user since the last user input; set reply: null, converse via peer.message, wait, or stop.",
+                ));
+            }
+            if !part.accepted {
+                return Err(failure(
+                    "You already have an unanswered message to the user since the last user input; set reply: null and call peer.respond to accept or decline your invitation.",
+                ));
+            }
             return Err(failure(
-                "You already replied to the user with no new user message, peer message, or substantive external result since, and chose continuation 'ready' with zero operations and unchanged context/tools. Set reply: null, send a peer.message, wait peacefully with continuation {\"kind\":\"wait\",\"reason\":\"...\",\"wake_at_unix\":null,\"on_events\":[\"peer_message\",\"user_message\"]}, or choose 'stop'.",
+                "You already have an unanswered message to the user since the last user input; set reply: null and continue working, coordinate via peer.message, or deliver via result.deliver.",
             ));
         }
-        return Err(failure(
-            "You already replied to the user with no new user message, peer message, or substantive external result since (your own workspace.write / workspace.open / workspace.edit receipts do not substitute for a user reply), and chose continuation 'ready' with zero operations and unchanged context/tools. Either execute concrete operations now (e.g. web.search, web.browse, workspace/asset craft, peer.message, peer.invite), set reply: null and wait peacefully with continuation {\"kind\":\"wait\",\"reason\":\"...\",\"wake_at_unix\":null,\"on_events\":[\"user_message\",\"peer_message\"]}, or choose 'stop'.",
-        ));
+        let p5 = ensure_prompt_5grams(
+            &mut prompt_5grams,
+            db,
+            &snapshot.work,
+            &snapshot.actor,
+            work_body,
+        )?;
+        for (_, digest) in &own_unanswered {
+            let Ok(body) = store::object::<Value>(db, digest) else {
+                continue;
+            };
+            let Some(own_text) = body["text"].as_str().filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            if user_reply_texts
+                .iter()
+                .any(|cand| is_unicode_echo_or_near_duplicate(cand, own_text, p5))
+            {
+                return Err(failure(
+                    "Your reply repeats your own unanswered message to the user since the last user input; set reply: null and continue working, coordinate via peer.message, or deliver via result.deliver.",
+                ));
+            }
+        }
     }
-    if is_social {
-        return Err(failure(
-            "You already replied to the user with no new user message, peer message, or substantive progress since. Set reply: null when waiting, stopping, or running read-only lookups so you do not send duplicate user replies (send a peer.message to a colleague, wait peacefully with wake_at_unix: null and on_events: [\"peer_message\", \"user_message\"], or stop).",
-        ));
+
+    // 2. Language-agnostic cross-peer gate (no `observation_through` cap so
+    //    concurrent commits in `BEGIN IMMEDIATE` are caught deterministically).
+    if !is_social {
+        let peer_user_replies: Vec<(String, String)> = {
+            let mut stmt = db.prepare_cached(
+                "SELECT actor, digest FROM events
+                 WHERE work = ?1
+                   AND seq > ?2
+                   AND actor != ?3
+                   AND target = 'user'
+                   AND kind IN ('reply', 'message')
+                 ORDER BY seq DESC
+                 LIMIT 20",
+            )?;
+            let collected = stmt
+                .query_map(
+                    params![snapshot.work, latest_user_seq, snapshot.actor],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collected
+        };
+        if !peer_user_replies.is_empty() {
+            let p5 = ensure_prompt_5grams(
+                &mut prompt_5grams,
+                db,
+                &snapshot.work,
+                &snapshot.actor,
+                work_body,
+            )?;
+            for (peer_actor, digest) in &peer_user_replies {
+                let Ok(body) = store::object::<Value>(db, digest) else {
+                    continue;
+                };
+                let Some(peer_text) = body["text"].as_str().filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                if user_reply_texts
+                    .iter()
+                    .any(|cand| is_unicode_echo_or_near_duplicate(cand, peer_text, p5))
+                {
+                    return Err(failure(format!(
+                        "Your reply duplicates peer {peer_actor}'s unanswered message to the user since the last user input (see tray_2_commission.open_user_communications). Set reply: null and continue working, coordinate via peer.message, deliver via result.deliver, or ask a genuinely distinct question."
+                    )));
+                }
+            }
+        }
     }
-    Err(failure(
-        "You already replied to the user with no new user message, peer message, or substantive workspace mutation or delivery since. Set reply: null when waiting, stopping, or running read-only lookups so you do not send duplicate user replies (or perform substantive work, delivery, or peer messaging before updating the user).",
-    ))
+
+    Ok(())
 }
 
 /// Read both authorities inside the same transaction that records their effects.
@@ -4690,8 +5180,17 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
     // Phase 1 (`BEGIN DEFERRED` read snapshot — zero SQLite write lock):
     // deserialize the retained snapshot, verify completion + provider_outputs
     // (zstd decompression + SHA-256 + JSON verification), and parse DecisionV4.
-    let (work, actor, state, source, response, receipt, snapshot, retained) =
-        store.snapshot(|db| {
+    let (
+        work,
+        actor,
+        state,
+        source,
+        response,
+        receipt,
+        snapshot,
+        retained,
+        preloaded_grounded_urls,
+    ) = store.snapshot(|db| {
             let (work, actor, state, source, response, receipt): (
                 String,
                 String,
@@ -4741,7 +5240,27 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             if retained.invocation != call {
                 return Err(failure("response must name the invocation that produced it"));
             }
-            Ok((work, actor, state, source, response, receipt, snapshot, retained))
+            let preloaded_grounded_urls = if state != "accepted"
+                && retained
+                    .operations
+                    .iter()
+                    .any(|op| op.tool == "result.deliver")
+            {
+                preload_grounded_work_urls(db, &work, &actor, &snapshot).ok()
+            } else {
+                None
+            };
+            Ok((
+                work,
+                actor,
+                state,
+                source,
+                response,
+                receipt,
+                snapshot,
+                retained,
+                preloaded_grounded_urls,
+            ))
         })?;
     if state == "accepted" {
         return Ok(retained);
@@ -4870,9 +5389,9 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                 |r| r.get(0),
             )?;
             if concurrent_operator_event {
-                return Err(failure(
-                    "A new operator event arrived while you were deciding to stop; observe it before stopping",
-                ));
+                return Err(Box::new(ConcurrentOperatorEvent(
+                    "A new operator event arrived while you were deciding to stop; observe it before stopping".into(),
+                )));
             }
         }
         if decision.version!=4{return Err(failure("DecisionV4.version must be 4 and next_context must explicitly contain references, tools and working_note; ModelPackage.version is separately 1"));}
@@ -4880,6 +5399,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         check_references(db,&decision.work.evidence)?;
         match &decision.continuation {Continuation::Ready{purpose} if purpose.trim().is_empty()=>return Err(failure("ready needs a purpose")),Continuation::Wait{reason,..}|Continuation::Stop{reason} if reason.trim().is_empty()=>return Err(failure("waiting/stopping needs a reason")),_=>{}}
         let is_social = work_record.body["kind"].as_str() == Some("social");
+        let switching = !matches!(decision.next_model, NextModel::Preserve);
         let next_tools_set: BTreeSet<&str> = decision
             .next_context
             .tools
@@ -4922,6 +5442,59 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                 }
             }
         }
+        if snapshot.model.is_some() && matches!(decision.continuation, Continuation::Ready { .. }) {
+            let has_external_turn_op = decision
+                .operations
+                .iter()
+                .any(|op| tools::is_external(&op.tool));
+            let has_pending_outbox = if has_external_turn_op {
+                true
+            } else {
+                let mut stmt = db.prepare_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM outbox
+                        WHERE work = ?1 AND actor = ?2 AND state IN ('pending', 'dispatched')
+                    )",
+                )?;
+                stmt.query_row(params![snapshot.work, snapshot.actor], |r| r.get(0))?
+            };
+            if !has_pending_outbox {
+                let issues_claimed_complete_delivery = decision.operations.iter().any(|op| {
+                    op.tool == "result.deliver"
+                        && op.input["scope"].as_str() == Some("claimed_complete")
+                        && op.input["remaining"].as_array().is_none_or(|arr| {
+                            !arr.iter()
+                                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                        })
+                });
+                if issues_claimed_complete_delivery {
+                    return Err(failure(
+                        "Cannot choose continuation \"ready\" after issuing a claimed_complete delivery with empty remaining and zero pending external operations; choose continuation \"wait\" (e.g. on_events: [\"user_message\", \"peer_message\"]) or \"stop\".",
+                    ));
+                }
+                let sufficient_with_empty_remaining = matches!(
+                    decision.work.status,
+                    Judgment::SharedSufficient | Judgment::IndividualSufficient
+                ) && !decision
+                    .work
+                    .remaining
+                    .iter()
+                    .any(|r| !r.trim().is_empty());
+                let has_character_op = decision
+                    .operations
+                    .iter()
+                    .any(|op| tools::Channel::PersonaMaintenance.required(&op.tool));
+                if sufficient_with_empty_remaining
+                    && !switching
+                    && !has_character_op
+                    && !matches!(decision.next_context.appraisal, AppraisalChoice::Refresh { .. })
+                {
+                    return Err(failure(
+                        "Cannot choose continuation \"ready\" when work.status is sufficient with empty remaining and zero external operations queued; choose continuation \"wait\" (e.g. on_events: [\"user_message\", \"peer_message\"]) or \"stop\", or set work.status to \"ongoing\"/\"partial\" with concrete remaining items if work is still needed.",
+                    ));
+                }
+            }
+        }
         if snapshot.model.is_none()
             && matches!(decision.next_model, NextModel::Preserve)
             && !matches!(decision.continuation, Continuation::Ready { .. })
@@ -4935,7 +5508,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                 let snapshot_now = snapshot.data["now_unix"].as_i64().unwrap_or(adopt_now);
                 if t <= snapshot_now.saturating_add(super::peer_wait::MIN_FUTURE_WAKE_SECS) {
                     return Err(failure(format!(
-                        "continuation.wake_at_unix must be null (to wait for peer/user events) or a future Unix timestamp at least 10 seconds after now_unix; do not copy now_unix into wake_at_unix. (got wake_at_unix={t}, now_unix={snapshot_now})"
+                        "continuation.wake_at_unix must be omitted or null (to wait for peer/user events), or a future Unix timestamp at least 10 seconds after now_unix; do not copy now_unix into wake_at_unix. (got wake_at_unix={t}, now_unix={snapshot_now})"
                     )));
                 }
                 if t > adopt_now.saturating_add(86400 * 365 * 5) {
@@ -4996,10 +5569,13 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                             )));
                         }
                     }
+                } else if !store::is_known_wait_event_filter(trigger) {
+                    return Err(failure(format!(
+                        "Unknown wait.on_events filter {trigger:?}; use a known event kind/alias such as \"user_message\", \"peer_message\", \"room_update\", \"delivery\", \"result_review\", \"agreement\", \"request_return\", \"request_status\", or an open human_request handle"
+                    )));
                 }
             }
         }
-        let switching = !matches!(decision.next_model, NextModel::Preserve);
         if switching && tray::has_context_recovery(&snapshot.data) {
             return Err(failure("Context recovery supplies metadata rather than full candidate, assessment, or experience bodies. Select and read the required records before activating or rolling back a character model."));
         }
@@ -5045,7 +5621,101 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             }
             Err((None, error)) => return Err(error),
         };
-        check_duplicate_user_reply(db, snapshot, &part, decision, is_social, empty_op_ready)?;
+        check_duplicate_user_reply(
+            db,
+            snapshot,
+            &part,
+            decision,
+            &work_record.body,
+            is_social,
+        )?;
+        let leaving_this_turn = decision
+            .operations
+            .iter()
+            .any(|op| op.tool == "work.leave");
+        let declining_this_turn = decision
+            .operations
+            .iter()
+            .any(|op| op.tool == "peer.respond" && op.input["accept"].as_bool() == Some(false));
+        if (part.departure.is_some() || leaving_this_turn)
+            && !matches!(decision.continuation, Continuation::Stop { .. })
+        {
+            return Err(failure(
+                "Formally leaving requires an explicit stop for this participation",
+            ));
+        }
+        if (part.declined || declining_this_turn)
+            && !matches!(decision.continuation, Continuation::Stop { .. })
+        {
+            return Err(failure(
+                "declining requires an explicit stop for this participation",
+            ));
+        }
+        if snapshot.model.is_some()
+            && !part.accepted
+            && !part.declined
+            && matches!(decision.continuation, Continuation::Ready { .. })
+            && !decision.operations.iter().any(|op| op.tool == "peer.respond")
+            && super::context::active_turns_since_invitation(db, &snapshot.work, &snapshot.actor)? >= 2
+        {
+            return Err(failure(
+                "Your invitation is still unanswered (`accepted: false`). Call `peer.respond` (`accept: true` or `false`), or `wait` on `user_message`/`peer_message` if awaiting clarification.",
+            ));
+        }
+        let origin = if snapshot.model.is_some() && decision.reply.is_some() {
+            super::activity_requests::origin(db, &snapshot.work)?
+        } else {
+            None
+        };
+        let mut recipient = origin.as_ref().map_or("user", |o| o.requester.as_str());
+        if let Some(parent) = &decision.reply_to {
+            if snapshot.model.is_none()
+                || decision
+                    .reply
+                    .as_deref()
+                    .is_none_or(|text| text.trim().is_empty())
+            {
+                return Err(failure(
+                    "A direct reply needs an active character and message text; set reply_to to null whenever reply is null or empty",
+                ));
+            }
+            if super::experience::check_reply(
+                db,
+                &snapshot.work,
+                Some(&snapshot.actor),
+                "user",
+                parent,
+            )
+            .is_ok()
+            {
+                recipient = "user";
+            }
+            check_observed_reply(db, snapshot, recipient, parent)?;
+        }
+        if let Some(reply) = &decision.reply {
+            if reply.trim().is_empty() {
+                return Err(failure(
+                    "reply must be null or nonblank text (set reply: null instead of an empty or whitespace-only string)",
+                ));
+            }
+            let has_peer_msg_to_user = decision
+                .operations
+                .iter()
+                .any(|op| op.tool == "peer.message" && op.input["to"].as_str() == Some("user"));
+            if has_peer_msg_to_user && recipient == "user" {
+                return Err(failure(
+                    "Cannot send both peer.message(to: \"user\") and a non-empty top-level reply targeting \"user\" in the same turn; use one channel per turn.",
+                ));
+            }
+            check_voice_echo_and_self_address(
+                db,
+                &snapshot.work,
+                &persona,
+                recipient,
+                reply,
+                "reply",
+            )?;
+        }
         let working_dir: Option<PathBuf> = snapshot.data["host_working_directory"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -5056,10 +5726,6 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                     .flatten()
                     .and_then(|c| c.body["working_directory"].as_str().map(PathBuf::from))
             });
-        let declining_this_turn = decision
-            .operations
-            .iter()
-            .any(|op| op.tool == "peer.respond" && op.input["accept"].as_bool() == Some(false));
         if declining_this_turn
             && decision
                 .operations
@@ -5103,7 +5769,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                     store::upsert_workspace_file(db, &head)?;
                 }
             }else{
-                let result=internal(db,snapshot,&mut persona,&mut part,&op)
+                let result=internal(db,snapshot,&mut persona,&mut part,&op,&decision.operations,preloaded_grounded_urls.as_ref())
                     .map_err(|error|failure(format!("Operation {} ({}): {error}",op.id,op.tool)))?;
                 if returns_alias(&op.tool) {if let Some(r)=result["reference"].as_str(){aliases.insert(op.id.clone(),r.to_owned());}}
                 let digest=store::put(db,&result)?;
@@ -5122,14 +5788,6 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             prior_eval.as_deref(),
             prior_use.as_ref(),
         )?;
-        if snapshot.model.is_none()
-            && persona.model.is_none()
-            && !matches!(decision.continuation, Continuation::Ready { .. })
-        {
-            return Err(failure(
-                "Closed-curtain birth requires continuation {\"kind\":\"ready\",\"purpose\":\"...\"} until your initial character model is activated (cannot wait or stop while identity.active_model is null).",
-            ));
-        }
         let initial_activation = snapshot.model.is_none() && persona.model.is_some();
         let prior_context = std::mem::take(&mut part.context);
         if !initial_activation {
@@ -5159,55 +5817,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             part.context.clear();
             part.tools.clear();
         }
-        if part.departure.is_some()&&!matches!(decision.continuation,Continuation::Stop{..}){return Err(failure("Formally leaving requires an explicit stop for this participation"));}
-        if part.declined&&!matches!(decision.continuation,Continuation::Stop{..}){return Err(failure("declining requires an explicit stop for this participation"));}
-        if snapshot.model.is_some()
-            && !part.accepted
-            && !part.declined
-            && part.turn >= 2
-            && matches!(decision.continuation, Continuation::Ready { .. })
-            && !decision.operations.iter().any(|op| op.tool == "peer.respond")
-        {
-            return Err(failure(
-                "Your invitation is still unanswered (`accepted: false`). Call `peer.respond` (`accept: true` or `false`), or `wait` on `user_message`/`peer_message` if awaiting clarification.",
-            ));
-        }
-        let has_peer_msg_to_user = decision
-            .operations
-            .iter()
-            .any(|op| op.tool == "peer.message" && op.input["to"].as_str() == Some("user"));
-        if has_peer_msg_to_user
-            && decision
-                .reply
-                .as_deref()
-                .is_some_and(|text| !text.trim().is_empty())
-        {
-            return Err(failure(
-                "Cannot send both peer.message(to: \"user\") and a non-empty top-level reply in the same turn; use one channel per turn.",
-            ));
-        }
-        let origin = if snapshot.model.is_some() && decision.reply.is_some() {
-            super::activity_requests::origin(db,&snapshot.work)?
-        } else { None };
-        let mut recipient = origin.as_ref().map_or("user", |o| o.requester.as_str());
-        if let Some(parent)=&decision.reply_to {
-            if snapshot.model.is_none() || decision.reply.as_deref().is_none_or(|text|text.trim().is_empty()) {
-                return Err(failure(
-                    "A direct reply needs an active character and message text; set reply_to to null whenever reply is null or empty",
-                ));
-            }
-            if super::experience::check_reply(db,&snapshot.work,Some(&snapshot.actor),"user",parent).is_ok() {
-                recipient="user";
-            }
-            check_observed_reply(db,snapshot,recipient,parent)?;
-        }
         if let Some(reply)=&decision.reply{
-            if reply.trim().is_empty() {
-                return Err(failure(
-                    "reply must be null or nonblank text (set reply: null instead of an empty or whitespace-only string)",
-                ));
-            }
-            check_voice_echo_and_self_address(db, &snapshot.work, &persona, reply, "reply")?;
             let kind=if snapshot.model.is_some(){"reply"}else{"initialization_note"};
             let mut body=json!({"text":reply,"operational_persona":snapshot.model.is_some()});
             if let Some(parent)=&decision.reply_to {body["reply_to"]=json!(parent);}
@@ -5220,6 +5830,32 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         part.continuation=decision.continuation.clone();part.last_judgment=Some(decision.work.clone());
         part.peer_request_cursors = match &mut part.continuation {
             Continuation::Wait { on_events, .. } => super::human_requests::bind_waits(db, snapshot, on_events, &aliases, &part.peer_request_cursors)?,
+            _ => BTreeMap::new(),
+        };
+        part.peer_publication_bases = match &part.continuation {
+            Continuation::Wait { on_peer_publication, .. } if !on_peer_publication.is_empty() => {
+                let mut bases =
+                    super::peer_wait::publication_basis_revisions(snapshot, on_peer_publication);
+                let invited_peers: BTreeSet<&str> = decision
+                    .operations
+                    .iter()
+                    .filter(|op| op.tool == "peer.invite")
+                    .filter_map(|op| op.input["persona"].as_str())
+                    .collect();
+                for watch in on_peer_publication {
+                    let peer = watch.peer.as_str();
+                    if !peer.is_empty() && peer != snapshot.actor && invited_peers.contains(peer) {
+                        if let Some(head) = store::head(
+                            db,
+                            "participation",
+                            &format!("{}/{peer}", snapshot.work),
+                        )? {
+                            bases.insert(peer.to_owned(), head.reference.revision);
+                        }
+                    }
+                }
+                bases
+            }
             _ => BTreeMap::new(),
         };
         if snapshot.model.is_some() {
@@ -5240,6 +5876,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                             purpose: "Consider my actual invitation under my active character model".into(),
                         };
                         part.peer_request_cursors.clear();
+                        part.peer_publication_bases.clear();
                     }
                 }
             }

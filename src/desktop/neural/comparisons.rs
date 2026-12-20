@@ -529,10 +529,10 @@ struct ComparisonCompass<'a> {
     contract: &'a FeatureContract,
     left_label: &'a str,
     left_color: Color32,
-    left_values: &'a BTreeMap<String, f64>,
+    left_values: &'a serde_json::Map<String, Value>,
     right_label: &'a str,
     right_color: Color32,
-    right_values: &'a BTreeMap<String, f64>,
+    right_values: &'a serde_json::Map<String, Value>,
 }
 
 struct CompassFrame {
@@ -955,12 +955,12 @@ fn compass_tooltip(
             let from_opt = compass
                 .left_values
                 .get(&axis.id)
-                .copied()
+                .and_then(Value::as_f64)
                 .filter(|v| v.is_finite());
             let to_opt = compass
                 .right_values
                 .get(&axis.id)
-                .copied()
+                .and_then(Value::as_f64)
                 .filter(|v| v.is_finite());
             let from_s = from_opt.map_or_else(|| "—".to_owned(), |v| format!("{v:+.2}"));
             let to_s = to_opt.map_or_else(|| "—".to_owned(), |v| format!("{v:+.2}"));
@@ -1058,12 +1058,12 @@ fn paint_comparison_compass(
                 let left_val = compass
                     .left_values
                     .get(&axis.id)
-                    .copied()
+                    .and_then(Value::as_f64)
                     .filter(|v| v.is_finite());
                 let right_val = compass
                     .right_values
                     .get(&axis.id)
-                    .copied()
+                    .and_then(Value::as_f64)
                     .filter(|v| v.is_finite());
                 SpokeGeometry {
                     left_val,
@@ -1626,7 +1626,12 @@ fn adoption_badge(ui: &mut Ui, outcome: &ProposalAdoption, p: theme::Palette) {
                 tip.push_str("\n\nAdoption reason: ");
                 tip.push_str(reason);
             }
-            (format!("Adopted · Epoch {epoch}"), TEAL, true, tip)
+            (
+                format!("Adopted · Epoch {epoch}"),
+                character::ADOPTION_ANTIQUE_BRASS,
+                true,
+                tip,
+            )
         }
         ProposalAdoption::NotAdopted => (
             "Not adopted".to_owned(),
@@ -2273,32 +2278,103 @@ fn exchange(ui: &mut Ui, status: &Value, event: &Value, inspect: &mut Option<Str
     }
 }
 
+enum ComparisonAction {
+    OpenResource(String),
+    LoadEncounter {
+        decision: String,
+        matched: Option<String>,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ComparisonsCacheKey {
+    root: PathBuf,
+    persona: String,
+    snapshot_generation: u64,
+    events_len: usize,
+    first_event_seq: Option<i64>,
+    last_event_seq: Option<i64>,
+    assessments_len: usize,
+}
+
+#[derive(Clone)]
+struct CachedComparisonsMeta {
+    key: ComparisonsCacheKey,
+    owner_indices: Arc<[usize]>,
+    current_count: usize,
+    adoptions: Arc<[AdoptionRecord]>,
+}
+
 impl App {
+    fn comparisons_meta(&self, ui: &Ui) -> CachedComparisonsMeta {
+        let key = ComparisonsCacheKey {
+            root: self.root.clone(),
+            persona: self.persona.clone(),
+            snapshot_generation: self.snapshot_generation,
+            events_len: self.events.len(),
+            first_event_seq: self.events.first().and_then(|e| e["event"].as_i64()),
+            last_event_seq: self.events.last().and_then(|e| e["event"].as_i64()),
+            assessments_len: self.snapshot.assessments.len(),
+        };
+        let cache_id = egui::Id::new("comparisons-meta-cache");
+        if let Some(cached) = ui
+            .ctx()
+            .data(|d| d.get_temp::<CachedComparisonsMeta>(cache_id))
+        {
+            if cached.key == key {
+                return cached;
+            }
+        }
+        let mut owner_indices = Vec::new();
+        let mut current_count = 0usize;
+        for (idx, r) in self.snapshot.assessments.iter().enumerate() {
+            if r["owner"] == self.persona {
+                owner_indices.push(idx);
+                if matches!(
+                    r["kind"].as_str(),
+                    Some("current_character" | "contextual_response")
+                ) {
+                    current_count += 1;
+                }
+            }
+        }
+        let adoptions = collect_adoptions(&self.events, &self.persona);
+        let built = CachedComparisonsMeta {
+            key,
+            owner_indices: Arc::from(owner_indices),
+            current_count,
+            adoptions: Arc::from(adoptions),
+        };
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(cache_id, built.clone()));
+        built
+    }
+
+    fn apply_comparison_action(&mut self, ctx: &egui::Context, action: Option<ComparisonAction>) {
+        match action {
+            Some(ComparisonAction::OpenResource(reference)) => {
+                self.open_resource(ctx, reference);
+            }
+            Some(ComparisonAction::LoadEncounter { decision, matched }) => {
+                self.encounter
+                    .load(ctx, &self.root, decision, Basis::Matched(matched));
+            }
+            None => {}
+        }
+    }
+
     pub(super) fn comparisons(&mut self, ui: &mut Ui) {
-        let records: Vec<_> = self
-            .snapshot
-            .assessments
-            .iter()
-            .filter(|r| r["owner"] == self.persona)
-            .cloned()
-            .collect();
-        section(
-            ui,
-            "Behavioral comparisons",
-            &format!("{} recorded", records.len()),
-        );
-        if records.is_empty() {
+        let meta = self.comparisons_meta(ui);
+        let total = meta.owner_indices.len();
+        section(ui, "Behavioral comparisons", &format!("{total} recorded"));
+        if total == 0 {
             self.comparisons_empty_card(ui);
             return;
         }
-        let current = records
-            .iter()
-            .filter(|r| matches!(r["kind"].as_str(), Some("current_character" | "contextual_response")))
-            .count();
         let filter_tabs = [
-            (0usize, "All", Some(records.len())),
-            (1usize, "Current character", Some(current)),
-            (2usize, "Proposals", Some(records.len() - current)),
+            (0usize, "All", Some(total)),
+            (1usize, "Current character", Some(meta.current_count)),
+            (2usize, "Proposals", Some(total - meta.current_count)),
         ];
         design::segmented_tabs(
             ui,
@@ -2308,28 +2384,31 @@ impl App {
             None,
         );
         ui.add_space(8.0_f32);
-        egui::ScrollArea::vertical()
+        let action = egui::ScrollArea::vertical()
             .id_salt(("comparisons", &self.persona))
             .show(ui, |ui| {
-                self.comparisons_cards(ui, records, false, None);
-            });
+                self.comparisons_cards(ui, &meta.owner_indices, &meta.adoptions, false, None)
+            })
+            .inner;
+        self.apply_comparison_action(ui.ctx(), action);
     }
 
     /// Render the latest / adopted behavioral comparison inline (without a nested
-    /// scroll area) inside the unified `Evolution & Maturation` causal overview.
+    /// scroll area) inside the unified `Revisions & Proof` causal overview.
     pub(super) fn comparisons_featured(&mut self, ui: &mut Ui, limit: usize) {
-        let records: Vec<_> = self
-            .snapshot
-            .assessments
-            .iter()
-            .filter(|r| r["owner"] == self.persona)
-            .cloned()
-            .collect();
-        if records.is_empty() {
+        let meta = self.comparisons_meta(ui);
+        if meta.owner_indices.is_empty() {
             self.comparisons_empty_card(ui);
             return;
         }
-        self.comparisons_cards(ui, records, true, Some(limit));
+        let action = self.comparisons_cards(
+            ui,
+            &meta.owner_indices,
+            &meta.adoptions,
+            true,
+            Some(limit),
+        );
+        self.apply_comparison_action(ui.ctx(), action);
     }
 
     fn comparisons_empty_card(&self, ui: &mut Ui) {
@@ -2359,21 +2438,25 @@ impl App {
     }
 
     fn comparisons_cards(
-        &mut self,
+        &self,
         ui: &mut Ui,
-        records: Vec<Value>,
+        record_indices: &[usize],
+        adoptions: &[AdoptionRecord],
         ignore_filter: bool,
         limit: Option<usize>,
-    ) {
+    ) -> Option<ComparisonAction> {
         let contract = standard_contract();
-        let adoptions = collect_adoptions(&self.events, &self.persona);
+        let mut action: Option<ComparisonAction> = None;
         let mut index = 0usize;
-        for record in records {
+        for &rec_idx in record_indices {
             if let Some(max) = limit {
                 if index >= max {
                     break;
                 }
             }
+            let Some(record) = self.snapshot.assessments.get(rec_idx).map(Arc::as_ref) else {
+                continue;
+            };
             let contextual = record["kind"] == "contextual_response";
             let current = contextual || record["kind"] == "current_character";
             if !ignore_filter
@@ -2415,7 +2498,7 @@ impl App {
                             .unwrap_or("Character proposal")
                             .to_owned();
                         let cand_model = candidate_rec.and_then(|c| c["body"]["model"].as_str());
-                        let adoption = proposal_adoption(&adoptions, cand_ref, cand_model);
+                        let adoption = proposal_adoption(adoptions, cand_ref, cand_model);
                         (intent, adoption)
                     };
                     let adopted_epoch = adoption.epoch();
@@ -2423,7 +2506,7 @@ impl App {
                         .as_array()
                         .map(Vec::as_slice)
                         .unwrap_or_default();
-                    let record_projection = replay_projection_of(&record)
+                    let record_projection = replay_projection_of(record)
                         .or_else(|| cases.iter().filter_map(replay_projection_of).max());
                     let interrupted = record["interruption"].is_string();
                     let (_, truncated) = word_excerpt(&name, 110);
@@ -2441,7 +2524,7 @@ impl App {
                         name.clone()
                     };
                     let p = theme::palette(ui);
-                    ui.push_id(s(&record, "reference"), |ui| {
+                    ui.push_id(s(record, "reference"), |ui| {
                         card(ui)
                             .inner_margin(egui::Margin::symmetric(10, 8))
                             .show(ui, |ui| {
@@ -2513,13 +2596,13 @@ impl App {
                                     if let Some((i, case)) = choose_case(ui, cases) {
                                         let blind_id = ui.make_persistent_id((
                                             "cmp-blind-reveal",
-                                            s(&record, "reference"),
+                                            s(record, "reference"),
                                         ));
                                         let mut revealed = ui
                                             .data(|d| d.get_temp::<bool>(blind_id))
                                             .unwrap_or(false);
                                         let (is_counterexample, non_goals) =
-                                            collect_case_guardrail_tags(&record, case);
+                                            collect_case_guardrail_tags(record, case);
                                         let scope_text = case["scope_limits"]
                                             .as_str()
                                             .or_else(|| record["scope_limits"].as_str())
@@ -2617,7 +2700,7 @@ impl App {
                                                 });
                                                 ui.add_space(3.0_f32);
                                                 render_comparison_transfer_gauges(
-                                                    ui, &record, cases, p,
+                                                    ui, record, cases, p,
                                                 );
                                                 ui.add_space(3.0_f32);
                                                 let scope_line = match scope_text {
@@ -2670,16 +2753,12 @@ impl App {
                                                         )
                                                         .clicked()
                                                     {
-                                                        self.encounter.load(
-                                                            ui.ctx(),
-                                                            &self.root,
-                                                            decision.to_owned(),
-                                                            Basis::Matched(
-                                                                case["matched_input"]
-                                                                    .as_str()
-                                                                    .map(str::to_owned),
-                                                            ),
-                                                        );
+                                                        action = Some(ComparisonAction::LoadEncounter {
+                                                            decision: decision.to_owned(),
+                                                            matched: case["matched_input"]
+                                                                .as_str()
+                                                                .map(str::to_owned),
+                                                        });
                                                     }
                                                 } else {
                                                     let tag_resp = design::pill_tag(
@@ -2710,7 +2789,9 @@ impl App {
                                                         .small_button("Inspect shared inputs ↗")
                                                         .clicked()
                                                     {
-                                                        self.open_resource(ui.ctx(), r.into());
+                                                        action = Some(ComparisonAction::OpenResource(
+                                                            r.to_owned(),
+                                                        ));
                                                     }
                                                 }
                                             });
@@ -2747,18 +2828,6 @@ impl App {
                                                         (!revealed).then_some(1),
                                                         p,
                                                     );
-                                                    let left_map: BTreeMap<String, f64> = left
-                                                        .iter()
-                                                        .filter_map(|(k, v)| {
-                                                            Some((k.clone(), v.as_f64()?))
-                                                        })
-                                                        .collect();
-                                                    let right_map: BTreeMap<String, f64> = right
-                                                        .iter()
-                                                        .filter_map(|(k, v)| {
-                                                            Some((k.clone(), v.as_f64()?))
-                                                        })
-                                                        .collect();
                                                     let mut changes: Vec<AxisShift<'_>> =
                                                         left.iter()
                                                             .filter_map(|(axis, a)| {
@@ -2812,10 +2881,10 @@ impl App {
                                                         contract,
                                                         left_label: left_short.as_str(),
                                                         left_color,
-                                                        left_values: &left_map,
+                                                        left_values: left,
                                                         right_label: right_short.as_str(),
                                                         right_color,
-                                                        right_values: &right_map,
+                                                        right_values: right,
                                                     };
                                                     let dark = palette_is_dark(p);
                                                     let bench_fill = compass_bench_fill(p);
@@ -3128,7 +3197,7 @@ impl App {
                                                         ui.ctx().request_repaint();
                                                     }
                                                     if let Some(r) = open_eval {
-                                                        self.open_resource(ui.ctx(), r);
+                                                        action = Some(ComparisonAction::OpenResource(r));
                                                     }
                                                 }
                                             }
@@ -3153,6 +3222,7 @@ impl App {
                                                                     (!revealed).then_some(arm_idx),
                                                                     &reversed_axes,
                                                                     contract,
+                                                                    &mut action,
                                                                 );
                                                             },
                                                         );
@@ -3170,6 +3240,7 @@ impl App {
                                                         (!revealed).then_some(arm_idx),
                                                         &reversed_axes,
                                                         contract,
+                                                        &mut action,
                                                     );
                                                 }
                                             }
@@ -3177,7 +3248,9 @@ impl App {
                                     }
                                     ui.add_space(6.0_f32);
                                     if ui.small_button("Open complete assessment ↗").clicked() {
-                                        self.open_resource(ui.ctx(), s(&record, "reference").into());
+                                        action = Some(ComparisonAction::OpenResource(
+                                            s(record, "reference").to_owned(),
+                                        ));
                                     }
                                 });
                         });
@@ -3191,16 +3264,19 @@ impl App {
                         ui.weak("No recorded comparisons match this filter.");
                     });
                 }
+        action
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn comparison_arm(
-        &mut self,
+        &self,
         ui: &mut Ui,
         arm: &Value,
         adopted_epoch: Option<u64>,
         blind_slot: Option<usize>,
         reversed_axes: &BTreeSet<&str>,
         contract: &FeatureContract,
+        action: &mut Option<ComparisonAction>,
     ) {
         let p = theme::palette(ui);
         let dark = palette_is_dark(p);
@@ -3549,7 +3625,7 @@ impl App {
                         if let Some(r) = receipt {
                             ui.add_space(2.0_f32);
                             if ui.small_button("Provider receipt ↗").clicked() {
-                                self.open_resource(ui.ctx(), r.into());
+                                *action = Some(ComparisonAction::OpenResource(r.to_owned()));
                             }
                         }
                     });

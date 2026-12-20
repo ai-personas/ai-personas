@@ -206,6 +206,11 @@ impl ViewerShell {
         self.provenance = provenance;
     }
 
+    pub(crate) fn open_find(&mut self) {
+        self.find_open = true;
+        self.find_just_opened = true;
+    }
+
     pub fn clear(&mut self) {
         self.cancel_pending_render();
         self.input = None;

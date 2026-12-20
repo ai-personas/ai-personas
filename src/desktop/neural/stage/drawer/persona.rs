@@ -3,15 +3,14 @@
 use super::{
     clickable_card, compact_action_button,
     composer::direct_inline_composer,
-    count_label, dedup_timeline_indices,
-    delivery::scroll_body_with_footer,
-    delivery_card, delta_pill_button, delta_rev_headline, drawer_message_markdown, editorial_card,
-    format_elapsed_ms, hairline_divider, heading, heading_with_link, humanize_tool_name,
-    live_dock_action_label, micro_source_tag, mono_badge, non_empty, outcome_row,
-    revision_source_description, revision_source_tag, sanitize_diagnostic_text, secondary_link,
-    section, section_with_meta, status_pill, subtle_expand_button, timeline_entry_index,
-    timeline_list, work_chip, DirectionalPeerRow, DrawerOutputStreamTab, DrawerPassFilter,
-    MindPeersCache, PersonaActivityCache, PersonaChapter, State, CORAL, TEAL,
+    count_label, dedup_timeline_indices, delivery_card, delta_pill_button, delta_rev_headline,
+    drawer_message_markdown, drawer_scroll_body, editorial_card, format_elapsed_ms,
+    hairline_divider, heading, heading_with_link, humanize_tool_name, live_dock_action_label,
+    micro_source_tag, mono_badge, non_empty, outcome_row, revision_source_description,
+    revision_source_tag, sanitize_diagnostic_text, secondary_link, section, section_with_meta,
+    status_pill, subtle_expand_button, timeline_entry_index, timeline_list, work_chip,
+    DirectionalPeerRow, DrawerOutputStreamTab, DrawerPassFilter, MindPeersCache,
+    PersonaActivityCache, PersonaChapter, State, CORAL, TEAL,
 };
 use super::super::{
     canvas::StageDeltaView,
@@ -139,10 +138,48 @@ fn is_runtime_bookkeeping_quote(text: &str) -> bool {
         "appraisal_use",
         "next_context",
         "peer_request_cursors",
+        "peer_publication_bases",
         "after accepting peer invitation",
         "after accepting invitation",
+        "contributing round ",
+        "finished round ",
+        "; awaiting ",
+        "awaiting peer",
+        "round reflections",
     ];
-    SUBSTRINGS.iter().any(|sub| lower.contains(sub))
+    if SUBSTRINGS.iter().any(|sub| lower.contains(sub)) {
+        return true;
+    }
+    lower.contains("round ")
+        && (lower.contains("reflection")
+            || lower.contains("awaiting")
+            || lower.contains("contributing"))
+}
+
+/// True only for genuine peer-to-peer / room / self-loop exchanges — excludes deliveries
+/// or replies addressed solely to the human (`→ You | DELIV`), operators, or runtime.
+fn is_peer_exchange_relay(relay: &FlowRelay, person_id: &str) -> bool {
+    if relay.is_self_loop {
+        return true;
+    }
+    let is_persona_actor = |actor: &str, from_is_operator: bool| -> bool {
+        !from_is_operator
+            && !actor.is_empty()
+            && actor != "*"
+            && actor != "runtime"
+            && !actor.eq_ignore_ascii_case("user")
+            && !actor.starts_with("operator:")
+    };
+    if relay.from_actor == person_id {
+        !relay.from_is_operator
+            && relay.kind != FlowRelayKind::Delivery
+            && matches!(relay.to, RelayTarget::Peer(_) | RelayTarget::Team(_))
+    } else {
+        is_persona_actor(&relay.from_actor, relay.from_is_operator)
+            && relay.kind != FlowRelayKind::Delivery
+            && (matches!(&relay.to, RelayTarget::Peer(t) if t == person_id)
+                || matches!(&relay.to, RelayTarget::Team(_)))
+    }
 }
 
 fn alnum_prefix_matches(a: &str, b: &str, chars: usize) -> bool {
@@ -269,6 +306,28 @@ pub(super) fn persona(
         0.0_f64
     };
 
+    let raw_pause_reason = resolve_raw_pause_reason(model, person);
+    let routine_pause_ribbon: Option<(String, &str)> = raw_pause_reason.and_then(|raw| {
+        if person.state == NowState::Uncertain {
+            return None;
+        }
+        let (clean, had_noise) = sanitize_diagnostic_text(raw);
+        let text = if clean.is_empty() {
+            if person.state == NowState::Canceled {
+                "Scheduling canceled".to_owned()
+            } else {
+                "Scheduling paused".to_owned()
+            }
+        } else {
+            clean
+        };
+        if !had_noise && !text.contains('\n') && text.chars().count() <= 96 {
+            Some((text, raw))
+        } else {
+            None
+        }
+    });
+
     // Pin the entire top header + chapter tab strip inside a width-locked block
     // so switching between tabs never shifts drawer width or header height.
     let header_w = ui.available_width().max(80.0_f32);
@@ -383,12 +442,66 @@ pub(super) fn persona(
                                     let label =
                                         format!("{} {}", person.state.icon(), person.state.label());
                                     status_pill(ui, &label, tone, false);
+                                } else if person.state.is_live() {
+                                    let (live_lbl, live_tone): (String, Color32) = if let Some(detail) =
+                                        person.active_phase_detail.as_deref().and_then(non_empty)
+                                    {
+                                        if detail.eq_ignore_ascii_case("Considering invitation")
+                                            || detail.eq_ignore_ascii_case("Stepping in")
+                                            || person.tool.as_deref() == Some("peer.respond")
+                                        {
+                                            ("Stepping in".to_owned(), p.amber)
+                                        } else if detail.eq_ignore_ascii_case("To Peer") {
+                                            if let Some(tgt) = person
+                                                .live_peer_target
+                                                .as_deref()
+                                                .and_then(non_empty)
+                                            {
+                                                if tgt == "*" {
+                                                    ("→ Room".to_owned(), p.amber)
+                                                } else if tgt.eq_ignore_ascii_case("user") {
+                                                    ("→ You".to_owned(), p.accent)
+                                                } else {
+                                                    (
+                                                        format!(
+                                                            "→ {}",
+                                                            clip(model.label(tgt), 14)
+                                                        ),
+                                                        view.color(tgt),
+                                                    )
+                                                }
+                                            } else {
+                                                ("To Peer".to_owned(), p.blue)
+                                            }
+                                        } else if detail.eq_ignore_ascii_case("Composing")
+                                            || detail.eq_ignore_ascii_case("Streaming response")
+                                            || detail.eq_ignore_ascii_case("Drafting")
+                                        {
+                                            (detail.to_owned(), theme::GREEN)
+                                        } else if detail.eq_ignore_ascii_case("Thinking")
+                                            || detail.eq_ignore_ascii_case("Deciding")
+                                            || detail.starts_with("Assessing")
+                                        {
+                                            (detail.to_owned(), p.purple)
+                                        } else if person.state == NowState::Acting
+                                            || detail.starts_with("Running")
+                                        {
+                                            (detail.to_owned(), TEAL)
+                                        } else {
+                                            (detail.to_owned(), tone)
+                                        }
+                                    } else if person.state == NowState::Thinking {
+                                        ("Thinking".to_owned(), p.purple)
+                                    } else {
+                                        (person.state.label().to_owned(), tone)
+                                    };
+                                    status_pill(ui, &live_lbl, live_tone, true);
                                 } else {
                                     status_pill(
                                         ui,
                                         person.state.label(),
                                         tone,
-                                        person.state.is_live(),
+                                        false,
                                     );
                                 }
                             })
@@ -458,13 +571,76 @@ pub(super) fn persona(
                 paint_hero_stance_line(ui, quote, hue, p);
             }
 
+            // Crisp 1-line hero ribbon for routine operator pauses (reclaiming ~68px of body
+            // height across every tab instead of stacking a coral box inside each tab body).
+            if let Some((ref ribbon_text, raw_reason)) = routine_pause_ribbon {
+                ui.add_space(5.0_f32);
+                let r_fill = p
+                    .canvas
+                    .lerp_to_gamma(CORAL, if dark { 0.10_f32 } else { 0.055_f32 });
+                let r_ink = p.ink_on(CORAL, r_fill);
+                let tag = if person.state == NowState::Canceled {
+                    "CANCELED"
+                } else {
+                    "PAUSED"
+                };
+                let frame_resp = egui::Frame::new()
+                    .fill(r_fill)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(4)
+                    .inner_margin(egui::Margin {
+                        left: 9,
+                        right: 7,
+                        top: 3,
+                        bottom: 3,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            ui.add(
+                                egui::Label::new(
+                                    design::mono_bold(tag, 9.2_f32)
+                                        .extra_letter_spacing(0.6_f32)
+                                        .color(r_ink),
+                                )
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("·").size(10.5_f32).color(p.muted_subtle()),
+                                )
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(ribbon_text)
+                                        .size(11.0_f32)
+                                        .color(p.text),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        });
+                    })
+                    .response;
+                let r = frame_resp.rect;
+                let spine = egui::Rect::from_min_max(
+                    pos2(r.left() + 1.0_f32, r.top() + 2.0_f32),
+                    pos2(r.left() + 3.0_f32, r.bottom() - 2.0_f32),
+                );
+                ui.painter()
+                    .rect_filled(spine, egui::CornerRadius::same(1), r_ink);
+                frame_resp.on_hover_text(raw_reason.trim());
+            }
+
             // 3-Chapter Full-Width Tab Bar (`Voice & Now | Work & Deltas | Mind & Peers`)
             let eff_work = view.scope_work.or(person.work.as_deref());
             let delta_count = scoped_persona_revision_count(ledger, id, eff_work);
             let outcomes_count = person.outcomes.len();
             let deliveries_count = person.deliveries.len();
             let peers_count = cached_mind_peers(view, person, state).peers.len();
-            ui.add_space(8.0_f32);
+            ui.add_space(7.0_f32);
             paint_persona_chapter_bar(
                 ui,
                 id,
@@ -483,142 +659,153 @@ pub(super) fn persona(
         delta_service.bump_viewport_epoch();
     }
 
-    // Bottom-pinned direct inline composer footer BEFORE `scroll_body_with_footer` so the
-    // `"Message <Name>…"` + `Send` row stays pinned at the bottom across all tabs and views
-    // (Stage and Changes) and never clips on first frame or shifts when body height changes.
-    let target_work = person
-        .work
-        .as_deref()
-        .filter(|wid| model.work(wid).is_some_and(|w| w.is_open()))
-        .or_else(|| {
-            person
-                .works
-                .iter()
-                .map(String::as_str)
-                .find(|wid| model.work(wid).is_some_and(|w| w.is_open()))
-        });
-    let avail_before_composer = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-    let est_composer_h = if person.state == NowState::Retired {
-        60.0_f32
-    } else if let Some(work_id) = target_work {
-        let multi_peer = model.work(work_id).is_some_and(|w| w.members.len() > 1);
-        74.0_f32
-            + if multi_peer { 22.0_f32 } else { 0.0_f32 }
-            + if person.state == NowState::Stopped {
-                64.0_f32
-            } else {
-                0.0_f32
-            }
-    } else {
-        116.0_f32
-    };
-    let composer_panel =
-        egui::TopBottomPanel::bottom(egui::Id::new(("drawer-persona-composer", id)))
-            .resizable(false)
-            .default_height(est_composer_h)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
-                left: 0,
-                right: 0,
-                top: 6,
-                bottom: 2,
-            }))
-            .show_inside(ui, |ui| {
-                let composer_w = ui.available_width().max(80.0_f32);
-                ui.set_width(composer_w);
-                ui.set_max_width(composer_w);
-                hairline_divider(ui);
-                ui.add_space(4.0_f32);
-                if person.state == NowState::Retired {
-                    editorial_card(ui, None, |ui| {
-                        ui.label(
-                            RichText::new("Retired persona — read-only historical record")
-                                .size(11.5_f32)
-                                .color(p.muted),
-                        );
-                    });
-                } else if let Some(work_id) = target_work {
-                    direct_inline_composer(
-                        ui,
-                        view,
-                        state,
-                        work_id,
-                        id,
-                        &person.label,
-                        person.state,
-                        actions,
-                    );
+    // Bottom-pinned direct inline composer footer mounted STRICTLY on `Voice & Now`;
+    // non-chat sub-tabs (`Work & Deltas`, `Mind & Peers`) collapse the DM bar so
+    // 100% of vertical height goes to deltas, outcomes, and mind/peer cards.
+    if state.persona_chapter == PersonaChapter::VoiceNow {
+        let target_work = person
+            .work
+            .as_deref()
+            .filter(|wid| model.work(wid).is_some_and(|w| w.is_open()))
+            .or_else(|| {
+                person
+                    .works
+                    .iter()
+                    .map(String::as_str)
+                    .find(|wid| model.work(wid).is_some_and(|w| w.is_open()))
+            });
+        let avail_before_composer = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        let est_composer_h = if person.state == NowState::Retired {
+            60.0_f32
+        } else if target_work.is_some() {
+            66.0_f32
+                + if person.state == NowState::Stopped {
+                    58.0_f32
+                } else if matches!(person.state, NowState::Paused | NowState::Canceled) {
+                    30.0_f32
                 } else {
-                    let first_open_work = view
-                        .scope_work
-                        .and_then(|wid| model.work(wid))
-                        .filter(|w| w.is_open())
-                        .or_else(|| model.works.iter().find(|w| w.is_open()));
-                    editorial_card(ui, None, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "Quiet in the studio hallway — not invited to an open work yet.",
-                                )
-                                .size(11.5_f32)
-                                .color(p.muted),
-                            )
-                            .wrap(),
+                    0.0_f32
+                }
+        } else {
+            116.0_f32
+        };
+        let composer_panel =
+            egui::TopBottomPanel::bottom(egui::Id::new(("drawer-persona-composer", id)))
+                .resizable(false)
+                .default_height(est_composer_h)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
+                    left: 0,
+                    right: 0,
+                    top: 6,
+                    bottom: 2,
+                }))
+                .show_inside(ui, |ui| {
+                    let composer_w = ui.available_width().max(80.0_f32);
+                    ui.set_width(composer_w);
+                    ui.set_max_width(composer_w);
+                    hairline_divider(ui);
+                    ui.add_space(4.0_f32);
+                    if person.state == NowState::Retired {
+                        editorial_card(ui, None, |ui| {
+                            ui.label(
+                                RichText::new("Retired persona — read-only historical record")
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            );
+                        });
+                    } else if let Some(work_id) = target_work {
+                        direct_inline_composer(
+                            ui,
+                            view,
+                            state,
+                            work_id,
+                            id,
+                            &person.label,
+                            person.state,
+                            actions,
                         );
-                        ui.add_space(6.0_f32);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);
-                            if let Some(open_w) = first_open_work {
-                                let title_raw =
-                                    if open_w.title.trim().is_empty() && open_w.is_social() {
-                                        "Evening Tea"
-                                    } else if open_w.title.trim().is_empty() {
-                                        open_w.id.as_str()
-                                    } else {
-                                        open_w.title.as_str()
-                                    };
-                                let invite_label = format!(
-                                    "Invite {} to {}…",
-                                    clip(&person.label, 18),
-                                    clip(title_raw, 22),
-                                );
-                                let invite_tip =
-                                    format!("Invite {} to join “{title_raw}”", person.label);
-                                ui.add_enabled_ui(!view.busy, |ui| {
-                                    if theme::primary_btn(ui, &invite_label)
-                                        .on_hover_text(invite_tip)
-                                        .clicked()
-                                    {
-                                        actions.push(Action::InviteToWork {
-                                            work: Some(open_w.id.clone()),
-                                            persona: Some(person.id.clone()),
-                                        });
-                                    }
-                                });
-                            }
-                            if compact_action_button(ui, "Start Evening Tea…", p.amber, !view.busy)
+                    } else {
+                        let first_open_work = view
+                            .scope_work
+                            .and_then(|wid| model.work(wid))
+                            .filter(|w| w.is_open())
+                            .or_else(|| model.works.iter().find(|w| w.is_open()));
+                        editorial_card(ui, None, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Quiet in the studio hallway — not invited to an open work yet.",
+                                    )
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(6.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);
+                                if let Some(open_w) = first_open_work {
+                                    let title_raw =
+                                        if open_w.title.trim().is_empty() && open_w.is_social() {
+                                            "Evening Tea"
+                                        } else if open_w.title.trim().is_empty() {
+                                            open_w.id.as_str()
+                                        } else {
+                                            open_w.title.as_str()
+                                        };
+                                    let invite_label = format!(
+                                        "Invite {} to {}…",
+                                        clip(&person.label, 18),
+                                        clip(title_raw, 22),
+                                    );
+                                    let invite_tip =
+                                        format!("Invite {} to join “{title_raw}”", person.label);
+                                    ui.add_enabled_ui(!view.busy, |ui| {
+                                        if theme::primary_btn(ui, &invite_label)
+                                            .on_hover_text(invite_tip)
+                                            .clicked()
+                                        {
+                                            actions.push(Action::InviteToWork {
+                                                work: Some(open_w.id.clone()),
+                                                persona: Some(person.id.clone()),
+                                            });
+                                        }
+                                    });
+                                }
+                                if compact_action_button(
+                                    ui,
+                                    "Start Evening Tea…",
+                                    p.amber,
+                                    !view.busy,
+                                )
                                 .on_hover_text("Start an Evening Tea conversation in the studio")
                                 .clicked()
-                            {
-                                actions.push(Action::NewConversation);
-                            }
+                                {
+                                    actions.push(Action::NewConversation);
+                                }
+                            });
                         });
-                    });
-                }
-            });
-    let composer_rect = composer_panel.response.rect;
-    if composer_rect.height() <= avail_before_composer.height() + 0.5_f32
-        && (composer_rect.bottom() - avail_before_composer.bottom()).abs() > 1.0_f32
-    {
-        ui.ctx().request_repaint();
+                    }
+                });
+        let composer_rect = composer_panel.response.rect;
+        if composer_rect.height() <= avail_before_composer.height() + 0.5_f32
+            && (composer_rect.bottom() - avail_before_composer.bottom()).abs() > 1.0_f32
+        {
+            ui.ctx().request_repaint();
+        }
     }
 
-    let raw_pause_reason = resolve_raw_pause_reason(model, person);
+    let banner_pause_reason = if routine_pause_ribbon.is_some() {
+        None
+    } else {
+        raw_pause_reason
+    };
 
     // Active tab body owns its own strictly bounded vertical ScrollArea between the
-    // pinned top header + chapter tabs and the bottom-pinned composer footer, with a
-    // dedicated non-overlapping `▾ More` footer row when additional content is below.
-    scroll_body_with_footer(
+    // pinned top header + chapter tabs and the bottom-pinned composer footer (on Voice & Now),
+    // with the unified 28px 4-stop opaque fade above `More`.
+    drawer_scroll_body(
         ui,
         ("stage-persona-tab-body", id, state.persona_chapter as u8),
         2,
@@ -628,7 +815,7 @@ pub(super) fn persona(
                 ui,
                 model,
                 person,
-                raw_pause_reason,
+                banner_pause_reason,
                 &mut state.pause_details_expanded_persona,
                 focus,
                 actions,
@@ -1392,8 +1579,50 @@ fn paint_persona_chapter_voice_now(
                 stream::paint_phase_stepper(ui, person, hue, time, p, dark);
                 ui.add_space(4.0_f32);
 
-                // Live phase detail & borderless tonal active tool target strip
-                if phase_detail.is_some() || tool_target.is_some() {
+                // Live phase detail + live target cue (`✧ Stepping in` / `✎ → Room` / `✎ → You` / `✎ → <Peer>`)
+                let is_stepping_in = phase_detail.is_some_and(|d| {
+                    d.eq_ignore_ascii_case("Considering invitation")
+                        || d.eq_ignore_ascii_case("Stepping in")
+                }) || person.tool.as_deref() == Some("peer.respond");
+                let is_social_work = person
+                    .work
+                    .as_deref()
+                    .or(view.scope_work)
+                    .and_then(|wid| view.model.work(wid))
+                    .is_some_and(|w| w.is_social());
+                let live_target_badge: Option<(String, Color32)> = if is_stepping_in {
+                    Some(("✧ Stepping in".to_owned(), p.amber))
+                } else if person
+                    .live_reply
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || phase_detail.is_some_and(|d| {
+                        d.eq_ignore_ascii_case("Composing")
+                            || d.eq_ignore_ascii_case("Streaming response")
+                    })
+                {
+                    if is_social_work {
+                        Some(("✎ → Room".to_owned(), p.amber))
+                    } else {
+                        Some(("✎ → You".to_owned(), p.accent))
+                    }
+                } else if let Some(peer_tgt) =
+                    person.live_peer_target.as_deref().and_then(non_empty)
+                {
+                    if peer_tgt.eq_ignore_ascii_case("user") {
+                        Some(("✎ → You".to_owned(), p.accent))
+                    } else if peer_tgt == "*" {
+                        Some(("✎ → Room".to_owned(), p.amber))
+                    } else {
+                        Some((
+                            format!("✎ → {}", clip(view.model.label(peer_tgt), 16)),
+                            view.color(peer_tgt),
+                        ))
+                    }
+                } else {
+                    None
+                };
+                if phase_detail.is_some() || live_target_badge.is_some() || tool_target.is_some() {
                     let phase_tone = if person.tool_queued {
                         p.amber
                     } else if person.state == NowState::Acting {
@@ -1401,24 +1630,29 @@ fn paint_persona_chapter_voice_now(
                     } else {
                         hue
                     };
-                    if let Some(detail) = phase_detail {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0_f32;
-                            let (dot_r, _) =
-                                ui.allocate_exact_size(vec2(7.0_f32, 7.0_f32), Sense::hover());
-                            let dot_col = p.ink(phase_tone);
-                            ui.painter().circle_filled(
-                                dot_r.center(),
-                                3.4_f32,
-                                dot_col.gamma_multiply(0.24_f32),
-                            );
-                            ui.painter().circle_filled(dot_r.center(), 2.0_f32, dot_col);
-                            ui.add(
-                                egui::Label::new(
-                                    design::semibold(detail, 12.0_f32).color(p.text),
-                                )
-                                .wrap(),
-                            );
+                    if phase_detail.is_some() || live_target_badge.is_some() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
+                            if let Some(detail) = phase_detail {
+                                let (dot_r, _) =
+                                    ui.allocate_exact_size(vec2(7.0_f32, 7.0_f32), Sense::hover());
+                                let dot_col = p.ink(phase_tone);
+                                ui.painter().circle_filled(
+                                    dot_r.center(),
+                                    3.4_f32,
+                                    dot_col.gamma_multiply(0.24_f32),
+                                );
+                                ui.painter().circle_filled(dot_r.center(), 2.0_f32, dot_col);
+                                ui.add(
+                                    egui::Label::new(
+                                        design::semibold(detail, 12.0_f32).color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            if let Some((ref badge_lbl, badge_tone)) = live_target_badge {
+                                mini_mono_pill(ui, badge_lbl, badge_tone, 16.0_f32);
+                            }
                         });
                     }
                     if let Some(target) = tool_target {
@@ -1469,15 +1703,122 @@ fn paint_persona_chapter_voice_now(
                     ui.add_space(4.0_f32);
                 }
 
-                // 28-bar Real-Time Neural Cadence Waveform
+                // 28-bar Real-Time Neural Cadence Waveform (bars only — KB/s lives once in header)
                 let wave_w = ui.available_width().max(110.0_f32);
-                stream::paint_cadence_wave(
+                stream::paint_cadence_wave_bars_only(
                     ui, trace, person, hue, time, wave_w, 20.0_f32, p, dark,
                 );
                 ui.add_space(6.0_f32);
             }
 
-            if let Some(full_draft) = live_draft {
+            let live_reasoning = person
+                .live_reasoning
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let live_reply_text = person
+                .live_reply
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let live_peer_text = person
+                .live_peer_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let live_speech: Option<(&str, Color32)> = if let Some(reply) = live_reply_text {
+                Some((reply, hue))
+            } else if let Some(peer_msg) = live_peer_text {
+                let peer_col = person
+                    .live_peer_target
+                    .as_deref()
+                    .and_then(non_empty)
+                    .map(|tgt| {
+                        if tgt == "*" {
+                            p.amber
+                        } else if tgt.eq_ignore_ascii_case("user") {
+                            p.accent
+                        } else {
+                            view.color(tgt)
+                        }
+                    })
+                    .unwrap_or(p.blue);
+                Some((peer_msg, peer_col))
+            } else {
+                None
+            };
+
+            if live_reasoning.is_some() || live_speech.is_some() {
+                if let Some(reasoning) = live_reasoning {
+                    let well_fill = if dark { p.plinth } else { p.field };
+                    let amethyst = p.purple;
+                    let border_col = p
+                        .border_for(amethyst)
+                        .gamma_multiply(if dark { 0.65_f32 } else { 0.55_f32 });
+                    let badge_ink = p.ink_on(amethyst, p.wash(amethyst));
+                    let max_r_h = if live_speech.is_some() {
+                        78.0_f32
+                    } else {
+                        144.0_f32
+                    };
+                    egui::Frame::new()
+                        .fill(well_fill)
+                        .stroke(Stroke::new(0.85_f32, border_col))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::symmetric(9, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 3.0_f32;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                let (dot_r, _) = ui.allocate_exact_size(
+                                    vec2(6.0_f32, 6.0_f32),
+                                    Sense::hover(),
+                                );
+                                ui.painter()
+                                    .circle_filled(dot_r.center(), 2.2_f32, badge_ink);
+                                ui.label(
+                                    design::mono_bold("THINKING", 9.5_f32).color(badge_ink),
+                                );
+                            });
+                            egui::ScrollArea::vertical()
+                                .id_salt(("drawer-persona-live-reasoning", id))
+                                .max_height(max_r_h)
+                                .auto_shrink([false, true])
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            design::italic(reasoning, 11.6_f32)
+                                                .color(p.ink_on(amethyst, well_fill).gamma_multiply(0.86_f32)),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        });
+                    if live_speech.is_some() {
+                        ui.add_space(5.0_f32);
+                    }
+                }
+                if let Some((speech, speech_hue)) = live_speech {
+                    stream::paint_streaming_draft_well(
+                        ui,
+                        ("drawer-persona-live-speech", id),
+                        speech,
+                        person.draft_truncated,
+                        speech_hue,
+                        time,
+                        0.0_f32,
+                        if live_reasoning.is_some() {
+                            136.0_f32
+                        } else {
+                            172.0_f32
+                        },
+                        p,
+                        dark,
+                    );
+                }
+            } else if let Some(full_draft) = live_draft {
                 stream::paint_streaming_draft_well(
                     ui,
                     ("drawer-persona-live-draft", id),
@@ -1793,6 +2134,10 @@ fn paint_persona_chapter_mind_peers(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
             mono_badge(ui, basis_label, basis_tone);
+            if person.epoch > 0 {
+                let epoch_tag = format!("M{} · Epoch {}", person.epoch.saturating_sub(1), person.epoch);
+                mono_badge(ui, &epoch_tag, hue);
+            }
         });
         ui.add_space(6.0_f32);
 
@@ -1812,7 +2157,7 @@ fn paint_persona_chapter_mind_peers(
         }
 
         if has_radar || has_drives {
-            let side_by_side = has_radar && has_drives && ui.available_width() >= 290.0_f32;
+            let side_by_side = has_radar && has_drives && ui.available_width() >= 304.0_f32;
             if side_by_side {
                 ui.horizontal(|ui| {
                     paint_compact_radar(
@@ -1856,6 +2201,27 @@ fn paint_persona_chapter_mind_peers(
                 hairline_divider(ui);
             }
             paint_vad_strip(ui, vad, hue, p);
+            let vad_unappraised = !is_contextual
+                || vad
+                    .iter()
+                    .all(|v| !v.is_finite() || v.abs() < 0.005_f32);
+            if vad_unappraised {
+                ui.add_space(3.0_f32);
+                ui.label(
+                    RichText::new("Resting trim (x = 0)")
+                        .monospace()
+                        .size(9.5_f32)
+                        .color(p.muted_subtle()),
+                );
+            }
+        } else if !is_contextual && (has_radar || has_drives) {
+            hairline_divider(ui);
+            ui.label(
+                RichText::new("Resting trim (x = 0)")
+                    .monospace()
+                    .size(9.5_f32)
+                    .color(p.muted_subtle()),
+            );
         }
 
         hairline_divider(ui);
@@ -1891,13 +2257,16 @@ fn paint_persona_chapter_mind_peers(
     if !activity_cache_hit {
         let mut shown_relay_seqs: HashSet<i64> = HashSet::new();
         if displayed_relays > 0 {
+            let peer_scope = view.scope_work;
             let persona_relays = view.flow.persona_relay_indices(id);
             let mut taken = 0usize;
             for &r_idx in persona_relays.iter().rev() {
                 let Some(relay) = view.flow.relays.get(r_idx) else {
                     continue;
                 };
-                if eff_work.is_some_and(|wid| relay.work_id != wid) {
+                if peer_scope.is_some_and(|wid| relay.work_id != wid)
+                    || !is_peer_exchange_relay(relay, id)
+                {
                     continue;
                 }
                 let matches_filter = match pass_filter {
@@ -1933,6 +2302,10 @@ fn paint_persona_chapter_mind_peers(
             .collect();
         if raw_indices.is_empty() {
             if let Some(wid) = eff_work {
+                let is_accepted_member = view
+                    .model
+                    .work(wid)
+                    .is_some_and(|w| w.members.iter().any(|m| m == id));
                 raw_indices = view
                     .model
                     .recent_by_work
@@ -1946,6 +2319,9 @@ fn paint_persona_chapter_mind_peers(
                         !e.is_quiet()
                             && (e.actor == id
                                 || e.target == id
+                                || (is_accepted_member
+                                    && e.kind == "user_message"
+                                    && e.target == "*")
                                 || e.links
                                     .iter()
                                     .any(|l| matches!(l, Node::Persona(pid) if pid == id)))
@@ -3225,6 +3601,20 @@ fn paint_persona_last_response_and_output(
         if primary_text.is_empty() && !has_expandable {
             return None;
         }
+        // Deduplicate `Voice & Now` repeated `waiting_on` card when the exact same wait line
+        // already appears directly above inside `Doing right now` / `Next steps`.
+        if kind == TurnCardKind::WaitingOn && !has_v4_details && working_note.is_none() {
+            let matches_doing = !person.doing.trim().is_empty()
+                && primary_text.trim().eq_ignore_ascii_case(person.doing.trim());
+            let matches_waiting = person
+                .waiting_on
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|w| !w.is_empty() && primary_text.trim().eq_ignore_ascii_case(w));
+            if matches_doing || matches_waiting {
+                return None;
+            }
+        }
 
         Some(PreparedTurnCard {
             kind,
@@ -3348,29 +3738,35 @@ fn paint_persona_last_response_and_output(
                             )
                             .truncate(),
                         );
-                        if let Some((target, opt_rid, opt_tip)) = card.matched_target {
-                            let (pill_lbl, pill_tone) = relay_target_badge(target, view, p);
-                            let pill_resp = mini_mono_pill(ui, &pill_lbl, pill_tone, 16.0_f32);
-                            let tip = opt_tip.unwrap_or("Latest message");
-                            if let Some(rid) = opt_rid {
-                                let click_resp = ui
-                                    .interact(
-                                        pill_resp.rect,
-                                        ui.make_persistent_id(("resp-pass-pill", &person.id, rid)),
-                                        Sense::click(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_ui(|ui| {
-                                        ui.label(format!("{tip}\nClick to inspect in Flow"));
-                                    });
-                                if click_resp.clicked() {
-                                    actions.push(Action::InspectFlowRelay {
-                                        relay_id: rid,
-                                        expand: false,
-                                    });
+                        if !person.state.is_live() {
+                            if let Some((target, opt_rid, opt_tip)) = card.matched_target {
+                                let (pill_lbl, pill_tone) = relay_target_badge(target, view, p);
+                                let pill_resp = mini_mono_pill(ui, &pill_lbl, pill_tone, 16.0_f32);
+                                let tip = opt_tip.unwrap_or("Latest message");
+                                if let Some(rid) = opt_rid {
+                                    let click_resp = ui
+                                        .interact(
+                                            pill_resp.rect,
+                                            ui.make_persistent_id((
+                                                "resp-pass-pill",
+                                                &person.id,
+                                                rid,
+                                            )),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_ui(|ui| {
+                                            ui.label(format!("{tip}\nClick to inspect in Flow"));
+                                        });
+                                    if click_resp.clicked() {
+                                        actions.push(Action::InspectFlowRelay {
+                                            relay_id: rid,
+                                            expand: false,
+                                        });
+                                    }
+                                } else {
+                                    pill_resp.on_hover_text(tip);
                                 }
-                            } else {
-                                pill_resp.on_hover_text(tip);
                             }
                         }
                     },
@@ -3531,25 +3927,32 @@ fn cached_mind_peers(
     person: &PersonaNow,
     state: &mut State,
 ) -> Arc<MindPeersCache> {
-    let eff_work = view.scope_work.or(person.work.as_deref());
+    // Respect `All works` continuity (`view.scope_work == None`) across all rooms including
+    // Evening Tea; only filter to a single work when the operator explicitly scoped Stage.
+    let peer_scope = view.scope_work;
     if let Some(cached) = state.mind_peers_cache.as_ref() {
         if cached.records_gen == view.model.records_generation
             && cached.timeline_gen == view.model.timeline_generation
             && cached.flow_gen == view.flow.generation
             && cached.persona_id == person.id
-            && cached.scope_work.as_deref() == eff_work
+            && cached.scope_work.as_deref() == peer_scope
         {
             return Arc::clone(cached);
         }
     }
 
     let persona_relays = view.flow.persona_relay_indices(&person.id);
-    let scoped_peers = eff_work
+    let scoped_peers = peer_scope
         .and_then(|wid| view.model.persona_in_work(&person.id, wid))
-        .map_or(person.peers.as_slice(), |p| p.peers.as_slice());
+        .map_or_else(
+            || {
+                view.model
+                    .persona(&person.id)
+                    .map_or(person.peers.as_slice(), |p| p.peers.as_slice())
+            },
+            |p| p.peers.as_slice(),
+        );
 
-    // Start from scoped StageModel peers and derive directional counts strictly from
-    // `eff_work`-filtered relays (never merging unscoped global `flow_persona.sent_by_peer`).
     let mut peer_map: BTreeMap<String, DirectionalPeerRow> = BTreeMap::new();
     for peer in scoped_peers {
         if peer.peer == person.id {
@@ -3582,7 +3985,8 @@ fn cached_mind_peers(
             && !actor.starts_with("operator:")
     };
 
-    // Partition relays in one O(K) pass (strictly scoped to `eff_work` when set)
+    // Partition genuine peer-to-peer / room / self relays only — NEVER count or list
+    // `→ You | DELIV` under `PASSED WITH PEERS`.
     let mut relay_sent_by_peer: BTreeMap<&str, u32> = BTreeMap::new();
     let mut relay_recv_by_peer: BTreeMap<&str, u32> = BTreeMap::new();
     let mut total_relays = 0usize;
@@ -3593,7 +3997,9 @@ fn cached_mind_peers(
         let Some(relay) = view.flow.relays.get(idx) else {
             continue;
         };
-        if eff_work.is_some_and(|wid| relay.work_id != wid) {
+        if peer_scope.is_some_and(|wid| relay.work_id != wid)
+            || !is_peer_exchange_relay(relay, &person.id)
+        {
             continue;
         }
         total_relays = total_relays.saturating_add(1);
@@ -3601,18 +4007,15 @@ fn cached_mind_peers(
             self_relays = self_relays.saturating_add(1);
         } else if relay.from_actor == person.id {
             sent_relays = sent_relays.saturating_add(1);
-            if !relay.from_is_operator {
-                if let Some(peer) = relay.to.peer_id() {
-                    if is_persona_actor(peer, false) && peer != person.id {
-                        *relay_sent_by_peer.entry(peer).or_insert(0) += 1;
-                    }
+            if let Some(peer) = relay.to.peer_id() {
+                if is_persona_actor(peer, false) && peer != person.id {
+                    *relay_sent_by_peer.entry(peer).or_insert(0) += 1;
                 }
             }
         } else {
             recv_relays = recv_relays.saturating_add(1);
             if is_persona_actor(&relay.from_actor, relay.from_is_operator)
                 && relay.from_actor != person.id
-                && relay.to.peer_id() == Some(person.id.as_str())
             {
                 *relay_recv_by_peer
                     .entry(relay.from_actor.as_str())
@@ -3676,7 +4079,7 @@ fn cached_mind_peers(
         timeline_gen: view.model.timeline_generation,
         flow_gen: view.flow.generation,
         persona_id: person.id.clone(),
-        scope_work: eff_work.map(str::to_owned),
+        scope_work: peer_scope.map(str::to_owned),
         peers,
         total_relays,
         sent_relays,
@@ -3703,8 +4106,8 @@ fn paint_persona_passed_with_peers(
     _dark: bool,
 ) -> usize {
     let model = view.model;
-    let eff_work = view.scope_work.or(person.work.as_deref());
-    let flow_persona = view.flow.persona_for_scope(&person.id, eff_work);
+    let peer_scope = view.scope_work;
+    let flow_persona = view.flow.persona_for_scope(&person.id, peer_scope);
     let persona_relays = view.flow.persona_relay_indices(&person.id);
 
     let cached = cached_mind_peers(view, person, state);
@@ -3917,12 +4320,15 @@ fn paint_persona_passed_with_peers(
     });
     ui.add_space(5.0_f32);
 
-    // Newest-first filtered relays (5 visible by default, inline "Show all N" toggle)
+    // Newest-first filtered peer relays (5 visible by default, inline "Show all N" toggle)
     let filtered: Vec<&FlowRelay> = persona_relays
         .iter()
         .rev()
         .filter_map(|&idx| view.flow.relays.get(idx))
-        .filter(|relay| eff_work.is_none_or(|wid| relay.work_id == wid))
+        .filter(|relay| {
+            peer_scope.is_none_or(|wid| relay.work_id == wid)
+                && is_peer_exchange_relay(relay, &person.id)
+        })
         .filter(|relay| match state.pass_filter {
             DrawerPassFilter::All => true,
             DrawerPassFilter::Sent => !relay.is_self_loop && relay.from_actor == person.id,
@@ -4264,17 +4670,16 @@ fn paint_persona_visual_deltas(
         return;
     }
 
-    // 1. Virtualized Chronological Filmstrip (94px tall, oldest -> newest, 104x84px frames, 94x48px thumbs)
+    // 1. Virtualized Chronological Filmstrip — skipped when `total_revs <= 1` to reclaim 98px!
     let should_scroll_to_active = state.last_delta_scroll_rev != Some(selected_rev.id);
     if should_scroll_to_active {
         state.last_delta_scroll_rev = Some(selected_rev.id);
     }
 
-    // Prioritize the active revision and its visible filmstrip neighbors before scrolling
-    // so the newest frames render crisply without waiting behind early off-target frames.
     let target_lo = selected_idx.saturating_sub(3);
     let target_hi = selected_idx.saturating_add(2).min(newest_idx);
     delta_service.request(selected_rev.delta_key(), Priority::Interactive);
+    if total_revs > 1 {
     for idx in (target_lo..=target_hi).rev() {
         if idx != selected_idx {
             if let Some(rev) = rev_at(idx) {
@@ -4512,9 +4917,12 @@ fn paint_persona_visual_deltas(
                 }
             }
         });
+    }
 
     // 2. In-Place Preview-First Visual Inspector wrapped in `editorial_card` (matching 10dac3c)
-    ui.add_space(6.0_f32);
+    if total_revs > 1 {
+        ui.add_space(6.0_f32);
+    }
     let selected_delta =
         delta_service.get_or_request(selected_rev.delta_key(), Priority::Interactive);
     if let Some(prev_idx) = selected_idx.checked_sub(1) {
@@ -4993,11 +5401,11 @@ fn paint_compact_radar(
 ) {
     const MAX_SPOKES: usize = 16;
     let dark = palette_is_dark(p);
-    let side = 108.0_f32;
+    let side = 122.0_f32;
     let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let center = rect.center();
-    let radius = 33.5_f32;
+    let radius = 36.0_f32;
     let display_pts = if is_contextual {
         live
     } else if !base.is_empty() {
@@ -5036,7 +5444,7 @@ fn paint_compact_radar(
         Some(((a + sector * 0.5_f32) / sector).floor() as usize % n)
     });
 
-    // Spokes + subtle outer calibration ticks + compact 3-char perimeter axis labels
+    // Spokes + subtle outer calibration ticks + collision-free perimeter axis labels
     let spoke_stroke = if dark {
         Stroke::new(0.55_f32, p.border.gamma_multiply(0.55_f32))
     } else {
@@ -5051,14 +5459,13 @@ fn paint_compact_radar(
         },
     );
     let ink = p.ink(hue);
-    let hot_spoke_col = if is_contextual {
-        ink.gamma_multiply(0.75_f32)
-    } else {
-        p.muted.gamma_multiply(0.85_f32)
-    };
-    let hot_tick_col = if is_contextual { ink } else { p.text };
+    let hot_spoke_col = ink.gamma_multiply(0.75_f32);
+    let hot_tick_col = ink;
     let label_col_idle = p.muted;
     let label_font = FontId::proportional(8.5_f32);
+
+    let mut label_items: Vec<(egui::Vec2, f32, egui::Vec2)> = Vec::with_capacity(n);
+    let mut label_galleys: Vec<(usize, Arc<egui::Galley>)> = Vec::with_capacity(n);
     for i in 0..n {
         let angle = std::f32::consts::TAU * i as f32 / n as f32 - std::f32::consts::FRAC_PI_2;
         let dir = vec2(angle.cos(), angle.sin());
@@ -5081,12 +5488,27 @@ fn paint_compact_radar(
         );
         if let Some((axis_id, _)) = display_pts.get(i) {
             let short = compact_radar_axis_3char(axis_id);
-            let lbl_pos = pos2(center.x + dir.x * 44.5_f32, center.y + dir.y * 45.5_f32);
-            painter.text(
-                lbl_pos,
-                egui::Align2::CENTER_CENTER,
-                short,
+            let galley = ui.painter().layout_no_wrap(
+                short.to_owned(),
                 label_font.clone(),
+                Color32::PLACEHOLDER,
+            );
+            label_items.push((dir, 5.5_f32, galley.size()));
+            label_galleys.push((i, galley));
+        }
+    }
+    if !label_items.is_empty() {
+        let label_rects = super::super::super::radar::layout_radar_perimeter_labels(
+            center,
+            radius,
+            rect.shrink(1.0_f32),
+            &label_items,
+        );
+        for ((i, galley), lr) in label_galleys.into_iter().zip(label_rects.into_iter()) {
+            let is_hot = hovered_idx == Some(i);
+            painter.galley(
+                lr.min,
+                galley,
                 if is_hot { hot_tick_col } else { label_col_idle },
             );
         }
@@ -5169,16 +5591,16 @@ fn paint_compact_radar(
             }
         }
     } else if n >= 3 {
-        // Baseline-only polygon (distinct neutral/muted styling, no live overlay)
+        // Baseline-only polygon tinted with persona's living jewel hue (never dead gray)
         let mut base_pts = [Pos2::ZERO; MAX_SPOKES];
         for (i, (_, v)) in display_pts.iter().take(n).enumerate() {
             base_pts[i] = point_for(i, *v);
         }
-        let fill = p.muted.gamma_multiply(if dark { 0.14_f32 } else { 0.12_f32 });
+        let fill = ink.gamma_multiply(if dark { 0.16_f32 } else { 0.12_f32 });
         paint_fan_fill(&base_pts[..n], fill);
         let outline = Stroke::new(
-            1.35_f32,
-            p.muted.gamma_multiply(if dark { 0.80_f32 } else { 0.85_f32 }),
+            1.40_f32,
+            ink.gamma_multiply(if dark { 0.78_f32 } else { 0.84_f32 }),
         );
         for i in 0..n {
             let next = (i + 1) % n;
@@ -5187,7 +5609,15 @@ fn paint_compact_radar(
         for (i, &pt) in base_pts[..n].iter().enumerate() {
             let is_hot = hovered_idx == Some(i);
             let r = if is_hot { 2.6_f32 } else { 1.5_f32 };
-            painter.circle_filled(pt, r, if is_hot { p.text } else { p.muted });
+            painter.circle_filled(
+                pt,
+                r,
+                if is_hot {
+                    ink
+                } else {
+                    ink.gamma_multiply(0.82_f32)
+                },
+            );
         }
     }
 

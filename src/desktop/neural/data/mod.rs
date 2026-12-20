@@ -100,11 +100,11 @@ pub(super) struct Snapshot {
     pub cursor: i64,
     pub assets: SharedVec<Value>,
     pub assets_version: u64,
-    pub characters: BTreeMap<String, Character>,
+    pub characters: BTreeMap<String, Arc<Character>>,
     pub evaluations: BTreeMap<String, Evaluation>,
     pub appraisal_provenance: BTreeMap<(String, String), Value>,
     pub candidates: Vec<Value>,
-    pub assessments: Vec<Value>,
+    pub assessments: Vec<Arc<Value>>,
     pub character_decisions: Vec<Value>,
     pub active: Vec<Value>,
     pub uncertain_calls: Vec<Value>,
@@ -129,7 +129,7 @@ struct CachedAssetMeta {
 
 #[derive(Clone)]
 struct CachedCharacterEntry {
-    character: Character,
+    character: Arc<Character>,
     full: bool,
 }
 
@@ -215,7 +215,7 @@ struct SnapshotCache {
     assets_version: u64,
     assets_signature: Option<AssetsSignature>,
     candidates: BTreeMap<(String, i64, String), Value>,
-    assessments: BTreeMap<(String, i64, String), Value>,
+    assessments: BTreeMap<(String, i64, String), Arc<Value>>,
     active_snap_meta: HashMap<(String, String), CachedActiveSnapMeta>,
     status_parts: CachedStatusParts,
 }

@@ -2344,9 +2344,15 @@ pub fn presentation_for_format(format_id: &str) -> FormatPresentation {
             display_name: "Git Config",
             color: COLOR_CODE,
         },
+        "wat" => FormatPresentation {
+            tag: "WAT",
+            discipline: "Code",
+            display_name: "WebAssembly Text",
+            color: COLOR_CODE,
+        },
         "go" | "java" | "kt" | "rb" | "lua" | "pl" | "awk" | "r" | "css" | "cmake" | "asm"
-        | "ld" | "wat" | "ps1" | "zig" | "swift" | "cs" | "php" | "dart" | "ex" | "hs"
-        | "scala" | "jl" => FormatPresentation {
+        | "ld" | "ps1" | "zig" | "swift" | "cs" | "php" | "dart" | "ex" | "hs" | "scala"
+        | "jl" => FormatPresentation {
             tag: "CODE",
             discipline: "Code",
             display_name: "Source Code",

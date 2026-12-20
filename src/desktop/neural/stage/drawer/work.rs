@@ -1,19 +1,21 @@
 //! `Focus::Work` work & outcomes hub and `Focus::Outcome` detail inspector.
 use super::{
     compact_action_button,
-    composer::{paint_team_agreements_section, room_composer},
-    count_label, dedup_timeline_indices,
-    delivery::scroll_body_with_footer,
-    delivery_card, drawer_markdown, drawer_message_markdown, editorial_card, hairline_divider,
-    heading, humanize_token, mono_badge, non_empty, outcome_display_status, outcome_row,
-    ownership_state_color, persona_chip, secondary_link, section, section_with_meta,
+    composer::{
+        composer_invite_pill, paint_team_agreements_section, presence_dot_style, room_composer_ex,
+    },
+    count_label, dedup_timeline_indices, delivery_card, drawer_markdown, drawer_message_markdown,
+    drawer_scroll_body, editorial_card, hairline_divider, heading, humanize_token, mono_badge,
+    non_empty, outcome_display_status, outcome_row, ownership_state_color, persona_chip,
+    sanitize_diagnostic_text, secondary_link, section, section_with_meta,
     should_show_ownership_badge, status_pill, subtle_expand_button, timeline_entry_index,
     timeline_for_node, timeline_list, work_chip, OutcomeLinkedDeliveriesCache, State, CORAL, TEAL,
 };
 use super::super::{
+    clock,
     model::{
-        clip, outcome_is_withdrawn, DeliveryNode, EntryKind, NeedKind, Node, NowState, OutcomeNode,
-        StageModel,
+        clip, outcome_is_withdrawn, DeliveryNode, Entry, EntryKind, NeedKind, Node, NowState,
+        OutcomeNode, StageModel,
     },
     Action, Actions, Focus, Tool, View,
 };
@@ -85,10 +87,24 @@ fn paint_rounded_dashed_outline(
     painter.extend(egui::Shape::dashed_line(&pts, stroke, dash_len, gap_len));
 }
 
+fn brief_duplicates_title(title: &str, brief: &str) -> bool {
+    let b = brief.trim();
+    if b.is_empty() {
+        return true;
+    }
+    if b.contains('\n') {
+        return false;
+    }
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    norm(title.trim()).eq_ignore_ascii_case(&norm(b))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_work_team_chip(
     ui: &mut Ui,
     view: &View,
     persona_id: &str,
+    presence: Option<NowState>,
     kind: TeamChipKind,
     p: theme::Palette,
     dark: bool,
@@ -181,6 +197,27 @@ fn paint_work_team_chip(
             vec2(sigil_w, sigil_w),
         );
         view.paint_sigil(ui, sig_rect, persona_id);
+        if let Some(st) = presence {
+            let (raw_dot, live_halo, hollow) = presence_dot_style(st, p);
+            let dot_col = p.ink_on(raw_dot, draw_fill);
+            let dot_c = pos2(sig_rect.right() - 1.5_f32, sig_rect.bottom() - 1.5_f32);
+            ui.painter().circle_filled(dot_c, 3.1_f32, draw_fill);
+            if hollow {
+                ui.painter()
+                    .circle_filled(dot_c, 2.0_f32, dot_col.gamma_multiply(0.18_f32));
+                ui.painter().circle_stroke(
+                    dot_c,
+                    2.0_f32,
+                    Stroke::new(1.0_f32, dot_col.gamma_multiply(0.85_f32)),
+                );
+            } else {
+                if live_halo {
+                    ui.painter()
+                        .circle_filled(dot_c, 3.6_f32, dot_col.gamma_multiply(0.28_f32));
+                }
+                ui.painter().circle_filled(dot_c, 2.1_f32, dot_col);
+            }
+        }
         let text_x = rect.left() + pad_l + sigil_w + sigil_gap;
         ui.painter().galley(
             pos2(text_x, rect.center().y - galley.size().y * 0.5_f32),
@@ -259,18 +296,15 @@ pub(super) fn work(
         },
     );
 
-    // Bottom-pinned room composer (open works only) BEFORE `scroll_body_with_footer`
+    // Bottom-pinned room composer (open works only) BEFORE `drawer_scroll_body`
     // so typing never shifts or clips off-screen when sections above change height.
     if w.is_open() {
         let avail_before_composer = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-        let multi_peer = w.members.len() > 1;
         let has_stopped = w
             .members
             .iter()
             .any(|m| model.persona_in_work(m, id).is_some_and(|pr| pr.state == NowState::Stopped));
-        let est_composer_h = 186.0_f32
-            + if multi_peer { 20.0_f32 } else { 0.0_f32 }
-            + if has_stopped { 58.0_f32 } else { 0.0_f32 };
+        let est_composer_h = 148.0_f32 + if has_stopped { 54.0_f32 } else { 0.0_f32 };
         let composer_panel =
             egui::TopBottomPanel::bottom(egui::Id::new(("drawer-work-composer", id)))
                 .resizable(false)
@@ -287,9 +321,9 @@ pub(super) fn work(
                     ui.set_width(composer_w);
                     ui.set_max_width(composer_w);
                     hairline_divider(ui);
-                    section(ui, "Message room");
+                    section(ui, if is_social { "Message room" } else { "Message the team" });
                     let work_key = format!("work:{id}");
-                    room_composer(ui, view, state, &work_key, w, actions);
+                    room_composer_ex(ui, view, state, &work_key, w, false, actions);
                 });
         let composer_rect = composer_panel.response.rect;
         if composer_rect.height() <= avail_before_composer.height() + 0.5_f32
@@ -299,11 +333,17 @@ pub(super) fn work(
         }
     }
 
-    scroll_body_with_footer(ui, ("stage-drawer-work", id), 4, 16, |ui| {
-    // Compact summary pills + work-scoped scheduling breaker controls
+    drawer_scroll_body(ui, ("stage-drawer-work", id), 4, 16, |ui| {
+    let brief_trimmed = w.need.trim();
+    let brief_duplicates_heading = brief_duplicates_title(work_title, brief_trimmed);
+
+    // Compact summary pills + work-scoped / global scheduling breaker controls
     let work_scope = format!("work:{id}");
     let work_hold = model
         .need(&work_scope)
+        .filter(|n| n.kind == NeedKind::Paused);
+    let global_hold = model
+        .need("global")
         .filter(|n| n.kind == NeedKind::Paused);
     let has_summary_pills = w.is_open()
         || (is_social && w.social_exchange_count > 0)
@@ -347,6 +387,24 @@ pub(super) fn work(
                     {
                         actions.push(Action::CancelWork(id.to_owned()));
                     }
+                } else if let Some(ghold) = global_hold {
+                    let is_canceled = ghold.title.ends_with("canceled");
+                    status_pill(
+                        ui,
+                        if is_canceled {
+                            "Globally canceled"
+                        } else {
+                            "Globally paused"
+                        },
+                        CORAL,
+                        false,
+                    );
+                    if compact_action_button(ui, "Resume workspace", theme::GREEN, !view.busy)
+                        .on_hover_text("Re-enable global workspace scheduling")
+                        .clicked()
+                    {
+                        actions.push(Action::Enable("global".to_owned()));
+                    }
                 } else {
                     if compact_action_button(ui, "Pause", p.amber, !view.busy)
                         .on_hover_text(pause_tip)
@@ -359,6 +417,19 @@ pub(super) fn work(
                         .clicked()
                     {
                         actions.push(Action::CancelWork(id.to_owned()));
+                    }
+                }
+                if brief_duplicates_heading {
+                    let edit_lbl = if is_social { "Edit topic…" } else { "Amend…" };
+                    if compact_action_button(ui, edit_lbl, p.muted, !view.busy)
+                        .on_hover_text(if is_social {
+                            "Edit this conversation's topic"
+                        } else {
+                            "Amend this work's brief"
+                        })
+                        .clicked()
+                    {
+                        actions.push(Action::AmendBrief);
                     }
                 }
             }
@@ -413,7 +484,8 @@ pub(super) fn work(
         });
     }
 
-    // Team & Invitations strip (accepted members, pending invitations, declined reasons, invite CTA)
+    // Team & Invitations strip (honest live/paused/waiting/stopped breakdown + presence dots
+    // + single canonical `+ Invite` pill in the section header)
     let dark = palette_is_dark(p);
     let has_invitable_neighbors = w.is_open()
         && model.personas.iter().any(|person| {
@@ -426,9 +498,41 @@ pub(super) fn work(
         || !w.declined_members.is_empty()
         || has_invitable_neighbors
     {
+        let mut live_cnt = 0usize;
+        let mut paused_cnt = 0usize;
+        let mut waiting_cnt = 0usize;
+        let mut stopped_cnt = 0usize;
+        for m in &w.members {
+            if let Some(pr) = model.persona_in_work(m, id).or_else(|| model.persona(m)) {
+                match pr.state {
+                    NowState::Thinking | NowState::Acting | NowState::Ready => live_cnt += 1,
+                    NowState::Paused | NowState::Canceled | NowState::Uncertain => paused_cnt += 1,
+                    NowState::Waiting | NowState::Invited => waiting_cnt += 1,
+                    NowState::Stopped => stopped_cnt += 1,
+                    NowState::Idle | NowState::Declined | NowState::Departed | NowState::Retired => {}
+                }
+            }
+        }
         let mut team_meta_parts = Vec::new();
         if !w.members.is_empty() {
-            team_meta_parts.push(format!("{} active", w.members.len()));
+            let base = if is_social {
+                format!("{} in room", w.members.len())
+            } else {
+                format!("{} on team", w.members.len())
+            };
+            team_meta_parts.push(base);
+            if live_cnt > 0 {
+                team_meta_parts.push(format!("{live_cnt} live"));
+            }
+            if paused_cnt > 0 {
+                team_meta_parts.push(format!("{paused_cnt} paused"));
+            }
+            if waiting_cnt > 0 && live_cnt == 0 {
+                team_meta_parts.push(format!("{waiting_cnt} waiting"));
+            }
+            if stopped_cnt > 0 && live_cnt == 0 {
+                team_meta_parts.push(format!("{stopped_cnt} stopped"));
+            }
         }
         if !w.invited_members.is_empty() {
             team_meta_parts.push(format!("{} invited", w.invited_members.len()));
@@ -446,7 +550,50 @@ pub(super) fn work(
         } else {
             "Team & invitations"
         };
-        section_with_meta(ui, team_heading, team_meta.as_deref());
+        if has_invitable_neighbors {
+            ui.add_space(10.0_f32);
+            egui::Sides::new()
+                .height(20.0_f32)
+                .shrink_left()
+                .spacing(6.0_f32)
+                .show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        design::quiet_section_label(ui, team_heading);
+                        if let Some(ref meta) = team_meta {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("· {meta}"))
+                                        .monospace()
+                                        .size(10.0_f32)
+                                        .color(p.muted_subtle()),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        }
+                    },
+                    |ui| {
+                        if composer_invite_pill(ui, !view.busy, p, dark)
+                            .on_hover_text(if is_social {
+                                "Invite a colleague from the studio to join this conversation"
+                            } else {
+                                "Invite a colleague from the studio to join this work"
+                            })
+                            .clicked()
+                        {
+                            actions.push(Action::InviteToWork {
+                                work: Some(w.id.clone()),
+                                persona: None,
+                            });
+                        }
+                    },
+                );
+            ui.add_space(4.0_f32);
+        } else {
+            section_with_meta(ui, team_heading, team_meta.as_deref());
+        }
         editorial_card(ui, None, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
@@ -465,31 +612,51 @@ pub(super) fn work(
                     );
                 }
                 for m in &w.members {
-                    let resp = paint_work_team_chip(ui, view, m, TeamChipKind::Accepted, p, dark)
-                        .on_hover_ui(|ui| match model.persona_in_work(m, id) {
-                            Some(person) if !person.doing.trim().is_empty() => {
-                                ui.label(format!(
-                                    "{} · {}\n{}",
-                                    person.label,
-                                    person.state.label(),
-                                    clip(&person.doing, 90)
-                                ));
-                            }
-                            Some(person) => {
-                                ui.label(format!("{} · {}", person.label, person.state.label()));
-                            }
-                            None => {
-                                ui.label(model.label(m));
-                            }
-                        });
+                    let presence = model
+                        .persona_in_work(m, id)
+                        .or_else(|| model.persona(m))
+                        .map(|pr| pr.state);
+                    let resp = paint_work_team_chip(
+                        ui,
+                        view,
+                        m,
+                        presence,
+                        TeamChipKind::Accepted,
+                        p,
+                        dark,
+                    )
+                    .on_hover_ui(|ui| match model.persona_in_work(m, id) {
+                        Some(person) if !person.doing.trim().is_empty() => {
+                            ui.label(format!(
+                                "{} · {}\n{}",
+                                person.label,
+                                person.state.label(),
+                                clip(&person.doing, 90)
+                            ));
+                        }
+                        Some(person) => {
+                            ui.label(format!("{} · {}", person.label, person.state.label()));
+                        }
+                        None => {
+                            ui.label(model.label(m));
+                        }
+                    });
                     if resp.clicked() {
                         *focus = Focus::Persona(m.clone());
                     }
                 }
                 for m in &w.invited_members {
                     let tip = format!("{} · Invited (awaiting response)", model.label(m));
-                    let resp = paint_work_team_chip(ui, view, m, TeamChipKind::Invited, p, dark)
-                        .on_hover_text(tip);
+                    let resp = paint_work_team_chip(
+                        ui,
+                        view,
+                        m,
+                        Some(NowState::Invited),
+                        TeamChipKind::Invited,
+                        p,
+                        dark,
+                    )
+                    .on_hover_text(tip);
                     if resp.clicked() {
                         *focus = Focus::Persona(m.clone());
                     }
@@ -501,44 +668,32 @@ pub(super) fn work(
                     } else {
                         format!("{} · Declined\n{trimmed_reason}", model.label(pid))
                     };
-                    let resp = paint_work_team_chip(ui, view, pid, TeamChipKind::Declined, p, dark)
-                        .on_hover_text(tip);
+                    let resp = paint_work_team_chip(
+                        ui,
+                        view,
+                        pid,
+                        Some(NowState::Declined),
+                        TeamChipKind::Declined,
+                        p,
+                        dark,
+                    )
+                    .on_hover_text(tip);
                     if resp.clicked() {
                         *focus = Focus::Persona(pid.clone());
                     }
-                }
-                if has_invitable_neighbors
-                    && compact_action_button(ui, "+ Invite colleague", p.accent, !view.busy)
-                        .on_hover_text(if is_social {
-                            "Invite a colleague from the studio to join this conversation"
-                        } else {
-                            "Invite a colleague from the studio to join this work"
-                        })
-                        .clicked()
-                {
-                    actions.push(Action::InviteToWork {
-                        work: Some(w.id.clone()),
-                        persona: None,
-                    });
                 }
             });
         });
     }
 
-    // Inline Brief / Topic (2-line excerpt + More ▾ / Amend… — never an empty chrome-only box)
-    let brief_trimmed = w.need.trim();
+    // Inline Brief / Topic — ONLY painted when `w.need` carries substantive text beyond heading title
     let has_brief = !brief_trimmed.is_empty();
-    if has_brief || w.is_open() {
+    if !brief_duplicates_heading && has_brief {
         let brief_open = state.work_brief_open_id.as_deref() == Some(id);
-        let brief_excerpt = if has_brief {
-            document::excerpt(brief_trimmed, 135)
-        } else {
-            String::new()
-        };
-        let brief_needs_more = has_brief
-            && (brief_trimmed.chars().count() > 135
-                || brief_trimmed.contains('\n')
-                || brief_excerpt != brief_trimmed);
+        let brief_excerpt = document::excerpt(brief_trimmed, 135);
+        let brief_needs_more = brief_trimmed.chars().count() > 135
+            || brief_trimmed.contains('\n')
+            || brief_excerpt != brief_trimmed;
         ui.add_space(8.0_f32);
         editorial_card(ui, None, |ui| {
             egui::Sides::new()
@@ -585,32 +740,211 @@ pub(super) fn work(
                         }
                     },
                 );
-            if has_brief {
-                if brief_open && brief_needs_more {
-                    hairline_divider(ui);
-                    drawer_markdown(ui, &w.need);
-                } else {
-                    ui.add_space(3.0_f32);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&brief_excerpt).size(12.0_f32).color(p.text),
-                        )
-                        .wrap(),
-                    );
-                }
+            if brief_open && brief_needs_more {
+                hairline_divider(ui);
+                drawer_markdown(ui, &w.need);
             } else {
                 ui.add_space(3.0_f32);
-                ui.label(
-                    RichText::new(if is_social {
-                        "No topic recorded yet."
-                    } else {
-                        "No brief text recorded yet."
-                    })
-                    .size(11.5_f32)
-                    .color(p.muted),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&brief_excerpt).size(12.0_f32).color(p.text),
+                    )
+                    .wrap(),
                 );
             }
         });
+    }
+
+    // Prioritize CONVERSATION (`EntryKind::Dialogue`) ahead of `control_changed` / `runtime`
+    // chatter on social Evening Tea rooms so living peer exchanges appear immediately above
+    // the fold with 2px persona-colored left spines + `Activity board ↗` on the header.
+    if is_social {
+        let mut dialogue_entries: Vec<&Entry> = Vec::with_capacity(16);
+        for e in model.timeline.iter().rev().take(480) {
+            if e.work == id && e.kind_group == EntryKind::Dialogue && !e.is_quiet() {
+                dialogue_entries.push(e.as_ref());
+                if dialogue_entries.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        let conv_meta = if w.social_exchange_count > 0 {
+            Some(count_label(w.social_exchange_count, "exchange", "exchanges"))
+        } else if !dialogue_entries.is_empty() {
+            Some(count_label(dialogue_entries.len(), "message", "messages"))
+        } else {
+            None
+        };
+        ui.add_space(10.0_f32);
+        egui::Sides::new()
+            .height(20.0_f32)
+            .shrink_left()
+            .spacing(6.0_f32)
+            .show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    design::quiet_section_label(ui, "Conversation");
+                    if let Some(ref meta) = conv_meta {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("· {meta}"))
+                                    .monospace()
+                                    .size(10.0_f32)
+                                    .color(p.muted_subtle()),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                    }
+                },
+                |ui| {
+                    if secondary_link(ui, "Activity board ↗").clicked() {
+                        actions.push(Action::OpenTool(Tool::Activity));
+                    }
+                },
+            );
+        ui.add_space(4.0_f32);
+        if dialogue_entries.is_empty() {
+            editorial_card(ui, None, |ui| {
+                ui.label(
+                    RichText::new("No conversation messages yet — share a thought below to start the table.")
+                        .size(12.0_f32)
+                        .color(p.muted),
+                );
+            });
+        } else {
+            for e in &dialogue_entries {
+                let is_user = e.actor.eq_ignore_ascii_case("user");
+                let spine_col = if is_user {
+                    p.ink(p.accent)
+                } else {
+                    p.ink(view.color(&e.actor))
+                };
+                let card_bg = if dark {
+                    p.plinth.lerp_to_gamma(p.panel, 0.35_f32)
+                } else {
+                    p.field
+                };
+                let frame_resp = egui::Frame::new()
+                    .fill(card_bg)
+                    .stroke(Stroke::new(0.75_f32, p.hairline))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin {
+                        left: 11,
+                        right: 9,
+                        top: 6,
+                        bottom: 6,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 3.0_f32;
+                        egui::Sides::new()
+                            .height(17.0_f32)
+                            .shrink_left()
+                            .spacing(6.0_f32)
+                            .show(
+                                ui,
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                    if !is_user && model.persona(&e.actor).is_some() {
+                                        let (sr, _) = ui.allocate_exact_size(
+                                            vec2(15.0_f32, 15.0_f32),
+                                            Sense::hover(),
+                                        );
+                                        view.paint_sigil(ui, sr, &e.actor);
+                                    }
+                                    let speaker = if is_user {
+                                        "You"
+                                    } else {
+                                        model.label(&e.actor)
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            design::semibold(speaker, 11.8_f32).color(spine_col),
+                                        )
+                                        .selectable(false),
+                                    );
+                                    let tgt = e.target.trim();
+                                    if !tgt.is_empty() && tgt != "*" && tgt != e.actor {
+                                        let (tgt_lbl, tgt_col) = if tgt.eq_ignore_ascii_case("user") {
+                                            ("You", p.ink(p.accent))
+                                        } else if model.persona(tgt).is_some() {
+                                            (model.label(tgt), p.ink(view.color(tgt)))
+                                        } else {
+                                            (tgt, p.muted)
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("→").size(10.5_f32).color(p.muted),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(tgt_lbl)
+                                                    .size(11.5_f32)
+                                                    .color(tgt_col),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    }
+                                },
+                                |ui| {
+                                    if e.created > 0 {
+                                        ui.label(
+                                            RichText::new(clock(e.created))
+                                                .monospace()
+                                                .size(9.8_f32)
+                                                .color(p.muted_subtle()),
+                                        );
+                                    }
+                                },
+                            );
+                        let raw_body = non_empty(&e.full_text).unwrap_or(&e.summary);
+                        let (cleaned, had_noise) = sanitize_diagnostic_text(raw_body);
+                        let body_src = if had_noise && !cleaned.is_empty() {
+                            cleaned.as_str()
+                        } else {
+                            raw_body
+                        };
+                        let excerpt = document::excerpt(body_src, 260);
+                        ui.add(
+                            egui::Label::new(RichText::new(excerpt).size(12.0_f32).color(p.text))
+                                .wrap()
+                                .selectable(false),
+                        );
+                    })
+                    .response;
+                let r = frame_resp.rect;
+                let spine = egui::Rect::from_min_max(
+                    pos2(r.left() + 1.0_f32, r.top() + 3.0_f32),
+                    pos2(r.left() + 3.0_f32, r.bottom() - 3.0_f32),
+                );
+                ui.painter()
+                    .rect_filled(spine, egui::CornerRadius::same(1), spine_col);
+                let hit = ui
+                    .interact(
+                        r,
+                        ui.make_persistent_id(("work-conv-entry", id, e.seq)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click to read full message");
+                if hit.hovered() {
+                    ui.painter().rect_stroke(
+                        r,
+                        6,
+                        Stroke::new(0.85_f32, spine_col.gamma_multiply(0.55_f32)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if hit.clicked() {
+                    *focus = Focus::Event(e.seq);
+                }
+                ui.add_space(4.0_f32);
+            }
+        }
     }
 
     // Team Agreements
@@ -618,43 +952,59 @@ pub(super) fn work(
         paint_team_agreements_section(ui, view, &[w], 8, actions);
     }
 
-    // Outcomes ({complete}/{active}, or (0) when none exist — hidden when empty on Evening Tea)
+    // Outcomes ({complete}/{active}, or compact single inline line when empty on work;
+    // hidden when empty on Evening Tea)
     if !is_social || !w.outcomes.is_empty() {
-    let withdrawn_outcomes = w.outcomes.len().saturating_sub(w.outcomes_active);
-    let outcomes_meta =
-        (withdrawn_outcomes > 0).then(|| format!("{withdrawn_outcomes} withdrawn"));
-    let outcomes_heading = if w.outcomes_active == 0 {
-        "Outcomes (0)".to_owned()
-    } else {
-        format!("Outcomes ({}/{})", w.outcomes_complete, w.outcomes_active)
-    };
-    section_with_meta(ui, &outcomes_heading, outcomes_meta.as_deref());
-    if w.outcomes.is_empty() {
-        editorial_card(ui, None, |ui| {
-            ui.label(
-                RichText::new("No outcomes defined yet.")
-                    .size(12.0_f32)
-                    .color(p.muted),
-            );
-        });
-    } else {
-        let truncate_outcomes =
-            w.outcomes.len() > WORK_LIST_PAGE_SIZE && state.show_all_outcomes_work != id;
-        let visible_outcomes = if truncate_outcomes {
-            &w.outcomes[..WORK_LIST_PAGE_SIZE]
+        if w.outcomes.is_empty() {
+            ui.add_space(8.0_f32);
+            egui::Sides::new()
+                .height(20.0_f32)
+                .shrink_left()
+                .spacing(6.0_f32)
+                .show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        design::quiet_section_label(ui, "Outcomes (0)");
+                        ui.label(
+                            RichText::new("· None defined yet")
+                                .size(11.0_f32)
+                                .color(p.muted_subtle()),
+                        );
+                    },
+                    |ui| {
+                        if secondary_link(ui, "Responsibilities ↗").clicked() {
+                            actions.push(Action::OpenTool(Tool::Responsibilities));
+                        }
+                    },
+                );
         } else {
-            w.outcomes.as_slice()
-        };
-        for r in visible_outcomes {
-            outcome_row(ui, view, r, focus, true, true);
-        }
-        if truncate_outcomes {
-            let label = format!("Show all {} outcomes", w.outcomes.len());
-            if subtle_expand_button(ui, &label).clicked() {
-                state.show_all_outcomes_work = id.to_owned();
+            let withdrawn_outcomes = w.outcomes.len().saturating_sub(w.outcomes_active);
+            let outcomes_meta =
+                (withdrawn_outcomes > 0).then(|| format!("{withdrawn_outcomes} withdrawn"));
+            let outcomes_heading = if w.outcomes_active == 0 {
+                "Outcomes (0)".to_owned()
+            } else {
+                format!("Outcomes ({}/{})", w.outcomes_complete, w.outcomes_active)
+            };
+            section_with_meta(ui, &outcomes_heading, outcomes_meta.as_deref());
+            let truncate_outcomes =
+                w.outcomes.len() > WORK_LIST_PAGE_SIZE && state.show_all_outcomes_work != id;
+            let visible_outcomes = if truncate_outcomes {
+                &w.outcomes[..WORK_LIST_PAGE_SIZE]
+            } else {
+                w.outcomes.as_slice()
+            };
+            for r in visible_outcomes {
+                outcome_row(ui, view, r, focus, true, true);
+            }
+            if truncate_outcomes {
+                let label = format!("Show all {} outcomes", w.outcomes.len());
+                if subtle_expand_button(ui, &label).clicked() {
+                    state.show_all_outcomes_work = id.to_owned();
+                }
             }
         }
-    }
     }
 
     // Deliverables ({count}) with Studio search field when > 6 (hidden when empty on Evening Tea)
@@ -726,31 +1076,48 @@ pub(super) fn work(
     }
     }
 
-    // Subtle deep-tool row (omit task-only Responsibilities/Agreements on social Evening Tea rooms
-    // unless relevant records exist, and omit duplicate Agreements link when Team Agreements card is shown)
-    ui.add_space(8.0_f32);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
-        if secondary_link(ui, "Activity board ↗").clicked() {
-            actions.push(Action::OpenTool(Tool::Activity));
-        }
-        if !is_social || !w.outcomes.is_empty() {
-            ui.label(RichText::new("·").color(p.muted));
-            if secondary_link(ui, "Responsibilities ↗").clicked() {
-                actions.push(Action::OpenTool(Tool::Responsibilities));
+    // Subtle deep-tool row (on social rooms `Activity board ↗` already sits on the CONVERSATION header)
+    if !is_social {
+        ui.add_space(8.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
+            if secondary_link(ui, "Activity board ↗").clicked() {
+                actions.push(Action::OpenTool(Tool::Activity));
             }
-        }
-        if !is_social && w.agreements.is_empty() {
-            ui.label(RichText::new("·").color(p.muted));
-            if secondary_link(ui, "Agreements ↗").clicked() {
-                actions.push(Action::OpenTool(Tool::Agreements));
+            if !w.outcomes.is_empty() {
+                ui.label(RichText::new("·").color(p.muted));
+                if secondary_link(ui, "Responsibilities ↗").clicked() {
+                    actions.push(Action::OpenTool(Tool::Responsibilities));
+                }
             }
-        }
-    });
+            if w.agreements.is_empty() {
+                ui.label(RichText::new("·").color(p.muted));
+                if secondary_link(ui, "Agreements ↗").clicked() {
+                    actions.push(Action::OpenTool(Tool::Agreements));
+                }
+            }
+        });
+    }
 
-    // Work Timeline (last 30 non-quiet events)
-    section(ui, "Timeline");
-    timeline_for_node(ui, view, state, &Node::Work(id.to_owned()), focus, 30);
+    // Work Timeline (placed below CONVERSATION on social rooms so control/runtime chatter
+    // never crowds out Evening Tea's living peer exchanges)
+    if is_social {
+        ui.add_space(8.0_f32);
+        egui::CollapsingHeader::new(
+            RichText::new("Room activity & controls")
+                .monospace()
+                .size(10.0_f32)
+                .color(p.muted),
+        )
+        .id_salt(("social-work-timeline", id))
+        .default_open(false)
+        .show(ui, |ui| {
+            timeline_for_node(ui, view, state, &Node::Work(id.to_owned()), focus, 30);
+        });
+    } else {
+        section(ui, "Timeline");
+        timeline_for_node(ui, view, state, &Node::Work(id.to_owned()), focus, 30);
+    }
     });
 }
 
@@ -999,7 +1366,7 @@ pub(super) fn outcome(
         },
     );
 
-    scroll_body_with_footer(ui, ("stage-drawer-outcome", reference), 4, 16, |ui| {
+    drawer_scroll_body(ui, ("stage-drawer-outcome", reference), 4, 16, |ui| {
     let owner = non_empty(&o.owner);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);

@@ -1763,14 +1763,17 @@ impl Drop for SignalCancelGuard {
 }
 
 fn validate_persona_id(persona_id: &str) -> Result<()> {
-    if persona_id.is_empty()
-        || !persona_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return Err(failure(
-            "Use letters, digits, hyphens or underscores for the persona ID",
-        ));
+    let bytes = persona_id.as_bytes();
+    let valid_first = bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let valid_rest = bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+    if !valid_first || !valid_rest {
+        return Err(failure(format!(
+            "Invalid persona ID {persona_id:?}: must start with a lowercase ASCII letter or digit and contain only lowercase letters, digits, hyphens, or underscores (pattern ^[a-z0-9][a-z0-9_-]*$)"
+        )));
     }
     Ok(())
 }
@@ -3114,6 +3117,7 @@ async fn connect_colab(
             port,
             auto_stop_on_exit: effective_auto_stop_on_exit,
             allow_low_tier_fallback: effective_allow_low_tier_fallback,
+            allow_fallback_model_reselect: true,
         };
         let (cancel, cancel_guard) = SignalCancelGuard::spawn();
         let state = crate::colab_cli::runtime::ensure_colab_running(
@@ -3307,83 +3311,153 @@ pub(super) fn operator_request_address(operator: &str, key: &str) -> Result<Stri
     Ok(crate::store::sha256_bytes(&serde_json::to_vec(&(operator, key))?))
 }
 
-pub async fn execute_with_request(root: &Path, operator: &str, mut command: Command, request_id: Option<&str>) -> Result<Value> {
-    if operator.trim().is_empty() { return Err(failure("An operator name is required for attribution")); }
+pub fn is_mutation_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Request { .. }
+            | Command::Social { .. }
+            | Command::AddPersona { .. }
+            | Command::Seed { .. }
+            | Command::ImportProse { .. }
+            | Command::ImportCompass { .. }
+            | Command::ReconcileUncertain { .. }
+            | Command::Invite { .. }
+            | Command::RetirePersona { .. }
+            | Command::Resume { .. }
+            | Command::ResumeAll { .. }
+            | Command::Message { .. }
+            | Command::Amend { .. }
+            | Command::PackageReview { .. }
+            | Command::AssetFeedback { .. }
+            | Command::Accept { .. }
+            | Command::Control { .. }
+            | Command::Configure { .. }
+            | Command::ProposeAgreement { .. }
+            | Command::AgreementPosition { .. }
+            | Command::TaskRole { .. }
+            | Command::Dissolve { .. }
+            | Command::Reopen { .. }
+            | Command::HumanRespond { .. }
+            | Command::FinishRun { .. }
+    )
+}
+
+pub fn execute_mutation_sync(
+    root: &Path,
+    operator: &str,
+    mut command: Command,
+    request_id: Option<&str>,
+) -> Result<Value> {
+    if operator.trim().is_empty() {
+        return Err(failure("An operator name is required for attribution"));
+    }
+    if !is_mutation_command(&command) {
+        return Err(failure("Expected a synchronous workspace mutation"));
+    }
     match &mut command {
-        Command::Request { files, .. } | Command::Social { files, .. } | Command::Amend { files, .. }
-        | Command::Message { files, .. } | Command::HumanRespond { files, .. } | Command::PackageReview { files, .. } => files.capture_paths()?,
+        Command::Request { files, .. }
+        | Command::Social { files, .. }
+        | Command::Amend { files, .. }
+        | Command::Message { files, .. }
+        | Command::HumanRespond { files, .. }
+        | Command::PackageReview { files, .. } => files.capture_paths()?,
         _ => {}
     }
-    if let Command::HumanRespond { note, files, field_report, .. } = &mut command {
+    if let Command::HumanRespond {
+        note,
+        files,
+        field_report,
+        ..
+    } = &mut command
+    {
         field_report.prepare(note, files)?;
     }
-    let mutation = matches!(&command, Command::Request { .. } | Command::Social { .. } | Command::AddPersona { .. }
-        | Command::Seed { .. } | Command::ImportProse { .. } | Command::ImportCompass { .. } | Command::ReconcileUncertain { .. }
-        | Command::Invite { .. } | Command::RetirePersona { .. } | Command::Resume { .. } | Command::ResumeAll { .. } | Command::Message { .. } | Command::Amend { .. }
-        | Command::PackageReview { .. } | Command::AssetFeedback { .. } | Command::Accept { .. } | Command::Control { .. } | Command::Configure { .. }
-        | Command::ProposeAgreement { .. } | Command::AgreementPosition { .. } | Command::TaskRole { .. }
-        | Command::Dissolve { .. } | Command::Reopen { .. } | Command::HumanRespond { .. } | Command::FinishRun { .. });
-    if mutation {
-        let mut store = Store::open(root)?;
-        return store.transaction(|db| {
-            let Some(key) = request_id else { return operator_action(root, db, operator, command); };
-            let id = operator_request_address(operator, key)?;
-            let mut intent = serde_json::to_value(&command)?;
-            if let Some(obj) = intent.as_object_mut() {
-                let mut bind_file_sha256 = |field: &str, path: &Path| -> Result<()> {
-                    let digest = crate::store::sha256_bytes(&std::fs::read(path)?);
-                    obj.insert(field.to_owned(), json!(digest));
-                    Ok(())
-                };
-                match &command {
-                    Command::Seed {
-                        compass_package,
-                        provider_config,
-                        ..
-                    } => {
-                        if let Some(path) = compass_package.as_deref() {
-                            bind_file_sha256("compass_package_sha256", path)?;
-                        }
-                        if let Some(path) = provider_config.as_deref() {
-                            bind_file_sha256("provider_config_sha256", path)?;
-                        }
+    let is_control = matches!(&command, Command::Control { .. });
+    let mut store = Store::open(root)?;
+    let result = store.transaction(|db| {
+        let Some(key) = request_id else {
+            return operator_action(root, db, operator, command);
+        };
+        let id = operator_request_address(operator, key)?;
+        let mut intent = serde_json::to_value(&command)?;
+        if let Some(obj) = intent.as_object_mut() {
+            let mut bind_file_sha256 = |field: &str, path: &Path| -> Result<()> {
+                let digest = crate::store::sha256_bytes(&std::fs::read(path)?);
+                obj.insert(field.to_owned(), json!(digest));
+                Ok(())
+            };
+            match &command {
+                Command::Seed {
+                    compass_package,
+                    provider_config,
+                    ..
+                } => {
+                    if let Some(path) = compass_package.as_deref() {
+                        bind_file_sha256("compass_package_sha256", path)?;
                     }
-                    Command::ImportProse {
-                        prose_file,
-                        provider_config,
-                        ..
-                    } => {
-                        if let Some(path) = prose_file.as_deref() {
-                            bind_file_sha256("prose_file_sha256", path)?;
-                        }
-                        if let Some(path) = provider_config.as_deref() {
-                            bind_file_sha256("provider_config_sha256", path)?;
-                        }
+                    if let Some(path) = provider_config.as_deref() {
+                        bind_file_sha256("provider_config_sha256", path)?;
                     }
-                    Command::ImportCompass {
-                        package,
-                        provider_config,
-                        ..
-                    } => {
-                        bind_file_sha256("package_sha256", package.as_path())?;
-                        if let Some(path) = provider_config.as_deref() {
-                            bind_file_sha256("provider_config_sha256", path)?;
-                        }
-                    }
-                    _ => {}
                 }
-            }
-            if let Some(previous) = store::head(db, "operator_request", &id)? {
-                if previous.body["operator"] != operator || previous.body["request_id"] != key || previous.body["command"] != intent {
-                    return Err(failure("This operator request ID already names different content"));
+                Command::ImportProse {
+                    prose_file,
+                    provider_config,
+                    ..
+                } => {
+                    if let Some(path) = prose_file.as_deref() {
+                        bind_file_sha256("prose_file_sha256", path)?;
+                    }
+                    if let Some(path) = provider_config.as_deref() {
+                        bind_file_sha256("provider_config_sha256", path)?;
+                    }
                 }
-                return Ok(previous.body["result"].clone());
+                Command::ImportCompass {
+                    package,
+                    provider_config,
+                    ..
+                } => {
+                    bind_file_sha256("package_sha256", package.as_path())?;
+                    if let Some(path) = provider_config.as_deref() {
+                        bind_file_sha256("provider_config_sha256", path)?;
+                    }
+                }
+                _ => {}
             }
-            let result = operator_action(root, db, operator, command)?;
-            store::write(db, "operator_request", &id, 0,
-                &json!({"operator":operator,"request_id":key,"command":intent,"result":result}), None)?;
-            Ok(result)
-        });
+        }
+        if let Some(previous) = store::head(db, "operator_request", &id)? {
+            if previous.body["operator"] != operator
+                || previous.body["request_id"] != key
+                || previous.body["command"] != intent
+            {
+                return Err(failure(
+                    "This operator request ID already names different content",
+                ));
+            }
+            return Ok(previous.body["result"].clone());
+        }
+        let result = operator_action(root, db, operator, command)?;
+        store::write(
+            db,
+            "operator_request",
+            &id,
+            0,
+            &json!({"operator":operator,"request_id":key,"command":intent,"result":result}),
+            None,
+        )?;
+        Ok(result)
+    })?;
+    if is_control {
+        super::runner::notify_control_change(&store.root);
+    } else {
+        super::runner::notify_workspace_wakeup(&store.root);
+    }
+    Ok(result)
+}
+
+pub async fn execute_with_request(root: &Path, operator: &str, command: Command, request_id: Option<&str>) -> Result<Value> {
+    if operator.trim().is_empty() { return Err(failure("An operator name is required for attribution")); }
+    if is_mutation_command(&command) {
+        return execute_mutation_sync(root, operator, command, request_id);
     }
     if request_id.is_some()
         && !matches!(&command, Command::RunCommand { .. } | Command::Init { .. })
@@ -3869,6 +3943,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                         port,
                         auto_stop_on_exit,
                         allow_low_tier_fallback,
+                        allow_fallback_model_reselect: true,
                     };
                     let (cancel, cancel_guard) = SignalCancelGuard::spawn();
                     let state = crate::colab_cli::runtime::ensure_colab_running(
@@ -4742,9 +4817,76 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
         Command::Resume{work,persona,reason,expected} => super::membership::request_resume(db,&work,&persona,operator,&reason,&expected),
         Command::Message{work,persona,text,reply_to,delivery,files}=>{
             if text.trim().is_empty() && files.is_empty(){return Err(failure("Write a message or attach a file before sending"));}
+            store::open_activity(db, &work)?;
+            let continuation_kind = |continuation: &Continuation| -> &'static str {
+                match continuation {
+                    Continuation::Ready { .. } => "ready",
+                    Continuation::Wait { .. } => "wait",
+                    Continuation::Stop { .. } => "stop",
+                }
+            };
+            if persona == "*" {
+                if delivery.is_some() {
+                    return Err(failure(
+                        "Delivery feedback must be addressed to the issuing persona, not '*'",
+                    ));
+                }
+                if reply_to.is_some() {
+                    return Err(failure(
+                        "A reply must be addressed to the persona who sent the original message, not '*'",
+                    ));
+                }
+                let mut targets = Vec::new();
+                for record in store::in_work(db, "participation", &work)? {
+                    let part: Participation = serde_json::from_value(record.body)?;
+                    if !part.accepted
+                        || part.declined
+                        || part.departure.is_some()
+                        || part.closed_by_activity.is_some()
+                    {
+                        continue;
+                    }
+                    let retired = store::head(db, "persona", &part.persona)?
+                        .is_none_or(|p| p.body["lifecycle"] == "retired");
+                    if retired {
+                        continue;
+                    }
+                    targets.push((part.persona, continuation_kind(&part.continuation)));
+                }
+                if targets.is_empty() {
+                    return Err(failure(
+                        "No active accepted participants in this activity to broadcast to",
+                    ));
+                }
+                let mut body = json!({"text": text});
+                if !files.is_empty() {
+                    body["attachments"] = json!(files.retain(db)?);
+                }
+                let mut recipients = Vec::with_capacity(targets.len());
+                let mut continuations = serde_json::Map::with_capacity(targets.len());
+                for (recipient, cont) in targets {
+                    continuations.insert(recipient.clone(), json!(cont));
+                    recipients.push(recipient);
+                }
+                let event = store::event(db, &work, operator, "*", "user_message", &body, None)?;
+                return Ok(json!({
+                    "broadcast": true,
+                    "target": "*",
+                    "work": work,
+                    "event": event,
+                    "events": [event],
+                    "recipients": recipients,
+                    "continuations": continuations,
+                    "stopped_participation_resumed": false,
+                }));
+            }
             let part: Participation = serde_json::from_value(
                 store::required(db, "participation", &format!("{work}/{persona}"))?.body,
             )?;
+            let person = store::required(db, "persona", &persona)?;
+            if person.body["lifecycle"] == "retired" {
+                return Err(failure(format!("Cannot message retired persona {persona}.")));
+            }
             if part.declined || part.departure.is_some() || part.closed_by_activity.is_some() {
                 return Err(failure("Cannot message a declined, departed, or closed participation; send a fresh invitation first."));
             }
@@ -4761,7 +4903,11 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                 body["reply_to"]=json!(parent);
             }
             let event=store::event(db,&work,operator,&persona,"user_message",&body,None)?;
-            let mut result = json!({"event":event,"stopped_participation_resumed":false});
+            let mut result = json!({
+                "event": event,
+                "continuation": continuation_kind(&part.continuation),
+                "stopped_participation_resumed": false,
+            });
             if let Some(reference) = delivery { result["delivery"] = json!(reference); }
             Ok(result)
         },
@@ -4787,7 +4933,20 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
             if r.kind!="work" || r.id!=work || r.handle()!=brief || r.revision>current.reference.revision || basis.body["id"]!=work {
                 return Err(failure("Review against an exact brief revision of the issuing activity"));
             }
-            if current.body["id"]!=work || store::exact(db,&head)?.reference.digest!=current.reference.digest {
+            let head_digest_matches = if brief == head {
+                basis.reference.digest == current.reference.digest
+            } else {
+                use rusqlite::OptionalExtension;
+                db.query_row(
+                    "SELECT digest FROM versions WHERE kind='work' AND id=?1 AND revision=?2",
+                    rusqlite::params![work, current.reference.revision],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .as_deref()
+                    == Some(current.reference.digest.as_str())
+            };
+            if current.body["id"] != work || !head_digest_matches {
                 return Err(failure("The current brief does not match its retained revision"));
             }
             let decision=json!({"delivery":delivery,"user":operator,"accepted":!reject,"reason":reason,

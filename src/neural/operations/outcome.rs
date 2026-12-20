@@ -4,6 +4,41 @@ use super::{check_references, failure, id, store, tools, Result, Snapshot};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
+/// Normalize an outcome identifier supplied by a persona when updating an
+/// existing outcome: trim whitespace, strip an optional `"outcome:"` prefix,
+/// and strip an optional `"@<digits>"` revision suffix so both bare IDs
+/// (`"outcome-abc123def456"`) and full handles (`"outcome:outcome-abc123def456@2"`)
+/// resolve cleanly.
+fn normalize_outcome_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_prefix = trimmed.strip_prefix("outcome:").unwrap_or(trimmed);
+    let bare = match without_prefix.rsplit_once('@') {
+        Some((head, rev)) if !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => without_prefix,
+    };
+    bare.trim().to_owned()
+}
+
+fn parse_outcome_handle_revision(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    let without_prefix = trimmed.strip_prefix("outcome:").unwrap_or(trimmed);
+    let (_, rev) = without_prefix.rsplit_once('@')?;
+    if rev.is_empty() || !rev.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rev.parse::<i64>().ok().filter(|&n| n >= 1)
+}
+
+fn normalize_outcome_change(change: &mut tools::Outcome) {
+    if let Some(raw) = change.id.as_deref() {
+        if change.expected_revision.is_none() {
+            change.expected_revision = parse_outcome_handle_revision(raw);
+        }
+        let normalized = normalize_outcome_id(raw);
+        change.id = Some(normalized);
+    }
+}
+
 fn body(
     snapshot: &Snapshot,
     operation: &str,
@@ -57,8 +92,9 @@ pub(super) fn record(
     db: &Connection,
     snapshot: &Snapshot,
     operation: &str,
-    change: tools::Outcome,
+    mut change: tools::Outcome,
 ) -> Result<Value> {
+    normalize_outcome_change(&mut change);
     check_references(db, &change.evidence)?;
     for reference in &change.artifacts {
         if !reference.starts_with("asset:") {
@@ -92,6 +128,16 @@ pub(super) fn record(
         }
     };
     let value = body(snapshot, operation, &change, previous.as_ref())?;
+    if change.state != tools::OutcomeState::Withdrawn && change.description.trim().is_empty() {
+        return Err(failure("work.outcome requires a non-empty description"));
+    }
+    if change.state == tools::OutcomeState::ClaimedComplete
+        && change.remaining.iter().any(|r| !r.trim().is_empty())
+    {
+        return Err(failure(
+            "An outcome with state \"claimed_complete\" must have an empty remaining list (use state \"partial\" or \"open\" while work remains)",
+        ));
+    }
     if change.state == tools::OutcomeState::Withdrawn {
         if change.description.trim().is_empty() {
             return Err(failure(
@@ -148,7 +194,8 @@ pub(in crate::neural) fn matches(
     if r.kind != "outcome" || r.revision < 1 {
         return Ok(false);
     }
-    let change: tools::Outcome = serde_json::from_value(op.input.clone())?;
+    let mut change: tools::Outcome = serde_json::from_value(op.input.clone())?;
+    normalize_outcome_change(&mut change);
     let prior = match r.revision {
         1 if change.id.is_none() && change.expected_revision.is_none() => None,
         n if n > 1

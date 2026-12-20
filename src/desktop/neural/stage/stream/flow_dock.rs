@@ -823,7 +823,7 @@ fn collect_filtered_flow_relay_indices_cached(
     shared
 }
 
-const EXPANDED_TRI_STAGE_CARD_H: f32 = 166.0_f32;
+const EXPANDED_TRI_STAGE_CARD_H: f32 = 138.0_f32;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show_mode_flow_and_outputs(
@@ -859,12 +859,12 @@ pub(super) fn show_mode_flow_and_outputs(
                 for kind in FlowKindFilter::ALL {
                     let active = state.flow_kind_filter == kind;
                     let tone = match kind {
-                        FlowKindFilter::All => p.blue,
-                        FlowKindFilter::Commands => TEAL,
-                        FlowKindFilter::Passing => p.blue,
-                        FlowKindFilter::Responses => p.accent,
-                        FlowKindFilter::Reviews => theme::GREEN,
-                        FlowKindFilter::Agreements => INDIGO_AGREEMENT,
+                        FlowKindFilter::All => p.accent,
+                        FlowKindFilter::Dialogue => p.blue,
+                        FlowKindFilter::Invites => p.amber,
+                        FlowKindFilter::CraftAndOps => TEAL,
+                        FlowKindFilter::Deliveries => theme::GREEN,
+                        FlowKindFilter::Compass => p.purple,
                     };
                     let lbl = if compact_flow_bar {
                         kind.short_label()
@@ -896,6 +896,7 @@ pub(super) fn show_mode_flow_and_outputs(
                         scoped_total,
                         flow_persona_items.as_slice(),
                         compact_flow_bar,
+                        false,
                         p,
                         dark,
                     ) {
@@ -1005,12 +1006,12 @@ pub(super) fn show_mode_flow_and_outputs(
         return;
     }
 
-    // Posture B: Expanded In-Place Full-Stage Visual Signal-Flow Relay Diagram + Full Terminal Output Inspector
+    // Posture B: Expanded In-Place Full-Stage Visual Signal-Flow Relay Diagram + Full Atelier Turn Inspector
     let total_avail_h = ui.available_height().max(380.0_f32);
     let avail_w = ui.available_width().max(260.0_f32);
-    let diagram_h = (EXPANDED_TRI_STAGE_CARD_H + 34.0_f32)
-        .clamp(196.0_f32, 206.0_f32)
-        .min((total_avail_h - 210.0_f32).max(176.0_f32));
+    let diagram_h = (EXPANDED_TRI_STAGE_CARD_H + 26.0_f32)
+        .clamp(158.0_f32, 174.0_f32)
+        .min((total_avail_h - 210.0_f32).max(152.0_f32));
 
     show_flow_expanded_diagram(
         ui,
@@ -2232,10 +2233,10 @@ fn show_flow_expanded_diagram(
     if total == 0 {
         return;
     }
-    let min_card_w = 316.0_f32;
-    let max_card_w = 420.0_f32;
+    let min_card_w = 228.0_f32;
+    let max_card_w = 290.0_f32;
     let card_h = EXPANDED_TRI_STAGE_CARD_H;
-    let gap = 20.0_f32;
+    let gap = 14.0_f32;
     let edge_pad_x = 6.0_f32;
     let stepper_gap = 8.0_f32;
 
@@ -2258,7 +2259,7 @@ fn show_flow_expanded_diagram(
     let canvas_bg = if dark { p.plinth } else { p.canvas };
     let pad = Margin::symmetric(10, 6);
     let inner_w = (avail_w - f32::from(pad.left + pad.right) - 2.0_f32).max(200.0_f32);
-    let inner_h = (diagram_h - f32::from(pad.top + pad.bottom) - 2.0_f32).max(168.0_f32);
+    let inner_h = (diagram_h - f32::from(pad.top + pad.bottom) - 2.0_f32).max(142.0_f32);
 
     ui.allocate_ui_with_layout(
         vec2(avail_w, diagram_h),
@@ -4057,6 +4058,100 @@ fn paint_next_turn_callout_card(
     );
 }
 
+fn humanize_maintenance_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (kv_part, note_part) = if let Some((head, tail)) = trimmed.split_once(':') {
+        if head.contains('=') {
+            (head.trim(), Some(tail.trim()).filter(|s| !s.is_empty()))
+        } else {
+            return trimmed.to_owned();
+        }
+    } else if trimmed.contains('=') {
+        (trimmed, None)
+    } else {
+        return trimmed.to_owned();
+    };
+
+    let mut clauses: Vec<String> = Vec::new();
+    for piece in kv_part.split(';') {
+        let p = piece.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = p.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_ascii_lowercase();
+            let phrase = match (key.as_str(), val.as_str()) {
+                ("character", "no_change" | "preserve" | "unchanged" | "none") => {
+                    "Compass: Retained (healthy exit)".to_owned()
+                }
+                ("character", "change" | "evolve" | "update" | "updated" | "revised") => {
+                    "Compass: Updated".to_owned()
+                }
+                ("archive", "no_change" | "unchanged" | "none") => "Archive: Unchanged".to_owned(),
+                ("archive", "change" | "save" | "saved" | "update" | "updated") => {
+                    "Archive: Updated".to_owned()
+                }
+                ("workbench", "no_change" | "unchanged" | "none") => {
+                    "Workbench: Unchanged".to_owned()
+                }
+                ("workbench", "change" | "update" | "updated") => "Workbench: Updated".to_owned(),
+                _ => {
+                    let k_clean = key.replace('_', " ");
+                    let v_clean = val.replace('_', " ");
+                    let mut kc = k_clean.chars();
+                    let k_cap = match kc.next() {
+                        Some(f) => format!("{}{}", f.to_uppercase(), kc.as_str()),
+                        None => k_clean,
+                    };
+                    format!("{k_cap}: {v_clean}")
+                }
+            };
+            clauses.push(phrase);
+        } else {
+            clauses.push(p.to_owned());
+        }
+    }
+
+    let joined = clauses.join(" · ");
+    match (joined.is_empty(), note_part) {
+        (true, Some(n)) => n.to_owned(),
+        (false, Some(n)) => format!("{joined} — {n}"),
+        (false, None) => joined,
+        (true, None) => trimmed.to_owned(),
+    }
+}
+
+fn humanize_next_model_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "preserve" | "no_change" | "keep" | "retain" => {
+            "Compass retained (no epoch change)".to_owned()
+        }
+        "evolve" | "update" | "change" | "revise" => {
+            "Compass scheduled for epoch revision".to_owned()
+        }
+        "initialize" | "init" => "Forging initial M0 character compass".to_owned(),
+        _ => {
+            let cleaned = trimmed.replace('_', " ");
+            let mut chars = cleaned.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+fn normalized_text_match(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    !ta.is_empty() && !tb.is_empty() && (ta.eq_ignore_ascii_case(tb) || ta.contains(tb) || tb.contains(ta))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_exchange_response_inspector(
     ui: &mut Ui,
@@ -4285,33 +4380,52 @@ fn paint_exchange_response_inspector(
 
                     if let Some(ti) = turn_info {
                         let status = ti.status;
-                        let reason = ti.reason;
-                        let cont = ti.cont;
+                        let reason = ti.reason.trim();
+                        let cont = ti.cont.trim();
                         let stance_eff = ti.stance_effect;
-                        let note = ti.working_note;
-                        let ops = ti.operations;
                         let reply_to_val = ti
                             .reply_to
                             .filter(|s| Some(*s) != reply_to.map(str::trim));
                         let appraisal_val = ti.appraisal_choice;
-                        let maintenance_val = ti.maintenance_summary;
-                        let next_model_val = ti.next_model_summary;
-                        let has_v4_details = reply_to_val.is_some()
-                            || appraisal_val.is_some()
-                            || maintenance_val.is_some()
-                            || next_model_val.is_some();
-                        let has_turn_content = !reason.trim().is_empty()
-                            || !cont.trim().is_empty()
-                            || has_v4_details
+                        let maintenance_human = ti
+                            .maintenance_summary
+                            .map(humanize_maintenance_summary)
+                            .filter(|s| !s.is_empty());
+                        let next_model_human = ti
+                            .next_model_summary
+                            .map(humanize_next_model_summary)
+                            .filter(|s| !s.is_empty());
+                        let ops = ti.operations;
+
+                        // Deduplicate repeated lines across main_body, reason, continuation, and working_note.
+                        let show_reason = !reason.is_empty() && !normalized_text_match(main_body, reason);
+                        let show_cont = !cont.is_empty()
+                            && !normalized_text_match(main_body, cont)
+                            && (!show_reason || !normalized_text_match(reason, cont));
+                        let note = ti.working_note.filter(|wn| {
+                            !normalized_text_match(main_body, wn)
+                                && (!show_reason || !normalized_text_match(reason, wn))
+                                && (!show_cont || !normalized_text_match(cont, wn))
+                        });
+
+                        let has_bench_receipt = appraisal_val.is_some()
+                            || maintenance_human.is_some()
+                            || next_model_human.is_some()
                             || stance_eff.is_some()
-                            || note.is_some()
-                            || ops.is_some_and(|o| !o.is_empty())
+                            || note.is_some();
+                        let has_ops = ops.is_some_and(|o| !o.is_empty())
                             || relay
                                 .response
                                 .as_ref()
                                 .is_some_and(|r| !r.op_tools.is_empty());
+                        let has_turn_content = show_reason
+                            || show_cont
+                            || reply_to_val.is_some()
+                            || has_bench_receipt
+                            || has_ops;
+
                         if has_turn_content {
-                            ui.add_space(4.0_f32);
+                            ui.add_space(6.0_f32);
                             let (div_r, _) = ui.allocate_exact_size(
                                 vec2(text_w.max(120.0_f32), 1.0_f32),
                                 Sense::hover(),
@@ -4323,102 +4437,67 @@ fn paint_exchange_response_inspector(
                                 ],
                                 Stroke::new(0.8_f32, p.hairline),
                             );
-                            ui.add_space(4.0_f32);
-                            ui.vertical(|ui| {
-                                ui.set_width(text_w.max(120.0_f32));
+                            ui.add_space(6.0_f32);
+
+                            let paint_bench_check_sections = |ui: &mut Ui| {
                                 ui.spacing_mut().item_spacing.y = 4.0_f32;
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                let mut need_gap = false;
+                                if let Some(app) = appraisal_val {
                                     ui.label(
-                                        design::mono_bold("TURN DECISION & CONTEXT", 10.0_f32)
+                                        design::mono_bold("COMPASS APPRAISAL", 9.6_f32)
                                             .extra_letter_spacing(0.6_f32)
-                                            .color(p.ink(p.blue)),
+                                            .color(p.ink(p.purple)),
                                     );
-                                    if let Some((lbl, tone)) = resolve_work_status_chip(
-                                        status,
-                                        actor_now_state(view, &relay.from_actor, &relay.work_id),
-                                        p,
-                                    ) {
-                                        paint_micro_tag(ui, lbl, tone, 10.0_f32, p, dark);
-                                    }
-                                });
-                                if !reason.trim().is_empty() && reason.trim() != main_body {
-                                    stream_message_markdown(ui, reason.trim(), 11.5_f32);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(app).size(11.2_f32).color(p.text),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                    need_gap = true;
                                 }
-                                if !cont.trim().is_empty() {
+                                if let Some(ref maint) = maintenance_human {
+                                    if need_gap {
+                                        ui.add_space(9.0_f32);
+                                    }
                                     ui.label(
-                                        design::mono_bold("NEXT", 10.0_f32)
+                                        design::mono_bold("BENCH MAINTENANCE", 9.6_f32)
                                             .extra_letter_spacing(0.6_f32)
                                             .color(p.muted),
                                     );
-                                    stream_message_markdown(ui, cont.trim(), 11.0_f32);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(maint).size(11.2_f32).color(p.text),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                    need_gap = true;
                                 }
-                                if has_v4_details {
-                                    if let Some(rt) = reply_to_val {
-                                        ui.label(
-                                            design::mono_bold("REPLY TO", 10.0_f32)
-                                                .extra_letter_spacing(0.6_f32)
-                                                .color(p.muted),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(rt)
-                                                    .monospace()
-                                                    .size(10.5_f32)
-                                                    .color(p.text),
-                                            )
-                                            .wrap()
-                                            .selectable(true),
-                                        );
+                                if let Some(ref nm) = next_model_human {
+                                    if need_gap {
+                                        ui.add_space(9.0_f32);
                                     }
-                                    if let Some(app) = appraisal_val {
-                                        ui.label(
-                                            design::mono_bold("APPRAISAL", 10.0_f32)
-                                                .extra_letter_spacing(0.6_f32)
-                                                .color(p.muted),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(app).size(11.2_f32).color(p.text),
-                                            )
-                                            .wrap()
-                                            .selectable(true),
-                                        );
-                                    }
-                                    if let Some(maint) = maintenance_val {
-                                        ui.label(
-                                            design::mono_bold("MAINTENANCE", 10.0_f32)
-                                                .extra_letter_spacing(0.6_f32)
-                                                .color(p.muted),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(maint).size(11.2_f32).color(p.text),
-                                            )
-                                            .wrap()
-                                            .selectable(true),
-                                        );
-                                    }
-                                    if let Some(nm) = next_model_val {
-                                        ui.label(
-                                            design::mono_bold("NEXT MODEL", 10.0_f32)
-                                                .extra_letter_spacing(0.6_f32)
-                                                .color(p.muted),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(nm)
-                                                    .monospace()
-                                                    .size(10.5_f32)
-                                                    .color(p.muted),
-                                            )
-                                            .wrap()
-                                            .selectable(true),
-                                        );
-                                    }
-                                } else if let Some(se) = stance_eff {
                                     ui.label(
-                                        design::mono_bold("STANCE", 10.0_f32)
+                                        design::mono_bold("COMPASS CONTINUITY", 9.6_f32)
+                                            .extra_letter_spacing(0.6_f32)
+                                            .color(p.muted),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(nm).size(11.0_f32).color(p.text),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                    need_gap = true;
+                                } else if let Some(se) = stance_eff {
+                                    if need_gap {
+                                        ui.add_space(9.0_f32);
+                                    }
+                                    ui.label(
+                                        design::mono_bold("STANCE", 9.6_f32)
                                             .extra_letter_spacing(0.6_f32)
                                             .color(p.muted),
                                     );
@@ -4429,34 +4508,94 @@ fn paint_exchange_response_inspector(
                                         .wrap()
                                         .selectable(true),
                                     );
+                                    need_gap = true;
                                 }
                                 if let Some(wn) = note {
+                                    if need_gap {
+                                        ui.add_space(9.0_f32);
+                                    }
                                     ui.label(
-                                        design::mono_bold("WORKING NOTE", 10.0_f32)
+                                        design::mono_bold("WORKING NOTE", 9.6_f32)
                                             .extra_letter_spacing(0.6_f32)
                                             .color(p.muted),
                                     );
                                     stream_message_markdown(ui, wn, 11.0_f32);
                                 }
+                            };
+
+                            let paint_craft_and_ops = |ui: &mut Ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0_f32;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    ui.label(
+                                        design::mono_bold("TURN DECISION & CONTEXT", 10.0_f32)
+                                            .extra_letter_spacing(0.6_f32)
+                                            .color(p.ink(p.blue)),
+                                    );
+                                    if let Some((lbl, tone)) =
+                                        resolve_work_status_chip(status, None, p)
+                                    {
+                                        paint_micro_tag(ui, lbl, tone, 10.0_f32, p, dark);
+                                    }
+                                });
+                                if show_reason {
+                                    stream_message_markdown(ui, reason, 11.5_f32);
+                                }
+                                if show_cont {
+                                    ui.add_space(8.0_f32);
+                                    ui.label(
+                                        design::mono_bold("NEXT STEP", 9.6_f32)
+                                            .extra_letter_spacing(0.6_f32)
+                                            .color(p.muted),
+                                    );
+                                    stream_message_markdown(ui, cont, 11.0_f32);
+                                }
+                                if let Some(rt) = reply_to_val {
+                                    ui.add_space(8.0_f32);
+                                    ui.label(
+                                        design::mono_bold("REPLY TO", 9.6_f32)
+                                            .extra_letter_spacing(0.6_f32)
+                                            .color(p.muted),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(rt)
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .color(p.text),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                }
                                 if let Some(op_list) = ops.filter(|o| !o.is_empty()) {
-                                    ui.add_space(2.0_f32);
+                                    ui.add_space(8.0_f32);
                                     ui.label(
                                         design::mono_bold(
-                                            format!("OPERATIONS ({})", op_list.len()),
-                                            10.0_f32,
+                                            format!("CRAFT & OPS ({})", op_list.len()),
+                                            9.6_f32,
                                         )
+                                        .extra_letter_spacing(0.5_f32)
                                         .color(p.muted),
                                     );
                                     for (_id, tool, summary) in op_list.iter().take(12) {
+                                        let verb = super::human_tool_verb(tool);
                                         ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
-                                            paint_micro_tag(ui, tool, TEAL, 10.0_f32, p, dark);
+                                            ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
+                                            paint_micro_tag_with_tip(
+                                                ui,
+                                                &verb,
+                                                TEAL,
+                                                10.0_f32,
+                                                Some(tool.as_str()),
+                                                p,
+                                                dark,
+                                            );
                                             if !summary.trim().is_empty() {
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new(summary.trim())
-                                                            .monospace()
-                                                            .size(10.0_f32)
+                                                            .size(10.5_f32)
                                                             .color(p.text),
                                                     )
                                                     .wrap()
@@ -4467,21 +4606,66 @@ fn paint_exchange_response_inspector(
                                     }
                                 } else if let Some(resp) = &relay.response {
                                     if !resp.op_tools.is_empty() {
+                                        ui.add_space(8.0_f32);
                                         ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
+                                            ui.spacing_mut().item_spacing = vec2(5.0_f32, 3.0_f32);
                                             ui.label(
-                                                RichText::new("Tools:")
+                                                RichText::new("Craft:")
                                                     .monospace()
                                                     .size(10.0_f32)
                                                     .color(p.muted),
                                             );
                                             for tool in &resp.op_tools {
-                                                paint_micro_tag(ui, tool, TEAL, 10.0_f32, p, dark);
+                                                let verb = super::human_tool_verb(tool);
+                                                paint_micro_tag_with_tip(
+                                                    ui,
+                                                    &verb,
+                                                    TEAL,
+                                                    10.0_f32,
+                                                    Some(tool.as_str()),
+                                                    p,
+                                                    dark,
+                                                );
                                             }
                                         });
                                     }
                                 }
-                            });
+                            };
+
+                            let use_two_cols = text_w >= 640.0_f32 && has_bench_receipt;
+                            if use_two_cols {
+                                let col_gap = 14.0_f32;
+                                let left_w = ((text_w - col_gap) * 0.56_f32).floor().max(260.0_f32);
+                                let right_w = (text_w - col_gap - left_w).max(220.0_f32);
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = col_gap;
+                                    ui.vertical(|ui| {
+                                        ui.set_width(left_w);
+                                        paint_craft_and_ops(ui);
+                                    });
+                                    let card_fill = p
+                                        .panel
+                                        .lerp_to_gamma(p.purple, if dark { 0.055_f32 } else { 0.03_f32 });
+                                    egui::Frame::new()
+                                        .fill(card_fill)
+                                        .stroke(Stroke::new(0.75_f32, p.hairline))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width((right_w - 22.0_f32).max(180.0_f32));
+                                            paint_bench_check_sections(ui);
+                                        });
+                                });
+                            } else {
+                                ui.vertical(|ui| {
+                                    ui.set_width(text_w.max(120.0_f32));
+                                    paint_craft_and_ops(ui);
+                                    if has_bench_receipt {
+                                        ui.add_space(10.0_f32);
+                                        paint_bench_check_sections(ui);
+                                    }
+                                });
+                            }
                         }
                     }
 

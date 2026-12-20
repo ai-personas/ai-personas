@@ -54,6 +54,7 @@ const LOGIN_SUBMIT_TIMEOUT: Duration = Duration::from_secs(45);
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const FATAL_TRACEBACK_HANG_GRACE: Duration = Duration::from_secs(10);
 const DEFAULT_WS_REQUEST_TIMEOUT_SECS: &str = "45";
+const BRIDGE_WS_REQUEST_TIMEOUT_SECS: &str = "15";
 
 const SMALL_OUTPUT_CAP: u64 = 4 * 1024 * 1024;
 const EXEC_OUTPUT_CAP: u64 = 16 * 1024 * 1024;
@@ -3478,7 +3479,7 @@ fn apply_headless_linux_keyring_env(cmd: &mut Command) {
 }
 
 pub(super) fn apply_bridge_subprocess_env(cmd: &mut Command) {
-    apply_noninteractive_env(cmd);
+    apply_noninteractive_env_with_ws_timeout(cmd, BRIDGE_WS_REQUEST_TIMEOUT_SECS);
     let pub_status = probe_public_api_status();
     apply_public_api_env(cmd, &pub_status);
 }
@@ -3566,6 +3567,10 @@ fn strip_unrelated_host_secret_env(cmd: &mut Command) {
 }
 
 fn apply_noninteractive_env(cmd: &mut Command) {
+    apply_noninteractive_env_with_ws_timeout(cmd, DEFAULT_WS_REQUEST_TIMEOUT_SECS);
+}
+
+fn apply_noninteractive_env_with_ws_timeout(cmd: &mut Command, default_ws_timeout: &str) {
     strip_unrelated_host_secret_env(cmd);
     cmd.env("PYTHONUNBUFFERED", "1")
         .env("PYTHONUTF8", "1")
@@ -3586,9 +3591,9 @@ fn apply_noninteractive_env(cmd: &mut Command) {
     {
         cmd.env_remove("COLAB_CLI_REQUEST_TIMEOUT");
     }
-    // Give jupyter_kernel_client a 45s WebSocket handshake timeout (instead of
-    // its 10s default) so distant Colab regions (e.g. asia-southeast1) connect
-    // reliably without failing mid-handshake.
+    // Give jupyter_kernel_client a WebSocket handshake timeout (`45s` for CLI commands
+    // such as `colab exec`/bootstrap, `15s` for bridge subprocesses so cold-start retries
+    // stay well within the bridge verification budget) unless overridden via REQUEST_TIMEOUT.
     let has_explicit_ws_timeout = cmd.get_envs().any(|(k, v)| {
         k.to_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("REQUEST_TIMEOUT"))
@@ -3597,7 +3602,7 @@ fn apply_noninteractive_env(cmd: &mut Command) {
     let has_env_ws_timeout = std::env::var_os("REQUEST_TIMEOUT")
         .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     if !has_explicit_ws_timeout && !has_env_ws_timeout {
-        cmd.env("REQUEST_TIMEOUT", DEFAULT_WS_REQUEST_TIMEOUT_SECS);
+        cmd.env("REQUEST_TIMEOUT", default_ws_timeout);
     }
 }
 

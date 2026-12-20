@@ -35,28 +35,37 @@ pub(super) struct TakeResponsibility {
 }
 
 fn unsettled(db: &Connection, work: &str, actor: Option<&str>) -> Result<Vec<Value>> {
-    let mut query=db.prepare("SELECT id,actor,state,invocation,operation,result FROM outbox
-        WHERE work=?1 AND (?2 IS NULL OR actor=?2) AND state IN ('pending','dispatched','uncertain') ORDER BY rowid")?;
-    let rows = query.query_map(params![work, actor], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, Option<String>>(5)?,
-        ))
-    })?;
-    rows.map(|row|{
-        let (id,actor,state,invocation,operation,result)=row?;
-        let op:Operation=store::object(db,&operation)?;
-        Ok(json!({"id":id,"actor":actor,"state":state,"invocation":invocation,"operation":op.id,"tool":op.tool,
-            "request":format!("object:{operation}"),"result":result.map(|r|format!("object:{r}"))}))
-    }).collect()
+    let rows = {
+        let mut query = db.prepare_cached(
+            "SELECT id,actor,state,invocation,operation,result FROM outbox
+             WHERE work=?1 AND (?2 IS NULL OR actor=?2) AND state IN ('pending','dispatched','uncertain') ORDER BY rowid",
+        )?;
+        let collected = query
+            .query_map(params![work, actor], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    };
+    rows.into_iter()
+        .map(|(id, actor, state, invocation, operation, result)| {
+            let op: Operation = store::object(db, &operation)?;
+            Ok(json!({"id":id,"actor":actor,"state":state,"invocation":invocation,"operation":op.id,"tool":op.tool,
+                "request":format!("object:{operation}"),"result":result.map(|r|format!("object:{r}"))}))
+        })
+        .collect()
 }
 
 struct Released {
     outcomes: Vec<Value>,
+    unfinished_outcomes: Vec<String>,
     offers: Vec<Value>,
     effects: Vec<Value>,
 }
@@ -85,11 +94,17 @@ fn release_work(
         ),
     };
     let mut outcomes = Vec::new();
+    let mut unfinished_outcomes = Vec::new();
     for outcome in store::in_work(db, "outcome", work)? {
+        if !handoff::unfinished(&outcome.body) {
+            continue;
+        }
         let Some(owner) = outcome.body["owner"].as_str() else {
+            unfinished_outcomes.push(outcome.reference.handle());
             continue;
         };
-        if actor.is_some_and(|member| member != owner) || !handoff::unfinished(&outcome.body) {
+        if actor.is_some_and(|member| member != owner) {
+            unfinished_outcomes.push(outcome.reference.handle());
             continue;
         }
         let prior = outcome.reference.handle();
@@ -117,7 +132,9 @@ fn release_work(
             &body,
             call,
         )?;
-        outcomes.push(json!({"prior_outcome":prior,"outcome":next.handle()}));
+        let next_handle = next.handle();
+        unfinished_outcomes.push(next_handle.clone());
+        outcomes.push(json!({"prior_outcome":prior,"outcome":next_handle}));
     }
     let mut offers = Vec::new();
     for mut offer in store::in_work(db, "handoff", work)? {
@@ -153,11 +170,13 @@ fn release_work(
             &json!({(cause):proof,"effect":effect_id,"dispatched":false,
             "success":false,"reason":reason}),
         )?;
-        if db.execute(
-            "UPDATE outbox SET state='superseded',result=?2 WHERE id=?1 AND state='pending'",
-            params![effect_id, receipt],
-        )? != 1
-        {
+        let updated = {
+            let mut stmt = db.prepare_cached(
+                "UPDATE outbox SET state='superseded',result=?2 WHERE id=?1 AND state='pending'",
+            )?;
+            stmt.execute(params![effect_id, receipt])?
+        };
+        if updated != 1 {
             return Err(failure("Pending effect changed during release"));
         }
         store::clear_outbox_claims_for(db, effect_id)?;
@@ -180,6 +199,7 @@ fn release_work(
     }
     Ok(Released {
         outcomes,
+        unfinished_outcomes,
         offers,
         effects,
     })
@@ -214,6 +234,7 @@ pub(super) fn leave(
         outcomes: mut released,
         offers: closed,
         effects,
+        ..
     } = release_work(db, work, Some(actor), &departure, Some(call))?;
     if !action.additional_remaining.is_empty() {
         let description = commitment
@@ -314,8 +335,10 @@ pub(super) fn assume(
 }
 
 fn unsettled_inference(db: &Connection, work: &str) -> Result<Vec<Value>> {
-    let mut query=db.prepare("SELECT id,actor,state,receipt FROM invocations WHERE work=?1 AND state IN
-        ('prepared','dispatched','responded','probe_prepared','probe_dispatched','uncertain') ORDER BY rowid")?;
+    let mut query = db.prepare_cached(
+        "SELECT id,actor,state,receipt FROM invocations WHERE work=?1 AND state IN
+        ('prepared','dispatched','responded','probe_prepared','probe_dispatched','uncertain') ORDER BY rowid",
+    )?;
     let rows=query.query_map([work], |r| Ok(json!({"invocation":r.get::<_,String>(0)?,
         "actor":r.get::<_,String>(1)?,"state":r.get::<_,String>(2)?,"receipt":r.get::<_,Option<String>>(3)?.map(|digest|format!("object:{digest}"))})))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -332,8 +355,11 @@ fn resume_block(part: &Participation) -> Option<&'static str> {
 }
 
 fn decision_in_flight(db: &Connection, work: &str, actor: &str) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM invocations WHERE work=?1 AND actor=?2
-        AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched'))", params![work, actor], |r| r.get(0))?)
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM invocations WHERE work=?1 AND actor=?2
+        AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched'))",
+    )?;
+    Ok(stmt.query_row(params![work, actor], |r| r.get(0))?)
 }
 
 /// Admit one more decision without replacing the last continuation or treating
@@ -432,6 +458,7 @@ pub(super) fn change_activity(
             part.pending_resume = None;
             part.closed_by_activity = Some(proof.clone());
             part.peer_request_cursors.clear();
+            part.peer_publication_bases.clear();
             part.continuation = super::protocol::Continuation::Stop {
                 reason: format!("Activity ended by {operator}: {reason}"),
             };
@@ -449,14 +476,10 @@ pub(super) fn change_activity(
     }
     let Released {
         outcomes,
+        unfinished_outcomes: unfinished,
         offers,
         effects,
     } = release_work(db, work, None, &proof, None)?;
-    let unfinished: Vec<_> = store::in_work(db, "outcome", work)?
-        .into_iter()
-        .filter(|o| handoff::unfinished(&o.body))
-        .map(|o| o.reference.handle())
-        .collect();
     activity.body["phase"] = json!("dissolved");
     activity.body["last_dissolution"] = json!(proof);
     let next = store::write(
@@ -528,14 +551,17 @@ pub fn responsibilities(db: &Connection, work: &str) -> Result<Value> {
 /// Collect blocking duties that must be resolved before retiring a persona:
 /// active participations in open activities, unfinished owned outcomes,
 /// unsettled outbox effects, in-flight decision invocations, and open human
-/// requests.
-pub(super) fn retirement_blockers(db: &Connection, persona: &str) -> Result<Vec<Value>> {
+/// requests. Also returns all works where the persona has a participation record
+/// so `retire_persona` avoids rescanning `participation` heads.
+fn retirement_blockers(db: &Connection, persona: &str) -> Result<(Vec<Value>, Vec<String>)> {
     let mut blockers = Vec::new();
+    let mut participated_works = Vec::new();
     for part_rec in store::list(db, "participation")? {
         if part_rec.body["persona"] != persona {
             continue;
         }
         let part: Participation = serde_json::from_value(part_rec.body)?;
+        participated_works.push(part.work.clone());
         if !part.declined && part.departure.is_none() && part.closed_by_activity.is_none() {
             let open = store::head(db, "work", &part.work)?
                 .is_some_and(|w| w.body["phase"] != "dissolved");
@@ -559,39 +585,43 @@ pub(super) fn retirement_blockers(db: &Connection, persona: &str) -> Result<Vec<
             }));
         }
     }
-    let mut outbox_stmt = db.prepare(
-        "SELECT id, work, state FROM outbox
-         WHERE actor = ?1 AND state IN ('pending', 'dispatched', 'uncertain')
-         ORDER BY rowid",
-    )?;
-    for row in outbox_stmt.query_map(params![persona], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-    })? {
-        let (effect_id, work, state) = row?;
-        blockers.push(json!({
-            "kind": "unsettled_effect",
-            "work": work,
-            "effect": effect_id,
-            "state": state,
-            "reason": "unsettled effect requires settlement or reconciliation before retirement",
-        }));
+    {
+        let mut outbox_stmt = db.prepare_cached(
+            "SELECT id, work, state FROM outbox
+             WHERE actor = ?1 AND state IN ('pending', 'dispatched', 'uncertain')
+             ORDER BY rowid",
+        )?;
+        for row in outbox_stmt.query_map(params![persona], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })? {
+            let (effect_id, work, state) = row?;
+            blockers.push(json!({
+                "kind": "unsettled_effect",
+                "work": work,
+                "effect": effect_id,
+                "state": state,
+                "reason": "unsettled effect requires settlement or reconciliation before retirement",
+            }));
+        }
     }
-    let mut inv_stmt = db.prepare(
-        "SELECT id, work, state FROM invocations
-         WHERE actor = ?1 AND state IN ('prepared', 'dispatched', 'responded', 'probe_prepared', 'probe_dispatched', 'uncertain')
-         ORDER BY created",
-    )?;
-    for row in inv_stmt.query_map(params![persona], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-    })? {
-        let (invocation_id, work, state) = row?;
-        blockers.push(json!({
-            "kind": "inflight_invocation",
-            "work": work,
-            "invocation": invocation_id,
-            "state": state,
-            "reason": "in-flight decision invocation requires completion or cancellation before retirement",
-        }));
+    {
+        let mut inv_stmt = db.prepare_cached(
+            "SELECT id, work, state FROM invocations
+             WHERE actor = ?1 AND state IN ('prepared', 'dispatched', 'responded', 'probe_prepared', 'probe_dispatched', 'uncertain')
+             ORDER BY created",
+        )?;
+        for row in inv_stmt.query_map(params![persona], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })? {
+            let (invocation_id, work, state) = row?;
+            blockers.push(json!({
+                "kind": "inflight_invocation",
+                "work": work,
+                "invocation": invocation_id,
+                "state": state,
+                "reason": "in-flight decision invocation requires completion or cancellation before retirement",
+            }));
+        }
     }
     for req in store::list(db, "human_request")? {
         if req.body["requester"].as_str() == Some(persona)
@@ -606,7 +636,7 @@ pub(super) fn retirement_blockers(db: &Connection, persona: &str) -> Result<Vec<
             }));
         }
     }
-    Ok(blockers)
+    Ok((blockers, participated_works))
 }
 
 /// Permanently retire a persona once all active participations, unfinished owned
@@ -635,7 +665,7 @@ pub(super) fn retire_persona(
     if person.lifecycle == "retired" {
         return Err(failure(format!("Persona {persona_id} is already retired.")));
     }
-    let blockers = retirement_blockers(db, persona_id)?;
+    let (blockers, participated_works) = retirement_blockers(db, persona_id)?;
     if !blockers.is_empty() {
         let summary: Vec<String> = blockers
             .iter()
@@ -680,14 +710,9 @@ pub(super) fn retire_persona(
     });
     let receipt = store::write(db, "persona_retirement", &id("retirement")?, 0, &record_body, None)?;
     let mut emitted_event = false;
-    for part in store::list(db, "participation")?
-        .into_iter()
-        .filter(|p| p.body["persona"] == persona_id)
-    {
-        if let Some(work) = part.body["work"].as_str() {
-            store::event(db, work, operator, persona_id, "persona_retired", &record_body, None)?;
-            emitted_event = true;
-        }
+    for work in participated_works {
+        store::event(db, &work, operator, persona_id, "persona_retired", &record_body, None)?;
+        emitted_event = true;
     }
     if !emitted_event {
         store::event(db, "", operator, persona_id, "persona_retired", &record_body, None)?;

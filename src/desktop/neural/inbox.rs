@@ -201,6 +201,7 @@ enum RequestCardAction {
     OpenActivity(String),
     InspectDelivery(String),
     OpenPerson(String),
+    OpenFile(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -276,10 +277,45 @@ fn path_basename(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+fn word_boundary_clip(text: &str, max_chars: usize) -> String {
+    let mut normalized = String::with_capacity(text.len().min(max_chars + 16));
+    let mut prev_ws = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                normalized.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_ws = false;
+        }
+    }
+    let s = normalized.trim_end();
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let mut cut_byte = 0usize;
+    let mut last_space_byte = None;
+    let min_space_chars = (max_chars * 3) / 5;
+    for (idx, (byte_i, ch)) in s.char_indices().enumerate() {
+        if idx >= max_chars {
+            break;
+        }
+        cut_byte = byte_i + ch.len_utf8();
+        if ch == ' ' && idx >= min_space_chars {
+            last_space_byte = Some(byte_i);
+        }
+    }
+    let end = last_space_byte.unwrap_or(cut_byte);
+    let mut out = s[..end].trim_end().to_owned();
+    out.push('…');
+    out
+}
+
 /// Atomic self-measured pill badge so `horizontal_wrapped` wraps cleanly with zero overflow.
 fn pill_badge(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
     let p = theme::palette(ui);
-    let base_ink = p.ink(color);
     let max_text_w = (ui.max_rect().width() - 16.0_f32).max(40.0_f32);
     let galley = egui::WidgetText::from(RichText::new(text).size(11.5_f32)).into_galley(
         ui,
@@ -293,13 +329,13 @@ fn pill_badge(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
         galley.size().y + pad.y * 2.0_f32,
     );
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let fill = base_ink.gamma_multiply(0.11_f32);
+    let fill = p.wash(color);
     let text_ink = p.ink_on(color, fill);
     ui.painter().rect(
         rect,
         5,
         fill,
-        Stroke::new(0.8_f32, base_ink.gamma_multiply(0.36_f32)),
+        Stroke::new(0.8_f32, p.border_for(color)),
         egui::StrokeKind::Inside,
     );
     ui.painter().galley(
@@ -383,7 +419,8 @@ fn artifact_chip(
     clickable: bool,
 ) -> egui::Response {
     let p = theme::palette(ui);
-    let (tag, col) = widgets::format_pill(path);
+    let pres = crate::desktop::renderers::probe_path(path, None);
+    let (tag, col) = (pres.tag, pres.color);
     let base_name = path_basename(path);
     let size_txt = bytes.map(crate::desktop::fmt::format_bytes);
     let tag_fill = p.wash(col);
@@ -500,12 +537,12 @@ fn paint_format_pill_with_files(
     on_hover: impl FnOnce(&mut Ui),
 ) {
     let p = theme::palette(ui);
-    let base_ink = p.ink(color);
     let font_size = if compact { 10.5_f32 } else { 11.0_f32 };
+    let max_text_w = (ui.max_rect().width() - 16.0_f32).max(32.0_f32);
     let galley = egui::WidgetText::from(design::mono_bold(label, font_size)).into_galley(
         ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
+        Some(egui::TextWrapMode::Truncate),
+        max_text_w,
         egui::FontSelection::Default,
     );
     let pad = if compact {
@@ -513,15 +550,18 @@ fn paint_format_pill_with_files(
     } else {
         egui::vec2(6.5_f32, 2.5_f32)
     };
-    let size = galley.size() + pad * 2.0_f32;
+    let size = egui::vec2(
+        (galley.size().x + pad.x * 2.0_f32).min(ui.max_rect().width().max(32.0_f32)),
+        galley.size().y + pad.y * 2.0_f32,
+    );
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let fill = base_ink.gamma_multiply(0.11_f32);
+    let fill = p.wash(color);
     let text_ink = p.ink_on(color, fill);
     ui.painter().rect(
         rect,
         5,
         fill,
-        Stroke::new(0.8_f32, base_ink.gamma_multiply(0.38_f32)),
+        Stroke::new(0.8_f32, p.border_for(color)),
         egui::StrokeKind::Inside,
     );
     ui.painter().galley(
@@ -546,10 +586,10 @@ fn paint_multi_file_format_pills(
     let p = theme::palette(ui);
     let mut grouped: BTreeMap<&'static str, (Color32, Vec<&str>)> = BTreeMap::new();
     for (_, path) in file_items {
-        let (tag, col) = widgets::format_pill(path);
+        let pres = crate::desktop::renderers::probe_path(path, None);
         grouped
-            .entry(tag)
-            .or_insert_with(|| (col, Vec::new()))
+            .entry(pres.tag)
+            .or_insert_with(|| (pres.color, Vec::new()))
             .1
             .push(path.as_str());
     }
@@ -1416,8 +1456,7 @@ impl App {
             .unwrap_or_else(|| work.into())
     }
 
-    pub(super) fn attachment_links(&mut self, ui: &mut Ui, references: &Value, edition: Option<&str>) {
-        self.ensure_inbox_asset_paths();
+    fn render_attachment_links(&self, ui: &mut Ui, references: &Value) -> Option<String> {
         let items: Vec<(String, String, Option<u64>)> = references
             .as_array()
             .into_iter()
@@ -1430,7 +1469,7 @@ impl App {
             })
             .collect();
         if items.is_empty() {
-            return;
+            return None;
         }
         let mut open = None;
         ui.horizontal_wrapped(|ui| {
@@ -1441,7 +1480,12 @@ impl App {
                 }
             }
         });
-        if let Some(reference) = open {
+        open
+    }
+
+    pub(super) fn attachment_links(&mut self, ui: &mut Ui, references: &Value, edition: Option<&str>) {
+        self.ensure_inbox_asset_paths();
+        if let Some(reference) = self.render_attachment_links(ui, references) {
             if let Some(edition) = edition {
                 self.open_package_file(ui.ctx(), edition, &reference);
             } else {
@@ -1450,7 +1494,7 @@ impl App {
         }
     }
 
-    fn inbox_message_heading(&mut self, ui: &mut Ui, event: &Value) {
+    fn draw_inbox_message_heading(&self, ui: &mut Ui, event: &Value) -> Option<String> {
         let palette = theme::palette(ui);
         let actor = s(event, "actor");
         let work_id = s(event, "work");
@@ -1508,9 +1552,7 @@ impl App {
                 });
             }
         });
-        if open_actor {
-            self.show_person(actor);
-        }
+        open_actor.then(|| actor.to_owned())
     }
 
     fn persona_primary_work(&self, persona_id: &str) -> Option<String> {
@@ -1613,6 +1655,196 @@ impl App {
     }
 
     pub(super) fn human_inbox(&mut self, ui: &mut Ui) {
+        let palette = theme::palette(ui);
+
+        // 1) Sticky top navigation bar (never scrolls out of reach)
+        if !self.inbox.selected.is_empty() {
+            if theme::ghost_btn(ui, "← Back to Needs you").clicked() {
+                self.inbox.list();
+                return;
+            }
+            ui.add_space(4.0_f32);
+            design::divider_h(ui);
+            ui.add_space(4.0_f32);
+        } else {
+            self.ensure_triage_cache();
+            self.ensure_user_messages();
+            self.ensure_inbox_asset_paths();
+            let messages_count = self.inbox.messages_index.indices.len();
+            let open = self.inbox.triage_cache.open_requests.len();
+            let in_progress = self.inbox.triage_cache.in_progress_requests.len();
+            let closed = self.inbox.triage_cache.closed_requests.len();
+            let active_count = open + in_progress;
+            let total_deliveries = self.inbox.triage_cache.total_deliveries;
+            let unreviewed_count = self.inbox.triage_cache.unreviewed_deliveries.len();
+            let paused_count = self.inbox.triage_cache.paused_controls.len();
+            let urgent_count = active_count + paused_count;
+            let action_required_count = urgent_count + unreviewed_count;
+            let mut resume_all_clicked = false;
+            let mut open_editions = false;
+            let mut tab = self.inbox.tab;
+            let mut tab_changed = false;
+            let busy = self.busy;
+            let resume_all_lbl = (paused_count > 1)
+                .then(|| format!("Resume all paused ({paused_count})"));
+            let show_top_editions_btn = total_deliveries > 0;
+            let status_breakdown = if action_required_count > 0 {
+                let mut parts = Vec::new();
+                if paused_count > 0 {
+                    parts.push(counted(paused_count as u64, "paused", "paused"));
+                }
+                if active_count > 0 {
+                    parts.push(counted(active_count as u64, "request", "requests"));
+                }
+                if unreviewed_count > 0 {
+                    parts.push(counted(
+                        unreviewed_count as u64,
+                        "delivery",
+                        "deliveries",
+                    ));
+                }
+                parts.join(" · ")
+            } else {
+                String::new()
+            };
+            let total_requests = open + in_progress + closed;
+            let tabs = [
+                (InboxTab::Active, "Action required", Some(action_required_count)),
+                (InboxTab::Requests, "Requests", Some(total_requests)),
+                (InboxTab::Deliveries, "Deliveries", Some(unreviewed_count)),
+                (InboxTab::Messages, "Messages", Some(messages_count)),
+            ];
+            // Single merged top rail: segmented tabs on the left, compact status + actions on the right (+36px vertical gain!)
+            let merged_threshold = if resume_all_lbl.is_some() {
+                920.0_f32
+            } else {
+                740.0_f32
+            };
+            if ui.available_width() >= merged_threshold {
+                egui::Sides::new()
+                    .shrink_left()
+                    .height(34.0_f32)
+                    .spacing(10.0_f32)
+                    .show(
+                        ui,
+                        |ui| {
+                            if design::segmented_tabs(
+                                ui,
+                                "inbox-triage-tabs",
+                                &mut tab,
+                                &tabs,
+                                None,
+                            ) {
+                                tab_changed = true;
+                            }
+                        },
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            // Right side is RTL: rightmost control first.
+                            if show_top_editions_btn
+                                && theme::ghost_btn(ui, "Issued editions ↗")
+                                    .on_hover_text("Browse all issued delivery editions across this workspace")
+                                    .clicked()
+                            {
+                                open_editions = true;
+                            }
+                            if let Some(ref lbl) = resume_all_lbl {
+                                if ui
+                                    .add_enabled_ui(!busy, |ui| theme::primary_btn(ui, lbl))
+                                    .inner
+                                    .on_hover_text(
+                                        "Set all paused personas and scheduling holds back to running",
+                                    )
+                                    .on_disabled_hover_text(
+                                        "Waiting for the current action to finish.",
+                                    )
+                                    .clicked()
+                                {
+                                    resume_all_clicked = true;
+                                }
+                            }
+                            if action_required_count == 0 {
+                                pill_badge(
+                                    ui,
+                                    "✓ All clear",
+                                    theme::GREEN,
+                                    "No paused personas, open operator requests, or unreviewed deliveries",
+                                );
+                            } else if !status_breakdown.is_empty() {
+                                ui.label(
+                                    RichText::new(&status_breakdown)
+                                        .size(theme::SMALL_TEXT)
+                                        .color(palette.muted),
+                                )
+                                .on_hover_text(
+                                    "Workspace-wide items awaiting human action",
+                                );
+                            }
+                        },
+                    );
+            } else {
+                if design::segmented_tabs(ui, "inbox-triage-tabs", &mut tab, &tabs, None) {
+                    tab_changed = true;
+                }
+                if resume_all_lbl.is_some() || show_top_editions_btn || action_required_count == 0 {
+                    ui.add_space(4.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                        if action_required_count == 0 {
+                            pill_badge(
+                                ui,
+                                "✓ All clear",
+                                theme::GREEN,
+                                "No paused personas, open operator requests, or unreviewed deliveries",
+                            );
+                        } else if !status_breakdown.is_empty() {
+                            ui.label(
+                                RichText::new(&status_breakdown)
+                                    .size(theme::SMALL_TEXT)
+                                    .color(palette.muted),
+                            );
+                        }
+                        if let Some(ref lbl) = resume_all_lbl {
+                            if ui
+                                .add_enabled_ui(!busy, |ui| theme::primary_btn(ui, lbl))
+                                .inner
+                                .on_hover_text(
+                                    "Set all paused personas and scheduling holds back to running",
+                                )
+                                .on_disabled_hover_text(
+                                    "Waiting for the current action to finish.",
+                                )
+                                .clicked()
+                            {
+                                resume_all_clicked = true;
+                            }
+                        }
+                        if show_top_editions_btn
+                            && theme::ghost_btn(ui, "Issued editions ↗")
+                                .on_hover_text("Browse all issued delivery editions across this workspace")
+                                .clicked()
+                        {
+                            open_editions = true;
+                        }
+                    });
+                }
+            }
+            if tab_changed {
+                self.inbox.tab = tab;
+                self.inbox.messages_page = 0;
+            }
+            if resume_all_clicked {
+                self.resume_all_paused_controls(ui.ctx());
+            }
+            if open_editions {
+                self.tool = Some(Tool::Artifacts);
+                self.artifact_mode = ArtifactView::Editions;
+            }
+            ui.add_space(5.0_f32);
+            design::divider_h(ui);
+            ui.add_space(6.0_f32);
+        }
+
         let tab = (ui.available_width() < 870.0_f32)
             .then_some(self.inbox.detail_tab)
             .flatten();
@@ -1643,9 +1875,7 @@ impl App {
                 ui.set_width(content_w);
                 ui.set_max_width(content_w);
                 if !self.inbox.selected.is_empty() {
-                    if theme::ghost_btn(ui, "← Back to Needs you").clicked() {
-                        self.inbox.list();
-                    } else if let Some(r) = self.resolve_selected_request() {
+                    if let Some(r) = self.resolve_selected_request() {
                         self.request_detail(ui, &r);
                     } else {
                         ui.heading("Request unavailable");
@@ -1683,10 +1913,6 @@ impl App {
                     return 0;
                 }
 
-                let palette = theme::palette(ui);
-                self.ensure_triage_cache();
-                self.ensure_user_messages();
-                self.ensure_inbox_asset_paths();
                 let messages_count = self.inbox.messages_index.indices.len();
                 let open = self.inbox.triage_cache.open_requests.len();
                 let in_progress = self.inbox.triage_cache.in_progress_requests.len();
@@ -1698,167 +1924,6 @@ impl App {
                 let paused_persona_count = self.inbox.triage_cache.paused_persona_count;
                 let runtime_error_count = self.inbox.triage_cache.runtime_error_count;
                 let urgent_count = active_count + paused_count;
-                let action_required_count = urgent_count + unreviewed_count;
-                let mut resume_all_clicked = false;
-                let mut open_editions = false;
-                let mut tab = self.inbox.tab;
-                let mut tab_changed = false;
-                let busy = self.busy;
-                let resume_all_lbl = (paused_count > 1)
-                    .then(|| format!("Resume all paused ({paused_count})"));
-                let show_top_deliveries_btn =
-                    total_deliveries > 0 && self.inbox.tab != InboxTab::Deliveries;
-                let status_breakdown = if action_required_count > 0 {
-                    let mut parts = Vec::new();
-                    if paused_count > 0 {
-                        parts.push(counted(paused_count as u64, "paused", "paused"));
-                    }
-                    if active_count > 0 {
-                        parts.push(counted(active_count as u64, "request", "requests"));
-                    }
-                    if unreviewed_count > 0 {
-                        parts.push(counted(
-                            unreviewed_count as u64,
-                            "delivery to review",
-                            "deliveries to review",
-                        ));
-                    }
-                    parts.join(" · ")
-                } else {
-                    String::new()
-                };
-                let total_requests = open + in_progress + closed;
-                let tabs = [
-                    (InboxTab::Active, "Action required", Some(action_required_count)),
-                    (InboxTab::Requests, "Requests", Some(total_requests)),
-                    (InboxTab::Deliveries, "Deliveries", Some(unreviewed_count)),
-                    (InboxTab::Messages, "Messages", Some(messages_count)),
-                ];
-                let status_row_threshold = if resume_all_lbl.is_some() {
-                    700.0_f32
-                } else {
-                    560.0_f32
-                };
-                let paint_status = |ui: &mut Ui| {
-                    pill_badge(
-                        ui,
-                        "Needs you · Workspace",
-                        theme::BLUE,
-                        "Shows paused holds, requests, deliveries, and messages across the entire workspace",
-                    );
-                    if action_required_count == 0 {
-                        pill_badge(
-                            ui,
-                            "✓ All clear",
-                            theme::GREEN,
-                            "No paused personas, open operator requests, or unreviewed deliveries",
-                        );
-                    } else {
-                        ui.label(
-                            design::semibold(
-                                counted(
-                                    action_required_count as u64,
-                                    "item awaiting action",
-                                    "items awaiting action",
-                                ),
-                                13.5_f32,
-                            )
-                            .color(palette.text),
-                        );
-                        if !status_breakdown.is_empty() {
-                            ui.label(
-                                RichText::new("·")
-                                    .size(theme::SMALL_TEXT)
-                                    .color(palette.muted),
-                            );
-                            ui.label(
-                                RichText::new(&status_breakdown)
-                                    .size(theme::SMALL_TEXT)
-                                    .color(palette.muted),
-                            );
-                        }
-                    }
-                };
-                if ui.available_width() >= status_row_threshold {
-                    egui::Sides::new()
-                        .shrink_left()
-                        .height(28.0_f32)
-                        .spacing(8.0_f32)
-                        .show(
-                            ui,
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                paint_status(ui);
-                            },
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                // Right side is RTL: rightmost button first.
-                                if show_top_deliveries_btn
-                                    && theme::ghost_btn(ui, "Deliveries →")
-                                        .on_hover_text("Browse issued editions")
-                                        .clicked()
-                                {
-                                    open_editions = true;
-                                }
-                                if let Some(ref lbl) = resume_all_lbl {
-                                    if ui
-                                        .add_enabled_ui(!busy, |ui| theme::primary_btn(ui, lbl))
-                                        .inner
-                                        .on_hover_text(
-                                            "Set all paused personas and scheduling holds back to running",
-                                        )
-                                        .on_disabled_hover_text(
-                                            "Waiting for the current action to finish.",
-                                        )
-                                        .clicked()
-                                    {
-                                        resume_all_clicked = true;
-                                    }
-                                }
-                            },
-                        );
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                        paint_status(ui);
-                        if let Some(ref lbl) = resume_all_lbl {
-                            if ui
-                                .add_enabled_ui(!busy, |ui| theme::primary_btn(ui, lbl))
-                                .inner
-                                .on_hover_text(
-                                    "Set all paused personas and scheduling holds back to running",
-                                )
-                                .on_disabled_hover_text("Waiting for the current action to finish.")
-                                .clicked()
-                            {
-                                resume_all_clicked = true;
-                            }
-                        }
-                        if show_top_deliveries_btn
-                            && theme::ghost_btn(ui, "Deliveries →")
-                                .on_hover_text("Browse issued editions")
-                                .clicked()
-                        {
-                            open_editions = true;
-                        }
-                    });
-                }
-                ui.add_space(5.0_f32);
-                if design::segmented_tabs(ui, "inbox-triage-tabs", &mut tab, &tabs, None) {
-                    tab_changed = true;
-                }
-                if tab_changed {
-                    self.inbox.tab = tab;
-                    self.inbox.messages_page = 0;
-                }
-                if resume_all_clicked {
-                    self.resume_all_paused_controls(ui.ctx());
-                }
-                if open_editions {
-                    self.tool = Some(Tool::Artifacts);
-                    self.artifact_mode = ArtifactView::Editions;
-                }
-                ui.add_space(8.0_f32);
 
                 if self.inbox.tab == InboxTab::Deliveries {
                     ui.horizontal_wrapped(|ui| {
@@ -1871,7 +1936,7 @@ impl App {
                             )
                             .wrap(),
                         );
-                        if theme::ghost_btn(ui, "Open issued editions →").clicked() {
+                        if theme::ghost_btn(ui, "Issued editions ↗").clicked() {
                             self.tool = Some(Tool::Artifacts);
                             self.artifact_mode = ArtifactView::Editions;
                         }
@@ -1925,7 +1990,7 @@ impl App {
                             if let Some(&idx) =
                                 self.inbox.triage_cache.unreviewed_deliveries.get(pos)
                             {
-                                self.inbox_delivery_card_at(ui, idx);
+                                self.inbox_delivery_card_at(ui, idx, true);
                                 ui.add_space(8.0_f32);
                             }
                         }
@@ -1994,18 +2059,31 @@ impl App {
                         .take(MESSAGES_PAGE)
                         .copied()
                         .collect();
+                    enum MsgAction {
+                        Open(String),
+                        OpenActivity(String),
+                        OpenPerson(String),
+                        Reply {
+                            work: String,
+                            actor: String,
+                            event_id: i64,
+                            excerpt: String,
+                        },
+                    }
+                    let mut msg_action: Option<MsgAction> = None;
                     for &ev_idx in &page_indices {
-                        let Some(e) = self.events.get(ev_idx).cloned() else {
+                        let Some(e) = self.events.get(ev_idx) else {
                             continue;
                         };
                         let b = &e["body"];
-                        let work_id = s(&e, "work").to_owned();
-                        let work_title = (!work_id.is_empty()).then(|| self.work_name(&work_id));
+                        let work_id = s(e, "work");
+                        let work_title = (!work_id.is_empty()).then(|| self.work_name(work_id));
                         let event_id = e["event"].as_i64().unwrap_or(0);
-                        let mut open_activity = false;
                         ui.push_id(("inbox-message", event_id), |ui| {
                             triage_card(ui, TEAL, |ui| {
-                                self.inbox_message_heading(ui, &e);
+                                if let Some(person) = self.draw_inbox_message_heading(ui, e) {
+                                    msg_action = Some(MsgAction::OpenPerson(person));
+                                }
                                 if let Some(ref title_str) = work_title {
                                     if truncated_link(
                                         ui,
@@ -2017,41 +2095,65 @@ impl App {
                                     )
                                     .clicked()
                                     {
-                                        open_activity = true;
+                                        msg_action =
+                                            Some(MsgAction::OpenActivity(work_id.to_owned()));
                                     }
                                 }
                                 ui.add_space(3.0_f32);
                                 ui.add(egui::Label::new(excerpt(s(b, "text"), 260)).wrap());
-                                self.attachment_links(ui, &b["references"], None);
+                                if let Some(file_ref) =
+                                    self.render_attachment_links(ui, &b["references"])
+                                {
+                                    msg_action = Some(MsgAction::Open(file_ref));
+                                }
                                 ui.add_space(4.0_f32);
                                 ui.horizontal_wrapped(|ui| {
                                     if theme::ghost_btn(ui, "Read message").clicked() {
-                                        self.open_resource(
-                                            ui.ctx(),
-                                            format!("experience:event-{event_id}@1"),
-                                        );
+                                        msg_action = Some(MsgAction::Open(format!(
+                                            "experience:event-{event_id}@1"
+                                        )));
                                     }
                                     if theme::tinted_btn(ui, "Reply…", TEAL).clicked() {
-                                        self.dialog = Some(Dialog::Participation {
-                                            work: work_id.clone(),
-                                            title: self.work_name(&work_id),
-                                            action: dialogs::Action::Message,
-                                            person: s(&e, "actor").into(),
-                                            text: String::new(),
-                                            sources: Default::default(),
-                                            reply_to: Some((
-                                                format!("experience:event-{event_id}@1"),
-                                                excerpt(s(b, "text"), 180),
-                                            )),
+                                        msg_action = Some(MsgAction::Reply {
+                                            work: work_id.to_owned(),
+                                            actor: s(e, "actor").to_owned(),
+                                            event_id,
+                                            excerpt: excerpt(s(b, "text"), 180),
                                         });
                                     }
                                 });
                             });
                         });
-                        if open_activity {
+                        ui.add_space(8.0_f32);
+                    }
+                    match msg_action {
+                        Some(MsgAction::Open(reference)) => {
+                            self.open_resource(ui.ctx(), reference);
+                        }
+                        Some(MsgAction::OpenActivity(work_id)) => {
                             self.open_home_activity(&work_id);
                         }
-                        ui.add_space(8.0_f32);
+                        Some(MsgAction::OpenPerson(person)) => {
+                            self.show_person(&person);
+                        }
+                        Some(MsgAction::Reply {
+                            work,
+                            actor,
+                            event_id,
+                            excerpt,
+                        }) => {
+                            let title = self.work_name(&work);
+                            self.dialog = Some(Dialog::Participation {
+                                work,
+                                title,
+                                action: dialogs::Action::Message,
+                                person: actor,
+                                text: String::new(),
+                                sources: Default::default(),
+                                reply_to: Some((format!("experience:event-{event_id}@1"), excerpt)),
+                            });
+                        }
+                        None => {}
                     }
                     if total_messages > MESSAGES_PAGE {
                         let range = format!("{}–{} of {total_messages}", start + 1, end);
@@ -2191,7 +2293,7 @@ impl App {
                             if let Some(&idx) =
                                 self.inbox.triage_cache.unreviewed_deliveries.get(pos)
                             {
-                                self.inbox_delivery_card_at(ui, idx);
+                                self.inbox_delivery_card_at(ui, idx, true);
                                 ui.add_space(8.0_f32);
                             }
                         }
@@ -2340,6 +2442,25 @@ impl App {
         }
         if has_more {
             let p = theme::palette(ui);
+            // Crisp bottom scroll fade right inside the scroll viewport so overflowing cards dissolve cleanly
+            let vp = scroll_out.inner_rect;
+            let fade_h = 16.0_f32.min(vp.height() * 0.25_f32);
+            let fade_rect = egui::Rect::from_min_max(
+                egui::pos2(vp.left(), vp.bottom() - fade_h),
+                vp.max,
+            );
+            let mut mesh = egui::Mesh::default();
+            let top_c = Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 0);
+            let bot_c =
+                Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 235);
+            mesh.colored_vertex(fade_rect.left_top(), top_c);
+            mesh.colored_vertex(fade_rect.right_top(), top_c);
+            mesh.colored_vertex(fade_rect.right_bottom(), bot_c);
+            mesh.colored_vertex(fade_rect.left_bottom(), bot_c);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            ui.painter().with_clip_rect(vp).add(mesh);
+
             ui.add_space(2.0_f32);
             design::divider_h(ui);
             ui.add_space(2.0_f32);
@@ -2770,7 +2891,7 @@ impl App {
         action
     }
 
-    fn inbox_delivery_card_at(&mut self, ui: &mut Ui, idx: usize) {
+    fn inbox_delivery_card_at(&mut self, ui: &mut Ui, idx: usize, in_review_section: bool) {
         let Some(href) = self.records("deliveries").get(idx).map(handle) else {
             return;
         };
@@ -2779,7 +2900,7 @@ impl App {
             let Some(d) = self.records("deliveries").get(idx) else {
                 return;
             };
-            self.draw_inbox_delivery_card(ui, d, &href)
+            self.draw_inbox_delivery_card(ui, d, &href, in_review_section)
         };
         match action {
             Some(DeliveryAction::InspectDelivery(reference, work)) => {
@@ -2804,7 +2925,13 @@ impl App {
         }
     }
 
-    fn draw_inbox_delivery_card(&self, ui: &mut Ui, d: &Value, href: &str) -> Option<DeliveryAction> {
+    fn draw_inbox_delivery_card(
+        &self,
+        ui: &mut Ui,
+        d: &Value,
+        href: &str,
+        in_review_section: bool,
+    ) -> Option<DeliveryAction> {
         let palette = theme::palette(ui);
         let b = &d["body"];
         let rev = href.rsplit_once('@').map(|(_, r)| r.to_owned());
@@ -2912,13 +3039,15 @@ impl App {
                         );
                     }
 
-                    // Strictly separate, non-masking pills: Human acceptance, Scope, Peer review, Checks/Warnings.
-                    pill_badge(
-                        ui,
-                        "Pending human acceptance",
-                        PURPLE,
-                        "No human operator acceptance verdict has been recorded for this delivery edition yet",
-                    );
+                    // Strictly separate, non-masking pills: omit redundant acceptance pill inside review sections.
+                    if !in_review_section {
+                        pill_badge(
+                            ui,
+                            "Pending human acceptance",
+                            PURPLE,
+                            "No human operator acceptance verdict has been recorded for this delivery edition yet",
+                        );
+                    }
                     pill_badge(
                         ui,
                         scope_label,
@@ -3217,6 +3346,7 @@ impl App {
                 self.open_issued_package(ui.ctx(), &deliv);
             }
             Some(RequestCardAction::OpenPerson(person)) => self.show_person(&person),
+            Some(RequestCardAction::OpenFile(file_ref)) => self.open_resource(ui.ctx(), file_ref),
             None => {}
         }
     }
@@ -3507,7 +3637,7 @@ impl App {
                         if show_action {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(excerpt(action_txt, 195))
+                                    RichText::new(word_boundary_clip(action_txt, 260))
                                         .size(12.5_f32)
                                         .color(palette.text),
                                 )
@@ -3527,7 +3657,7 @@ impl App {
                                 );
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(excerpt(return_requested, 165))
+                                        RichText::new(word_boundary_clip(return_requested, 240))
                                             .size(12.0_f32)
                                             .color(palette.muted),
                                     )
@@ -3562,7 +3692,7 @@ impl App {
                         let (file_ref, path) = &req_files[0];
                         let bytes = self.inbox_asset_size(file_ref);
                         if artifact_chip(ui, path, bytes, file_ref, true).clicked() {
-                            action = Some(RequestCardAction::OpenRequest(req_id.clone()));
+                            action = Some(RequestCardAction::OpenFile(file_ref.clone()));
                         }
                     } else if files_count > 1 {
                         paint_multi_file_format_pills(

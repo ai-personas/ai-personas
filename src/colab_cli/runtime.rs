@@ -264,11 +264,18 @@ fn clear_gpu_fallback_cooldown(accel: ColabAccelerator, high_mem: bool) {
     persist_gpu_cooldown_entry(accel, key.1, None);
 }
 
-const SSH_BLACKLIST_TTL_SECS: u64 = 5 * 60;
+const SSH_BLACKLIST_TTL_SECS: u64 = 60 * 60;
 static SSH_FAILED_ENDPOINTS: OnceLock<std::sync::Mutex<HashMap<String, u64>>> = OnceLock::new();
 
 fn ssh_blacklist_path() -> Option<PathBuf> {
     super::state_dir().map(|d| d.join("ssh-blacklist.json"))
+}
+
+fn load_ssh_blacklist_map() -> HashMap<String, u64> {
+    ssh_blacklist_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 fn is_ssh_blacklisted_for_endpoint(endpoint_id: Option<&str>) -> bool {
@@ -276,13 +283,7 @@ fn is_ssh_blacklisted_for_endpoint(endpoint_id: Option<&str>) -> bool {
         return false;
     };
     let now = now_unix();
-    let lock = SSH_FAILED_ENDPOINTS.get_or_init(|| {
-        let loaded: HashMap<String, u64> = ssh_blacklist_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        std::sync::Mutex::new(loaded)
-    });
+    let lock = SSH_FAILED_ENDPOINTS.get_or_init(|| std::sync::Mutex::new(load_ssh_blacklist_map()));
     let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
     match map.get(ep).copied() {
         Some(ts) if now.saturating_sub(ts) < SSH_BLACKLIST_TTL_SECS => true,
@@ -299,7 +300,7 @@ fn record_ssh_failure_for_endpoint(endpoint_id: Option<&str>) {
         return;
     };
     let now = now_unix();
-    let lock = SSH_FAILED_ENDPOINTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let lock = SSH_FAILED_ENDPOINTS.get_or_init(|| std::sync::Mutex::new(load_ssh_blacklist_map()));
     let snapshot = {
         let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, ts| now.saturating_sub(*ts) < SSH_BLACKLIST_TTL_SECS);
@@ -512,6 +513,8 @@ pub struct ColabStartRequest {
     pub auto_stop_on_exit: bool,
     #[serde(default)]
     pub allow_low_tier_fallback: bool,
+    #[serde(default)]
+    pub allow_fallback_model_reselect: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -992,16 +995,37 @@ fn remove_server_key() {
     }
 }
 
+const LIVE_COLAB_STATE_CACHE_TTL: Duration = Duration::from_millis(1500);
+
+#[derive(Clone)]
+struct LiveColabStateCacheEntry {
+    path: PathBuf,
+    checked_at: Instant,
+    state: Option<ManagedColabState>,
+}
+
+static LIVE_COLAB_STATE_CACHE: OnceLock<RwLock<Option<LiveColabStateCacheEntry>>> = OnceLock::new();
+
+fn invalidate_live_colab_state_cache() {
+    if let Some(lock) = LIVE_COLAB_STATE_CACHE.get() {
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+}
+
 fn save_colab_state(state: &ManagedColabState) -> Result<(), String> {
     let path = session_state_path().ok_or("Could not resolve colab-cli state directory.")?;
     let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
-    write_file_atomic_private(&path, &bytes)
+    let res = write_file_atomic_private(&path, &bytes);
+    invalidate_live_colab_state_cache();
+    res
 }
 
 fn remove_colab_state() {
     if let Some(path) = session_state_path() {
         let _ = fs::remove_file(path);
     }
+    invalidate_live_colab_state_cache();
 }
 
 pub fn load_colab_state() -> Option<ManagedColabState> {
@@ -1092,9 +1116,40 @@ fn current_live_usage_snapshot() -> LiveUsageSnapshot {
 }
 
 fn compiled_kernel_proxy_sha256() -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(remote_server::KERNEL_PROXY_PY.as_bytes());
-    hex::encode(hasher.finalize())
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    DIGEST
+        .get_or_init(|| {
+            let mut hasher = Sha256::new();
+            hasher.update(remote_server::KERNEL_PROXY_PY.as_bytes());
+            hex::encode(hasher.finalize())
+        })
+        .clone()
+}
+
+fn ensure_kernel_proxy_script(state_dir: &Path) -> Result<PathBuf, String> {
+    let target = state_dir.join("kernel_proxy.py");
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        let is_safe_file = !crate::platform::is_reparse_or_symlink(&meta) && meta.is_file();
+        #[cfg(unix)]
+        let perms_ok = {
+            use std::os::unix::fs::PermissionsExt;
+            (meta.permissions().mode() & 0o777) == 0o700
+        };
+        #[cfg(not(unix))]
+        let perms_ok = true;
+        if is_safe_file && perms_ok && meta.len() == remote_server::KERNEL_PROXY_PY.len() as u64 {
+            if let Ok(bytes) = fs::read(&target) {
+                let mut hasher = Sha256::new();
+                hasher.update(&bytes);
+                if hex::encode(hasher.finalize())
+                    .eq_ignore_ascii_case(&compiled_kernel_proxy_sha256())
+                {
+                    return Ok(target);
+                }
+            }
+        }
+    }
+    remote_server::write_kernel_proxy_script(state_dir)
 }
 
 fn kernel_proxy_script_matches_compiled(state: &ManagedColabState) -> bool {
@@ -1177,9 +1232,7 @@ fn colab_sessions_file_lacks_session(
     true
 }
 
-/// Read-only liveness check for managed Colab state (never mutates/unlinks files without lock).
-pub fn load_live_colab_state() -> Option<ManagedColabState> {
-    let path = session_state_path()?;
+fn load_live_colab_state_uncached(path: &Path) -> Option<ManagedColabState> {
     if !path.exists() {
         return None;
     }
@@ -1207,6 +1260,32 @@ pub fn load_live_colab_state() -> Option<ManagedColabState> {
         }
     }
     Some(state)
+}
+
+/// Read-only liveness check for managed Colab state (never mutates/unlinks files without lock).
+/// Cached briefly (1.5s TTL, invalidated on `save_colab_state`/`remove_colab_state`) to avoid
+/// repeated disk and `/proc` probes across every LLM turn.
+pub fn load_live_colab_state() -> Option<ManagedColabState> {
+    let path = session_state_path()?;
+    let lock = LIVE_COLAB_STATE_CACHE.get_or_init(|| RwLock::new(None));
+    {
+        let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.as_ref() {
+            if entry.path == path && entry.checked_at.elapsed() < LIVE_COLAB_STATE_CACHE_TTL {
+                return entry.state.clone();
+            }
+        }
+    }
+    let fresh = load_live_colab_state_uncached(&path);
+    {
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(LiveColabStateCacheEntry {
+            path,
+            checked_at: Instant::now(),
+            state: fresh.clone(),
+        });
+    }
+    fresh
 }
 
 pub fn endpoint_matches_managed(state: &ManagedColabState, endpoint_base: &str) -> bool {
@@ -1290,15 +1369,17 @@ pub fn is_llama_cpp_endpoint(endpoint_url: Option<&str>) -> bool {
 }
 
 /// Builds compact, secret-free Google Colab runtime metadata JSON for
-/// `AttemptReceipt.colab_runtime` when a live managed Colab bridge matches `endpoint_url`.
-pub fn live_receipt_metadata(endpoint_url: Option<&str>) -> Option<Value> {
-    let state = load_live_colab_state()?;
+/// `AttemptReceipt.colab_runtime` from an already-loaded live managed state.
+pub fn receipt_metadata_from_state(
+    state: &ManagedColabState,
+    endpoint_url: Option<&str>,
+) -> Option<Value> {
     let target = endpoint_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| default_endpoint_base(DEFAULT_COLAB_CLI_PORT));
-    if !endpoint_matches_managed(&state, &target) {
+    if !endpoint_matches_managed(state, &target) {
         return None;
     }
     let memory_gb = state
@@ -1360,6 +1441,13 @@ pub fn live_receipt_metadata(endpoint_url: Option<&str>) -> Option<Value> {
         "started_unix": state.started_unix,
         "uptime_secs": uptime_secs,
     }))
+}
+
+/// Builds compact, secret-free Google Colab runtime metadata JSON for
+/// `AttemptReceipt.colab_runtime` when a live managed Colab bridge matches `endpoint_url`.
+pub fn live_receipt_metadata(endpoint_url: Option<&str>) -> Option<Value> {
+    let state = load_live_colab_state()?;
+    receipt_metadata_from_state(&state, endpoint_url)
 }
 
 #[cfg(any(all(unix, not(target_os = "linux")), target_os = "windows"))]
@@ -2226,39 +2314,9 @@ async fn probe_colab_server_inner(
     };
 
     let probe_timeout = Duration::from_secs(10);
-    let mut health_ok = false;
-    let mut health_req = client.get(&health_url).timeout(probe_timeout);
-    if force_live_probe {
-        health_req = health_req.header("X-Colab-Force-Live-Probe", "1");
-    }
-    if let Ok(resp) = health_req.send().await {
-        health_ok = resp.status().is_success();
-        if resp.status().as_u16() == 503 {
-            let body_txt = resp.text().await.unwrap_or_default();
-            let terminated = body_txt.contains("colab_session_terminated")
-                || body_txt.to_ascii_lowercase().contains("terminated remotely");
-            return ColabServerStatus {
-                endpoint_base: base,
-                healthy: false,
-                busy_but_alive: false,
-                managed: if terminated { false } else { managed },
-                active_model: saved
-                    .as_ref()
-                    .filter(|_| managed && !terminated)
-                    .map(|s| s.model_id.clone()),
-                served_models: Vec::new(),
-                managed_state: if managed && !terminated { saved } else { None },
-                detail: if terminated {
-                    "Remote Colab session was terminated.".into()
-                } else {
-                    "Colab LLM server is loading model weights…".into()
-                },
-            };
-        }
-    }
-
     let mut served_models = Vec::new();
     let mut models_unauthorized = false;
+    let mut models_timed_out = false;
     let mut models_req = client.get(&models_url).timeout(probe_timeout);
     if force_live_probe {
         models_req = models_req.header("X-Colab-Force-Live-Probe", "1");
@@ -2266,7 +2324,6 @@ async fn probe_colab_server_inner(
     if let Some(token) = bearer_token {
         models_req = models_req.bearer_auth(token);
     }
-    let mut models_timed_out = false;
     let models_ok = match models_req.send().await {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(bytes) = resp.bytes().await {
@@ -2292,12 +2349,66 @@ async fn probe_colab_server_inner(
             models_unauthorized = true;
             false
         }
+        Ok(resp) if resp.status().as_u16() == 503 => {
+            let body_txt = resp.text().await.unwrap_or_default();
+            if body_txt.contains("colab_session_terminated")
+                || body_txt.to_ascii_lowercase().contains("terminated remotely")
+            {
+                return ColabServerStatus {
+                    endpoint_base: base,
+                    healthy: false,
+                    busy_but_alive: false,
+                    managed: false,
+                    active_model: None,
+                    served_models: Vec::new(),
+                    managed_state: None,
+                    detail: "Remote Colab session was terminated.".into(),
+                };
+            }
+            false
+        }
         Err(e) if e.is_timeout() => {
             models_timed_out = true;
             false
         }
         _ => false,
     };
+
+    // Only fall back to `/health` when `/v1/models` did not succeed with a
+    // non-empty model list (e.g. timeout while busy, 503 loading/terminated,
+    // or connection error), cutting healthy steady-state probes in half.
+    let mut health_ok = models_ok && !served_models.is_empty();
+    if !health_ok && !models_unauthorized {
+        let mut health_req = client.get(&health_url).timeout(probe_timeout);
+        if force_live_probe {
+            health_req = health_req.header("X-Colab-Force-Live-Probe", "1");
+        }
+        if let Ok(resp) = health_req.send().await {
+            health_ok = resp.status().is_success();
+            if resp.status().as_u16() == 503 {
+                let body_txt = resp.text().await.unwrap_or_default();
+                let terminated = body_txt.contains("colab_session_terminated")
+                    || body_txt.to_ascii_lowercase().contains("terminated remotely");
+                return ColabServerStatus {
+                    endpoint_base: base,
+                    healthy: false,
+                    busy_but_alive: false,
+                    managed: if terminated { false } else { managed },
+                    active_model: saved
+                        .as_ref()
+                        .filter(|_| managed && !terminated)
+                        .map(|s| s.model_id.clone()),
+                    served_models: Vec::new(),
+                    managed_state: if managed && !terminated { saved } else { None },
+                    detail: if terminated {
+                        "Remote Colab session was terminated.".into()
+                    } else {
+                        "Colab LLM server is loading model weights…".into()
+                    },
+                };
+            }
+        }
+    }
 
     // While kernel slots stream long completions, `/v1/models` can queue behind
     // them and time out even though `/health` responded. Never fabricate
@@ -5444,9 +5555,11 @@ async fn check_authenticated_models(
     client: &reqwest::Client,
     models_url: &str,
     api_key: &str,
+    timeout: Duration,
 ) -> ModelsCheckOutcome {
     match client
         .get(models_url)
+        .timeout(timeout)
         .header("X-Colab-Force-Live-Probe", "1")
         .bearer_auth(api_key)
         .send()
@@ -5925,6 +6038,71 @@ fn candidate_fits_launch(
     }
 }
 
+const MIN_COMFORTABLE_FALLBACK_CTX: u32 = 24_576;
+
+fn fallback_effective_engine(
+    engine: ColabServingEngine,
+    cand_accel: ColabAccelerator,
+) -> ColabServingEngine {
+    if engine.supports_accelerator(cand_accel) {
+        engine
+    } else {
+        match engine {
+            ColabServingEngine::Sglang if cand_accel.is_tpu() => ColabServingEngine::SglangJax,
+            ColabServingEngine::SglangJax if cand_accel.is_gpu() => ColabServingEngine::Sglang,
+            ColabServingEngine::Vllm if cand_accel.is_tpu() => ColabServingEngine::VllmTpu,
+            ColabServingEngine::VllmTpu if cand_accel.is_gpu() => ColabServingEngine::Vllm,
+            _ => ColabServingEngine::Auto,
+        }
+    }
+}
+
+/// Evaluate whether `launch` fits comfortably on fallback `(cand_accel, cand_hm)`
+/// with at least `min(24_576, model_native_ctx)` tokens of context headroom.
+/// Returns `(comfortable, estimated_ctx_size)`.
+fn launch_fits_comfortably_on_fallback(
+    cand_accel: ColabAccelerator,
+    cand_hm: bool,
+    launch: &ResolvedColabLaunch,
+) -> (bool, u32) {
+    if !candidate_fits_launch(cand_accel, cand_hm, launch) {
+        return (false, 0);
+    }
+    let eff_engine = fallback_effective_engine(launch.engine, cand_accel);
+    let local_spec = launch
+        .resolved_local_spec
+        .as_ref()
+        .cloned()
+        .or_else(|| find_curated_model(&launch.model_id))
+        .or_else(|| find_curated_model(&launch.hf_repo));
+    let preset = launch
+        .resolved_preset
+        .as_ref()
+        .cloned()
+        .or_else(|| find_matching_preset(&launch.model_id, Some(&launch.hf_repo)));
+    let (est_ctx, _est_slots) = compute_colab_ctx_and_slots(
+        cand_accel,
+        cand_hm,
+        eff_engine,
+        local_spec.as_ref(),
+        preset.as_ref(),
+    );
+    let native_ctx = local_spec
+        .as_ref()
+        .map(|s| s.context_length)
+        .or_else(|| preset.as_ref().map(|p| p.context_length))
+        .unwrap_or(MIN_COMFORTABLE_FALLBACK_CTX);
+    let required_ctx = MIN_COMFORTABLE_FALLBACK_CTX.min(native_ctx.max(4_096));
+    let comfortable = est_ctx >= required_ctx
+        && preset.as_ref().is_none_or(|p| {
+            !eff_engine.is_vllm_or_sglang()
+                || super::accelerators::preset_fits_multi_seq_on_accelerator(
+                    p, cand_accel, cand_hm,
+                )
+        });
+    (comfortable, est_ctx)
+}
+
 fn candidate_fits_launch_for_request(
     req: &ColabStartRequest,
     cand_accel: ColabAccelerator,
@@ -5934,22 +6112,30 @@ fn candidate_fits_launch_for_request(
     if candidate_fits_launch(cand_accel, cand_hm, launch) {
         return true;
     }
-    // Only allow re-resolving a different model checkpoint on accelerator fallback
+    // Allow re-resolving a different model checkpoint on accelerator fallback
     // when the operator opted into automatic model selection (empty or `"auto"`,
-    // with no explicit `hf_repo` or `hf_file`). When the operator explicitly
-    // requested a specific model, never substitute a different checkpoint or accept
-    // a fallback accelerator that cannot run that exact model.
-    if !request_model_is_auto(req) {
+    // with no explicit `hf_repo` or `hf_file`), OR when `allow_fallback_model_reselect`
+    // permits switching a high-end model to T4's optimal GGUF on T4 fallback.
+    let can_reselect_model = request_model_is_auto(req)
+        || (req.allow_fallback_model_reselect
+            && req.accelerator.is_high_end()
+            && cand_accel == ColabAccelerator::T4);
+    if !can_reselect_model {
         return false;
     }
     let cand_is_accel = cand_accel.is_gpu() || cand_accel == ColabAccelerator::TpuV6e1;
     if !cand_is_accel || (!cand_accel.is_high_end() && !req.allow_low_tier_fallback) {
         return false;
     }
-    if !launch.engine.is_vllm_or_sglang() {
+    if !launch.engine.is_vllm_or_sglang()
+        && !(cand_accel == ColabAccelerator::T4
+            && launch.engine == ColabServingEngine::LlamaServer
+            && req.allow_fallback_model_reselect
+            && req.accelerator.is_high_end())
+    {
         return false;
     }
-    let adapted = request_for_fallback(req, cand_accel, cand_hm);
+    let (adapted, _) = request_for_fallback(req, cand_accel, cand_hm, Some(launch));
     if cand_accel == ColabAccelerator::T4
         && (adapted.engine == ColabServingEngine::LlamaServer
             || adapted.engine == ColabServingEngine::Auto)
@@ -5972,51 +6158,68 @@ fn request_for_fallback(
     req: &ColabStartRequest,
     accel: ColabAccelerator,
     high_mem: bool,
-) -> ColabStartRequest {
+    prev_launch: Option<&ResolvedColabLaunch>,
+) -> (ColabStartRequest, Option<String>) {
     let mut adapted = req.clone();
     adapted.accelerator = accel;
     adapted.high_mem = high_mem && accel.supports_high_mem();
     adapted.allow_low_tier_fallback = req.allow_low_tier_fallback;
-    if !adapted.engine.supports_accelerator(accel) {
-        adapted.engine = match adapted.engine {
-            ColabServingEngine::Sglang if accel.is_tpu() => ColabServingEngine::SglangJax,
-            ColabServingEngine::SglangJax if accel.is_gpu() => ColabServingEngine::Sglang,
-            ColabServingEngine::Vllm if accel.is_tpu() => ColabServingEngine::VllmTpu,
-            ColabServingEngine::VllmTpu if accel.is_gpu() => ColabServingEngine::Vllm,
-            _ => ColabServingEngine::Auto,
-        };
+    adapted.allow_fallback_model_reselect = req.allow_fallback_model_reselect;
+    adapted.engine = fallback_effective_engine(adapted.engine, accel);
+
+    if accel.is_cpu() || adapted.engine == ColabServingEngine::Ollama {
+        return (adapted, None);
     }
 
-    if accel.is_cpu()
-        || matches!(
-            adapted.engine,
-            ColabServingEngine::LlamaServer | ColabServingEngine::Ollama
-        )
+    // When a high-end GPU/TPU (L4/A100/H100/G4/TPU) falls back to T4, re-evaluate
+    // whether the requested model fits comfortably with >=24K ctx on T4. If not
+    // (e.g., Qwen/Qwen3-14B-AWQ dropping to 4K–8K ctx on T4, or an FP8 checkpoint),
+    // switch to T4's optimal LlamaServer + GGUF model and return an explicit warning.
+    if accel == ColabAccelerator::T4
+        && req.accelerator != ColabAccelerator::T4
+        && (request_model_is_auto(req) || req.allow_fallback_model_reselect)
     {
-        return adapted;
-    }
-
-    // Never silently substitute a different model checkpoint when the operator
-    // explicitly requested a specific non-empty/non-`"auto"` `model_id` (or
-    // explicit `hf_repo` / `hf_file`).
-    if !request_model_is_auto(req) {
-        return adapted;
-    }
-
-    // Empty/`auto` model falling back onto T4 + Auto switches cleanly to 4-slot
-    // LlamaServer + Qwen3.5-9B-GGUF:Q4_K_M instead of 1-slot BF16 vLLM.
-    // For other fallback accelerators with an empty/`auto` model, `resolve_colab_launch`
-    // resolves `default_preset_for_accelerator` for the target hardware directly.
-    if accel == ColabAccelerator::T4 && adapted.engine == ColabServingEngine::Auto {
-        if let Some(t4_spec) = default_t4_gguf_spec() {
-            adapted.engine = ColabServingEngine::LlamaServer;
-            adapted.model_id = t4_spec.model_id;
-            adapted.hf_repo = Some(t4_spec.hf_repo);
-            adapted.hf_file = Some(t4_spec.hf_file);
+        let (comfortable, est_ctx) = prev_launch
+            .map(|l| launch_fits_comfortably_on_fallback(accel, adapted.high_mem, l))
+            .unwrap_or((false, 0));
+        if request_model_is_auto(req) || !comfortable {
+            if let Some(t4_spec) = default_t4_gguf_spec() {
+                let prev_name = prev_launch
+                    .map(|l| l.model_id.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(req.model_id.as_str());
+                let reason = if !request_model_is_auto(req) {
+                    Some(if est_ctx > 0 && est_ctx < MIN_COMFORTABLE_FALLBACK_CTX {
+                        format!(
+                            "{prev_name} only fits ~{}K ctx on fallback T4 (<24K); switched to T4-optimal llama-server + {}",
+                            est_ctx / 1024,
+                            t4_spec.model_id
+                        )
+                    } else if est_ctx > 0 {
+                        format!(
+                            "{prev_name} lacks multi-slot KV headroom on fallback T4; switched to T4-optimal llama-server + {}",
+                            t4_spec.model_id
+                        )
+                    } else {
+                        format!(
+                            "{prev_name} is incompatible with fallback T4 VRAM/precision; switched to T4-optimal llama-server + {}",
+                            t4_spec.model_id
+                        )
+                    })
+                } else {
+                    None
+                };
+                adapted.engine = ColabServingEngine::LlamaServer;
+                adapted.model_id = t4_spec.model_id;
+                adapted.hf_repo = Some(t4_spec.hf_repo);
+                adapted.hf_file = Some(t4_spec.hf_file);
+                return (adapted, reason);
+            }
         }
     }
 
-    adapted
+    // Non-T4 fallback with non-auto model keeps the operator's requested checkpoint.
+    (adapted, None)
 }
 
 fn format_strict_high_end_capacity_error(
@@ -8279,6 +8482,7 @@ struct InFlightBootKey {
     auth_mode: ColabAuthMode,
     colab_binary: String,
     allow_low_tier_fallback: bool,
+    allow_fallback_model_reselect: bool,
     hf_token_hash: u64,
     port: u16,
 }
@@ -8463,6 +8667,7 @@ where
             .map(|s| s.trim().to_owned())
             .unwrap_or_default(),
         allow_low_tier_fallback: req.allow_low_tier_fallback,
+        allow_fallback_model_reselect: req.allow_fallback_model_reselect,
         hf_token_hash: hash_optional_hf_token(effective_hf_token().as_deref()),
         port: coalesce_port,
     };
@@ -8654,7 +8859,7 @@ where
     )
     .await?;
 
-    let proxy_script = absolutize_path(&remote_server::write_kernel_proxy_script(&state_dir)?)?;
+    let proxy_script = absolutize_path(&ensure_kernel_proxy_script(&state_dir)?)?;
 
     emit_progress(
         on_progress,
@@ -8706,11 +8911,8 @@ where
     }
     save_colab_state(state)?;
 
-    let probe_client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("Failed initializing Colab bridge health client: {e}"))?;
+    let probe_client = colab_probe_http_client()
+        .ok_or_else(|| "Failed initializing Colab bridge health client".to_owned())?;
     let health_url = format!("http://127.0.0.1:{port}/health");
     let models_url = format!("http://127.0.0.1:{port}/v1/models");
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -8723,32 +8925,46 @@ where
                 "Updated Colab kernel proxy exited prematurely ({exit})"
             ));
         }
-        let health_ok = match probe_client.get(&health_url).send().await {
-            Ok(resp) if resp.status().is_success() => true,
-            Ok(resp)
-                if resp.status().as_u16() == 404 && state.engine == ColabServingEngine::Ollama =>
-            {
-                true
+        let req_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(500), Duration::from_secs(12));
+        match check_authenticated_models(probe_client, &models_url, &api_key, req_timeout).await {
+            ModelsCheckOutcome::Ready(served_models) => {
+                if served_models_match(&served_models, &state.model_id, state.engine) {
+                    verified = true;
+                    break;
+                }
+                last_err = format!(
+                    "/v1/models did not list expected model '{}'",
+                    state.model_id
+                );
             }
-            _ => false,
-        };
-        if health_ok {
-            match check_authenticated_models(&probe_client, &models_url, &api_key).await {
-                ModelsCheckOutcome::Ready(served_models) => {
-                    if served_models_match(&served_models, &state.model_id, state.engine) {
-                        verified = true;
-                        break;
+            ModelsCheckOutcome::Unauthorized(code) => {
+                return Err(format!("Updated kernel proxy returned HTTP {code}"));
+            }
+            ModelsCheckOutcome::NotReady(err) => {
+                last_err = err;
+                if last_err.contains("HTTP 503") {
+                    if let Ok(resp) = probe_client
+                        .get(&health_url)
+                        .timeout(Duration::from_secs(4))
+                        .send()
+                        .await
+                    {
+                        let code = resp.status().as_u16();
+                        if let Ok(body) = resp.text().await {
+                            let trimmed = body.trim();
+                            if !trimmed.is_empty() {
+                                let scrubbed = if api_key.is_empty() {
+                                    trimmed.to_owned()
+                                } else {
+                                    trimmed.replace(&api_key, "[REDACTED]")
+                                };
+                                let snippet: String = scrubbed.chars().take(280).collect();
+                                last_err = format!("/health returned HTTP {code}: {snippet}");
+                            }
+                        }
                     }
-                    last_err = format!(
-                        "/v1/models did not list expected model '{}'",
-                        state.model_id
-                    );
-                }
-                ModelsCheckOutcome::Unauthorized(code) => {
-                    return Err(format!("Updated kernel proxy returned HTTP {code}"));
-                }
-                ModelsCheckOutcome::NotReady(err) => {
-                    last_err = err;
                 }
             }
         }
@@ -8919,21 +9135,17 @@ where
         })
         .await?;
 
-    // 4. Best-effort Colab compute unit usage snapshot.
+    // 4. Refresh Colab compute unit usage asynchronously off the critical startup path
+    //    (mid-bootstrap and post-start background usage polls also refresh live CU/hr).
     emit_progress(
         &mut on_progress,
-        "usage",
-        "Checking Colab compute unit balance…",
+        "auth",
+        "Google Colab authentication verified.",
         Some(0.10),
         account_email
             .as_ref()
             .map(|email| format!("Signed in as {email}")),
     );
-    let bin_for_usage = Some(colab_bin.to_string_lossy().into_owned());
-    let usage_info = run_blocking_cancellable(&cancel, "checking Colab usage", move || {
-        Ok(cli_bridge::probe_usage(bin_for_usage.as_deref(), auth_mode).ok())
-    })
-    .await?;
     // Remember the prior managed bridge (if any) before teardown/re-provisioning so a
     // restart on the same Colab VM keeps the VM's true start time and can re-attach
     // cleanly if the remote inference server is still warm.
@@ -8941,30 +9153,39 @@ where
     let prior_hw_matches_req = prior_state
         .as_ref()
         .is_none_or(|p| p.accelerator == req.accelerator && p.high_mem == high_mem);
-    let mut cu_balance_snapshot = usage_info.as_ref().map(|u| u.balance_compute_units);
-    if let Some(u) = usage_info.as_ref() {
-        record_live_usage_snapshot(
-            Some(u.balance_compute_units),
-            prior_hw_matches_req.then_some(u.consumption_rate_hourly),
-            Some(u.active_assignments),
-        );
+    let cached_usage = current_live_usage_snapshot();
+    {
+        let bin_for_usage = colab_bin.to_string_lossy().into_owned();
+        let usage_hw_matches = prior_hw_matches_req;
+        let _bg_usage = tokio::task::spawn_blocking(move || {
+            if let Ok(u) = cli_bridge::probe_usage(Some(bin_for_usage.as_str()), auth_mode) {
+                record_live_usage_snapshot(
+                    Some(u.balance_compute_units),
+                    usage_hw_matches.then_some(u.consumption_rate_hourly),
+                    Some(u.active_assignments),
+                );
+            }
+        });
     }
-    let pre_probe_live_cu_rate = usage_info
-        .as_ref()
-        .filter(|u| u.active_assignments <= 1)
-        .map(|u| u.consumption_rate_hourly)
-        .filter(|r| r.is_finite() && *r > 0.0);
-    // Never tentatively inherit a pre-provisioning `colab usage` rate when switching
-    // away from a prior session with a different `(accelerator, high_mem)`. After
-    // assignment (step 6), any non-reused or switched VM resets unconditionally to the
-    // assigned tier's reference rate (`cu_rate_is_live = false`) until a post-assignment
-    // `colab usage` probe confirms the fresh live burn rate.
-    let mut cu_rate_is_live = pre_probe_live_cu_rate.is_some() && prior_hw_matches_req;
-    let mut cu_rate_hourly = if cu_rate_is_live {
-        pre_probe_live_cu_rate
-    } else {
-        Some(req.accelerator.ref_cu_per_hour(high_mem))
-    };
+    let mut cu_balance_snapshot = cached_usage
+        .balance_cu
+        .or_else(|| prior_state.as_ref().and_then(|p| p.cu_balance_snapshot));
+    let pre_probe_live_cu_rate = cached_usage
+        .rate_hourly
+        .filter(|r| {
+            cached_usage.active_assignments.is_none_or(|n| n <= 1) && r.is_finite() && *r > 0.0
+        })
+        .or_else(|| {
+            prior_state
+                .as_ref()
+                .filter(|p| p.cu_rate_is_live)
+                .and_then(|p| p.cu_rate_hourly)
+                .filter(|r| r.is_finite() && *r > 0.0)
+        });
+    // Start with the assigned tier's reference rate (`cu_rate_is_live = false`) so
+    // mid-bootstrap / post-start background `colab usage` confirms the fresh live burn rate.
+    let mut cu_rate_is_live = false;
+    let mut cu_rate_hourly = Some(req.accelerator.ref_cu_per_hour(high_mem));
 
     // 5. Resolve serving engine, model spec, context window, and parallel slots BEFORE
     //    stopping or provisioning any billable remote Colab VM.
@@ -9030,7 +9251,7 @@ where
         prior_state.as_ref(),
         list_sessions_failed,
         prior_bridge_alive,
-        usage_info.as_ref().map(|u| u.active_assignments),
+        current_live_usage_snapshot().active_assignments,
     );
 
     let matching_existing = existing_sessions
@@ -10885,7 +11106,8 @@ where
     // launch TPU settings or a 4B TPU-v5e default on a 24 GB+ fallback GPU.
     if actual_accel != req.accelerator || actual_high_mem != high_mem {
         let prev_model_id = launch.model_id.clone();
-        let adapted_req = request_for_fallback(req, actual_accel, actual_high_mem);
+        let (adapted_req, reselect_reason) =
+            request_for_fallback(req, actual_accel, actual_high_mem, Some(&launch));
         launch = resolve_colab_launch(&adapted_req, actual_high_mem, &mut on_progress, &cancel)
             .await?;
         if !cu_rate_is_live {
@@ -10893,26 +11115,43 @@ where
         }
         if !launch.model_id.eq_ignore_ascii_case(&prev_model_id) {
             adapted_from_model_id = Some(prev_model_id.clone());
-            let model_note = format!(
-                "adapted model {} -> {} for {}",
-                prev_model_id,
-                launch.model_id,
-                actual_accel.short_label(actual_high_mem)
-            );
+            let model_note = reselect_reason.clone().unwrap_or_else(|| {
+                format!(
+                    "adapted model {} -> {} for {}",
+                    prev_model_id,
+                    launch.model_id,
+                    actual_accel.short_label(actual_high_mem)
+                )
+            });
             accel_fallback_note = Some(match accel_fallback_note.take() {
                 Some(existing) if !existing.is_empty() => format!("{existing} · {model_note}"),
                 _ => model_note,
             });
-            emit_progress(
-                &mut on_progress,
-                "model_resolve",
+            let progress_msg = reselect_reason.unwrap_or_else(|| {
                 format!(
                     "Selected {} for fallback Google Colab {} runtime (replaced {} from {}).",
                     launch.model_id,
                     actual_accel.short_label(actual_high_mem),
                     prev_model_id,
                     req.accelerator.short_label(high_mem)
-                ),
+                )
+            });
+            emit_progress(
+                &mut on_progress,
+                "model_resolve",
+                progress_msg,
+                Some(0.36),
+                None,
+            );
+        } else if let Some(reason) = reselect_reason {
+            accel_fallback_note = Some(match accel_fallback_note.take() {
+                Some(existing) if !existing.is_empty() => format!("{existing} · {reason}"),
+                _ => reason.clone(),
+            });
+            emit_progress(
+                &mut on_progress,
+                "model_resolve",
+                reason,
                 Some(0.36),
                 None,
             );
@@ -11525,11 +11764,8 @@ where
     // Cold Jupyter WebSocket handshakes to distant Colab regions routinely take 4-10s;
     // a clean 12s per-request timeout avoids disconnecting mid-handshake while keeping
     // readiness polling responsive.
-    let probe_client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("Failed initializing Colab bridge health client: {e}"))?;
+    let probe_client = colab_probe_http_client()
+        .ok_or_else(|| "Failed initializing Colab bridge health client".to_owned())?;
 
     let mut active_bridge: Option<(BridgeChildGuard, ColabBridgeKind, bool)> = None;
     let mut preserved_bridge_info: Option<(u32, ColabBridgeKind)> = None;
@@ -11553,7 +11789,13 @@ where
                 while Instant::now() < verify_deadline {
                     check_cancelled(&cancel, "verifying preserved Colab bridge")?;
                     if let ModelsCheckOutcome::Ready(served_models) =
-                        check_authenticated_models(&probe_client, &models_url, &api_key).await
+                        check_authenticated_models(
+                            probe_client,
+                            &models_url,
+                            &api_key,
+                            Duration::from_secs(12),
+                        )
+                        .await
                     {
                         if served_models_match(&served_models, &final_model_id, actual_engine) {
                             emit_progress(
@@ -11654,7 +11896,7 @@ where
                     Ok(ssh_child) => {
                         tried_ssh = true;
                         let mut ssh_guard = BridgeChildGuard::new(ssh_child);
-                        let ssh_deadline = Instant::now() + Duration::from_secs(20);
+                        let ssh_deadline = Instant::now() + Duration::from_secs(4);
                         let mut ssh_ready = false;
                         let mut ssh_fail_reason: Option<String> = None;
 
@@ -11665,48 +11907,46 @@ where
                                     Some(format!("OpenSSH tunnel exited prematurely ({exit})"));
                                 break;
                             }
-                            let health_passed = match probe_client.get(&health_url).send().await {
-                                Ok(resp) if resp.status().is_success() => true,
-                                _ => false,
-                            };
-                            if health_passed {
-                                if let Ok(Some(exit)) = ssh_guard.try_wait() {
-                                    ssh_fail_reason = Some(format!(
-                                        "OpenSSH tunnel exited during verification ({exit})"
-                                    ));
-                                    break;
-                                }
-                                match check_authenticated_models(
-                                    &probe_client,
-                                    &models_url,
-                                    &api_key,
-                                )
-                                .await
-                                {
-                                    ModelsCheckOutcome::Ready(served_models) => {
-                                        if served_models_match(
-                                            &served_models,
-                                            &final_model_id,
-                                            actual_engine,
-                                        ) {
-                                            ssh_ready = true;
-                                            break;
-                                        }
+                            let req_timeout = ssh_deadline
+                                .saturating_duration_since(Instant::now())
+                                .clamp(Duration::from_millis(250), Duration::from_secs(4));
+                            match check_authenticated_models(
+                                probe_client,
+                                &models_url,
+                                &api_key,
+                                req_timeout,
+                            )
+                            .await
+                            {
+                                ModelsCheckOutcome::Ready(served_models) => {
+                                    if let Ok(Some(exit)) = ssh_guard.try_wait() {
                                         ssh_fail_reason = Some(format!(
-                                            "/v1/models does not list expected model '{}' (got: {})",
-                                            final_model_id,
-                                            served_models.join(", ")
-                                        ));
-                                    }
-                                    ModelsCheckOutcome::Unauthorized(code) => {
-                                        ssh_fail_reason = Some(format!(
-                                            "OpenSSH tunnel rejected generated API key (HTTP {code})"
+                                            "OpenSSH tunnel exited during verification ({exit})"
                                         ));
                                         break;
                                     }
-                                    ModelsCheckOutcome::NotReady(err) => {
-                                        ssh_fail_reason = Some(err);
+                                    if served_models_match(
+                                        &served_models,
+                                        &final_model_id,
+                                        actual_engine,
+                                    ) {
+                                        ssh_ready = true;
+                                        break;
                                     }
+                                    ssh_fail_reason = Some(format!(
+                                        "/v1/models does not list expected model '{}' (got: {})",
+                                        final_model_id,
+                                        served_models.join(", ")
+                                    ));
+                                }
+                                ModelsCheckOutcome::Unauthorized(code) => {
+                                    ssh_fail_reason = Some(format!(
+                                        "OpenSSH tunnel rejected generated API key (HTTP {code})"
+                                    ));
+                                    break;
+                                }
+                                ModelsCheckOutcome::NotReady(err) => {
+                                    ssh_fail_reason = Some(err);
                                 }
                             }
                             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -11723,7 +11963,7 @@ where
                                 Some(reason) => format!(
                                     "OpenSSH tunnel failed ({reason}); falling back to Jupyter kernel proxy…"
                                 ),
-                                None => "OpenSSH tunnel did not establish within 8s; falling back to Jupyter kernel proxy…"
+                                None => "OpenSSH tunnel did not establish within 4s; falling back to Jupyter kernel proxy…"
                                     .to_owned(),
                             };
                             emit_progress(
@@ -11767,7 +12007,7 @@ where
             Some(0.86),
             None,
         );
-        let proxy_script = absolutize_path(&remote_server::write_kernel_proxy_script(&state_dir)?)?;
+        let proxy_script = absolutize_path(&ensure_kernel_proxy_script(&state_dir)?)?;
         let bin_for_py = colab_bin.clone();
         let colab_python =
             run_blocking_cancellable(&cancel, "locating Colab CLI Python interpreter", move || {
@@ -11859,11 +12099,20 @@ where
                 .as_ref()
                 .filter(|_| prior.model_id.eq_ignore_ascii_case(&final_model_id))
                 .cloned();
+            let prior_note = prior.fallback_note.as_deref().and_then(|note| {
+                let kept = if actual_engine != prior.engine {
+                    note.split_once("; ").map_or(note, |(prefix, _)| prefix)
+                } else {
+                    note
+                };
+                let trimmed = kept.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            });
             (
                 prior.requested_accelerator,
                 prior.requested_high_mem,
                 preserved_req_model,
-                combined_fallback_note.or_else(|| prior.fallback_note.clone()),
+                combined_fallback_note.or(prior_note),
             )
         } else {
             (None, None, None, combined_fallback_note)
@@ -12018,70 +12267,66 @@ where
                     break;
                 }
 
-                let health_ok = match probe_client.get(&health_url).send().await {
-                    Ok(resp) if resp.status().is_success() => true,
-                    Ok(resp)
-                        if resp.status().as_u16() == 404
-                            && actual_engine == ColabServingEngine::Ollama =>
-                    {
-                        true
-                    }
-                    Ok(resp) => {
-                        let code = resp.status().as_u16();
-                        let body_snippet = resp
-                            .text()
-                            .await
-                            .ok()
-                            .map(|t| {
-                                let s = t.trim();
-                                if api_key.is_empty() {
-                                    s.to_owned()
-                                } else {
-                                    s.replace(&api_key, "[REDACTED]")
-                                }
-                            })
-                            .map(|t| t.chars().take(280).collect::<String>())
-                            .filter(|t| !t.is_empty());
-                        last_verify_err = match body_snippet {
-                            Some(body) => format!("/health returned HTTP {code}: {body}"),
-                            None => format!("/health returned HTTP {code}"),
-                        };
-                        false
-                    }
-                    Err(e) => {
-                        last_verify_err = format!("/health probe failed: {e}");
-                        false
-                    }
-                };
-
-                if health_ok {
-                    if let Ok(Some(exit)) = child_guard_opt.as_mut().map(|cg| cg.try_wait()).unwrap_or(Ok(None)) {
-                        last_verify_err = format!(
-                            "Colab loopback bridge exited during readiness check ({exit}); another process may have answered /health"
-                        );
-                        break;
-                    }
-                    match check_authenticated_models(&probe_client, &models_url, &api_key).await {
-                        ModelsCheckOutcome::Ready(served_models) => {
-                            if served_models_match(&served_models, &state.model_id, actual_engine) {
-                                verified = true;
-                                break;
-                            }
+                let req_timeout = ready_deadline
+                    .saturating_duration_since(Instant::now())
+                    .clamp(Duration::from_millis(500), Duration::from_secs(12));
+                match check_authenticated_models(probe_client, &models_url, &api_key, req_timeout)
+                    .await
+                {
+                    ModelsCheckOutcome::Ready(served_models) => {
+                        if let Ok(Some(exit)) =
+                            child_guard_opt.as_mut().map(|cg| cg.try_wait()).unwrap_or(Ok(None))
+                        {
                             last_verify_err = format!(
-                                "/v1/models does not list expected model '{}' (got: {})",
-                                state.model_id,
-                                served_models.join(", ")
+                                "Colab loopback bridge exited during readiness check ({exit}); another process may have answered /v1/models"
                             );
+                            break;
                         }
-                        ModelsCheckOutcome::Unauthorized(code) => {
-                            let tail = read_log_tail_scrubbed(&log_path, 25, &api_key);
-                            return Err(format!(
-                                "Colab loopback bridge rejected generated API key (HTTP {code}); another server may be listening on port {port}. Remote Colab VM '{}' may still be running and warm — click Reconnect Bridge or Stop VM so Compute Units are not wasted. Log tail:\n{tail}",
-                                state.colab_session_name
-                            ));
+                        if served_models_match(&served_models, &state.model_id, actual_engine) {
+                            verified = true;
+                            break;
                         }
-                        ModelsCheckOutcome::NotReady(err) => {
-                            last_verify_err = err;
+                        last_verify_err = format!(
+                            "/v1/models does not list expected model '{}' (got: {})",
+                            state.model_id,
+                            served_models.join(", ")
+                        );
+                    }
+                    ModelsCheckOutcome::Unauthorized(code) => {
+                        let tail = read_log_tail_scrubbed(&log_path, 25, &api_key);
+                        return Err(format!(
+                            "Colab loopback bridge rejected generated API key (HTTP {code}); another server may be listening on port {port}. Remote Colab VM '{}' may still be running and warm — click Reconnect Bridge or Stop VM so Compute Units are not wasted. Log tail:\n{tail}",
+                            state.colab_session_name
+                        ));
+                    }
+                    ModelsCheckOutcome::NotReady(err) => {
+                        last_verify_err = err;
+                        if last_verify_err.contains("HTTP 503") {
+                            if let Ok(resp) = probe_client
+                                .get(&health_url)
+                                .timeout(Duration::from_secs(5))
+                                .send()
+                                .await
+                            {
+                                let code = resp.status().as_u16();
+                                let body_snippet = resp
+                                    .text()
+                                    .await
+                                    .ok()
+                                    .map(|t| {
+                                        let s = t.trim();
+                                        if api_key.is_empty() {
+                                            s.to_owned()
+                                        } else {
+                                            s.replace(&api_key, "[REDACTED]")
+                                        }
+                                    })
+                                    .map(|t| t.chars().take(280).collect::<String>())
+                                    .filter(|t| !t.is_empty());
+                                if let Some(body) = body_snippet {
+                                    last_verify_err = format!("/health returned HTTP {code}: {body}");
+                                }
+                            }
                         }
                     }
                 }

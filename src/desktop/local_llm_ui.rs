@@ -24,7 +24,10 @@ use std::{
 const MAX_EXTRA_MODELS: usize = 48;
 
 fn scrub_secrets(input: &str) -> String {
-    let live = ai_personas::secret_hygiene::collect_live_secrets(&[]);
+    if input.is_empty() {
+        return String::new();
+    }
+    let live = super::colab_ui::cached_live_secrets();
     ai_personas::secret_hygiene::redact_text(input, &live).text
 }
 
@@ -2399,19 +2402,26 @@ fn paint_memory_readiness_meter(
             let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 7.0_f32), Sense::hover());
             let painter = ui.painter();
             let track_bg = if dark { p.plinth } else { p.header };
-            painter.rect(
-                rect,
-                3.5_f32,
-                track_bg,
-                Stroke::new(0.75_f32, if overflow { p.border_for(p.coral) } else { p.hairline }),
-                egui::StrokeKind::Inside,
-            );
+            painter.rect_filled(rect, 3.5_f32, track_bg);
             if fill_frac > 0.005_f32 {
                 let fill_w = (rect.width() * fill_frac).max(6.0_f32).min(rect.width());
                 let fill_rect =
                     Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
                 painter.rect_filled(fill_rect, 3.5_f32, bar_ink);
             }
+            painter.rect_stroke(
+                rect,
+                3.5_f32,
+                Stroke::new(
+                    0.75_f32,
+                    if overflow {
+                        p.border_for(p.coral)
+                    } else {
+                        p.hairline
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
         });
     };
 
@@ -2421,11 +2431,21 @@ fn paint_memory_readiness_meter(
         let os_used_gb = (total_gb - avail_gb).max(0.0);
         let overflow = ram_used > 0.0 && ram_used > hw.ram_available_gb;
 
+        let narrow = ui.available_width() < 360.0_f32;
         let right_note = if req_gb > 0.0 {
-            format!(
-                "Model: {ram_used:.1} GB · {:.1} GB free / {:.1} GB",
-                hw.ram_available_gb, hw.ram_total_gb
-            )
+            if narrow {
+                format!(
+                    "{ram_used:.1}G · {:.1}/{:.0}G free",
+                    hw.ram_available_gb, hw.ram_total_gb
+                )
+            } else {
+                format!(
+                    "Model: {ram_used:.1} GB · {:.1} GB free / {:.1} GB",
+                    hw.ram_available_gb, hw.ram_total_gb
+                )
+            }
+        } else if narrow {
+            format!("{:.1}/{:.0}G free", hw.ram_available_gb, hw.ram_total_gb)
         } else {
             format!("{:.1} GB free / {:.1} GB", hw.ram_available_gb, hw.ram_total_gb)
         };
@@ -2437,16 +2457,20 @@ fn paint_memory_readiness_meter(
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 3.0_f32;
             ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(design::mono_bold("SYSTEM RAM", 11.0_f32).color(p.text))
+                        .extend(),
+                );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(&right_note)
-                            .monospace()
-                            .size(11.0_f32)
-                            .color(if overflow { p.ink(p.coral) } else { p.muted }),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&right_note)
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(if overflow { p.ink(p.coral) } else { p.muted }),
+                        )
+                        .truncate(),
                     );
-                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(design::mono_bold("SYSTEM RAM", 11.0_f32).color(p.text));
-                    });
                 });
             });
             let w = ui.available_width().max(40.0_f32);
@@ -3081,7 +3105,7 @@ fn paint_download_progress_card(
             let (track_rect, _) =
                 ui.allocate_exact_size(egui::vec2(track_w, 8.0_f32), Sense::hover());
             let painter = ui.painter();
-            let track_bg = if dark { p.plinth } else { p.panel };
+            let track_bg = if dark { p.plinth } else { p.header };
             painter.rect(
                 track_rect,
                 4.0_f32,

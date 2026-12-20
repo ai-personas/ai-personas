@@ -8,7 +8,10 @@ use super::{
     store::{self, Reference},
     tray, Result,
 };
-use crate::persona_model::{Appraisal, AppraisalReconsideration, Evaluation, FeatureContract};
+use crate::persona_model::{
+    clean_zero, round3, Appraisal, AppraisalReconsideration, Evaluation, FeatureContract,
+    ModelPackage,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -111,6 +114,49 @@ fn snapshot_work_version(db: &Connection, snapshot: &Snapshot) -> Result<String>
         .handle())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_appraisal_choice(
+    db: &Connection,
+    snapshot: &Snapshot,
+    persona: &Persona,
+    part: &mut Participation,
+    appraisal: &Appraisal,
+    reason: &str,
+    method: &str,
+    choice: &str,
+) -> Result<Option<AppraisalUse>> {
+    let result = super::operations::evaluate_appraisal(db, snapshot, persona, part, appraisal)?;
+    let digest = store::put(db, &result)?;
+    store::event(
+        db,
+        &snapshot.work,
+        &snapshot.actor,
+        &snapshot.actor,
+        "appraisal_selected",
+        &json!({
+            "method": method,
+            "choice": choice,
+            "result": format!("object:{digest}"),
+            "reason": reason
+        }),
+        Some(&snapshot.invocation),
+    )?;
+    Ok(Some(AppraisalUse {
+        evaluation: part
+            .last_evaluation
+            .clone()
+            .ok_or_else(|| failure("Missing evaluation"))?,
+        work_version: snapshot_work_version(db, snapshot)?,
+        model: snapshot
+            .model
+            .clone()
+            .ok_or_else(|| failure("Appraisal requires an active model"))?,
+        decision: snapshot.invocation.clone(),
+        reason: reason.to_owned(),
+        route_dependencies: Vec::new(),
+    }))
+}
+
 pub(super) fn select_appraisal(
     db: &Connection,
     snapshot: &Snapshot,
@@ -187,37 +233,16 @@ pub(super) fn select_appraisal(
                     "Evaluate needs an active, preserved model and a reason. Select baseline or keep on a model switch, then appraise on the fresh call.",
                 ));
             }
-            let result =
-                super::operations::evaluate_appraisal(db, snapshot, persona, part, appraisal)?;
-            let digest = store::put(db, &result)?;
-            store::event(
+            record_appraisal_choice(
                 db,
-                &snapshot.work,
-                &snapshot.actor,
-                &snapshot.actor,
-                "appraisal_selected",
-                &json!({
-                    "method": "next_context.appraisal",
-                    "choice": "evaluate",
-                    "result": format!("object:{digest}"),
-                    "reason": reason
-                }),
-                Some(&snapshot.invocation),
-            )?;
-            Ok(Some(AppraisalUse {
-                evaluation: part
-                    .last_evaluation
-                    .clone()
-                    .ok_or_else(|| failure("Missing evaluation"))?,
-                work_version: snapshot_work_version(db, snapshot)?,
-                model: snapshot
-                    .model
-                    .clone()
-                    .ok_or_else(|| failure("Appraisal requires an active model"))?,
-                decision: snapshot.invocation.clone(),
-                reason: reason.clone(),
-                route_dependencies: Vec::new(),
-            }))
+                snapshot,
+                persona,
+                part,
+                appraisal,
+                reason,
+                "next_context.appraisal",
+                "evaluate",
+            )
         }
         AppraisalChoice::Refresh { appraisal, reason } => {
             if snapshot.model.is_none()
@@ -232,37 +257,16 @@ pub(super) fn select_appraisal(
                     "Refresh (two-turn breaking-news weather refresh) requires an active preserved model, ordinary input, a nonblank reason, continuation kind='ready', empty operations ([]), and reply=null so the fresh turn acts under the newly evaluated compass needles.",
                 ));
             }
-            let result =
-                super::operations::evaluate_appraisal(db, snapshot, persona, part, appraisal)?;
-            let digest = store::put(db, &result)?;
-            store::event(
+            record_appraisal_choice(
                 db,
-                &snapshot.work,
-                &snapshot.actor,
-                &snapshot.actor,
-                "appraisal_selected",
-                &json!({
-                    "method": "refresh",
-                    "choice": "refresh",
-                    "result": format!("object:{digest}"),
-                    "reason": reason
-                }),
-                Some(&snapshot.invocation),
-            )?;
-            Ok(Some(AppraisalUse {
-                evaluation: part
-                    .last_evaluation
-                    .clone()
-                    .ok_or_else(|| failure("Missing evaluation"))?,
-                work_version: snapshot_work_version(db, snapshot)?,
-                model: snapshot
-                    .model
-                    .clone()
-                    .ok_or_else(|| failure("Appraisal requires an active model"))?,
-                decision: snapshot.invocation.clone(),
-                reason: reason.clone(),
-                route_dependencies: Vec::new(),
-            }))
+                snapshot,
+                persona,
+                part,
+                appraisal,
+                reason,
+                "refresh",
+                "refresh",
+            )
         }
     }
 }
@@ -463,31 +467,40 @@ pub(super) fn contextual(
     Ok(view)
 }
 
-fn clean_zero(v: f64) -> f64 {
-    if v == 0.0 {
-        0.0
-    } else {
-        v
-    }
-}
-
-fn round3(v: f64) -> f64 {
-    clean_zero((v * 1000.0).round() / 1000.0)
-}
-
 fn f64_close(a: f64, b: f64, tol: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= tol
+}
+
+fn values_close_json(actual: &Value, expected: &Value) -> bool {
+    match (actual, expected) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => match (a.as_f64(), b.as_f64()) {
+            (Some(x), Some(y)) => f64_close(x, y, 1e-9),
+            _ => a == b,
+        },
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| values_close_json(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|bv| values_close_json(v, bv)))
+        }
+        _ => false,
+    }
 }
 
 fn verify_tray_1_compass(
     db: &Connection,
     snapshot: &Snapshot,
     model: &str,
-    package: &crate::persona_model::ModelPackage,
+    package: &ModelPackage,
     contract: &FeatureContract,
     expected_numerical: &str,
     compass: &Value,
-) -> Result<()> {
+) -> Result<(Evaluation, Option<Evaluation>)> {
     if compass["package"].as_str() != Some(model)
         || compass["weight_digest"].as_str() != Some(expected_numerical)
         || compass["epoch"] != json!(snapshot.epoch)
@@ -499,6 +512,13 @@ fn verify_tray_1_compass(
         ));
     }
 
+    let expected_wired = package.appraisal_connections(contract).map_err(failure)?;
+    if compass["wired_inputs"] != json!(expected_wired) {
+        return Err(failure(
+            "Supplied Tray 1 compass wired_inputs differs from the active character package",
+        ));
+    }
+
     let baseline_eval = package
         .evaluate(contract, &Appraisal::default())
         .map_err(failure)?;
@@ -507,7 +527,7 @@ fn verify_tray_1_compass(
         .as_object()
         .ok_or_else(|| failure("Supplied Tray 1 compass weather is missing features object"))?;
 
-    let active_eval: Evaluation = match compass["basis"].as_str() {
+    let contextual_eval: Option<Evaluation> = match compass["basis"].as_str() {
         Some("contextual") => {
             let digest = weather["reference"]
                 .as_str()
@@ -548,7 +568,7 @@ fn verify_tray_1_compass(
                     ));
                 }
             }
-            retained
+            Some(retained)
         }
         Some("baseline_all_unknown") => {
             if !weather_features.is_empty() {
@@ -556,7 +576,7 @@ fn verify_tray_1_compass(
                     "Baseline Tray 1 compass cannot supply scored contextual weather features",
                 ));
             }
-            baseline_eval.clone()
+            None
         }
         _ => {
             return Err(failure(
@@ -564,6 +584,7 @@ fn verify_tray_1_compass(
             ));
         }
     };
+    let active_eval = contextual_eval.as_ref().unwrap_or(&baseline_eval);
 
     let actual_inclinations = compass["inclinations"]
         .as_object()
@@ -619,15 +640,161 @@ fn verify_tray_1_compass(
             ));
         }
     }
-    Ok(())
+
+    // 1. Verify deterministic steering_profile matches evaluated inclinations.
+    let is_contextual = contextual_eval.is_some();
+    let expected_profile = crate::persona_model::projection::steering_profile(
+        contract,
+        &baseline_eval,
+        active_eval,
+        is_contextual,
+    );
+    let Some(actual_profile) = compass.get("steering_profile") else {
+        return Err(failure(
+            "Supplied Tray 1 compass is missing deterministic steering_profile",
+        ));
+    };
+    if !values_close_json(actual_profile, &expected_profile) {
+        return Err(failure(
+            "Supplied Tray 1 compass steering_profile differs from the deterministic projection",
+        ));
+    }
+
+    // 2. Time-invariant verification of weather.evidence_freshness_warnings (if present):
+    // every cited asset handle and axis must genuinely belong to the immutable retained evaluation.
+    if let Some(warnings_val) = weather
+        .get("evidence_freshness_warnings")
+        .filter(|v| !v.is_null())
+    {
+        let warnings = warnings_val
+            .as_array()
+            .filter(|arr| !arr.is_empty())
+            .ok_or_else(|| {
+                failure("Supplied Tray 1 compass weather.evidence_freshness_warnings must be a non-empty array")
+            })?;
+        let loaded_retained: Option<Evaluation> = if is_contextual {
+            None
+        } else {
+            let digest = weather["reference"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("object:"))
+                .ok_or_else(|| {
+                    failure("Tray 1 compass weather.evidence_freshness_warnings requires a retained evaluation reference")
+                })?;
+            Some(store::object(db, digest)?)
+        };
+        let retained_for_warnings: &Evaluation = loaded_retained.as_ref().unwrap_or(active_eval);
+        if retained_for_warnings.contract != package.contract {
+            return Err(failure(
+                "Tray 1 compass weather.evidence_freshness_warnings evaluation differs from the active feature contract",
+            ));
+        }
+        for entry in warnings {
+            let cited = entry["cited"].as_str().unwrap_or_default();
+            let asset_id = entry["asset_id"].as_str().unwrap_or_default();
+            let cited_rev = entry["cited_revision"].as_i64().ok_or_else(|| {
+                failure("Tray 1 compass evidence_freshness_warnings entry is missing cited_revision")
+            })?;
+            let axes = entry["axes"]
+                .as_array()
+                .filter(|arr| !arr.is_empty())
+                .ok_or_else(|| {
+                    failure("Tray 1 compass evidence_freshness_warnings entry must list non-empty axes")
+                })?;
+            if asset_id.is_empty() || cited != format!("asset:{asset_id}@{cited_rev}") {
+                return Err(failure(
+                    "Tray 1 compass evidence_freshness_warnings entry has malformed asset handle",
+                ));
+            }
+            let latest_present = entry
+                .get("latest_revision")
+                .is_some_and(|v| !v.is_null())
+                || entry
+                    .get("current_revision")
+                    .is_some_and(|v| !v.is_null());
+            let has_newer_revision = if latest_present {
+                let latest = entry
+                    .get("latest_revision")
+                    .and_then(Value::as_i64)
+                    .filter(|&r| r > cited_rev)
+                    .ok_or_else(|| {
+                        failure("Tray 1 compass evidence_freshness_warnings entry has invalid latest_revision")
+                    })?;
+                let expected_current = format!("asset:{asset_id}@{latest}");
+                if entry.get("current_revision").and_then(Value::as_str)
+                    != Some(expected_current.as_str())
+                {
+                    return Err(failure(
+                        "Tray 1 compass evidence_freshness_warnings entry has mismatched current_revision",
+                    ));
+                }
+                true
+            } else {
+                false
+            };
+            let warnings_present = entry
+                .get("active_warnings")
+                .is_some_and(|v| !v.is_null())
+                || entry
+                    .get("active_warning_count")
+                    .is_some_and(|v| !v.is_null());
+            let has_active_warnings = if warnings_present {
+                let arr = entry
+                    .get("active_warnings")
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty())
+                    .ok_or_else(|| {
+                        failure("Tray 1 compass evidence_freshness_warnings entry has invalid active_warnings")
+                    })?;
+                if entry.get("active_warning_count").and_then(Value::as_u64)
+                    != Some(arr.len() as u64)
+                {
+                    return Err(failure(
+                        "Tray 1 compass evidence_freshness_warnings entry has mismatched active_warning_count",
+                    ));
+                }
+                true
+            } else {
+                false
+            };
+            if !has_newer_revision && !has_active_warnings {
+                return Err(failure(
+                    "Tray 1 compass evidence_freshness_warnings entry lacks a newer revision or active warning",
+                ));
+            }
+            for axis_val in axes {
+                let axis = axis_val.as_str().ok_or_else(|| {
+                    failure("Tray 1 compass evidence_freshness_warnings axes must be strings")
+                })?;
+                let cited_on_axis = retained_for_warnings
+                    .appraisal
+                    .features
+                    .get(axis)
+                    .is_some_and(|f| f.evidence.iter().any(|h| h == cited));
+                if !cited_on_axis {
+                    return Err(failure(
+                        "Tray 1 compass evidence_freshness_warnings cites an asset not present on that retained appraisal axis",
+                    ));
+                }
+            }
+        }
+    }
+    Ok((baseline_eval, contextual_eval))
 }
 
-pub(super) fn verify_input(
+struct VerifiedCharacter {
+    package: ModelPackage,
+    numerical: String,
+    baseline_eval: Evaluation,
+    contextual_eval: Option<Evaluation>,
+}
+
+fn verify_input_inner(
     db: &Connection,
     snapshot: &Snapshot,
     call: &str,
     attempt: &Value,
-) -> Result<()> {
+) -> Result<Option<VerifiedCharacter>> {
     let audit = &attempt["audit"];
     let prompt = context::prompt(db, snapshot)?;
     if snapshot.invocation != call
@@ -640,10 +807,10 @@ pub(super) fn verify_input(
         ));
     }
     let data = &snapshot.data;
-    if let Some(model) = &snapshot.model {
+    let verified = if let Some(model) = &snapshot.model {
         let package = super::character_paths::package(db, model, &snapshot.actor)?;
-        let contract = FeatureContract::standard();
-        let expected_numerical = package.numerical_digest(&contract).map_err(failure)?;
+        let contract = FeatureContract::standard_ref();
+        let expected_numerical = package.numerical_digest(contract).map_err(failure)?;
         if !data["initial_seed"].is_null() {
             return Err(failure(
                 "Active character input cannot supply retired initial_seed prose",
@@ -652,20 +819,28 @@ pub(super) fn verify_input(
         let compass = tray::compass(data).ok_or_else(|| {
             failure("Active character input is missing canonical Tray 1 compass")
         })?;
-        verify_tray_1_compass(
+        let (baseline_eval, contextual_eval) = verify_tray_1_compass(
             db,
             snapshot,
             model,
             &package,
-            &contract,
+            contract,
             &expected_numerical,
             compass,
         )?;
+        Some(VerifiedCharacter {
+            package,
+            numerical: expected_numerical,
+            baseline_eval,
+            contextual_eval,
+        })
     } else if tray::compass(data).is_some() {
         return Err(failure(
             "Pending character input cannot supply canonical Tray 1 compass",
         ));
-    }
+    } else {
+        None
+    };
 
     let images: Vec<_> = context::image_inputs(db, snapshot)?
         .iter()
@@ -680,7 +855,16 @@ pub(super) fn verify_input(
             "Completed provider image inputs differ from the retained ordered images",
         ));
     }
-    Ok(())
+    Ok(verified)
+}
+
+pub(super) fn verify_input(
+    db: &Connection,
+    snapshot: &Snapshot,
+    call: &str,
+    attempt: &Value,
+) -> Result<()> {
+    verify_input_inner(db, snapshot, call, attempt).map(|_| ())
 }
 
 /// Reconstruct the exact prompt before attributing its projection, both on
@@ -701,9 +885,11 @@ pub(super) fn verified_supply(
     if snapshot.model.is_none() || attempt["response_completed"] != true {
         return Ok(None);
     }
-    verify_input(db, &snapshot, call, &attempt)?;
-    Ok(Some(supply_body_with_db(
-        db, &snapshot, &source, receipt, response, &attempt,
+    let Some(verified) = verify_input_inner(db, &snapshot, call, &attempt)? else {
+        return Ok(None);
+    };
+    Ok(Some(supply_body_from_verified(
+        db, &snapshot, &source, receipt, response, &attempt, verified,
     )?))
 }
 
@@ -718,6 +904,55 @@ pub(super) fn supply_body_with_db(
     response: &str,
     attempt: &Value,
 ) -> Result<Value> {
+    let compass = tray::compass(&snapshot.data).ok_or_else(|| {
+        failure("Active character receipt requires canonical Tray 1 compass")
+    })?;
+    let model = snapshot
+        .model
+        .as_deref()
+        .ok_or_else(|| failure("Active character receipt requires a model digest"))?;
+    let package = super::character_paths::package(db, model, &snapshot.actor)?;
+    let contract = FeatureContract::standard_ref();
+    let numerical = package.numerical_digest(contract).map_err(failure)?;
+    let baseline_eval = package
+        .evaluate(contract, &Appraisal::default())
+        .map_err(failure)?;
+    let contextual_eval = if compass["basis"].as_str() == Some("contextual") {
+        let weather_ref = compass["weather"]["reference"]
+            .as_str()
+            .ok_or_else(|| failure("Contextual compass missing weather reference"))?;
+        let digest = weather_ref
+            .strip_prefix("object:")
+            .ok_or_else(|| failure("Invalid contextual weather reference"))?;
+        Some(store::object::<Evaluation>(db, digest)?)
+    } else {
+        None
+    };
+    supply_body_from_verified(
+        db,
+        snapshot,
+        source,
+        receipt,
+        response,
+        attempt,
+        VerifiedCharacter {
+            package,
+            numerical,
+            baseline_eval,
+            contextual_eval,
+        },
+    )
+}
+
+fn supply_body_from_verified(
+    db: &Connection,
+    snapshot: &Snapshot,
+    source: &str,
+    receipt: &str,
+    response: &str,
+    attempt: &Value,
+    verified: VerifiedCharacter,
+) -> Result<Value> {
     let data = &snapshot.data;
     let compass = tray::compass(data).ok_or_else(|| {
         failure("Active character receipt requires canonical Tray 1 compass")
@@ -726,12 +961,13 @@ pub(super) fn supply_body_with_db(
         .model
         .as_deref()
         .ok_or_else(|| failure("Active character receipt requires a model digest"))?;
-    let package = super::character_paths::package(db, model, &snapshot.actor)?;
-    let contract = FeatureContract::standard();
-    let numerical = package.numerical_digest(&contract).map_err(failure)?;
-    let baseline_eval = package
-        .evaluate(&contract, &Appraisal::default())
-        .map_err(failure)?;
+    let VerifiedCharacter {
+        package,
+        numerical,
+        baseline_eval,
+        contextual_eval,
+    } = verified;
+    let contract = FeatureContract::standard_ref();
     let canonical_baseline_digest =
         crate::persona_model::digest(&baseline_eval).map_err(failure)?;
     let baseline_persisted: bool = {
@@ -782,44 +1018,36 @@ pub(super) fn supply_body_with_db(
         "full_forward_trace": baseline_ref
     });
 
-    let (contextual_eval, contextual_view) = if compass["basis"].as_str() == Some("contextual") {
+    let contextual_view = if let Some(eval) = contextual_eval.as_ref() {
         let weather_ref = compass["weather"]["reference"]
             .as_str()
             .ok_or_else(|| failure("Contextual compass missing weather reference"))?;
-        let digest = weather_ref
-            .strip_prefix("object:")
-            .ok_or_else(|| failure("Invalid contextual weather reference"))?;
-        let eval: Evaluation = store::object(db, digest)?;
-        let view = json!({
+        json!({
             "reference": weather_ref,
             "model": eval.model,
             "contract": eval.contract,
             "appraisal": eval.appraisal,
             "outputs": eval.inclinations(),
             "full_forward_trace": weather_ref
-        });
-        (Some(eval), view)
+        })
     } else if matches!(
         compass["weather"]["status"].as_str(),
         Some("refresh_appraisal" | "reconsideration_due")
     ) {
-        (
-            None,
-            json!({
-                "reference": compass["weather"]["reference"],
-                "changed_dependencies": compass["weather"]["changed_dependencies"],
-                "status": compass["weather"]["status"],
-                "outputs_supplied": false
-            }),
-        )
+        json!({
+            "reference": compass["weather"]["reference"],
+            "changed_dependencies": compass["weather"]["changed_dependencies"],
+            "status": compass["weather"]["status"],
+            "outputs_supplied": false
+        })
     } else {
-        (None, Value::Null)
+        Value::Null
     };
 
     let active_eval = contextual_eval.as_ref().unwrap_or(&baseline_eval);
     let character_state = crate::persona_model::projection::character_state_with_history(
         &package,
-        &contract,
+        contract,
         active_eval,
         &baseline_eval,
         contextual_eval.is_some(),

@@ -124,7 +124,7 @@ fn paint_parameter_heatmap(
 ) -> Option<String> {
     let dark = p.dark;
     let pos_ink = p.ink(TEAL);
-    let neg_ink = p.ink(theme::ACCENT);
+    let neg_ink = p.ink(p.coral);
     let scale = max_abs.max(1e-6_f64);
     let n_in = contract.inputs.len();
     let n_out = contract.outputs.len();
@@ -800,7 +800,7 @@ impl App {
                         egui::ScrollArea::both()
                             .id_salt("character-network-split")
                             .max_height(avail_h)
-                            .show(ui, |ui| self.network(ui, character, &evaluation));
+                            .show(ui, |ui| self.network(ui, character, &evaluation, avail_h));
                     },
                 );
                 ui.allocate_ui_with_layout(
@@ -841,19 +841,26 @@ impl App {
                 }
                 ui.add_space(6.0_f32);
             }
+            let avail_h = ui.available_height();
             egui::ScrollArea::both()
                 .id_salt("character-network")
-                .show(ui, |ui| self.network(ui, character, &evaluation));
+                .show(ui, |ui| self.network(ui, character, &evaluation, avail_h));
         }
     }
 
-    fn network(&self, ui: &mut Ui, character: &data::Character, evaluation: &Evaluation) {
+    fn network(
+        &self,
+        ui: &mut Ui,
+        character: &data::Character,
+        evaluation: &Evaluation,
+        avail_h: f32,
+    ) {
         let contract = fast_contract();
         let palette = theme::palette(ui);
         let dark = palette.dark;
         let sw_gl = design::is_software_gl();
         let pos_ink = palette.ink(TEAL);
-        let neg_ink = palette.ink(theme::ACCENT);
+        let neg_ink = palette.ink(palette.coral);
         let hidden_ink = palette.ink(PURPLE);
         let person_ink = palette.ink(self.color(&self.persona));
         let vad_rose_ink = palette.ink(VAD_WARM_ROSE);
@@ -898,27 +905,42 @@ impl App {
 
         let hidden_count = character.model.hidden_units;
         let medallion_r: f32 = if hidden_count > 9 { 18.0_f32 } else { 21.0_f32 };
-        let header_h = 76.0_f32;
-        let footer_h = 30.0_f32;
-        let row_step = 25.5_f32;
-        let group_gap = if !sit_indices.is_empty() && !vad_indices.is_empty() {
-            34.0_f32
+        let has_both_groups = !sit_indices.is_empty() && !vad_indices.is_empty();
+        let in_intervals = (sit_indices.len().saturating_sub(1)
+            + vad_indices.len().saturating_sub(1)) as f32;
+        let (header_h, footer_h, group_gap, row_step, body_min) = if avail_h >= 460.0_f32 {
+            let hh = if avail_h < 560.0_f32 { 64.0_f32 } else { 72.0_f32 };
+            let fh = 26.0_f32;
+            let gg = if has_both_groups {
+                if avail_h < 560.0_f32 { 25.0_f32 } else { 30.0_f32 }
+            } else {
+                0.0_f32
+            };
+            let target_body = (avail_h - hh - fh - 4.0_f32).max(340.0_f32);
+            let step = if in_intervals > 0.0_f32 {
+                ((target_body - gg) / in_intervals).clamp(19.5_f32, 25.5_f32)
+            } else {
+                25.5_f32
+            };
+            (hh, fh, gg, step, target_body.min(442.0_f32))
         } else {
-            0.0_f32
+            let gg = if has_both_groups { 34.0_f32 } else { 0.0_f32 };
+            (76.0_f32, 30.0_f32, gg, 25.5_f32, 442.0_f32)
         };
         let sit_span = sit_indices.len().saturating_sub(1) as f32 * row_step;
         let vad_span = vad_indices.len().saturating_sub(1) as f32 * row_step;
         let input_total_span = sit_span + group_gap + vad_span;
         let hidden_needed = if hidden_count > 0 {
-            hidden_count as f32 * (medallion_r * 2.0_f32 + 24.0_f32)
+            hidden_count as f32 * (medallion_r * 2.0_f32 + 18.0_f32)
         } else {
             0.0_f32
         };
-        let output_needed = contract.outputs.len().saturating_sub(1) as f32 * 36.0_f32;
+        let out_step = (row_step * 1.40_f32).clamp(26.0_f32, 36.0_f32);
+        let output_needed = contract.outputs.len().saturating_sub(1) as f32 * out_step;
         let body_span = input_total_span
             .max(hidden_needed)
             .max(output_needed)
-            .max(442.0_f32);
+            .max(body_min);
         let height = header_h + body_span + footer_h;
         let width = ui.available_width().max(540.0_f32);
 
@@ -1208,11 +1230,12 @@ impl App {
             None
         };
 
+        let input_hit_half = (row_step * 0.45_f32).min(11.0_f32);
         for (i, axis) in contract.inputs.iter().enumerate() {
             let pos = input_pos[i];
             let hit = egui::Rect::from_min_max(
-                egui::pos2(rect.left() + 8.0_f32, pos.y - 11.0_f32),
-                egui::pos2(pos.x + 8.0_f32, pos.y + 11.0_f32),
+                egui::pos2(rect.left() + 8.0_f32, pos.y - input_hit_half),
+                egui::pos2(pos.x + 8.0_f32, pos.y + input_hit_half),
             );
             let resp = ui
                 .interact(hit, ui.id().with(("cathedral-input", i)), egui::Sense::click())
@@ -1773,10 +1796,11 @@ impl App {
                 .hairline
                 .gamma_multiply(if dark { 0.55_f32 } else { 0.70_f32 }),
         );
-        let rail_bot = rect.bottom() - 26.0_f32;
+        let rail_top = rect.top() + (header_h - 14.0_f32).max(48.0_f32);
+        let rail_bot = rect.bottom() - footer_h + 2.0_f32;
         for x in [left, right] {
             p.line_segment(
-                [egui::pos2(x, rect.top() + 53.0_f32), egui::pos2(x, rail_bot)],
+                [egui::pos2(x, rail_top), egui::pos2(x, rail_bot)],
                 rail_stroke,
             );
         }
@@ -1784,7 +1808,7 @@ impl App {
         if hidden_count > 0 {
             p.line_segment(
                 [
-                    egui::pos2(mid, rect.top() + 53.0_f32),
+                    egui::pos2(mid, rail_top),
                     egui::pos2(mid, rail_bot),
                 ],
                 rail_stroke,
@@ -1792,6 +1816,8 @@ impl App {
         }
 
         // Column headers (galley-truncated to stay inside responsive column insets)
+        let hdr_row1_y = rect.top() + if header_h < 70.0_f32 { 27.0_f32 } else { 30.0_f32 };
+        let hdr_row2_y = rect.top() + if header_h < 70.0_f32 { 40.0_f32 } else { 43.5_f32 };
         let active_hidden_count = (0..hidden_count)
             .filter(|&i| evaluation.hidden.get(i).copied().unwrap_or(0.0_f64) > 1e-6_f64)
             .count();
@@ -1807,26 +1833,59 @@ impl App {
         );
         let lh_sz = left_hdr_g.size();
         p.galley(
-            egui::pos2(left - 8.0_f32 - lh_sz.x, rect.top() + 30.0_f32 - lh_sz.y * 0.5_f32),
+            egui::pos2(left - 8.0_f32 - lh_sz.x, hdr_row1_y - lh_sz.y * 0.5_f32),
             left_hdr_g,
             palette.muted,
         );
+        // Painter-drawn vector port legend (zero corrupted Unicode glyphs!)
+        {
+            let leg_font = FontId::monospace(9.5_f32);
+            let leg_col = palette.muted;
+            let mut rx = left - 8.0_f32;
+            // Right-to-left: [dashed circle] k=0  [bullseye] k=1  [solid dot] val
+            let g_k0 = p.layout_no_wrap("k=0".to_owned(), leg_font.clone(), leg_col);
+            let w_k0 = g_k0.size().x;
+            p.galley(egui::pos2(rx - w_k0, hdr_row2_y - g_k0.size().y * 0.5_f32), g_k0, leg_col);
+            rx -= w_k0 + 5.5_f32;
+            widgets::paint_dashed_circle(
+                &p,
+                egui::pos2(rx, hdr_row2_y),
+                2.8_f32,
+                Stroke::new(0.95_f32, leg_col),
+                6,
+            );
+            rx -= 10.0_f32;
+
+            let g_k1 = p.layout_no_wrap("k=1".to_owned(), leg_font.clone(), leg_col);
+            let w_k1 = g_k1.size().x;
+            p.galley(egui::pos2(rx - w_k1, hdr_row2_y - g_k1.size().y * 0.5_f32), g_k1, leg_col);
+            rx -= w_k1 + 5.5_f32;
+            let k1_c = egui::pos2(rx, hdr_row2_y);
+            p.circle_stroke(k1_c, 3.0_f32, Stroke::new(1.25_f32, pos_ink));
+            p.circle_filled(k1_c, 1.25_f32, pos_ink);
+            rx -= 10.0_f32;
+
+            let g_val = p.layout_no_wrap("val".to_owned(), leg_font, leg_col);
+            let w_val = g_val.size().x;
+            if rx - w_val - 9.0_f32 >= rect.left() + 8.0_f32 {
+                p.galley(
+                    egui::pos2(rx - w_val, hdr_row2_y - g_val.size().y * 0.5_f32),
+                    g_val,
+                    leg_col,
+                );
+                rx -= w_val + 5.5_f32;
+                p.circle_filled(egui::pos2(rx, hdr_row2_y), 2.8_f32, pos_ink);
+            }
+        }
         p.text(
-            egui::pos2(left - 8.0_f32, rect.top() + 43.5_f32),
-            egui::Align2::RIGHT_CENTER,
-            "● val  ◎ k=1  ○ k=0",
-            FontId::proportional(10.0_f32),
-            palette.muted,
-        );
-        p.text(
-            egui::pos2(mid, rect.top() + 30.0_f32),
+            egui::pos2(mid, hdr_row1_y),
             egui::Align2::CENTER_CENTER,
             "CLIMATE · U, c (ReLU)",
             FontId::monospace(10.5_f32),
             palette.muted,
         );
         p.text(
-            egui::pos2(mid, rect.top() + 43.5_f32),
+            egui::pos2(mid, hdr_row2_y),
             egui::Align2::CENTER_CENTER,
             if hidden_count == 0 {
                 "direct linear only".to_owned()
@@ -1854,31 +1913,31 @@ impl App {
         );
         let rh_sz = right_hdr_g.size();
         p.galley(
-            egui::pos2(right + 12.0_f32, rect.top() + 30.0_f32 - rh_sz.y * 0.5_f32),
+            egui::pos2(right + 12.0_f32, hdr_row1_y - rh_sz.y * 0.5_f32),
             right_hdr_g,
             palette.muted,
         );
         p.text(
-            egui::pos2(right + 12.0_f32, rect.top() + 43.5_f32),
+            egui::pos2(right + 12.0_f32, hdr_row2_y),
             egui::Align2::LEFT_CENTER,
             "−1 … +1 output",
             FontId::proportional(10.0_f32),
             palette.muted,
         );
 
-        // Situational vs AFFECT · VAD grouping headers (SITUATIONAL sits cleanly below ● value ○ known and above Uncertainty)
+        // Situational vs AFFECT · VAD grouping headers (SITUATIONAL sits cleanly below port legend and above Uncertainty)
         if !sit_indices.is_empty() {
-            let sit_hdr_y = (input_y0 - 16.0_f32).max(rect.top() + 59.0_f32);
+            let sit_hdr_y = (input_y0 - (row_step * 0.58_f32).min(15.0_f32)).max(rail_top + 4.0_f32);
             p.text(
                 egui::pos2(rect.left() + 14.0_f32, sit_hdr_y),
                 egui::Align2::LEFT_CENTER,
                 "SITUATIONAL",
-                FontId::monospace(10.0_f32),
+                FontId::monospace(9.8_f32),
                 palette.muted,
             );
         }
         if !vad_indices.is_empty() {
-            let divider_y = vad_y0 - 22.0_f32;
+            let divider_y = vad_y0 - group_gap * 0.65_f32;
             p.line_segment(
                 [
                     egui::pos2(rect.left() + 12.0_f32, divider_y),
@@ -1887,14 +1946,14 @@ impl App {
                 Stroke::new(0.85_f32, palette.hairline),
             );
             p.text(
-                egui::pos2(rect.left() + 14.0_f32, vad_y0 - 13.0_f32),
+                egui::pos2(rect.left() + 14.0_f32, vad_y0 - group_gap * 0.36_f32),
                 egui::Align2::LEFT_CENTER,
                 "AFFECT · VAD",
-                FontId::monospace(10.0_f32),
+                FontId::monospace(9.8_f32),
                 vad_rose_ink,
             );
-            let vad_top_y = vad_y0 - 6.0_f32;
-            let vad_bot_y = vad_y0 + vad_span + 6.0_f32;
+            let vad_top_y = vad_y0 - 5.0_f32;
+            let vad_bot_y = vad_y0 + vad_span + 5.0_f32;
             p.line_segment(
                 [
                     egui::pos2(rect.left() + 10.0_f32, vad_top_y),
@@ -1959,18 +2018,14 @@ impl App {
                 };
                 floor + (0.94_f32 - floor) * energy
             } else {
-                // Dormant Baseline wires scaled by |w| / max_abs so +w (teal) vs −w (coral) & strength are immediately legible
+                // Power-curve dormant alpha so weak fibers recede cleanly while hero weights pop (+w teal vs −w coral)
                 let w_norm = (e.weight.abs() / geom.max_edge_weight).clamp(0.0_f64, 1.0_f64) as f32;
+                let mag = w_norm.powf(1.35_f32);
+                let base_alpha = 0.14_f32 + 0.56_f32 * mag;
                 if e.tensor == Tensor::Direct {
-                    if dark {
-                        0.36_f32 + 0.19_f32 * w_norm
-                    } else {
-                        0.38_f32 + 0.22_f32 * w_norm
-                    }
-                } else if dark {
-                    0.38_f32 + 0.22_f32 * w_norm
+                    base_alpha * 0.92_f32
                 } else {
-                    0.42_f32 + 0.24_f32 * w_norm
+                    base_alpha
                 }
             };
 
@@ -2144,9 +2199,21 @@ impl App {
                     p.circle_stroke(known_port, 2.8_f32, Stroke::new(1.35_f32, port_col_eff));
                 }
             } else {
-                // Untested Ignorance (0.00, known=0): hollow muted ports
-                p.circle_stroke(val_port, 2.7_f32, Stroke::new(0.95_f32, port_col_eff));
-                p.circle_stroke(known_port, 2.5_f32, Stroke::new(0.9_f32, port_col_eff));
+                // Untested Ignorance (0.00, known=0): hollow dashed rings (distinct from solid Checked Neutral k=1)
+                widgets::paint_dashed_circle(
+                    &p,
+                    val_port,
+                    2.9_f32,
+                    Stroke::new(0.95_f32, port_col_eff),
+                    6,
+                );
+                widgets::paint_dashed_circle(
+                    &p,
+                    known_port,
+                    2.7_f32,
+                    Stroke::new(0.9_f32, port_col_eff),
+                    6,
+                );
             }
 
             let label_col = if is_primary {
@@ -2168,11 +2235,11 @@ impl App {
                     p.text(
                         pos - egui::vec2(10.0_f32, 0.0_f32),
                         egui::Align2::RIGHT_CENTER,
-                        "0.00 k=1",
+                        "0.00 · k=1",
                         FontId::monospace(9.5_f32),
                         val_txt_col,
                     );
-                    pos.x - 62.0_f32
+                    pos.x - 66.0_f32
                 } else {
                     p.text(
                         pos - egui::vec2(10.0_f32, 0.0_f32),
@@ -2547,7 +2614,7 @@ impl App {
             let mut placed: Vec<(egui::Pos2, f32)> = Vec::with_capacity(pill_edges.len());
             for (ei, e) in pill_edges {
                 let sig = signals[ei];
-                let raw_col = if e.weight >= 0.0_f64 { TEAL } else { theme::ACCENT };
+                let raw_col = if e.weight >= 0.0_f64 { TEAL } else { palette.coral };
                 let col_border = if e.weight >= 0.0_f64 { pos_ink } else { neg_ink };
                 let col_text = palette.ink_on(raw_col, pill_bg);
                 let is_live = sig.abs() >= 0.01_f64;
@@ -2746,7 +2813,7 @@ impl App {
         let dark = p.dark;
         let contract = fast_contract();
         let pos_ink = p.ink(TEAL);
-        let neg_ink = p.ink(theme::ACCENT);
+        let neg_ink = p.ink(p.coral);
         let amber_ink = p.ink(p.amber);
 
         // Memoize base parameter rows & summary counts per model hash (zero per-frame string allocs!)

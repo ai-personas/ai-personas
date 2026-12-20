@@ -485,11 +485,13 @@ pub(super) struct Bench {
     assets_cache: Vec<CachedAsset>,
     filtered_assets_key: Option<((u64, usize), String)>,
     filtered_assets: Vec<usize>,
+    had_focus_prev_frame: bool,
 }
 
 impl Bench {
     pub fn mount(&mut self, reference: &str, path: &str) {
         self.open = true;
+        self.had_focus_prev_frame = false;
         self.tab = Tab::Run;
         let name = Path::new(path)
             .file_name()
@@ -499,6 +501,7 @@ impl Bench {
     }
     pub fn locate(&mut self, reference: String) -> Command {
         self.open = true;
+        self.had_focus_prev_frame = false;
         self.tab = Tab::History;
         self.filter = reference.clone();
         self.page_reference = Some(reference.clone());
@@ -592,6 +595,7 @@ impl Bench {
             self.local = path.to_string_lossy().into_owned();
         }
         if !self.open {
+            self.had_focus_prev_frame = false;
             return;
         }
         let mut open = true;
@@ -609,9 +613,9 @@ impl Bench {
             && !app.workspace_find.open
             && !operator_desk_open
             && !self.file_picker.is_busy();
-        let subtitle = format!("Operator · {}", app.operator);
+        let subtitle = format!("OPERATOR · {}", app.operator.to_uppercase());
         let history_count = self.history.as_ref().map(|h| h.total);
-        let spec = design::ModalSheetSpec::new("command-bench", "Command bench")
+        let mut spec = design::ModalSheetSpec::new("command-bench", "Command bench")
             .subtitle(&subtitle)
             .surface(design::ModalSurface::Panel)
             .accent(TEAL)
@@ -620,6 +624,8 @@ impl Bench {
             .close_on_scrim(can_dismiss)
             .close_on_escape(false)
             .show_esc_hint(true);
+        spec.resizable = false;
+        let mut close_clicked = false;
         design::modal_sheet(ctx, &mut open, spec, |ui| {
             let p = theme::palette(ui);
             let tabs = [
@@ -627,8 +633,7 @@ impl Bench {
                 (Tab::Install, "Install", None),
                 (Tab::History, "Receipts", history_count),
             ];
-            let tab_changed =
-                design::segmented_tabs(ui, "command-bench-tabs", &mut self.tab, &tabs, None);
+            let tab_changed = show_bench_underline_tabs(ui, &mut self.tab, &tabs, TEAL);
             if self.tab == Tab::History
                 && self.history.is_none()
                 && self.pending.is_none()
@@ -659,7 +664,25 @@ impl Bench {
             let enabled = !app.busy && self.pending.is_none();
             match self.tab {
                 Tab::History => {
-                    ui.add_enabled_ui(enabled, |ui| self.receipts(ui, app));
+                    let footer_h = 46.0_f32;
+                    let scroll_h = (ui.available_height() - footer_h).max(110.0_f32);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), scroll_h),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.add_enabled_ui(enabled, |ui| self.receipts(ui, app));
+                        },
+                    );
+                    ui.add_space(4.0_f32);
+                    design::divider_h(ui);
+                    ui.add_space(6.0_f32);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::ghost_btn(ui, "Close").clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                    });
                 }
                 Tab::Run | Tab::Install => {
                     let footer_h = 46.0_f32;
@@ -678,81 +701,121 @@ impl Bench {
                     ui.add_space(4.0_f32);
                     design::divider_h(ui);
                     ui.add_space(6.0_f32);
-                    let (primary_label, primary_valid) = match self.tab {
-                        Tab::Install => {
-                            let engine = self.engine.unwrap_or(Engine::Python);
-                            let has_src = if self.from_library {
-                                !self.retained.trim().is_empty()
-                            } else {
-                                !self.local.trim().is_empty()
-                            };
-                            ("Install command", engine != Engine::Wasi || has_src)
-                        }
-                        Tab::Run => (
-                            "Run command",
-                            !self.installations_cache.is_empty()
-                                && !self.installation.is_empty()
-                                && self.run_inputs_valid(),
-                        ),
-                        Tab::History => ("", false),
-                    };
-                    let can_submit = enabled && primary_valid;
-                    let cmd_enter = can_submit
-                        && !popup_open_before
-                        && !egui::Popup::is_any_open(ctx)
-                        && app.dialog.is_none()
-                        && !app.workspace_find.open
-                        && !operator_desk_open
-                        && ctx.memory(|m| m.top_modal_layer().is_none())
-                        && ctx.input_mut(|i| {
-                            i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                    let run_empty = self.tab == Tab::Run && self.installations_cache.is_empty();
+                    if run_empty {
+                        // Never display `[Ctrl+↵] to run` + dead `Run command` when 0 commands are installed.
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0_f32;
+                                if ui
+                                    .add_enabled_ui(enabled, |ui| {
+                                        theme::tinted_btn(ui, "Install a command →", TEAL)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    self.tab = Tab::Install;
+                                }
+                                if theme::ghost_btn(ui, "Close").clicked() {
+                                    close_clicked = true;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                "Install an engine first to unlock reproducible command runs.",
+                                            )
+                                            .size(11.5_f32)
+                                            .color(p.muted_subtle()),
+                                        );
+                                    },
+                                );
+                            });
                         });
-                    let mut trigger_submit = cmd_enter;
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0_f32;
-                            if ui
-                                .add_enabled_ui(can_submit, |ui| {
-                                    theme::primary_btn(ui, primary_label)
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                trigger_submit = true;
+                    } else {
+                        let (primary_label, primary_valid) = match self.tab {
+                            Tab::Install => {
+                                let engine = self.engine.unwrap_or(Engine::Python);
+                                let has_src = if self.from_library {
+                                    !self.retained.trim().is_empty()
+                                } else {
+                                    !self.local.trim().is_empty()
+                                };
+                                ("Install command", engine != Engine::Wasi || has_src)
                             }
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                    let submit_key = if cfg!(target_os = "macos") {
-                                        "⌘↵"
-                                    } else {
-                                        "Ctrl+↵"
-                                    };
-                                    design::paint_keycap(ui, submit_key, p);
-                                    ui.label(
-                                        RichText::new(if self.tab == Tab::Install {
-                                            "to install"
+                            Tab::Run => (
+                                "Run command",
+                                !self.installations_cache.is_empty()
+                                    && !self.installation.is_empty()
+                                    && self.run_inputs_valid(),
+                            ),
+                            Tab::History => ("", false),
+                        };
+                        let can_submit = enabled && primary_valid;
+                        let cmd_enter = can_submit
+                            && !popup_open_before
+                            && !egui::Popup::is_any_open(ctx)
+                            && app.dialog.is_none()
+                            && !app.workspace_find.open
+                            && !operator_desk_open
+                            && ctx.memory(|m| m.top_modal_layer().is_none())
+                            && ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                            });
+                        let mut trigger_submit = cmd_enter;
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0_f32;
+                                if ui
+                                    .add_enabled_ui(can_submit, |ui| {
+                                        theme::primary_btn(ui, primary_label)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    trigger_submit = true;
+                                }
+                                if theme::ghost_btn(ui, "Close").clicked() {
+                                    close_clicked = true;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                        let submit_key = if cfg!(target_os = "macos") {
+                                            "⌘↵"
                                         } else {
-                                            "to run"
-                                        })
-                                        .size(11.0_f32)
-                                        .color(p.muted),
-                                    );
-                                },
-                            );
+                                            "Ctrl+↵"
+                                        };
+                                        design::paint_keycap(ui, submit_key, p);
+                                        ui.label(
+                                            RichText::new(if self.tab == Tab::Install {
+                                                "to install"
+                                            } else {
+                                                "to run"
+                                            })
+                                            .size(11.0_f32)
+                                            .color(p.muted),
+                                        );
+                                    },
+                                );
+                            });
                         });
-                    });
-                    if trigger_submit {
-                        match self.tab {
-                            Tab::Install => self.submit_install(ui, app),
-                            Tab::Run => self.submit_run(ui, app),
-                            Tab::History => {}
+                        if trigger_submit {
+                            match self.tab {
+                                Tab::Install => self.submit_install(ui, app),
+                                Tab::Run => self.submit_run(ui, app),
+                                Tab::History => {}
+                            }
                         }
                     }
                 }
             }
         });
+        if close_clicked {
+            open = false;
+        }
         let top_fg_allows = ctx.memory(|m| {
             let areas = m.areas();
             areas
@@ -783,7 +846,9 @@ impl Bench {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             // Two-step Escape: first blurs focused input / clears active filter; second closes.
-            let had_focus = ctx.wants_keyboard_input();
+            // egui's `Focus::begin_pass` clears focus on `Key::Escape` before app code runs,
+            // so `ctx.wants_keyboard_input()` is already false on the Escape frame.
+            let had_focus = self.had_focus_prev_frame || ctx.wants_keyboard_input();
             if had_focus {
                 ctx.memory_mut(|m| {
                     if let Some(id) = m.focused() {
@@ -800,6 +865,11 @@ impl Bench {
             }
         }
         self.open &= open;
+        self.had_focus_prev_frame = self.open
+            && can_dismiss
+            && top_fg_allows
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.wants_keyboard_input();
     }
     fn submit_install(&mut self, ui: &Ui, app: &mut App) {
         let engine = self.engine.unwrap_or(Engine::Python);
@@ -1102,17 +1172,181 @@ impl Bench {
         });
         ui.add_space(4.0_f32);
         if self.installations_cache.is_empty() {
-            design::state_card(
-                ui,
-                design::StateKind::Empty,
-                "No portable commands installed",
-                "Install Python, ngspice, or a WASI module to run reproducible commands in this workspace.",
-                |ui| {
-                    if theme::tinted_btn(ui, "Choose a command to install", TEAL).clicked() {
-                        self.tab = Tab::Install;
+            let dark = ui.visuals().dark_mode;
+            let mut pick_engine: Option<Engine> = None;
+
+            // Terminal/bench empty-state intro
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(0.85_f32, p.border))
+                .corner_radius(9)
+                .inner_margin(egui::Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0_f32;
+                        let badge_fill = p.wash(TEAL);
+                        let badge_ink = p.ink_on(TEAL, badge_fill);
+                        egui::Frame::new()
+                            .fill(badge_fill)
+                            .stroke(Stroke::new(0.9_f32, p.border_for(TEAL)))
+                            .corner_radius(7)
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.label(design::mono_bold(">_", 14.0_f32).color(badge_ink));
+                            });
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0_f32;
+                            ui.label(
+                                design::semibold("No portable commands installed", 15.0_f32)
+                                    .color(p.text),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Choose a portable engine below to install into this workspace. Every execution mounts exact file revisions and seals an immutable receipt.",
+                                    )
+                                    .size(12.5_f32)
+                                    .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                });
+
+            ui.add_space(12.0_f32);
+            design::quiet_section_label(ui, "Quick-start portable engines");
+            ui.add_space(6.0_f32);
+
+            let cards: [(Engine, &str, &str, &str, Color32); 3] = [
+                (
+                    Engine::Python,
+                    "Python 3.12",
+                    "SCRIPTING & VERIFICATION",
+                    "Run deterministic Python checks, geometry calculations, parsers, and scientific plots inside an isolated runtime.",
+                    TEAL,
+                ),
+                (
+                    Engine::Ngspice,
+                    "ngspice",
+                    "CIRCUIT & WAVEFORM PHYSICS",
+                    "Simulate analog/mixed-signal schematics and return real DC/AC/transient traces bound to exact netlists.",
+                    theme::ACCENT,
+                ),
+                (
+                    Engine::Wasi,
+                    "WASI",
+                    "SANDBOXED WEBASSEMBLY",
+                    "Execute portable .wasm tools from your project or library with zero host side effects and byte-exact outputs.",
+                    PURPLE,
+                ),
+            ];
+            let wide_cards = ui.available_width() >= 560.0_f32;
+            let paint_engine_card = |ui: &mut Ui,
+                                     engine: Engine,
+                                     title: &str,
+                                     kicker: &str,
+                                     desc: &str,
+                                     tone: Color32,
+                                     picked: &mut Option<Engine>| {
+                let mut frame = egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(9)
+                    .inner_margin(egui::Margin::symmetric(13, 12))
+                    .begin(ui);
+                {
+                    let ui = &mut frame.content_ui;
+                    ui.set_min_width(ui.available_width());
+                    ui.set_min_height(132.0_f32);
+                    ui.label(design::caption(kicker, p.ink_on(tone, p.panel)));
+                    ui.add_space(3.0_f32);
+                    ui.label(design::safe_display(title, 22.0_f32, p.text));
+                    ui.add_space(4.0_f32);
+                    ui.add(
+                        egui::Label::new(RichText::new(desc).size(12.0_f32).color(p.muted)).wrap(),
+                    );
+                    ui.add_space(8.0_f32);
+                    ui.label(
+                        design::semibold("Configure & install →", 12.0_f32)
+                            .color(p.ink_on(tone, p.panel)),
+                    );
+                }
+                let card_resp = frame.allocate_space(ui);
+                let click = ui
+                    .interact(
+                        card_resp.rect,
+                        ui.id().with(("bench-quick-engine", title)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("Select {title} on the Install tab"));
+                if click.hovered() {
+                    frame.frame.fill = p
+                        .panel
+                        .lerp_to_gamma(tone, if dark { 0.10_f32 } else { 0.06_f32 });
+                    frame.frame.stroke = Stroke::new(1.2_f32, p.border_for(tone));
+                }
+                frame.paint(ui);
+                design::specimen_card_chrome(
+                    ui.painter(),
+                    card_resp.rect,
+                    9.0_f32,
+                    Some(tone),
+                    p,
+                    dark,
+                );
+                if click.clicked() {
+                    *picked = Some(engine);
+                }
+            };
+            if wide_cards {
+                ui.columns(3, |cols| {
+                    for (col, (engine, title, kicker, desc, tone)) in
+                        cols.iter_mut().zip(cards.into_iter())
+                    {
+                        paint_engine_card(col, engine, title, kicker, desc, tone, &mut pick_engine);
                     }
-                },
-            );
+                });
+            } else {
+                for (i, (engine, title, kicker, desc, tone)) in cards.into_iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(8.0_f32);
+                    }
+                    paint_engine_card(ui, engine, title, kicker, desc, tone, &mut pick_engine);
+                }
+            }
+            if let Some(engine) = pick_engine {
+                self.engine = Some(engine);
+                self.tab = Tab::Install;
+            }
+
+            // Baker's Chain provenance strip (Ch. VII)
+            ui.add_space(14.0_f32);
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(0.85_f32, p.hairline))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
+                        ui.label(design::caption("Baker's chain", p.ink_on(TEAL, p.field)));
+                        design::pill_tag(ui, "1. Install Engine", TEAL, true, false);
+                        ui.label(RichText::new("→").size(12.0_f32).color(p.muted_subtle()));
+                        design::pill_tag(
+                            ui,
+                            "2. Mount Exact File Revisions",
+                            theme::ACCENT,
+                            true,
+                            false,
+                        );
+                        ui.label(RichText::new("→").size(12.0_f32).color(p.muted_subtle()));
+                        design::pill_tag(ui, "3. Sealed Receipt · SHA-256", p.green, true, false);
+                    });
+                });
             return;
         }
         let selected_installation = &mut self.installation;
@@ -2312,4 +2546,118 @@ fn rows(ui: &mut Ui, label: &str, items: &mut Vec<String>, add: &str, hint: &str
             items.push(String::new());
         }
     });
+}
+
+fn show_bench_underline_tabs(
+    ui: &mut Ui,
+    current: &mut Tab,
+    tabs: &[(Tab, &str, Option<usize>)],
+    accent: Color32,
+) -> bool {
+    let p = theme::palette(ui);
+    let full_w = ui.available_width();
+    let mut changed = false;
+    let mut active_underline: Option<(f32, f32, f32)> = None;
+    let mut hover_underline: Option<(f32, f32, f32)> = None;
+    let row_resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0_f32;
+            let mut slots = Vec::with_capacity(tabs.len());
+            for &(tab, label, count) in tabs {
+                let text = match count {
+                    Some(n) => format!("{label} ({n})"),
+                    None => label.to_owned(),
+                };
+                let measure = egui::WidgetText::from(design::semibold(&text, 13.5_f32))
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::FontSelection::Default,
+                    );
+                let sz = egui::vec2(
+                    (measure.size().x + 6.0_f32).ceil(),
+                    (measure.size().y + 12.0_f32).ceil().max(28.0_f32),
+                );
+                let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.clicked() && *current != tab {
+                    *current = tab;
+                    changed = true;
+                    ui.ctx().request_repaint();
+                }
+                slots.push((tab, text, rect, resp));
+            }
+            for (tab, text, rect, resp) in slots {
+                let active = *current == tab;
+                let hovered = resp.hovered();
+                let focused = resp.has_focus();
+                let rich = if active {
+                    design::semibold(&text, 13.5_f32)
+                } else {
+                    design::medium(&text, 13.5_f32)
+                };
+                let galley = egui::WidgetText::from(rich).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::FontSelection::Default,
+                );
+                let fg = if active || hovered || focused {
+                    p.text
+                } else {
+                    p.muted
+                };
+                if ui.is_rect_visible(rect) {
+                    if focused {
+                        ui.painter().rect_stroke(
+                            rect.expand2(egui::vec2(3.0_f32, 0.0_f32)),
+                            4.0_f32,
+                            Stroke::new(1.25_f32, accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let gx = rect.center().x - galley.size().x * 0.5_f32;
+                    let gy = rect.top() + 4.0_f32;
+                    ui.painter().galley(egui::pos2(gx, gy), galley, fg);
+                    if active {
+                        active_underline = Some((rect.left(), rect.right(), rect.bottom()));
+                    } else if hovered {
+                        hover_underline = Some((rect.left(), rect.right(), rect.bottom()));
+                    }
+                }
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        ui.is_enabled(),
+                        active,
+                        text.as_str(),
+                    )
+                });
+            }
+        })
+        .response;
+    let track_y = row_resp.rect.bottom();
+    let track_right = (row_resp.rect.left() + full_w).max(row_resp.rect.right());
+    ui.painter().line_segment(
+        [
+            egui::pos2(row_resp.rect.left(), track_y),
+            egui::pos2(track_right, track_y),
+        ],
+        Stroke::new(1.0_f32, p.hairline),
+    );
+    if let Some((x0, x1, y)) = hover_underline {
+        ui.painter().line_segment(
+            [egui::pos2(x0, y - 0.5_f32), egui::pos2(x1, y - 0.5_f32)],
+            Stroke::new(2.0_f32, p.border),
+        );
+    }
+    if let Some((x0, x1, y)) = active_underline {
+        ui.painter().line_segment(
+            [egui::pos2(x0, y - 0.5_f32), egui::pos2(x1, y - 0.5_f32)],
+            Stroke::new(2.0_f32, p.ink(accent)),
+        );
+    }
+    ui.add_space(6.0_f32);
+    changed
 }

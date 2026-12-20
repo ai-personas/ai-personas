@@ -343,6 +343,9 @@ impl LoadedAtlasModels {
         } else {
             now.origin.clone()
         };
+        let origin_conflict = !matches!(seed.origin, PersonaOrigin::FreshSeed)
+            && !matches!(now.origin, PersonaOrigin::FreshSeed)
+            && seed.origin != now.origin;
         let imported_compass = match &seed.origin {
             PersonaOrigin::ImportedCompass {
                 package_digest,
@@ -362,6 +365,7 @@ impl LoadedAtlasModels {
         if row.version_head_digest.as_deref() != Some(row.head_digest.as_str())
             || now.id != row.id
             || seed.id != row.id
+            || origin_conflict
             || !valid_seed_state
             || seed.seed != now.seed
             || seed.seed_author != now.seed_author

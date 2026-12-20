@@ -192,11 +192,10 @@ fn refs(value: &Value) -> BTreeSet<String> {
         .collect()
 }
 fn version_order(db: &Connection, r: &store::Reference) -> Result<i64> {
-    Ok(db.query_row(
+    let mut stmt = db.prepare_cached(
         "SELECT rowid FROM versions WHERE kind=?1 AND id=?2 AND revision=?3",
-        params![r.kind, r.id, r.revision],
-        |row| row.get(0),
-    )?)
+    )?;
+    Ok(stmt.query_row(params![r.kind, r.id, r.revision], |row| row.get(0))?)
 }
 
 fn target(
@@ -300,17 +299,28 @@ fn collect_observed_artifact_reads(
     // 2. Scan this actor's accepted snapshots in this work plus the current decision's
     //    snapshot for genuine byte observations (never unopened handles, metadata-only
     //    leads, context_recovery manifests, or auto-truncated previews).
-    let mut stmt = db.prepare_cached(
-        "SELECT snapshot FROM invocations
-         WHERE work=?1 AND actor=?2 AND (state='accepted' OR id=?3)
-         ORDER BY rowid",
-    )?;
-    let snap_digests: Vec<String> = stmt
-        .query_map(params![work, actor, call], |r| r.get::<_, String>(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let snap_digests: Vec<String> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT rowid, snapshot FROM invocations
+             WHERE work=?1 AND actor=?2 AND state='accepted'
+             UNION
+             SELECT rowid, snapshot FROM invocations
+             WHERE id=?3 AND work=?1 AND actor=?2
+             ORDER BY 1",
+        )?;
+        let collected = stmt
+            .query_map(params![work, actor, call], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    };
 
     for digest in snap_digests {
-        let snap: Value = store::object(db, &digest)?;
+        // Read raw snapshot root bytes directly without rehydrating `data_refs`:
+        // only inline `model`, `tray_4_receipt.context_recovery`,
+        // `tray_3_chosen_pages.selected_resources`, and `tray_2_commission.new_events`
+        // are inspected here.
+        let raw = store::bytes_arc(db, &digest)?;
+        let snap: Value = serde_json::from_slice(&raw)?;
         if snap["model"].is_null() {
             continue;
         }

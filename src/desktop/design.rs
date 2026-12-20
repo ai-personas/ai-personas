@@ -45,9 +45,9 @@ fn is_editorial_latin(c: char) -> bool {
         )
 }
 
-fn is_display_safe(text: &str) -> bool {
+pub fn is_display_safe(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.starts_with(['$', '~', '+', '-']) {
+    if trimmed.is_empty() || trimmed.starts_with(['$', '~', '+', '-']) {
         return false;
     }
 
@@ -58,9 +58,12 @@ fn is_display_safe(text: &str) -> bool {
     let mut run_len = 0usize;
     let mut run_has_digit = false;
     let mut run_has_alpha = false;
-    let bytes = text.as_bytes();
+    let mut token_hyphens = 0usize;
+    let mut token_has_digit = false;
+    let mut token_has_upper = false;
+    let bytes = trimmed.as_bytes();
 
-    for (i, ch) in text.char_indices() {
+    for (i, ch) in trimmed.char_indices() {
         if !is_editorial_latin(ch) {
             return false;
         }
@@ -81,17 +84,29 @@ fn is_display_safe(text: &str) -> bool {
         }
 
         if ch.is_ascii_whitespace() {
+            if token_hyphens > 0
+                && (token_has_digit || (token_hyphens >= 2 && !token_has_upper))
+            {
+                return false;
+            }
             has_whitespace = true;
+            token_hyphens = 0;
+            token_has_digit = false;
+            token_has_upper = false;
             continue;
         }
         non_ws_chars += 1;
         if ch.is_ascii_digit() {
             digit_chars += 1;
+            token_has_digit = true;
+        }
+        if ch.is_uppercase() {
+            token_has_upper = true;
         }
 
         match ch {
             '`' | '{' | '}' | '[' | ']' | '<' | '>' | '\\' | '|' | '~' | '^' | ';' | '%' | '/'
-            | '@' | '=' | '(' => {
+            | '@' | '=' | '(' | ')' => {
                 return false;
             }
             '_' => {
@@ -106,7 +121,7 @@ fn is_display_safe(text: &str) -> bool {
                 }
             }
             '#' => {
-                if text[i + 1..]
+                if trimmed[i + 1..]
                     .bytes()
                     .take_while(u8::is_ascii_hexdigit)
                     .count()
@@ -124,15 +139,30 @@ fn is_display_safe(text: &str) -> bool {
                 if bytes.get(i + 1) == Some(&b'>') {
                     return false;
                 }
+                if bytes.get(i + 1) == Some(&b'-')
+                    && ((i > 0 && bytes[i - 1].is_ascii_alphanumeric())
+                        || bytes.get(i + 2).is_some_and(u8::is_ascii_alphanumeric))
+                {
+                    return false;
+                }
                 if i > 0
                     && i + 1 < bytes.len()
                     && bytes[i - 1].is_ascii_alphanumeric()
                     && bytes[i + 1].is_ascii_alphanumeric()
                 {
-                    return false;
+                    token_hyphens += 1;
                 }
             }
             _ => {}
+        }
+    }
+
+    if token_hyphens > 0 {
+        if token_has_digit || (token_hyphens >= 2 && !token_has_upper) {
+            return false;
+        }
+        if !has_whitespace && !token_has_upper {
+            return false;
         }
     }
 
@@ -146,7 +176,7 @@ fn is_display_safe(text: &str) -> bool {
 }
 
 fn safe_display_inner(text: String, size: f32, color: Color32) -> RichText {
-    if size >= 22.0_f32 && is_display_safe(&text) {
+    if size.is_finite() && size >= 22.0_f32 && is_display_safe(&text) {
         rich_with_font(text, size, theme::font_display()).color(color)
     } else {
         let fallback_size = if size.is_finite() {
@@ -166,7 +196,7 @@ pub fn safe_display(text: impl Into<String>, size: f32, color: egui::Color32) ->
 }
 
 fn safe_display_italic_inner(text: String, size: f32, color: Color32) -> RichText {
-    if size >= 18.0_f32 && is_display_safe(&text) {
+    if size.is_finite() && size >= 18.0_f32 && is_display_safe(&text) {
         display_italic(text, size).color(color)
     } else {
         let fallback_size = if size.is_finite() {
@@ -186,6 +216,65 @@ pub fn safe_display_italic(
     color: Color32,
 ) -> RichText {
     safe_display_italic_inner(text.into(), size, color)
+}
+
+fn safe_display_serif_inner(text: String, size: f32, color: Color32) -> RichText {
+    if size.is_finite() && size >= 18.0_f32 && is_display_safe(&text) {
+        rich_with_font(text, size, theme::font_display()).color(color)
+    } else {
+        let fallback_size = if size.is_finite() {
+            (size * 0.88_f32).clamp(13.0_f32, size.max(13.0_f32))
+        } else {
+            13.0_f32
+        };
+        semibold(text, fallback_size).color(color)
+    }
+}
+
+/// Editorial display serif (`Instrument Serif`) for clean Latin headings and names
+/// down to `18pt`, gracefully falling back to Inter SemiBold below `18pt` or for
+/// non-Latin, slug/path/hash, or telemetry strings.
+pub fn safe_display_serif(
+    text: impl Into<String>,
+    size: f32,
+    color: Color32,
+) -> RichText {
+    safe_display_serif_inner(text.into(), size, color)
+}
+
+/// Resolve an editorial italic `FontId` (`Instrument Serif Italic` at `>= 14pt` for
+/// clean Latin prose, gracefully falling back to `Inter Italic` otherwise).
+pub fn display_italic_font_for(text: &str, size: f32) -> FontId {
+    if size.is_finite() && size >= 14.0_f32 && (text.trim().is_empty() || is_display_safe(text)) {
+        FontId::new(size, theme::font_display_italic())
+    } else {
+        let fallback_size = if !size.is_finite() {
+            13.0_f32
+        } else if size >= 14.0_f32 {
+            (size * 0.88_f32).clamp(12.5_f32, size)
+        } else {
+            size.max(10.0_f32)
+        };
+        FontId::new(fallback_size, theme::font_italic())
+    }
+}
+
+/// Asymmetric organic breath curve in `[0.0, 1.0]` with a brisk `38%` smoothstep inhale
+/// followed by a calm `62%` smoothstep exhale.
+pub fn organic_breath(time: f64, period_secs: f64, phase: f64) -> f32 {
+    if !time.is_finite() || !period_secs.is_finite() || period_secs <= 0.0_f64 {
+        return 0.0_f32;
+    }
+    let offset = if phase.is_finite() { phase } else { 0.0_f64 };
+    let u = ((time / period_secs) + offset).rem_euclid(1.0_f64) as f32;
+    const INHALE: f32 = 0.38_f32;
+    if u < INHALE {
+        let t = (u / INHALE).clamp(0.0_f32, 1.0_f32);
+        (t * t * (3.0_f32 - 2.0_f32 * t)).clamp(0.0_f32, 1.0_f32)
+    } else {
+        let t = ((u - INHALE) / (1.0_f32 - INHALE)).clamp(0.0_f32, 1.0_f32);
+        (1.0_f32 - t * t * (3.0_f32 - 2.0_f32 * t)).clamp(0.0_f32, 1.0_f32)
+    }
 }
 
 pub fn caption(text: &str, color: Color32) -> RichText {
@@ -316,6 +405,28 @@ pub const CANONICAL_AXES: [&str; 12] = [
     "detail",
 ];
 
+/// Outer frame geometry for [`persona_sigil`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SigilHousing {
+    /// Classic recessed optical squircle housing (default; backward-compatible for compact/micro sigils).
+    #[default]
+    Squircle,
+    /// Un-caged circular horological medallion with outer breathing VAD aura and exposed bezel.
+    Medallion,
+}
+
+/// Live embodied cognitive/communicative posture rendered inside [`persona_sigil`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SigilFocus {
+    /// Neutral / quiet / observing posture.
+    #[default]
+    Calm,
+    /// Inward reflection (`thinking_self`): standing neural sine wave resonating around the core.
+    ThinkingSelf,
+    /// Outward address (`addressing_peer`): focused directional outward glow along peer/dominant vector.
+    AddressingPeer,
+}
+
 /// Generative optical-astrolabe specification for a persona sigil.
 /// When `inclinations` is `None`, the sigil renders a deterministic
 /// faceted geometric seed crystal (no monogram letters).
@@ -328,6 +439,12 @@ pub struct PersonaSigilSpec {
     pub contextual: bool,
     pub active: bool,
     pub seed: u32,
+    pub housing: SigilHousing,
+    pub focus: SigilFocus,
+    /// Optional target angle in screen radians (`-FRAC_PI_2` = 12 o'clock) for `SigilFocus::AddressingPeer`.
+    pub peer_angle: Option<f32>,
+    /// Show the miniature 12-axis Character Compass ring around the aperture (`size >= 36.0`).
+    pub compass_ring: bool,
 }
 
 impl PersonaSigilSpec {
@@ -340,7 +457,40 @@ impl PersonaSigilSpec {
             contextual: false,
             active: false,
             seed: sigil_seed(label),
+            housing: SigilHousing::Squircle,
+            focus: SigilFocus::Calm,
+            peer_angle: None,
+            compass_ring: false,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn into_medallion(mut self) -> Self {
+        self.housing = SigilHousing::Medallion;
+        self.compass_ring = true;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn thinking_self(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.focus = SigilFocus::ThinkingSelf;
+        } else if self.focus == SigilFocus::ThinkingSelf {
+            self.focus = SigilFocus::Calm;
+        }
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn addressing_peer(mut self, enabled: bool, angle_rad: Option<f32>) -> Self {
+        if enabled {
+            self.focus = SigilFocus::AddressingPeer;
+            self.peer_angle = angle_rad.filter(|a| a.is_finite());
+        } else if self.focus == SigilFocus::AddressingPeer {
+            self.focus = SigilFocus::Calm;
+            self.peer_angle = None;
+        }
+        self
     }
 }
 
@@ -393,6 +543,48 @@ fn next_prng(state: &mut u32) -> f32 {
     ((x >> 8) as f32) / 16_777_216.0_f32
 }
 
+const MESH_POOL_CAP: usize = 128;
+
+thread_local! {
+    static MESH_POOL: RefCell<Vec<Arc<egui::Mesh>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Populate a pooled `Arc<egui::Mesh>` (reusing prior-frame buffers once `epaint` drops
+/// `Shape::Mesh`) and submit it to `painter`. Zero heap allocations in steady state.
+/// Clears `vertices`/`indices` directly instead of calling `Mesh::clear()`, which drops
+/// vertex capacity in `epaint 0.33.3`.
+fn paint_pooled_mesh(
+    painter: &egui::Painter,
+    verts_hint: usize,
+    tris_hint: usize,
+    build: impl FnOnce(&mut egui::Mesh),
+) {
+    let arc_mesh = MESH_POOL.with(|pool| {
+        let mut entries = pool.borrow_mut();
+        for entry in entries.iter_mut() {
+            if let Some(mesh) = Arc::get_mut(entry) {
+                mesh.vertices.clear();
+                mesh.indices.clear();
+                mesh.texture_id = egui::TextureId::default();
+                build(mesh);
+                return Arc::clone(entry);
+            }
+        }
+        let mut fresh = egui::Mesh::default();
+        fresh.reserve_vertices(verts_hint);
+        fresh.reserve_triangles(tris_hint);
+        build(&mut fresh);
+        let arc = Arc::new(fresh);
+        if entries.len() < MESH_POOL_CAP {
+            entries.push(Arc::clone(&arc));
+        }
+        arc
+    });
+    if !arc_mesh.is_empty() {
+        painter.add(egui::Shape::mesh(arc_mesh));
+    }
+}
+
 fn paint_arc(
     painter: &egui::Painter,
     center: Pos2,
@@ -403,13 +595,25 @@ fn paint_arc(
     stroke: Stroke,
 ) {
     let steps = segments.max(2);
-    let mut pts = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let t = (i as f32) / (steps as f32);
-        let a = start_angle + (end_angle - start_angle) * t;
-        pts.push(center + egui::vec2(a.cos() * radius, a.sin() * radius));
+    let inv = 1.0_f32 / (steps as f32);
+    let span = end_angle - start_angle;
+    let mut prev = center + egui::vec2(start_angle.cos() * radius, start_angle.sin() * radius);
+    for i in 1..=steps {
+        let a = start_angle + span * ((i as f32) * inv);
+        let cur = center + egui::vec2(a.cos() * radius, a.sin() * radius);
+        painter.line_segment([prev, cur], stroke);
+        prev = cur;
     }
-    painter.add(egui::Shape::line(pts, stroke));
+}
+
+fn paint_closed_poly_stroke(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke) {
+    let n = pts.len();
+    if n < 2 {
+        return;
+    }
+    for i in 0..n {
+        painter.line_segment([pts[i], pts[(i + 1) % n]], stroke);
+    }
 }
 
 fn paint_dotted_ring(
@@ -473,6 +677,17 @@ fn crystal_facet_color(
     base.gamma_multiply(alpha)
 }
 
+fn unit_circle_trig_16() -> &'static [(f32, f32); 16] {
+    static LUT: OnceLock<[(f32, f32); 16]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let step = std::f32::consts::TAU / 16.0_f32;
+        std::array::from_fn(|k| {
+            let a = (k as f32) * step - std::f32::consts::FRAC_PI_2;
+            (a.cos(), a.sin())
+        })
+    })
+}
+
 fn vernier_trig_24() -> &'static [(f32, f32); 24] {
     static LUT: OnceLock<[(f32, f32); 24]> = OnceLock::new();
     LUT.get_or_init(|| {
@@ -493,6 +708,450 @@ fn vernier_trig_36() -> &'static [(f32, f32); 36] {
             (a.cos(), a.sin())
         })
     })
+}
+
+/// `(cos θ, sin θ, sin(6θ))` LUT for the inward standing neural sine wave.
+fn neural_wave_lut_48() -> &'static [(f32, f32, f32); 48] {
+    static LUT: OnceLock<[(f32, f32, f32); 48]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let step = std::f32::consts::TAU / 48.0_f32;
+        std::array::from_fn(|k| {
+            let phase = (k as f32) * step;
+            let a = phase - std::f32::consts::FRAC_PI_2;
+            (a.cos(), a.sin(), (6.0_f32 * phase).sin())
+        })
+    })
+}
+
+/// Organic two-peak "lub-dub" cardiac pulse in `[0.0, 1.0]`.
+/// `arousal` in `[-1.0, 1.0]` gently modulates cadence (~0.68 Hz calm to ~1.16 Hz aroused).
+fn lub_dub_pulse(time_s: f64, arousal: f32) -> f32 {
+    if !time_s.is_finite() {
+        return 0.0_f32;
+    }
+    let a = if arousal.is_finite() {
+        arousal.clamp(-1.0_f32, 1.0_f32)
+    } else {
+        0.0_f32
+    };
+    let hz = f64::from(0.92_f32 + 0.24_f32 * a);
+    let phase = (time_s * hz).rem_euclid(1.0_f64) as f32;
+    let d1 = (phase - 0.14_f32) / 0.055_f32;
+    let lub = (-0.5_f32 * d1 * d1).exp();
+    let d2 = (phase - 0.34_f32) / 0.068_f32;
+    let dub = 0.64_f32 * (-0.5_f32 * d2 * d2).exp();
+    let breath = 0.14_f32 * ((((time_s * 1.38_f64).sin() as f32) * 0.5_f32) + 0.5_f32);
+    (lub.max(dub) * 0.86_f32 + breath).clamp(0.0_f32, 1.0_f32)
+}
+
+/// Single triangle-fan radial gradient (`16` tris on `is_software_gl()`, `24` tris on HW GL).
+fn paint_radial_aura_mesh(
+    painter: &egui::Painter,
+    center: Pos2,
+    outer_r: f32,
+    inner_col: Color32,
+    sw_gl: bool,
+) {
+    if !(outer_r.is_finite() && outer_r > 1.0_f32) || inner_col.a() == 0 {
+        return;
+    }
+    let trig: &[(f32, f32)] = if sw_gl {
+        &unit_circle_trig_16()[..]
+    } else {
+        &vernier_trig_24()[..]
+    };
+    let n = trig.len();
+    paint_pooled_mesh(painter, n + 1, n, |mesh| {
+        mesh.colored_vertex(center, inner_col);
+        for &(ca, sa) in trig {
+            mesh.colored_vertex(
+                center + egui::vec2(ca * outer_r, sa * outer_r),
+                Color32::TRANSPARENT,
+            );
+        }
+        let n_u32 = n as u32;
+        for i in 0..n_u32 {
+            mesh.add_triangle(0, 1 + i, 1 + ((i + 1) % n_u32));
+        }
+    });
+}
+
+/// Watchmaker's moonphase crescent ribbon hugging the upper-left bezel (`-3π/4`).
+/// Transparent-background-safe, 0.0 Hz static when idle/asleep (`10` tris sw_gl, `18` tris HW GL).
+fn paint_moonlit_crescent(
+    painter: &egui::Painter,
+    center: Pos2,
+    inner_r: f32,
+    max_thick: f32,
+    col: Color32,
+    sw_gl: bool,
+) {
+    if !(inner_r > 2.0_f32 && max_thick > 0.4_f32) {
+        return;
+    }
+    let center_a = -2.356_194_5_f32; // -3π/4 (~10:30 o'clock)
+    let half_span = 0.72_f32;
+    let steps: usize = if sw_gl { 6 } else { 10 };
+    paint_pooled_mesh(painter, (steps + 1) * 2, steps * 2 - 2, |mesh| {
+        for i in 0..=steps {
+            let u = (i as f32) / (steps as f32);
+            let a = center_a - half_span + 2.0_f32 * half_span * u;
+            let (sa, ca) = a.sin_cos();
+            let taper = (u * std::f32::consts::PI).sin().max(0.0_f32);
+            let r_out = inner_r + max_thick * taper.powf(1.35_f32);
+            let shade = 0.22_f32 + 0.78_f32 * taper;
+            mesh.colored_vertex(
+                center + egui::vec2(ca * inner_r, sa * inner_r),
+                col.gamma_multiply(shade * 0.72_f32),
+            );
+            mesh.colored_vertex(
+                center + egui::vec2(ca * r_out, sa * r_out),
+                col.gamma_multiply(shade),
+            );
+        }
+        for i in 0..steps {
+            let v0 = (i * 2) as u32;
+            let v1 = v0 + 1;
+            let v2 = v0 + 2;
+            let v3 = v0 + 3;
+            if i == 0 {
+                mesh.add_triangle(v0, v3, v2);
+            } else if i + 1 == steps {
+                mesh.add_triangle(v0, v1, v2);
+            } else {
+                mesh.add_triangle(v0, v1, v3);
+                mesh.add_triangle(v0, v3, v2);
+            }
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+struct SigilDrawCtx {
+    center: Pos2,
+    size: f32,
+    well_r: f32,
+    color: Color32,
+    ink: Color32,
+    p: theme::Palette,
+    dark: bool,
+    sw_gl: bool,
+}
+
+/// Miniature 12-axis live Character Compass ring in `[r_in, r_out]`:
+/// tangential baseline ticks, radial live contextual needles, and signed delta glow.
+fn paint_character_compass_ring(
+    painter: &egui::Painter,
+    ctx: SigilDrawCtx,
+    r_in: f32,
+    r_out: f32,
+    live: Option<[f32; 12]>,
+    baseline: Option<[f32; 12]>,
+    contextual: bool,
+) {
+    let span = r_out - r_in;
+    if !(span >= 1.2_f32) {
+        return;
+    }
+    let p = ctx.p;
+    let r_mid = r_in + span * 0.55_f32;
+    painter.circle_stroke(
+        ctx.center,
+        r_mid,
+        Stroke::new(
+            0.6_f32,
+            p.hairline.gamma_multiply(if ctx.dark { 0.78_f32 } else { 0.68_f32 }),
+        ),
+    );
+    // Warm 12-o'clock brass index pip.
+    let north_col = if ctx.dark {
+        p.amber.lerp_to_gamma(p.text, 0.32_f32).gamma_multiply(0.85_f32)
+    } else {
+        p.ink(p.amber).gamma_multiply(0.82_f32)
+    };
+    painter.circle_filled(
+        ctx.center + egui::vec2(0.0_f32, -(r_out + 0.15_f32)),
+        (ctx.size * 0.018_f32).clamp(0.95_f32, 1.45_f32),
+        north_col,
+    );
+
+    let sanitize = |v: f32| if v.is_finite() { v.clamp(-1.0_f32, 1.0_f32) } else { 0.0_f32 };
+    let r_of = |v: f32| r_in + span * (0.12_f32 + 0.86_f32 * ((v + 1.0_f32) * 0.5_f32));
+    let trig = vernier_trig_24();
+    let tick_half = (ctx.size * 0.022_f32).clamp(1.0_f32, 1.9_f32);
+    let base_col = p.muted.gamma_multiply(if ctx.dark { 0.66_f32 } else { 0.62_f32 });
+    let pos_delta_col = if ctx.dark {
+        p.amber.lerp_to_gamma(p.teal, 0.35_f32)
+    } else {
+        p.ink(p.amber)
+    };
+    let neg_delta_col = if ctx.dark {
+        p.purple.lerp_to_gamma(p.blue, 0.45_f32)
+    } else {
+        p.ink(p.blue)
+    };
+
+    for k in 0..12 {
+        let (ca, sa) = trig[k * 2];
+        let (tx, ty) = (-sa, ca);
+
+        // Subtle spoke divider tick so all 12 axes stay legible even without inclinations.
+        let spoke_p0 = ctx.center + egui::vec2(ca * r_in, sa * r_in);
+        let spoke_p1 = ctx.center + egui::vec2(ca * (r_in + span * 0.32_f32), sa * (r_in + span * 0.32_f32));
+        painter.line_segment(
+            [spoke_p0, spoke_p1],
+            Stroke::new(0.55_f32, p.hairline.gamma_multiply(0.65_f32)),
+        );
+
+        let base_v = baseline.map(|b| sanitize(b[k]));
+        let live_v = live.map(|l| sanitize(l[k]));
+
+        if let Some(bv) = base_v {
+            let rb = r_of(bv);
+            let bc = ctx.center + egui::vec2(ca * rb, sa * rb);
+            painter.line_segment(
+                [
+                    bc - egui::vec2(tx * tick_half, ty * tick_half),
+                    bc + egui::vec2(tx * tick_half, ty * tick_half),
+                ],
+                Stroke::new(0.85_f32, base_col),
+            );
+        }
+
+        if let Some(lv) = live_v {
+            let rl = r_of(lv);
+            let delta = base_v.map_or(0.0_f32, |bv| lv - bv);
+            let shifted = contextual && delta.abs() >= 0.08_f32;
+            let shift_col = if delta >= 0.0_f32 { pos_delta_col } else { neg_delta_col };
+
+            // Signed delta glow spanning `[r_base, r_live]`.
+            if shifted {
+                if let Some(bv) = base_v {
+                    let rb = r_of(bv);
+                    let mag = ((delta.abs() - 0.08_f32) / 0.92_f32).clamp(0.18_f32, 1.0_f32);
+                    let d0 = ctx.center + egui::vec2(ca * rb, sa * rb);
+                    let d1 = ctx.center + egui::vec2(ca * rl, sa * rl);
+                    if !ctx.sw_gl {
+                        painter.line_segment(
+                            [d0, d1],
+                            Stroke::new(
+                                2.2_f32 + 1.3_f32 * mag,
+                                shift_col.gamma_multiply(0.28_f32 * mag),
+                            ),
+                        );
+                    }
+                    painter.line_segment(
+                        [d0, d1],
+                        Stroke::new(1.25_f32, shift_col.gamma_multiply(0.88_f32)),
+                    );
+                }
+            }
+
+            // Live contextual radial needle from inner lip to `rl`.
+            let needle_col = if shifted {
+                shift_col.gamma_multiply(0.92_f32)
+            } else if ctx.dark {
+                ctx.color.lerp_to_gamma(p.text, 0.25_f32).gamma_multiply(0.76_f32)
+            } else {
+                ctx.ink.gamma_multiply(0.76_f32)
+            };
+            let n0 = ctx.center + egui::vec2(ca * r_in, sa * r_in);
+            let n1 = ctx.center + egui::vec2(ca * rl, sa * rl);
+            painter.line_segment(
+                [n0, n1],
+                Stroke::new(if shifted { 1.2_f32 } else { 0.95_f32 }, needle_col),
+            );
+
+            // Jewel needle tip pip (plus halo on shifted axes at hardware GL).
+            if ctx.size >= 46.0_f32 || shifted {
+                if shifted && !ctx.sw_gl {
+                    let mag = ((delta.abs() - 0.08_f32) / 0.92_f32).clamp(0.20_f32, 1.0_f32);
+                    painter.circle_filled(
+                        n1,
+                        1.7_f32 + 1.1_f32 * mag,
+                        shift_col.gamma_multiply(0.28_f32 * mag),
+                    );
+                }
+                painter.circle_filled(
+                    n1,
+                    if shifted { 1.15_f32 } else { 0.85_f32 },
+                    needle_col,
+                );
+            }
+        }
+    }
+}
+
+/// Inward standing 6-lobe harmonic neural sine wave for `SigilFocus::ThinkingSelf`.
+/// Zero heap allocations, zero runtime trig (uses `neural_wave_lut_48()`).
+fn paint_inward_neural_wave(
+    painter: &egui::Painter,
+    ctx: SigilDrawCtx,
+    osc: f32,
+    inward: f32,
+) {
+    let wave_col = if ctx.dark {
+        ctx.p.purple.lerp_to_gamma(ctx.color, 0.30_f32)
+    } else {
+        ctx.p.ink(ctx.p.purple)
+    };
+    if ctx.size < 24.0_f32 {
+        painter.circle_stroke(
+            ctx.center,
+            ctx.well_r * 0.82_f32,
+            Stroke::new(0.95_f32, wave_col.gamma_multiply(0.65_f32)),
+        );
+        return;
+    }
+    let lut = neural_wave_lut_48();
+    let stride = if ctx.sw_gl { 2 } else { 1 };
+    let r_mid = ctx.well_r * (0.83_f32 - 0.035_f32 * inward);
+    let amp = (ctx.well_r * 0.082_f32).clamp(1.1_f32, 3.8_f32);
+    let r_min = ctx.well_r * 0.62_f32;
+    let r_max = ctx.well_r * 0.94_f32;
+
+    let sample_pt = |idx: usize| -> Pos2 {
+        let (ca, sa, ws) = lut[idx];
+        let r = (r_mid + amp * ws * osc).clamp(r_min, r_max);
+        ctx.center + egui::vec2(ca * r, sa * r)
+    };
+
+    // Pass 1: soft amethyst resonance glow (skipped on software GL).
+    if !ctx.sw_gl {
+        let glow_stroke = Stroke::new(
+            if ctx.size >= 46.0_f32 { 2.5_f32 } else { 1.9_f32 },
+            wave_col.gamma_multiply(if ctx.dark { 0.22_f32 } else { 0.16_f32 }),
+        );
+        let first = sample_pt(0);
+        let mut prev = first;
+        let mut i = stride;
+        while i < 48 {
+            let cur = sample_pt(i);
+            painter.line_segment([prev, cur], glow_stroke);
+            prev = cur;
+            i += stride;
+        }
+        painter.line_segment([prev, first], glow_stroke);
+    }
+
+    // Pass 2: crisp standing neural sine filament.
+    let core_stroke = Stroke::new(
+        if ctx.size >= 46.0_f32 { 1.2_f32 } else { 0.95_f32 },
+        wave_col.gamma_multiply(if ctx.dark { 0.78_f32 } else { 0.72_f32 }),
+    );
+    let first = sample_pt(0);
+    let mut prev = first;
+    let mut i = stride;
+    while i < 48 {
+        let cur = sample_pt(i);
+        painter.line_segment([prev, cur], core_stroke);
+        prev = cur;
+        i += stride;
+    }
+    painter.line_segment([prev, first], core_stroke);
+
+    // Pass 3 (Portrait): inward resonance ticks from contracting troughs toward crystal core.
+    if ctx.size >= 46.0_f32 {
+        let tick_len = (ctx.well_r * 0.085_f32).clamp(1.3_f32, 3.4_f32);
+        let tick_stroke = Stroke::new(0.85_f32, wave_col.gamma_multiply(0.55_f32));
+        for idx in [2usize, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46] {
+            let (ca, sa, ws) = lut[idx];
+            if ws * osc < -0.22_f32 {
+                let r = (r_mid + amp * ws * osc).clamp(r_min, r_max);
+                let p0 = ctx.center + egui::vec2(ca * r, sa * r);
+                let p1 = ctx.center + egui::vec2(ca * (r - tick_len), sa * (r - tick_len));
+                painter.line_segment([p0, p1], tick_stroke);
+            }
+        }
+    }
+}
+
+/// Directional outward radial fan mesh for `SigilFocus::AddressingPeer` (`12` tris sw_gl / `20` tris HW GL).
+fn paint_outward_peer_glow_fan(
+    painter: &egui::Painter,
+    ctx: SigilDrawCtx,
+    r_in: f32,
+    r_out: f32,
+    target_angle: f32,
+    pulse: f32,
+) {
+    if !(r_out > r_in + 0.5_f32) {
+        return;
+    }
+    let beam_col = if ctx.dark {
+        ctx.color.lerp_to_gamma(ctx.p.amber, 0.38_f32)
+    } else {
+        ctx.ink.lerp_to_gamma(ctx.p.amber, 0.28_f32)
+    };
+    let half_cone = 0.62_f32;
+    let steps: usize = if ctx.sw_gl { 6 } else { 10 };
+    let base_alpha = (if ctx.dark { 0.44_f32 } else { 0.30_f32 }) * (0.72_f32 + 0.28_f32 * pulse);
+    paint_pooled_mesh(painter, (steps + 1) * 2, steps * 2, |mesh| {
+        for i in 0..=steps {
+            let u = (i as f32) / (steps as f32);
+            let a = target_angle - half_cone + 2.0_f32 * half_cone * u;
+            let (sa, ca) = a.sin_cos();
+            let falloff = (u * std::f32::consts::PI).sin().max(0.0_f32);
+            mesh.colored_vertex(
+                ctx.center + egui::vec2(ca * r_in, sa * r_in),
+                beam_col.gamma_multiply(base_alpha * falloff),
+            );
+            mesh.colored_vertex(
+                ctx.center + egui::vec2(ca * r_out, sa * r_out),
+                Color32::TRANSPARENT,
+            );
+        }
+        for i in 0..steps {
+            let v0 = (i * 2) as u32;
+            let v1 = v0 + 1;
+            let v2 = v0 + 2;
+            let v3 = v0 + 3;
+            mesh.add_triangle(v0, v1, v3);
+            mesh.add_triangle(v0, v3, v2);
+        }
+    });
+}
+
+/// Focused bezel rim beacon arc + directional pip for `SigilFocus::AddressingPeer`.
+fn paint_outward_peer_beacon(
+    painter: &egui::Painter,
+    ctx: SigilDrawCtx,
+    arc_r: f32,
+    target_angle: f32,
+    pulse: f32,
+) {
+    let beam_col = if ctx.dark {
+        ctx.color.lerp_to_gamma(ctx.p.amber, 0.44_f32)
+    } else {
+        ctx.ink.lerp_to_gamma(ctx.p.amber, 0.28_f32)
+    };
+    let gain = 0.72_f32 + 0.28_f32 * pulse;
+    paint_arc(
+        painter,
+        ctx.center,
+        arc_r,
+        target_angle - 0.42_f32,
+        target_angle + 0.42_f32,
+        if ctx.sw_gl { 8 } else { 14 },
+        Stroke::new(
+            if ctx.size >= 34.0_f32 { 1.65_f32 } else { 1.15_f32 },
+            beam_col.gamma_multiply(0.88_f32 * gain),
+        ),
+    );
+    let pip_pos = ctx.center + egui::vec2(target_angle.cos() * arc_r, target_angle.sin() * arc_r);
+    let pip_r = (ctx.size * 0.032_f32).clamp(1.1_f32, 2.2_f32);
+    if !ctx.sw_gl {
+        painter.circle_filled(pip_pos, pip_r * 1.9_f32, beam_col.gamma_multiply(0.28_f32 * gain));
+    }
+    painter.circle_filled(
+        pip_pos,
+        pip_r,
+        if ctx.dark {
+            beam_col.lerp_to_gamma(ctx.p.text, 0.45_f32)
+        } else {
+            beam_col
+        },
+    );
 }
 
 fn crystal_star_points(
@@ -527,20 +1186,12 @@ fn crystal_star_points(
 }
 
 fn vad_aura_color(valence: f32, base_color: Color32, p: theme::Palette, dark: bool) -> Color32 {
-    let warm = if dark {
-        Color32::from_rgb(246, 198, 108)
-    } else {
-        p.ink(Color32::from_rgb(176, 114, 24))
-    };
-    let cool = if dark {
-        Color32::from_rgb(112, 168, 236)
-    } else {
-        p.ink(Color32::from_rgb(56, 98, 174))
-    };
+    let warm = if dark { p.amber } else { p.ink(p.amber) };
+    let cool = if dark { p.blue } else { p.ink(p.blue) };
     let neutral = if dark {
-        base_color.lerp_to_gamma(Color32::from_rgb(236, 230, 218), 0.36_f32)
+        base_color.lerp_to_gamma(p.text, 0.30_f32)
     } else {
-        p.ink(base_color).lerp_to_gamma(Color32::from_rgb(138, 146, 142), 0.34_f32)
+        p.ink(base_color).lerp_to_gamma(p.muted, 0.28_f32)
     };
     let t = (valence.abs() * 1.15_f32).clamp(0.0_f32, 1.0_f32);
     let pole = if valence >= 0.0_f32 { warm } else { cool };
@@ -600,223 +1251,454 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
     };
     let dom_angle = std::f32::consts::TAU * (dom_idx as f32) / 12.0_f32 - std::f32::consts::FRAC_PI_2;
 
-    // Layer 1: Squircle optical housing + warm specular bevel + recessed circular aperture well.
+    let sw_gl = is_software_gl();
+    let medallion = spec.housing == SigilHousing::Medallion;
+    let target_angle = spec.peer_angle.filter(|a| a.is_finite()).unwrap_or(dom_angle);
+    let arousal_val = finite_vad.map_or(0.0_f32, |[_, a, _]| a);
+
+    // Single animation clock read & per-pass deduplicated repaint schedule — strictly 0.0 Hz
+    // when `!spec.active`, and at most ONE `calm_animation_interval(100)` request per pass
+    // regardless of how many active sigils render on screen.
+    let (pulse, wave_osc, wave_inward) = if spec.active {
+        let t = ui.input(|i| i.time);
+        {
+            static LAST_SIGIL_REPAINT_PASS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(u64::MAX);
+            let pass = ui.ctx().cumulative_pass_nr();
+            if LAST_SIGIL_REPAINT_PASS.swap(pass, std::sync::atomic::Ordering::Relaxed) != pass {
+                ui.ctx()
+                    .request_repaint_after(calm_animation_interval(100));
+            }
+        }
+        let osc = if t.is_finite() {
+            (t * 3.1_f64).cos() as f32
+        } else {
+            0.72_f32
+        };
+        (lub_dub_pulse(t, arousal_val), osc, 0.5_f32 * (1.0_f32 - osc))
+    } else {
+        (0.0_f32, 0.72_f32, 0.0_f32)
+    };
+
+    let well_r = size
+        * if medallion {
+            match lod {
+                SigilLod::Micro => 0.44_f32,
+                SigilLod::Compact => 0.38_f32,
+                SigilLod::Standard => 0.345_f32,
+                SigilLod::Portrait => 0.335_f32,
+            }
+        } else {
+            match lod {
+                SigilLod::Micro => 0.43_f32,
+                SigilLod::Compact => 0.405_f32,
+                SigilLod::Standard => 0.395_f32,
+                SigilLod::Portrait => 0.390_f32,
+            }
+        };
+    let bezel_r = if medallion {
+        size * match lod {
+            SigilLod::Micro => 0.475_f32,
+            SigilLod::Compact => 0.415_f32,
+            SigilLod::Standard | SigilLod::Portrait => 0.415_f32,
+        }
+    } else {
+        (size * 0.475_f32)
+            .min(size * 0.5_f32 - 1.45_f32)
+            .max(well_r + 0.8_f32)
+    };
+    let aura_max_r = size * 0.495_f32;
+    let dctx = SigilDrawCtx {
+        center,
+        size,
+        well_r,
+        color,
+        ink,
+        p,
+        dark,
+        sw_gl,
+    };
+
+    // Layer 0 & Layer 1: Living horological medallion housing OR classic squircle housing.
     let housing = p
         .panel
         .lerp_to_gamma(color, if dark { 0.12_f32 } else { 0.08_f32 });
-    painter.rect_filled(rect, radius, housing);
+    let plinth = p
+        .plinth
+        .lerp_to_gamma(color, if dark { 0.05_f32 } else { 0.04_f32 });
 
-    if size >= 24.0_f32 {
-        let inset = (f32::from(radius) * 0.72_f32).max(2.0_f32);
-        let x0 = rect.left() + inset;
-        let x1 = rect.right() - inset;
-        let warm_top = if dark {
-            Color32::from_rgba_unmultiplied(255, 243, 218, 46)
-        } else {
-            Color32::from_rgba_unmultiplied(255, 253, 246, 215)
-        };
-        if x1 > x0 {
-            painter.line_segment(
-                [
-                    egui::pos2(x0, rect.top() + 1.0_f32),
-                    egui::pos2(x1, rect.top() + 1.0_f32),
-                ],
-                Stroke::new(1.0_f32, warm_top),
-            );
-        }
-        // Subtle upper-right side catchlight echoing the studio keylight direction.
-        if size >= 34.0_f32 {
-            let y0 = rect.top() + inset;
-            let y1 = (rect.center().y - size * 0.05_f32).max(y0);
-            if y1 > y0 {
-                painter.line_segment(
-                    [
-                        egui::pos2(rect.right() - 1.0_f32, y0),
-                        egui::pos2(rect.right() - 1.0_f32, y1),
-                    ],
-                    Stroke::new(
-                        0.85_f32,
-                        if dark {
-                            Color32::from_rgba_unmultiplied(255, 236, 198, 30)
-                        } else {
-                            Color32::from_rgba_unmultiplied(255, 252, 244, 155)
-                        },
-                    ),
+    if medallion {
+        if size >= 22.0_f32 {
+            let aura_hue = if let Some([v, _, _]) = finite_vad {
+                vad_aura_color(v, color, p, dark)
+            } else if spec.active {
+                color.lerp_to_gamma(p.amber, 0.22_f32)
+            } else {
+                p.blue.lerp_to_gamma(p.muted, 0.48_f32)
+            };
+            if spec.active {
+                let aura_r = (bezel_r + (aura_max_r - bezel_r) * (0.62_f32 + 0.38_f32 * pulse))
+                    .min(aura_max_r);
+                let inner_alpha =
+                    (0.34_f32 + 0.28_f32 * pulse) * if dark { 1.0_f32 } else { 0.68_f32 };
+                paint_radial_aura_mesh(
+                    &painter,
+                    center,
+                    aura_r,
+                    aura_hue.gamma_multiply(inner_alpha),
+                    sw_gl,
+                );
+            } else {
+                // Hushed 0.0 Hz static aura + watchmaker's moonlit crescent when idle/asleep.
+                let aura_r = (bezel_r + (aura_max_r - bezel_r) * 0.65_f32).min(aura_max_r);
+                let inner_alpha = (if finite_vad.is_some() {
+                    0.22_f32
+                } else {
+                    0.14_f32
+                }) * if dark { 1.0_f32 } else { 0.60_f32 };
+                paint_radial_aura_mesh(
+                    &painter,
+                    center,
+                    aura_r,
+                    aura_hue.gamma_multiply(inner_alpha),
+                    sw_gl,
+                );
+                let moon_col = if dark {
+                    Color32::from_rgb(190, 210, 240).gamma_multiply(0.76_f32)
+                } else {
+                    p.muted
+                        .lerp_to_gamma(p.blue, 0.38_f32)
+                        .gamma_multiply(0.62_f32)
+                };
+                let moon_in = bezel_r + 0.45_f32;
+                let moon_thick = (size * 0.052_f32)
+                    .clamp(1.4_f32, 4.0_f32)
+                    .min((aura_max_r - moon_in).max(0.0_f32));
+                paint_moonlit_crescent(&painter, center, moon_in, moon_thick, moon_col, sw_gl);
+            }
+            if spec.focus == SigilFocus::AddressingPeer {
+                paint_outward_peer_glow_fan(
+                    &painter,
+                    dctx,
+                    well_r * 0.94_f32,
+                    aura_max_r,
+                    target_angle,
+                    pulse,
                 );
             }
         }
-    }
 
-    if size >= 20.0_f32 {
-        let mut bezel = if spec.active {
-            ink.gamma_multiply(if dark { 0.76_f32 } else { 0.66_f32 })
+        let housing_bezel = if spec.epoch == 0 {
+            p.panel
+                .lerp_to_gamma(color, if dark { 0.07_f32 } else { 0.05_f32 })
         } else {
-            housing.lerp_to_gamma(ink, if dark { 0.30_f32 } else { 0.24_f32 })
+            housing
+        };
+        painter.circle_filled(center, bezel_r, housing_bezel);
+
+        let mut bezel_stroke = if spec.active {
+            ink.lerp_to_gamma(p.amber, if dark { 0.24_f32 } else { 0.14_f32 })
+                .gamma_multiply(if dark { 0.82_f32 } else { 0.72_f32 })
+        } else {
+            housing_bezel.lerp_to_gamma(
+                if dark { p.amber } else { ink },
+                if dark { 0.32_f32 } else { 0.28_f32 },
+            )
         };
         if !spec.active && size >= 24.0_f32 {
             if let Some([v, a, _]) = finite_vad {
                 let aura_col = vad_aura_color(v, color, p, dark);
-                let glaze = (0.20_f32 + 0.18_f32 * v.abs().max(a.abs())).clamp(0.20_f32, 0.38_f32);
-                bezel = bezel.lerp_to_gamma(aura_col, glaze);
+                let glaze =
+                    (0.20_f32 + 0.18_f32 * v.abs().max(a.abs())).clamp(0.20_f32, 0.38_f32);
+                bezel_stroke = bezel_stroke.lerp_to_gamma(aura_col, glaze);
             }
         }
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0_f32, bezel),
-            egui::StrokeKind::Inside,
-        );
-    }
+        if spec.epoch == 0 {
+            // Pre-adoption dashed birth bezel visually signaling "Behind the Curtain".
+            let birth_col = bezel_stroke
+                .lerp_to_gamma(p.muted, if dark { 0.32_f32 } else { 0.38_f32 })
+                .gamma_multiply(if dark { 0.82_f32 } else { 0.78_f32 });
+            paint_dotted_ring(
+                &painter,
+                center,
+                bezel_r,
+                if size >= 46.0_f32 {
+                    32
+                } else if size >= 28.0_f32 {
+                    24
+                } else {
+                    16
+                },
+                0.50_f32,
+                Stroke::new(if size >= 34.0_f32 { 1.15_f32 } else { 0.95_f32 }, birth_col),
+            );
+        } else {
+            painter.circle_stroke(center, bezel_r, Stroke::new(1.0_f32, bezel_stroke));
+        }
 
-    let well_r = size
-        * match lod {
-            SigilLod::Micro => 0.43_f32,
-            SigilLod::Compact => 0.405_f32,
-            SigilLod::Standard => 0.395_f32,
-            SigilLod::Portrait => 0.390_f32,
-        };
-    let plinth = p
-        .plinth
-        .lerp_to_gamma(color, if dark { 0.05_f32 } else { 0.04_f32 });
-    painter.circle_filled(center, well_r, plinth);
-
-    // Outer calibration vernier bezel scale (machined watchmaker divisions outside well_r).
-    // Strictly LOD-gated at `size >= 36.0_f32` and bounded inside `radius <= 0.475 * size`.
-    if size >= 36.0_f32 {
-        let max_outer_r = (size * 0.475_f32)
-            .min(size * 0.5_f32 - 1.45_f32)
-            .max(well_r + 0.8_f32);
-        let channel_span = (max_outer_r - well_r).max(0.0_f32);
-        if channel_span >= 0.85_f32 {
-            let tick_r0 = (well_r + 0.55_f32).min(max_outer_r - 0.35_f32);
-            let cardinal_col = if dark {
+        if size >= 24.0_f32 {
+            let catch_col = if dark {
                 p.amber
-                    .lerp_to_gamma(Color32::from_rgb(248, 240, 224), 0.52_f32)
-                    .gamma_multiply(0.74_f32)
+                    .lerp_to_gamma(p.text, 0.55_f32)
+                    .gamma_multiply(if spec.epoch == 0 { 0.26_f32 } else { 0.42_f32 })
             } else {
-                p.muted
-                    .lerp_to_gamma(p.amber, 0.32_f32)
-                    .gamma_multiply(0.76_f32)
+                Color32::from_rgba_unmultiplied(
+                    255,
+                    253,
+                    246,
+                    if spec.epoch == 0 { 155 } else { 220 },
+                )
             };
-            let major_col = p
-                .muted
-                .gamma_multiply(if dark { 0.48_f32 } else { 0.50_f32 });
-            let minor_col = p
-                .hairline
-                .lerp_to_gamma(p.muted, 0.36_f32)
-                .gamma_multiply(if dark { 0.58_f32 } else { 0.56_f32 });
+            paint_arc(
+                &painter,
+                center,
+                (bezel_r - 0.6_f32).max(1.0_f32),
+                -1.35_f32,
+                -0.18_f32,
+                if sw_gl { 8 } else { 14 },
+                Stroke::new(if size >= 34.0_f32 { 1.15_f32 } else { 0.85_f32 }, catch_col),
+            );
+        }
 
-            let trig: &[(f32, f32)] = match lod {
-                SigilLod::Micro | SigilLod::Compact => &[],
-                SigilLod::Standard => &vernier_trig_24()[..],
-                SigilLod::Portrait => &vernier_trig_36()[..],
+        painter.circle_filled(center, well_r, plinth);
+    } else {
+        painter.rect_filled(rect, radius, housing);
+
+        if size >= 24.0_f32 {
+            let inset = (f32::from(radius) * 0.72_f32).max(2.0_f32);
+            let x0 = rect.left() + inset;
+            let x1 = rect.right() - inset;
+            let warm_top = if dark {
+                Color32::from_rgba_unmultiplied(255, 243, 218, 46)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 253, 246, 215)
             };
-            if lod == SigilLod::Portrait {
-                let channel_r = (well_r + channel_span * 0.52_f32).min(max_outer_r - 0.7_f32);
-                painter.circle_stroke(
-                    center,
-                    channel_r,
-                    Stroke::new(
-                        0.6_f32,
-                        p.hairline.gamma_multiply(if dark { 0.62_f32 } else { 0.54_f32 }),
-                    ),
+            if x1 > x0 {
+                painter.line_segment(
+                    [
+                        egui::pos2(x0, rect.top() + 1.0_f32),
+                        egui::pos2(x1, rect.top() + 1.0_f32),
+                    ],
+                    Stroke::new(1.0_f32, warm_top),
                 );
             }
-            if !trig.is_empty() {
-                let divisions = trig.len();
-                let cardinal_mod = divisions / 4;
-                let major_mod = divisions / 12;
-                for (k, &(ca, sa)) in trig.iter().enumerate() {
-                    let is_cardinal = k % cardinal_mod == 0;
-                    let is_major = k % major_mod == 0;
-                    let (len_frac, width, col) = if is_cardinal {
-                        (
-                            0.88_f32,
-                            if lod == SigilLod::Portrait {
-                                1.05_f32
+            // Subtle upper-right side catchlight echoing the studio keylight direction.
+            if size >= 34.0_f32 {
+                let y0 = rect.top() + inset;
+                let y1 = (rect.center().y - size * 0.05_f32).max(y0);
+                if y1 > y0 {
+                    painter.line_segment(
+                        [
+                            egui::pos2(rect.right() - 1.0_f32, y0),
+                            egui::pos2(rect.right() - 1.0_f32, y1),
+                        ],
+                        Stroke::new(
+                            0.85_f32,
+                            if dark {
+                                Color32::from_rgba_unmultiplied(255, 236, 198, 30)
                             } else {
-                                0.85_f32
+                                Color32::from_rgba_unmultiplied(255, 252, 244, 155)
                             },
-                            cardinal_col,
-                        )
-                    } else if is_major {
-                        (
-                            0.64_f32,
-                            if lod == SigilLod::Portrait {
-                                0.8_f32
-                            } else {
-                                0.7_f32
-                            },
-                            major_col,
-                        )
-                    } else {
-                        (0.40_f32, 0.6_f32, minor_col)
-                    };
-                    let tick_r1 = (tick_r0 + (max_outer_r - tick_r0) * len_frac).min(max_outer_r);
-                    if tick_r1 > tick_r0 + 0.25_f32 {
-                        let p0 = center + egui::vec2(ca * tick_r0, sa * tick_r0);
-                        let p1 = center + egui::vec2(ca * tick_r1, sa * tick_r1);
-                        painter.line_segment([p0, p1], Stroke::new(width, col));
-                    }
+                        ),
+                    );
                 }
             }
-            if lod == SigilLod::Portrait {
-                // Warm 12-o'clock index pip for instant astrolabe orientation.
-                let pip_r = (well_r + channel_span * 0.92_f32).min(max_outer_r);
-                let north = center + egui::vec2(0.0_f32, -pip_r);
-                painter.circle_filled(north, 1.05_f32, cardinal_col);
+        }
 
-                // Dominant-axis cardinal vernier ticks derived strictly from the persona's
-                // top 2 strongest `|inclination|` values for an unmistakable trait silhouette.
-                if let Some(vals) = spec.inclinations {
-                    let mut by_mag: [(usize, f32, f32); 12] = std::array::from_fn(|i| {
-                        let raw = vals[i];
-                        let clamped = if raw.is_finite() {
-                            raw.clamp(-1.0_f32, 1.0_f32)
+        if size >= 20.0_f32 {
+            let mut bezel = if spec.active {
+                ink.gamma_multiply(if dark { 0.76_f32 } else { 0.66_f32 })
+            } else {
+                housing.lerp_to_gamma(ink, if dark { 0.30_f32 } else { 0.24_f32 })
+            };
+            if !spec.active && size >= 24.0_f32 {
+                if let Some([v, a, _]) = finite_vad {
+                    let aura_col = vad_aura_color(v, color, p, dark);
+                    let glaze =
+                        (0.20_f32 + 0.18_f32 * v.abs().max(a.abs())).clamp(0.20_f32, 0.38_f32);
+                    bezel = bezel.lerp_to_gamma(aura_col, glaze);
+                }
+            }
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0_f32, bezel),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        painter.circle_filled(center, well_r, plinth);
+
+        if spec.focus == SigilFocus::AddressingPeer && size >= 22.0_f32 {
+            paint_outward_peer_glow_fan(
+                &painter,
+                dctx,
+                well_r * 0.90_f32,
+                aura_max_r,
+                target_angle,
+                pulse,
+            );
+        }
+    }
+
+    // Layer 1b: Miniature 12-axis live Character Compass ring OR legacy calibration vernier bezel.
+    if size >= 36.0_f32 {
+        if spec.compass_ring {
+            paint_character_compass_ring(
+                &painter,
+                dctx,
+                well_r + 0.65_f32,
+                bezel_r - 0.65_f32,
+                spec.inclinations,
+                spec.baseline,
+                spec.contextual,
+            );
+        } else {
+            let max_outer_r = (size * 0.475_f32)
+                .min(size * 0.5_f32 - 1.45_f32)
+                .max(well_r + 0.8_f32);
+            let channel_span = (max_outer_r - well_r).max(0.0_f32);
+            if channel_span >= 0.85_f32 {
+                let tick_r0 = (well_r + 0.55_f32).min(max_outer_r - 0.35_f32);
+                let cardinal_col = if dark {
+                    p.amber
+                        .lerp_to_gamma(Color32::from_rgb(248, 240, 224), 0.52_f32)
+                        .gamma_multiply(0.74_f32)
+                } else {
+                    p.muted
+                        .lerp_to_gamma(p.amber, 0.32_f32)
+                        .gamma_multiply(0.76_f32)
+                };
+                let major_col = p
+                    .muted
+                    .gamma_multiply(if dark { 0.48_f32 } else { 0.50_f32 });
+                let minor_col = p
+                    .hairline
+                    .lerp_to_gamma(p.muted, 0.36_f32)
+                    .gamma_multiply(if dark { 0.58_f32 } else { 0.56_f32 });
+
+                let trig: &[(f32, f32)] = match lod {
+                    SigilLod::Micro | SigilLod::Compact => &[],
+                    SigilLod::Standard => &vernier_trig_24()[..],
+                    SigilLod::Portrait => &vernier_trig_36()[..],
+                };
+                if lod == SigilLod::Portrait {
+                    let channel_r = (well_r + channel_span * 0.52_f32).min(max_outer_r - 0.7_f32);
+                    painter.circle_stroke(
+                        center,
+                        channel_r,
+                        Stroke::new(
+                            0.6_f32,
+                            p.hairline.gamma_multiply(if dark { 0.62_f32 } else { 0.54_f32 }),
+                        ),
+                    );
+                }
+                if !trig.is_empty() {
+                    let divisions = trig.len();
+                    let cardinal_mod = divisions / 4;
+                    let major_mod = divisions / 12;
+                    for (k, &(ca, sa)) in trig.iter().enumerate() {
+                        let is_cardinal = k % cardinal_mod == 0;
+                        let is_major = k % major_mod == 0;
+                        let (len_frac, width, col) = if is_cardinal {
+                            (
+                                0.88_f32,
+                                if lod == SigilLod::Portrait {
+                                    1.05_f32
+                                } else {
+                                    0.85_f32
+                                },
+                                cardinal_col,
+                            )
+                        } else if is_major {
+                            (
+                                0.64_f32,
+                                if lod == SigilLod::Portrait {
+                                    0.8_f32
+                                } else {
+                                    0.7_f32
+                                },
+                                major_col,
+                            )
                         } else {
-                            0.0_f32
+                            (0.40_f32, 0.6_f32, minor_col)
                         };
-                        (i, clamped.abs(), clamped)
-                    });
-                    by_mag.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    let trig24 = vernier_trig_24();
-                    for (rank, &(axis_idx, mag, signed_val)) in by_mag.iter().take(2).enumerate() {
-                        if mag <= 0.08_f32 {
-                            continue;
+                        let tick_r1 = (tick_r0 + (max_outer_r - tick_r0) * len_frac).min(max_outer_r);
+                        if tick_r1 > tick_r0 + 0.25_f32 {
+                            let p0 = center + egui::vec2(ca * tick_r0, sa * tick_r0);
+                            let p1 = center + egui::vec2(ca * tick_r1, sa * tick_r1);
+                            painter.line_segment([p0, p1], Stroke::new(width, col));
                         }
-                        let (ca, sa) = trig24[axis_idx * 2];
-                        let tick_col = if rank == 0 {
-                            if dark {
-                                color
-                                    .lerp_to_gamma(p.amber, 0.32_f32)
-                                    .gamma_multiply(0.92_f32)
+                    }
+                }
+                if lod == SigilLod::Portrait {
+                    // Warm 12-o'clock index pip for instant astrolabe orientation.
+                    let pip_r = (well_r + channel_span * 0.92_f32).min(max_outer_r);
+                    let north = center + egui::vec2(0.0_f32, -pip_r);
+                    painter.circle_filled(north, 1.05_f32, cardinal_col);
+
+                    // Dominant-axis cardinal vernier ticks derived strictly from the persona's
+                    // top 2 strongest `|inclination|` values for an unmistakable trait silhouette.
+                    if let Some(vals) = spec.inclinations {
+                        let mut by_mag: [(usize, f32, f32); 12] = std::array::from_fn(|i| {
+                            let raw = vals[i];
+                            let clamped = if raw.is_finite() {
+                                raw.clamp(-1.0_f32, 1.0_f32)
                             } else {
-                                ink.lerp_to_gamma(p.amber, 0.22_f32)
-                                    .gamma_multiply(0.88_f32)
+                                0.0_f32
+                            };
+                            (i, clamped.abs(), clamped)
+                        });
+                        by_mag.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        let trig24 = vernier_trig_24();
+                        for (rank, &(axis_idx, mag, signed_val)) in by_mag.iter().take(2).enumerate() {
+                            if mag <= 0.08_f32 {
+                                continue;
                             }
-                        } else if signed_val >= 0.0_f32 {
-                            ink.gamma_multiply(if dark { 0.72_f32 } else { 0.68_f32 })
-                        } else {
-                            p.muted
-                                .lerp_to_gamma(ink, 0.45_f32)
-                                .gamma_multiply(0.72_f32)
-                        };
-                        let tick_w = if rank == 0 { 1.45_f32 } else { 1.10_f32 };
-                        let r_in = (well_r + 0.25_f32).min(max_outer_r - 0.35_f32);
-                        let r_out = (r_in + (max_outer_r - r_in) * (0.72_f32 + 0.28_f32 * mag))
-                            .min(max_outer_r);
-                        if r_out > r_in + 0.25_f32 {
-                            let q0 = center + egui::vec2(ca * r_in, sa * r_in);
-                            let q1 = center + egui::vec2(ca * r_out, sa * r_out);
-                            painter.line_segment([q0, q1], Stroke::new(tick_w, tick_col));
-                            if rank == 0 {
-                                painter.circle_filled(q1, 1.15_f32, tick_col);
+                            let (ca, sa) = trig24[axis_idx * 2];
+                            let tick_col = if rank == 0 {
+                                if dark {
+                                    color
+                                        .lerp_to_gamma(p.amber, 0.32_f32)
+                                        .gamma_multiply(0.92_f32)
+                                } else {
+                                    ink.lerp_to_gamma(p.amber, 0.22_f32)
+                                        .gamma_multiply(0.88_f32)
+                                }
+                            } else if signed_val >= 0.0_f32 {
+                                ink.gamma_multiply(if dark { 0.72_f32 } else { 0.68_f32 })
+                            } else {
+                                p.muted
+                                    .lerp_to_gamma(ink, 0.45_f32)
+                                    .gamma_multiply(0.72_f32)
+                            };
+                            let tick_w = if rank == 0 { 1.45_f32 } else { 1.10_f32 };
+                            let r_in = (well_r + 0.25_f32).min(max_outer_r - 0.35_f32);
+                            let r_out = (r_in + (max_outer_r - r_in) * (0.72_f32 + 0.28_f32 * mag))
+                                .min(max_outer_r);
+                            if r_out > r_in + 0.25_f32 {
+                                let q0 = center + egui::vec2(ca * r_in, sa * r_in);
+                                let q1 = center + egui::vec2(ca * r_out, sa * r_out);
+                                painter.line_segment([q0, q1], Stroke::new(tick_w, tick_col));
+                                if rank == 0 {
+                                    painter.circle_filled(q1, 1.15_f32, tick_col);
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    if spec.focus == SigilFocus::AddressingPeer && size >= 22.0_f32 {
+        paint_outward_peer_beacon(
+            &painter,
+            dctx,
+            if medallion { bezel_r } else { well_r + 0.4_f32 },
+            target_angle,
+            pulse,
+        );
     }
 
     if size >= 22.0_f32 {
@@ -904,25 +1786,17 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
         let intensity = (0.36_f32 + 0.44_f32 * valence_mag + 0.20_f32 * arousal.abs())
             .clamp(0.30_f32, 1.0_f32);
 
-        // Soft 3-tier concentric radial emotional glow behind the crystal.
-        let r_outer = well_r * (0.90_f32 + 0.05_f32 * arousal_norm);
-        let r_mid = well_r * (0.74_f32 + 0.06_f32 * dom_norm);
-        let r_inner = well_r * 0.52_f32;
-        painter.circle_filled(
-            center,
-            r_outer,
-            aura_col.gamma_multiply(intensity * if dark { 0.11_f32 } else { 0.09_f32 }),
-        );
-        painter.circle_filled(
-            center,
-            r_mid,
-            aura_col.gamma_multiply(intensity * if dark { 0.13_f32 } else { 0.10_f32 }),
-        );
-        painter.circle_filled(
-            center,
-            r_inner,
-            aura_col.gamma_multiply(intensity * if dark { 0.10_f32 } else { 0.07_f32 }),
-        );
+        // Soft radial emotional glow behind the crystal (single pooled Mesh on squircle;
+        // medallion already renders the un-caged outer radial breathing VAD aura).
+        if !medallion {
+            paint_radial_aura_mesh(
+                &painter,
+                center,
+                well_r * (0.90_f32 + 0.05_f32 * arousal_norm),
+                aura_col.gamma_multiply(intensity * if dark { 0.30_f32 } else { 0.22_f32 }),
+                sw_gl,
+            );
+        }
 
         // Calibrated emotional corona ring (dominance modulates boundary firmness).
         let corona_r = (well_r - (size * 0.028_f32).clamp(0.85_f32, 1.8_f32)).max(1.0_f32);
@@ -976,19 +1850,15 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
         }
     }
 
-    // Calm active breathing halo (2.2 rad/s, 83ms / 12 Hz cadence — strictly 0Hz when inactive).
+    // Active lub-dub rim pulse (reuses single top-of-function clock & repaint schedule).
     if spec.active {
-        let t = ui.input(|i| i.time);
-        let phase = ((t * 2.2_f64).sin() as f32) * 0.5_f32 + 0.5_f32;
-        ui.ctx()
-            .request_repaint_after(calm_animation_interval(83));
-        let aura_alpha = (0.12_f32 + 0.16_f32 * phase) * if dark { 1.0_f32 } else { 0.80_f32 };
-        let aura_r = well_r * (0.94_f32 + 0.05_f32 * phase);
+        let aura_alpha = (0.14_f32 + 0.22_f32 * pulse) * if dark { 1.0_f32 } else { 0.80_f32 };
+        let aura_r = well_r * (0.93_f32 + 0.06_f32 * pulse);
         painter.circle_stroke(
             center,
             aura_r,
             Stroke::new(
-                if size >= 34.0_f32 { 2.4_f32 } else { 1.45_f32 },
+                if size >= 34.0_f32 { 2.2_f32 } else { 1.4_f32 },
                 ink.gamma_multiply(aura_alpha),
             ),
         );
@@ -997,9 +1867,14 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
             well_r,
             Stroke::new(
                 if size >= 34.0_f32 { 1.15_f32 } else { 0.9_f32 },
-                ink.gamma_multiply(0.28_f32 + 0.30_f32 * phase),
+                ink.gamma_multiply(0.28_f32 + 0.34_f32 * pulse),
             ),
         );
+    }
+
+    // Layer 2b: Inward standing neural sine wave when reflecting (`SigilFocus::ThinkingSelf`).
+    if spec.focus == SigilFocus::ThinkingSelf {
+        paint_inward_neural_wave(&painter, dctx, wave_osc, wave_inward);
     }
 
     // Layer 3 (under-track): Orbital Epoch Astrolabe tracks & swept growth arc (`size >= 22`).
@@ -1010,7 +1885,8 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
             SigilLod::Standard => 0.89_f32,
             SigilLod::Portrait => 0.885_f32,
         };
-    let mut epoch_pearls: Vec<(Pos2, f32, Color32, bool)> = Vec::new();
+    let mut epoch_pearls = [(Pos2::ZERO, 0.0_f32, Color32::TRANSPARENT, false); 6];
+    let mut epoch_pearl_len = 0usize;
     if size >= 22.0_f32 {
         let pearl_lead = if dark {
             color.lerp_to_gamma(Color32::from_rgb(255, 248, 234), 0.50_f32)
@@ -1045,7 +1921,10 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
                     ),
                 );
                 let pos = center + egui::vec2(dom_angle.cos() * orbit_r, dom_angle.sin() * orbit_r);
-                epoch_pearls.push((pos, base_pearl_r, pearl_lead, size >= 34.0_f32));
+                if epoch_pearl_len < epoch_pearls.len() {
+                    epoch_pearls[epoch_pearl_len] = (pos, base_pearl_r, pearl_lead, size >= 34.0_f32);
+                    epoch_pearl_len += 1;
+                }
             }
             2 => {
                 painter.circle_stroke(
@@ -1075,18 +1954,24 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
                 let p_old = center + egui::vec2(a0.cos() * orbit_r, a0.sin() * orbit_r);
                 let p_new =
                     center + egui::vec2(dom_angle.cos() * orbit_r, dom_angle.sin() * orbit_r);
-                epoch_pearls.push((
-                    p_old,
-                    base_pearl_r * 0.78_f32,
-                    p.amber.gamma_multiply(0.86_f32),
-                    false,
-                ));
-                epoch_pearls.push((
-                    p_new,
-                    base_pearl_r * 1.08_f32,
-                    p.amber.lerp_to_gamma(pearl_lead, 0.35_f32),
-                    size >= 34.0_f32,
-                ));
+                if epoch_pearl_len < epoch_pearls.len() {
+                    epoch_pearls[epoch_pearl_len] = (
+                        p_old,
+                        base_pearl_r * 0.78_f32,
+                        p.amber.gamma_multiply(0.86_f32),
+                        false,
+                    );
+                    epoch_pearl_len += 1;
+                }
+                if epoch_pearl_len < epoch_pearls.len() {
+                    epoch_pearls[epoch_pearl_len] = (
+                        p_new,
+                        base_pearl_r * 1.08_f32,
+                        p.amber.lerp_to_gamma(pearl_lead, 0.35_f32),
+                        size >= 34.0_f32,
+                    );
+                    epoch_pearl_len += 1;
+                }
             }
             epochs => {
                 painter.circle_stroke(
@@ -1140,7 +2025,10 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
                         ink.lerp_to_gamma(p.amber, 0.45_f32 + 0.45_f32 * frac)
                             .gamma_multiply(0.72_f32 + 0.25_f32 * frac)
                     };
-                    epoch_pearls.push((pos, pr, col, newest && size >= 34.0_f32));
+                    if epoch_pearl_len < epoch_pearls.len() {
+                        epoch_pearls[epoch_pearl_len] = (pos, pr, col, newest && size >= 34.0_f32);
+                        epoch_pearl_len += 1;
+                    }
                 }
             }
         }
@@ -1169,23 +2057,24 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
         if spec.contextual && size >= 34.0_f32 {
             if let Some(base_vals) = spec.baseline {
                 let base_pts = crystal_star_points(center, crystal_r, &base_vals, 0.64_f32);
-                let mut ghost = egui::Mesh::default();
                 let ghost_fill = p.muted.gamma_multiply(if dark { 0.07_f32 } else { 0.08_f32 });
-                ghost.colored_vertex(center, ghost_fill);
-                for &pt in &base_pts {
-                    ghost.colored_vertex(pt, ghost_fill);
-                }
-                for j in 0u32..24 {
-                    ghost.add_triangle(0, 1 + j, 1 + ((j + 1) % 24));
-                }
-                painter.add(ghost);
-                painter.add(egui::Shape::closed_line(
-                    base_pts.to_vec(),
+                paint_pooled_mesh(&painter, 25, 24, |ghost| {
+                    ghost.colored_vertex(center, ghost_fill);
+                    for &pt in &base_pts {
+                        ghost.colored_vertex(pt, ghost_fill);
+                    }
+                    for j in 0u32..24 {
+                        ghost.add_triangle(0, 1 + j, 1 + ((j + 1) % 24));
+                    }
+                });
+                paint_closed_poly_stroke(
+                    &painter,
+                    &base_pts,
                     Stroke::new(
                         0.85_f32,
                         p.muted.gamma_multiply(if dark { 0.44_f32 } else { 0.52_f32 }),
                     ),
-                ));
+                );
             }
         }
 
@@ -1223,36 +2112,36 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
             core_base = core_base.lerp_to_gamma(vad_tint, valence.abs() * 0.38_f32);
         }
 
-        let mut mesh = egui::Mesh::default();
-        mesh.colored_vertex(center, core_base.gamma_multiply(0.94_f32));
-        for (j, &pt) in pts.iter().enumerate() {
-            let delta = pt - center;
-            let len = delta.length().max(0.001_f32);
-            let nx = delta.x / len;
-            let ny = delta.y / len;
-            let ndotl = (nx * light_x + ny * light_y).clamp(-1.0_f32, 1.0_f32);
-            let lit = ndotl * 0.5_f32 + 0.5_f32;
-            let is_apex = j % 2 == 0;
-            let vertex_color = if is_apex {
-                let raw = vals[j / 2];
-                let norm = ((if raw.is_finite() {
-                    raw.clamp(-1.0_f32, 1.0_f32)
+        paint_pooled_mesh(&painter, 25, 24, |mesh| {
+            mesh.colored_vertex(center, core_base.gamma_multiply(0.94_f32));
+            for (j, &pt) in pts.iter().enumerate() {
+                let delta = pt - center;
+                let len = delta.length().max(0.001_f32);
+                let nx = delta.x / len;
+                let ny = delta.y / len;
+                let ndotl = (nx * light_x + ny * light_y).clamp(-1.0_f32, 1.0_f32);
+                let lit = ndotl * 0.5_f32 + 0.5_f32;
+                let is_apex = j % 2 == 0;
+                let vertex_color = if is_apex {
+                    let raw = vals[j / 2];
+                    let norm = ((if raw.is_finite() {
+                        raw.clamp(-1.0_f32, 1.0_f32)
+                    } else {
+                        0.0_f32
+                    }) + 1.0_f32)
+                        * 0.5_f32;
+                    let shade = (lit * 0.78_f32 + norm * 0.22_f32).clamp(0.0_f32, 1.0_f32);
+                    crystal_facet_color(shadow, mid, highlight, shade, 0.90_f32)
                 } else {
-                    0.0_f32
-                }) + 1.0_f32)
-                    * 0.5_f32;
-                let shade = (lit * 0.78_f32 + norm * 0.22_f32).clamp(0.0_f32, 1.0_f32);
-                crystal_facet_color(shadow, mid, highlight, shade, 0.90_f32)
-            } else {
-                let shade = (lit * 0.56_f32).clamp(0.0_f32, 1.0_f32);
-                crystal_facet_color(shadow, mid, highlight, shade, 0.78_f32)
-            };
-            mesh.colored_vertex(pt, vertex_color);
-        }
-        for j in 0u32..24 {
-            mesh.add_triangle(0, 1 + j, 1 + ((j + 1) % 24));
-        }
-        painter.add(mesh);
+                    let shade = (lit * 0.56_f32).clamp(0.0_f32, 1.0_f32);
+                    crystal_facet_color(shadow, mid, highlight, shade, 0.78_f32)
+                };
+                mesh.colored_vertex(pt, vertex_color);
+            }
+            for j in 0u32..24 {
+                mesh.add_triangle(0, 1 + j, 1 + ((j + 1) % 24));
+            }
+        });
 
         // Crisp refractive contour around the crystal perimeter.
         let rim_w = (size / 44.0_f32).clamp(0.75_f32, 1.45_f32);
@@ -1261,7 +2150,7 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
         } else {
             ink.gamma_multiply(0.92_f32)
         };
-        painter.add(egui::Shape::closed_line(pts.to_vec(), Stroke::new(rim_w, rim_col)));
+        paint_closed_poly_stroke(&painter, &pts, Stroke::new(rim_w, rim_col));
 
         // Internal facet ridge hairlines + top-2 dominant sparkle tips (`size >= 34`).
         if size >= 34.0_f32 {
@@ -1389,14 +2278,13 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
         let base_rot = next_prng(&mut rng) * std::f32::consts::TAU;
         let sector = std::f32::consts::TAU / (lobes as f32);
         let half_sector = sector * 0.5_f32;
-        let mut apex_radii = Vec::with_capacity(lobes);
-        let mut pts = Vec::with_capacity(lobes * 2);
-        for i in 0..lobes {
+        let mut apex_radii = [0.0_f32; 8];
+        let mut pts = [center; 16];
+        for (i, slot) in apex_radii.iter_mut().take(lobes).enumerate() {
             let r_a = crystal_r * (0.56_f32 + 0.44_f32 * next_prng(&mut rng));
-            apex_radii.push(r_a);
+            *slot = r_a;
             let a = base_rot + (i as f32) * sector;
-            pts.push(center + egui::vec2(a.cos() * r_a, a.sin() * r_a));
-            pts.push(center); // valley placeholder filled after all apices are sampled
+            pts[i * 2] = center + egui::vec2(a.cos() * r_a, a.sin() * r_a);
         }
         let valley_ratio = 0.52_f32 + 0.14_f32 * next_prng(&mut rng);
         for i in 0..lobes {
@@ -1405,6 +2293,7 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
             let a_v = base_rot + (i as f32) * sector + half_sector;
             pts[i * 2 + 1] = center + egui::vec2(a_v.cos() * r_v, a_v.sin() * r_v);
         }
+        let seed_pts = &pts[..lobes * 2];
 
         // Studio-lit faceted crystal mesh matching Layer 2 refractive grammar.
         let shadow = if dark {
@@ -1427,34 +2316,34 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
         } else {
             color.lerp_to_gamma(Color32::from_rgb(255, 253, 248), 0.34_f32)
         };
-        let mut hull = egui::Mesh::default();
-        hull.colored_vertex(center, core_fill.gamma_multiply(0.90_f32));
-        for (j, &pt) in pts.iter().enumerate() {
-            let delta = pt - center;
-            let len = delta.length().max(0.001_f32);
-            let ndotl =
-                ((delta.x / len) * light_x + (delta.y / len) * light_y).clamp(-1.0_f32, 1.0_f32);
-            let lit = ndotl * 0.5_f32 + 0.5_f32;
-            let is_apex = j % 2 == 0;
-            let shade = if is_apex {
-                (lit * 0.80_f32 + 0.20_f32).clamp(0.0_f32, 1.0_f32)
-            } else {
-                (lit * 0.54_f32).clamp(0.0_f32, 1.0_f32)
-            };
-            let col = crystal_facet_color(
-                shadow,
-                mid,
-                highlight,
-                shade,
-                if is_apex { 0.88_f32 } else { 0.72_f32 },
-            );
-            hull.colored_vertex(pt, col);
-        }
-        let n_u32 = pts.len() as u32;
-        for j in 0..n_u32 {
-            hull.add_triangle(0, 1 + j, 1 + ((j + 1) % n_u32));
-        }
-        painter.add(hull);
+        paint_pooled_mesh(&painter, seed_pts.len() + 1, seed_pts.len(), |hull| {
+            hull.colored_vertex(center, core_fill.gamma_multiply(0.90_f32));
+            for (j, &pt) in seed_pts.iter().enumerate() {
+                let delta = pt - center;
+                let len = delta.length().max(0.001_f32);
+                let ndotl =
+                    ((delta.x / len) * light_x + (delta.y / len) * light_y).clamp(-1.0_f32, 1.0_f32);
+                let lit = ndotl * 0.5_f32 + 0.5_f32;
+                let is_apex = j % 2 == 0;
+                let shade = if is_apex {
+                    (lit * 0.80_f32 + 0.20_f32).clamp(0.0_f32, 1.0_f32)
+                } else {
+                    (lit * 0.54_f32).clamp(0.0_f32, 1.0_f32)
+                };
+                let col = crystal_facet_color(
+                    shadow,
+                    mid,
+                    highlight,
+                    shade,
+                    if is_apex { 0.88_f32 } else { 0.72_f32 },
+                );
+                hull.colored_vertex(pt, col);
+            }
+            let n_u32 = seed_pts.len() as u32;
+            for j in 0..n_u32 {
+                hull.add_triangle(0, 1 + j, 1 + ((j + 1) % n_u32));
+            }
+        });
 
         // Refractive crystal perimeter + internal star ridges.
         let rim_w = (size / 46.0_f32).clamp(0.75_f32, 1.35_f32);
@@ -1463,7 +2352,7 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
         } else {
             ink.gamma_multiply(0.88_f32)
         };
-        painter.add(egui::Shape::closed_line(pts.clone(), Stroke::new(rim_w, rim_col)));
+        paint_closed_poly_stroke(&painter, seed_pts, Stroke::new(rim_w, rim_col));
 
         if size >= 24.0_f32 {
             let ridge_stroke = Stroke::new(
@@ -1475,7 +2364,7 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
                 },
             );
             for i in 0..lobes {
-                painter.line_segment([center, pts[i * 2]], ridge_stroke);
+                painter.line_segment([center, seed_pts[i * 2]], ridge_stroke);
             }
             // Inner rotated geometric astrolabe ring & diamond core
             let inner_r = crystal_r * 0.32_f32;
@@ -1488,13 +2377,13 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
                 ),
             );
             // Dominant crystal tip sparkle
-            let best_i = apex_radii
+            let best_i = apex_radii[..lobes]
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .map(|(i, _)| i)
                 .unwrap_or(0);
-            let tip = pts[best_i * 2];
+            let tip = seed_pts[best_i * 2];
             let dot_r = (size * 0.030_f32).clamp(1.0_f32, 2.0_f32);
             painter.circle_filled(tip, dot_r * 1.9_f32, color.gamma_multiply(0.24_f32));
             painter.circle_filled(
@@ -1530,9 +2419,25 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
     }
 
     // Layer 3 (pearls): Paint luminous orbital epoch pearls above crystal tips.
-    for (pos, pr, fill, glint) in epoch_pearls {
+    for &(pos, pr, fill, glint) in &epoch_pearls[..epoch_pearl_len] {
         paint_orbital_pearl(&painter, pos, pr, fill, plinth, dark, glint);
     }
+}
+
+/// Un-caged circular horological medallion presentation of a persona's living state
+/// (breathing radial-gradient VAD aura, moonlit idle crescent, 12-axis live Character
+/// Compass ring, and inward/outward neural focus cues). Gracefully adapts at small sizes.
+pub fn persona_medallion(
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    color: Color32,
+    spec: &PersonaSigilSpec,
+) {
+    let mut medallion = *spec;
+    medallion.housing = SigilHousing::Medallion;
+    medallion.compass_ring = true;
+    persona_sigil(ui, rect, label, color, &medallion);
 }
 
 /// Deterministic fallback persona mark delegating to the Optical Astrolabe engine.
@@ -1540,8 +2445,10 @@ pub fn persona_mark(ui: &Ui, rect: Rect, label: &str, color: Color32) {
     persona_sigil(ui, rect, label, color, &PersonaSigilSpec::seeded(label));
 }
 
-/// Paint delicate physical-instrument specimen card chrome: a 1px top inner specular sheen
-/// (`p.specular`) and an optional refined top accent hairline cleanly inside the card corners.
+/// Paint physical-instrument specimen card chrome with a 3-stroke glass-and-brass bevel:
+/// 1. Outer hairline rim glazing the card perimeter
+/// 2. Top 2-tri gradient catchlight `egui::Mesh` (plus optional refined top accent rule)
+/// 3. Subtle bottom grounding line anchoring the surface against the canvas
 pub fn specimen_card_chrome(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -1564,51 +2471,103 @@ pub fn specimen_card_chrome(
         0.0_f32
     };
     let max_inset = (rect.width() * 0.25_f32).max(2.0_f32);
-    let inset = (safe_radius * 0.65_f32).clamp(2.0_f32, max_inset);
+    let inset = (safe_radius * 0.72_f32).clamp(2.0_f32, max_inset);
     let x0 = rect.left() + inset;
     let x1 = rect.right() - inset;
     if x1 <= x0 {
         return;
     }
-    let light_ivory_catchlight = Color32::from_rgba_unmultiplied(255, 255, 255, 195);
-    if let Some(col) = accent {
+    let sw_gl = is_software_gl();
+
+    // Stroke 1: Outer glass-and-brass hairline rim.
+    let outer_hairline = match accent {
+        Some(col) => p
+            .ink(col)
+            .lerp_to_gamma(p.amber, if dark { 0.18_f32 } else { 0.12_f32 })
+            .gamma_multiply(if dark { 0.34_f32 } else { 0.26_f32 }),
+        None if dark => p
+            .amber
+            .lerp_to_gamma(p.text, 0.45_f32)
+            .gamma_multiply(0.11_f32),
+        None => p.muted.gamma_multiply(0.14_f32),
+    };
+    draw.rect_stroke(
+        rect,
+        safe_radius,
+        Stroke::new(0.85_f32, outer_hairline),
+        egui::StrokeKind::Inside,
+    );
+
+    // Stroke 2: Optional top accent hairline + top 2-tri gradient catchlight Mesh (4 verts, 2 tris).
+    let (y_top, tl_col, tr_col) = if let Some(col) = accent {
         let ink = p.ink(col);
-        let accent_alpha = if dark { 0.76_f32 } else { 0.70_f32 };
+        let accent_alpha = if dark { 0.80_f32 } else { 0.74_f32 };
         draw.line_segment(
             [
                 egui::pos2(x0, rect.top() + 0.9_f32),
                 egui::pos2(x1, rect.top() + 0.9_f32),
             ],
-            Stroke::new(1.75_f32, ink.gamma_multiply(accent_alpha)),
+            Stroke::new(1.5_f32, ink.gamma_multiply(accent_alpha)),
         );
-        draw.line_segment(
-            [
-                egui::pos2(x0, rect.top() + 2.35_f32),
-                egui::pos2(x1, rect.top() + 2.35_f32),
-            ],
-            Stroke::new(
-                1.0_f32,
-                if dark {
-                    p.specular.gamma_multiply(0.65_f32)
-                } else {
-                    light_ivory_catchlight
-                },
-            ),
-        );
+        let (tl, tr) = if dark {
+            (
+                ink.lerp_to_gamma(p.text, 0.35_f32).gamma_multiply(0.15_f32),
+                ink.lerp_to_gamma(p.amber, 0.38_f32).gamma_multiply(0.25_f32),
+            )
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(255, 253, 247, 160),
+                ink.lerp_to_gamma(Color32::from_rgb(255, 253, 247), 0.78_f32)
+                    .gamma_multiply(0.75_f32),
+            )
+        };
+        (rect.top() + 1.65_f32, tl, tr)
     } else {
+        let (tl, tr) = if dark {
+            (
+                p.specular.gamma_multiply(0.72_f32),
+                p.amber.lerp_to_gamma(p.text, 0.52_f32).gamma_multiply(0.22_f32),
+            )
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(255, 253, 247, 175),
+                Color32::from_rgba_unmultiplied(255, 253, 247, 232),
+            )
+        };
+        (rect.top() + 0.75_f32, tl, tr)
+    };
+    let band_h = if sw_gl {
+        2.0_f32
+    } else if dark {
+        3.25_f32
+    } else {
+        2.75_f32
+    };
+    let y_bot = (y_top + band_h).min(rect.bottom() - 1.5_f32);
+    if y_bot > y_top + 0.25_f32 {
+        paint_pooled_mesh(&draw, 4, 2, |mesh| {
+            mesh.colored_vertex(egui::pos2(x0, y_top), tl_col);
+            mesh.colored_vertex(egui::pos2(x1, y_top), tr_col);
+            mesh.colored_vertex(egui::pos2(x1, y_bot), Color32::TRANSPARENT);
+            mesh.colored_vertex(egui::pos2(x0, y_bot), Color32::TRANSPARENT);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+        });
+    }
+
+    // Stroke 3: Subtle bottom grounding line.
+    if rect.height() >= 10.0_f32 {
+        let ground_col = if dark {
+            Color32::from_rgba_unmultiplied(4, 6, 12, 118)
+        } else {
+            Color32::from_rgba_unmultiplied(42, 34, 24, 34)
+        };
         draw.line_segment(
             [
-                egui::pos2(x0, rect.top() + 1.0_f32),
-                egui::pos2(x1, rect.top() + 1.0_f32),
+                egui::pos2(x0, rect.bottom() - 0.9_f32),
+                egui::pos2(x1, rect.bottom() - 0.9_f32),
             ],
-            Stroke::new(
-                1.0_f32,
-                if dark {
-                    p.specular
-                } else {
-                    light_ivory_catchlight
-                },
-            ),
+            Stroke::new(1.0_f32, ground_col),
         );
     }
 }
@@ -1849,6 +2808,170 @@ pub fn segmented_tabs<T: PartialEq + Copy>(
                 });
             });
     });
+    changed
+}
+
+/// Editorial borderless underline tab strip anchored to a full-width 1px `p.hairline` rule,
+/// with optional per-tab numeric badges. Uses a two-pass allocate-then-paint layout so the
+/// active underline moves immediately on the click frame and never lags behind the body.
+/// Returns `true` when the active selection changed.
+#[allow(dead_code)]
+pub fn underline_tabs<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    active: &mut T,
+    items: &[(T, &str, Option<usize>)],
+    accent: Color32,
+) -> bool {
+    let p = theme::palette(ui);
+    let accent_ink = p.ink(accent);
+    let full_w = ui.available_width().max(1.0_f32);
+    let mut changed = false;
+
+    ui.push_id(id_salt, |ui| {
+        let mut active_underline: Option<(f32, f32, f32)> = None;
+        let mut hover_underline: Option<(f32, f32, f32)> = None;
+        let row_resp = ui
+            .horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(20.0_f32, 4.0_f32);
+                let mut slots = Vec::with_capacity(items.len());
+                for &(value, label, count) in items {
+                    let measure_galley =
+                        egui::WidgetText::from(semibold(label, 13.5_f32)).into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        );
+                    let count_galley = count.map(|n| {
+                        let txt = n.to_string();
+                        egui::WidgetText::from(RichText::new(txt).monospace().size(10.5_f32))
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::FontSelection::Default,
+                            )
+                    });
+                    let pad_x = 2.0_f32;
+                    let badge_extra = count_galley
+                        .as_ref()
+                        .map_or(0.0_f32, |cg| 5.0_f32 + cg.size().x + 9.0_f32);
+                    let sz = egui::vec2(
+                        (measure_galley.size().x + pad_x * 2.0_f32 + badge_extra).ceil(),
+                        (measure_galley.size().y + 12.0_f32).max(28.0_f32).ceil(),
+                    );
+                    let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() && *active != value {
+                        *active = value;
+                        changed = true;
+                        ui.ctx().request_repaint();
+                    }
+                    slots.push((value, label, count_galley, rect, resp));
+                }
+
+                for (value, label, count_galley, rect, resp) in slots {
+                    let is_active = *active == value;
+                    let hovered = resp.hovered();
+                    let focused = resp.has_focus();
+                    let rich = if is_active {
+                        semibold(label, 13.5_f32)
+                    } else {
+                        medium(label, 13.5_f32)
+                    };
+                    let galley = egui::WidgetText::from(rich).into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::FontSelection::Default,
+                    );
+                    let fg = if is_active || hovered || focused {
+                        p.text
+                    } else {
+                        p.muted
+                    };
+                    if ui.is_rect_visible(rect) {
+                        if focused {
+                            ui.painter().rect_stroke(
+                                rect.expand2(egui::vec2(3.0_f32, 0.0_f32)),
+                                4.0_f32,
+                                Stroke::new(1.25_f32, accent_ink),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let content_cy = rect.center().y - 1.0_f32;
+                        let gy = content_cy - galley.size().y * 0.5_f32;
+                        if let Some(cg) = count_galley {
+                            let pad_x = 2.0_f32;
+                            let gx = rect.left() + pad_x;
+                            ui.painter().galley(egui::pos2(gx, gy), galley, fg);
+                            let badge_w = cg.size().x + 9.0_f32;
+                            let badge_h = (cg.size().y + 3.0_f32).min(rect.height() - 8.0_f32);
+                            let badge_rect = Rect::from_center_size(
+                                egui::pos2(rect.right() - pad_x - badge_w * 0.5_f32, content_cy),
+                                egui::vec2(badge_w, badge_h),
+                            );
+                            let (badge_fill, badge_ink) = if is_active {
+                                let bf = p.wash(accent);
+                                (bf, p.ink_on(accent, bf))
+                            } else {
+                                (if p.dark { p.plinth } else { p.header }, p.muted)
+                            };
+                            ui.painter().rect_filled(badge_rect, 4.0_f32, badge_fill);
+                            let cg_sz = cg.size();
+                            ui.painter().galley(
+                                egui::pos2(
+                                    badge_rect.center().x - cg_sz.x * 0.5_f32,
+                                    badge_rect.center().y - cg_sz.y * 0.5_f32,
+                                ),
+                                cg,
+                                badge_ink,
+                            );
+                        } else {
+                            let gx = rect.center().x - galley.size().x * 0.5_f32;
+                            ui.painter().galley(egui::pos2(gx, gy), galley, fg);
+                        }
+                        if is_active {
+                            active_underline = Some((rect.left(), rect.right(), rect.bottom()));
+                        } else if hovered {
+                            hover_underline = Some((rect.left(), rect.right(), rect.bottom()));
+                        }
+                    }
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            ui.is_enabled(),
+                            is_active,
+                            label,
+                        )
+                    });
+                }
+            })
+            .response;
+        let track_y = row_resp.rect.bottom();
+        let track_right = (row_resp.rect.left() + full_w).max(row_resp.rect.right());
+        ui.painter().line_segment(
+            [
+                egui::pos2(row_resp.rect.left(), track_y),
+                egui::pos2(track_right, track_y),
+            ],
+            Stroke::new(1.0_f32, p.hairline),
+        );
+        if let Some((x0, x1, y)) = hover_underline {
+            ui.painter().line_segment(
+                [egui::pos2(x0, y - 0.5_f32), egui::pos2(x1, y - 0.5_f32)],
+                Stroke::new(2.0_f32, p.border),
+            );
+        }
+        if let Some((x0, x1, y)) = active_underline {
+            ui.painter().line_segment(
+                [egui::pos2(x0, y - 0.5_f32), egui::pos2(x1, y - 0.5_f32)],
+                Stroke::new(2.0_f32, accent_ink),
+            );
+        }
+    });
+
     changed
 }
 
@@ -2352,7 +3475,7 @@ pub fn state_card(
     add_actions: impl FnOnce(&mut Ui),
 ) {
     let p = theme::palette(ui);
-    let (fill, border_col, accent_opt, title_col, detail_col, well_fill) = match kind {
+    let (fill, border_col, accent_opt, title_col, detail_col, well_fill, well_border) = match kind {
         StateKind::Empty => (
             p.field,
             p.border,
@@ -2360,6 +3483,7 @@ pub fn state_card(
             p.text,
             p.muted,
             if p.dark { p.plinth } else { p.header },
+            p.hairline,
         ),
         StateKind::Loading => {
             let f = p.wash(theme::TEAL);
@@ -2371,6 +3495,7 @@ pub fn state_card(
                 p.text,
                 p.muted,
                 p.panel.lerp_to_gamma(ink, if p.dark { 0.14_f32 } else { 0.08_f32 }),
+                p.hairline,
             )
         }
         StateKind::Error => {
@@ -2382,7 +3507,8 @@ pub fn state_card(
                 Some(theme::CORAL),
                 ink,
                 p.ink_on(p.text, f),
-                p.panel.lerp_to_gamma(theme::CORAL, if p.dark { 0.18_f32 } else { 0.12_f32 }),
+                p.panel.lerp_to_gamma(theme::CORAL, 0.18_f32),
+                p.border_for(theme::CORAL),
             )
         }
     };
@@ -2407,7 +3533,7 @@ pub fn state_card(
                     well,
                     7.0_f32,
                     well_fill,
-                    Stroke::new(0.85_f32, p.hairline),
+                    Stroke::new(0.85_f32, well_border),
                     egui::StrokeKind::Inside,
                 );
                 match kind {
@@ -2443,8 +3569,38 @@ pub fn state_card(
                             .wrap(),
                         );
                     }
-                    ui.add_space(3.0_f32);
-                    ui.horizontal_wrapped(add_actions);
+                    // Render optional action row without appending trailing bottom space when empty.
+                    let avail = ui.available_rect_before_wrap();
+                    let gap = 3.0_f32;
+                    let row_h = ui.spacing().interact_size.y.max(24.0_f32);
+                    let action_max = Rect::from_min_size(
+                        egui::pos2(avail.left(), avail.top() + gap),
+                        egui::vec2(avail.width().max(0.0_f32), row_h),
+                    );
+                    let action_layout = if ui.layout().prefer_right_to_left() {
+                        egui::Layout::right_to_left(Align::Center)
+                    } else {
+                        egui::Layout::left_to_right(Align::Center)
+                    }
+                    .with_main_wrap(true);
+                    let mut action_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("state-card-actions")
+                            .max_rect(action_max)
+                            .layout(action_layout),
+                    );
+                    add_actions(&mut action_ui);
+                    let action_rect = action_ui.min_rect();
+                    if action_rect.width() > 0.0_f32 && action_rect.height() > 0.0_f32 {
+                        let used = Rect::from_min_max(
+                            egui::pos2(avail.left(), avail.top().min(action_rect.top())),
+                            egui::pos2(
+                                action_rect.right().max(avail.left()),
+                                action_rect.bottom().max(avail.top()),
+                            ),
+                        );
+                        ui.advance_cursor_after_rect(used);
+                    }
                 });
             });
         })
@@ -3360,6 +4516,7 @@ pub fn modal_sheet<R>(
         }
     }
 
+    let win_rect = win_resp.as_ref().map(|r| r.response.rect);
     let mut dismissed = header_closed;
     if !dismissed
         && spec.dismissible
@@ -3367,7 +4524,12 @@ pub fn modal_sheet<R>(
         && !egui::Popup::is_any_open(ctx)
         && ctx.memory(|m| m.top_modal_layer().is_none())
     {
-        let scrim_clicked = spec.close_on_scrim && scrim_resp.clicked();
+        let scrim_clicked = spec.close_on_scrim
+            && scrim_resp.clicked()
+            && win_rect.is_none_or(|rect| {
+                ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+                    .is_none_or(|pos| !rect.contains(pos))
+            });
         let escape_pressed = !scrim_clicked
             && spec.close_on_escape
             && (spec.escape_while_typing || !ctx.wants_keyboard_input())

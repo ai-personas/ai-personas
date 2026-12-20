@@ -25,8 +25,22 @@ impl Pages {
         if pdfs.is_empty() {
             return Ok(pages);
         }
-        let mut stmt = db.prepare(
-            "SELECT e.seq, b.invocation, i.rowid, b.ordinal, b.operation, b.result
+        let is_broadcast = message.target == "*";
+        let mut stmt = db.prepare(if is_broadcast {
+            "SELECT e.seq, b.invocation, i.rowid, b.ordinal, b.operation, b.result, e.actor
+             FROM events e JOIN objects notice ON e.digest=notice.digest
+             JOIN outbox b ON b.id=json_extract(CAST(notice.bytes AS TEXT),'$.effect')
+             JOIN objects result ON result.digest=b.result
+             JOIN invocations i ON i.id=b.invocation AND i.work=b.work AND i.actor=b.actor
+             WHERE e.work=?1 AND e.target=e.actor AND e.seq>?2
+               AND e.kind='tool_result' AND e.invocation=b.invocation
+               AND b.work=e.work AND b.actor=e.actor AND b.state='completed' AND i.state='accepted'
+               AND json_extract(CAST(notice.bytes AS TEXT),'$.tool')='document.render_pdf'
+               AND json_extract(CAST(notice.bytes AS TEXT),'$.result')='object:'||b.result
+               AND json_extract(CAST(result.bytes AS TEXT),'$.source_bytes') IN (SELECT value FROM json_each(?3))
+             GROUP BY b.id HAVING count(*)=1 ORDER BY i.rowid,e.seq"
+        } else {
+            "SELECT e.seq, b.invocation, i.rowid, b.ordinal, b.operation, b.result, e.actor
              FROM events e JOIN objects notice ON e.digest=notice.digest
              JOIN outbox b ON b.id=json_extract(CAST(notice.bytes AS TEXT),'$.effect')
              JOIN objects result ON result.digest=b.result
@@ -37,20 +51,21 @@ impl Pages {
                AND json_extract(CAST(notice.bytes AS TEXT),'$.tool')='document.render_pdf'
                AND json_extract(CAST(notice.bytes AS TEXT),'$.result')='object:'||b.result
                AND json_extract(CAST(result.bytes AS TEXT),'$.source_bytes') IN (SELECT value FROM json_each(?4))
-             GROUP BY b.id HAVING count(*)=1 ORDER BY i.rowid,e.seq",
-        )?;
-        let mut rows = stmt.query(params![
-            message.work,
-            message.target,
-            message.seq,
-            serde_json::to_string(pdfs)?
-        ])?;
+             GROUP BY b.id HAVING count(*)=1 ORDER BY i.rowid,e.seq"
+        })?;
+        let pdfs_json = serde_json::to_string(pdfs)?;
+        let mut rows = if is_broadcast {
+            stmt.query(params![message.work, message.seq, pdfs_json])?
+        } else {
+            stmt.query(params![message.work, message.target, message.seq, pdfs_json])?
+        };
         let mut last = String::new();
         let mut producer = None;
         while let Some(row) = rows.next()? {
             let call: String = row.get(1)?;
+            let row_actor: String = row.get(6)?;
             if call != last {
-                producer = provider_evidence::accepted(db, &message.target, &call, true).ok();
+                producer = provider_evidence::accepted(db, &row_actor, &call, true).ok();
                 last = call;
             }
             let Some(accepted) = &producer else { continue };

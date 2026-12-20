@@ -12,11 +12,51 @@ use super::super::super::widgets::{dual_border, dual_wash, palette_is_dark};
 use crate::desktop::{design, theme};
 use eframe::egui::{self, pos2, vec2, Color32, FontId, RichText, Sense, Stroke, Ui};
 
+const ROOM_DRAFT_SLOT: &str = "__room__";
+
+impl State {
+    pub(in crate::desktop::neural) fn clear_msg_draft_if_matches(
+        &mut self,
+        persona: &str,
+        work: &str,
+        sent_text: &str,
+    ) {
+        let direct_key = (persona.to_owned(), work.to_owned());
+        if self
+            .msg_drafts
+            .get(&direct_key)
+            .is_some_and(|draft| draft.trim() == sent_text)
+        {
+            self.msg_drafts.remove(&direct_key);
+        }
+        let room_key = (ROOM_DRAFT_SLOT.to_owned(), work.to_owned());
+        if self
+            .msg_drafts
+            .get(&room_key)
+            .is_some_and(|draft| draft.trim() == sent_text)
+        {
+            self.msg_drafts.remove(&room_key);
+        }
+    }
+
+    pub(in crate::desktop::neural) fn restore_request_reply_if_empty(
+        &mut self,
+        request: &str,
+        note: &str,
+    ) {
+        let base = request.rsplit_once('@').map_or(request, |(id, _)| id);
+        if self.request_ref == base && self.request_reply.trim().is_empty() {
+            self.request_reply = note.to_owned();
+        }
+    }
+}
+
 /// Compact amber notice shown inside a writing sheet when the addressed
-/// persona(s) are currently `Stopped`, paired with a direct `Wake / Resume…` action.
+/// persona(s) are currently `Stopped`, paired with a direct resume action.
 fn paint_stopped_recipient_notice(
     ui: &mut Ui,
     message: &str,
+    button_label: &str,
     render_tip: impl Fn(&mut Ui),
     enabled: bool,
     on_wake: impl FnOnce() -> Action,
@@ -42,7 +82,7 @@ fn paint_stopped_recipient_notice(
         .show(ui, |ui| {
             let avail_w = ui.available_width();
             ui.set_width(avail_w);
-            let btn_galley = egui::WidgetText::from(design::semibold("Wake / Resume…", 11.5_f32))
+            let btn_galley = egui::WidgetText::from(design::semibold(button_label, 11.5_f32))
                 .into_galley(
                     ui,
                     Some(egui::TextWrapMode::Extend),
@@ -69,7 +109,7 @@ fn paint_stopped_recipient_notice(
                             );
                         },
                     );
-                    if compact_action_button(ui, "Wake / Resume…", p.amber, enabled)
+                    if compact_action_button(ui, button_label, p.amber, enabled)
                         .on_hover_ui(|ui| render_tip(ui))
                         .clicked()
                     {
@@ -81,7 +121,7 @@ fn paint_stopped_recipient_notice(
                     egui::Label::new(RichText::new(message).size(11.0_f32).color(ink)).wrap(),
                 );
                 ui.add_space(4.0_f32);
-                if compact_action_button(ui, "Wake / Resume…", p.amber, enabled)
+                if compact_action_button(ui, button_label, p.amber, enabled)
                     .on_hover_ui(|ui| render_tip(ui))
                     .clicked()
                 {
@@ -99,11 +139,112 @@ fn paint_stopped_recipient_notice(
         .rect_filled(spine, egui::CornerRadius::same(1), ink);
 }
 
-/// Tactile selectable recipient chip with optional 14px Astrolabe micro-sigil.
+/// Compact subtle 1-line notice when addressed recipient(s) are `Paused`
+/// (distinct from `Stopped · cleanly asleep`).
+fn paint_paused_queue_notice(
+    ui: &mut Ui,
+    scope: String,
+    enabled: bool,
+    actions: &mut Actions,
+) {
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let fill = p
+        .canvas
+        .lerp_to_gamma(CORAL, if dark { 0.075_f32 } else { 0.045_f32 });
+    let ink = p.ink_on(CORAL, fill);
+    ui.add_space(4.0_f32);
+    let frame_resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::NONE)
+        .corner_radius(5)
+        .inner_margin(egui::Margin {
+            left: 9,
+            right: 7,
+            top: 3,
+            bottom: 3,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Sides::new()
+                .height(18.0_f32)
+                .shrink_left()
+                .spacing(6.0_f32)
+                .show(
+                    ui,
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Paused · messages queue until resumed")
+                                    .size(10.5_f32)
+                                    .color(ink),
+                            )
+                            .truncate(),
+                        );
+                    },
+                    |ui| {
+                        if compact_action_button(ui, "Resume", theme::GREEN, enabled)
+                            .on_hover_text(format!("Re-enable scheduling for {scope}"))
+                            .clicked()
+                        {
+                            actions.push(Action::Enable(scope));
+                        }
+                    },
+                );
+        })
+        .response;
+    let r = frame_resp.rect;
+    let spine = egui::Rect::from_min_max(
+        pos2(r.left() + 1.0_f32, r.top() + 2.0_f32),
+        pos2(r.left() + 3.0_f32, r.bottom() - 2.0_f32),
+    );
+    ui.painter()
+        .rect_filled(spine, egui::CornerRadius::same(1), ink);
+}
+
+/// Presence dot tone `(color, live_halo, hollow_asleep)`:
+/// emerald = live (`Thinking`/`Acting`/`Ready`), warm brass = waiting (`Waiting`/`Invited`),
+/// coral = paused/held/uncertain (`Paused`/`Canceled`/`Uncertain`), muted = asleep/inactive.
+pub(super) fn presence_dot_style(state: NowState, p: theme::Palette) -> (Color32, bool, bool) {
+    match state {
+        NowState::Thinking | NowState::Acting => (p.green, true, false),
+        NowState::Ready => (p.green, false, false),
+        NowState::Waiting | NowState::Invited => (p.amber, false, false),
+        NowState::Paused | NowState::Canceled | NowState::Uncertain => (p.coral, false, false),
+        NowState::Stopped
+        | NowState::Idle
+        | NowState::Declined
+        | NowState::Departed
+        | NowState::Retired => (p.muted, false, true),
+    }
+}
+
+/// Vertically centered `TO` label aligned mathematically with 22px recipient chips.
+fn paint_to_label(ui: &mut Ui, p: theme::Palette) {
+    let galley = egui::WidgetText::from(design::caption("to", p.muted)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let gsz = galley.size();
+    let (rect, _) = ui.allocate_exact_size(vec2(gsz.x.ceil() + 1.0_f32, 22.0_f32), Sense::hover());
+    ui.painter().galley(
+        pos2(rect.left(), rect.center().y - gsz.y * 0.5_f32),
+        galley,
+        p.muted,
+    );
+}
+
+/// Tactile selectable recipient chip with compact 13px Astrolabe micro-sigil,
+/// badged live/waiting/paused/asleep presence status dot, and tight 5px horizontal
+/// padding so `Everyone + 4 peers` fit cleanly on one single row.
+#[allow(clippy::too_many_arguments)]
 fn composer_recipient_chip(
     ui: &mut Ui,
     view: &View,
     persona_id: Option<&str>,
+    presence: Option<NowState>,
     label: &str,
     tone: Color32,
     selected: bool,
@@ -125,11 +266,11 @@ fn composer_recipient_chip(
     } else {
         p.muted
     };
-    let clipped = clip(label, 16);
+    let clipped = clip(label, 14);
     let rt = if selected {
-        design::semibold(&clipped, 11.0_f32).color(ink)
+        design::semibold(&clipped, 10.5_f32).color(ink)
     } else {
-        design::medium(&clipped, 11.0_f32).color(ink)
+        design::medium(&clipped, 10.5_f32).color(ink)
     };
     let galley = egui::WidgetText::from(rt).into_galley(
         ui,
@@ -138,11 +279,11 @@ fn composer_recipient_chip(
         egui::TextStyle::Small,
     );
     let has_sigil = persona_id.is_some();
-    let sigil_w = if has_sigil { 14.0_f32 } else { 0.0_f32 };
-    let sigil_gap = if has_sigil { 4.0_f32 } else { 0.0_f32 };
-    let pad_l = if has_sigil { 5.0_f32 } else { 8.0_f32 };
-    let pad_r = 8.0_f32;
-    let w = pad_l + sigil_w + sigil_gap + galley.size().x.ceil() + pad_r;
+    let sigil_w = if has_sigil { 13.0_f32 } else { 0.0_f32 };
+    let sigil_gap = if has_sigil { 3.5_f32 } else { 0.0_f32 };
+    let pad_l = if has_sigil { 4.5_f32 } else { 5.5_f32 };
+    let pad_r = 5.0_f32;
+    let w = (pad_l + sigil_w + sigil_gap + galley.size().x.ceil() + pad_r).ceil();
     let h = 22.0_f32;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -170,6 +311,28 @@ fn composer_recipient_chip(
                 vec2(sigil_w, sigil_w),
             );
             view.paint_sigil(ui, sig_rect, pid);
+            if let Some(st) = presence {
+                let (raw_dot, live_halo, hollow) = presence_dot_style(st, p);
+                let dot_col = p.ink_on(raw_dot, draw_fill);
+                let dot_c = pos2(sig_rect.right() - 1.5_f32, sig_rect.bottom() - 1.5_f32);
+                // Crisp cutout halo separates the presence dot cleanly over the sigil rim.
+                ui.painter().circle_filled(dot_c, 3.1_f32, draw_fill);
+                if hollow {
+                    ui.painter()
+                        .circle_filled(dot_c, 2.0_f32, dot_col.gamma_multiply(0.18_f32));
+                    ui.painter().circle_stroke(
+                        dot_c,
+                        2.0_f32,
+                        Stroke::new(1.0_f32, dot_col.gamma_multiply(0.85_f32)),
+                    );
+                } else {
+                    if live_halo {
+                        ui.painter()
+                            .circle_filled(dot_c, 3.6_f32, dot_col.gamma_multiply(0.28_f32));
+                    }
+                    ui.painter().circle_filled(dot_c, 2.1_f32, dot_col);
+                }
+            }
         }
         let text_x = rect.left() + pad_l + sigil_w + sigil_gap;
         let text_col = if !selected && hovered { p.text } else { ink };
@@ -265,20 +428,7 @@ pub(super) fn composer_invite_pill(
 
 /// Shared inline team / room composer framed in an accented `editorial_card`
 /// with tactile persona-sigil recipient chips, recessed `p.field` input well,
-/// crisp `13.5pt` text input, sculpted keycap hint, and Cmd/Ctrl+Enter send.
-pub(super) fn room_composer(
-    ui: &mut Ui,
-    view: &View,
-    state: &mut State,
-    context_key: &str,
-    work_node: &WorkNode,
-    actions: &mut Actions,
-) {
-    room_composer_ex(ui, view, state, context_key, work_node, true, actions);
-}
-
-/// Extended room composer allowing callers that already place `+ Invite` in
-/// their section header (`overview.rs`) to omit the duplicate inline pill.
+/// crisp text input, sculpted keycap hint, and Cmd/Ctrl+Enter send.
 pub(super) fn room_composer_ex(
     ui: &mut Ui,
     view: &View,
@@ -291,10 +441,17 @@ pub(super) fn room_composer_ex(
     let p = theme::palette(ui);
     let dark = palette_is_dark(p);
     let multi_peer = work_node.members.len() > 1;
+    let default_target = || -> String {
+        if multi_peer {
+            "*".to_owned()
+        } else {
+            work_node.members.first().cloned().unwrap_or_default()
+        }
+    };
 
     if state.msg_work != context_key {
         state.msg_work = context_key.to_owned();
-        state.msg_target = work_node.members.first().cloned().unwrap_or_default();
+        state.msg_target = default_target();
     }
     let target_valid = if state.msg_target == "*" {
         multi_peer
@@ -302,7 +459,7 @@ pub(super) fn room_composer_ex(
         !state.msg_target.is_empty() && work_node.members.iter().any(|m| m == &state.msg_target)
     };
     if !target_valid {
-        state.msg_target = work_node.members.first().cloned().unwrap_or_default();
+        state.msg_target = default_target();
     }
 
     let has_invitable = work_has_invitable(view, work_node);
@@ -314,15 +471,26 @@ pub(super) fn room_composer_ex(
     };
 
     editorial_card(ui, Some(card_tone), |ui| {
-        // Recipient pills: work members with 14px Astrolabe micro-sigils (plus Everyone
-        // fan-out chip when >1 member). Rendered BEFORE computing `draft_key`,
-        // `edit_id`, `hint`, `can_send`, and `shortcut_pressed` so clicking a
-        // recipient chip switches drafts cleanly on the exact same frame without
-        // a 1-frame stale `draft_key`.
+        // Shared room draft slot preserves typed text & cursor across addressee chip retargeting.
+        let draft_key = (ROOM_DRAFT_SLOT.to_owned(), work_node.id.clone());
+        if state.msg_drafts.len() > 32 {
+            state
+                .msg_drafts
+                .retain(|k, v| k == &draft_key || !v.trim().is_empty());
+        }
+        let edit_id = ui.make_persistent_id(("drawer-composer", context_key));
+        let mut retargeted = false;
+        let member_presence = |pid: &str| -> Option<NowState> {
+            view.model
+                .persona_in_work(pid, &work_node.id)
+                .or_else(|| view.model.persona(pid))
+                .map(|pr| pr.state)
+        };
+
         if work_node.members.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
-                ui.label(design::caption("to", p.muted));
+                ui.spacing_mut().item_spacing = vec2(4.5_f32, 4.0_f32);
+                paint_to_label(ui, p);
                 let empty_msg = if work_node.invited_members.is_empty() {
                     "No active colleagues yet"
                 } else {
@@ -344,29 +512,38 @@ pub(super) fn room_composer_ex(
             egui::Sides::new()
                 .height(22.0_f32)
                 .shrink_left()
-                .spacing(6.0_f32)
+                .spacing(5.0_f32)
                 .show(
                     ui,
                     |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0_f32;
-                        ui.label(design::caption("to", p.muted));
+                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                        paint_to_label(ui, p);
                         if let Some(m) = work_node.members.first() {
                             let sel = state.msg_target == *m;
                             let member_label = view.model.label(m);
+                            let st = member_presence(m);
+                            let tip = match st {
+                                Some(s) => format!("{member_label} · {}", s.label()),
+                                None => format!("Address {member_label}"),
+                            };
                             if composer_recipient_chip(
                                 ui,
                                 view,
                                 Some(m.as_str()),
+                                st,
                                 member_label,
                                 view.color(m),
                                 sel,
                                 p,
                                 dark,
                             )
-                            .on_hover_text(format!("Address {member_label}"))
+                            .on_hover_text(tip)
                             .clicked()
                             {
-                                state.msg_target = m.clone();
+                                if state.msg_target != *m {
+                                    state.msg_target = m.clone();
+                                    retargeted = true;
+                                }
                             }
                         }
                     },
@@ -386,17 +563,18 @@ pub(super) fn room_composer_ex(
                 );
         } else {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(4.5_f32, 4.0_f32);
-                ui.label(design::caption("to", p.muted));
+                ui.spacing_mut().item_spacing = vec2(3.0_f32, 3.5_f32);
+                paint_to_label(ui, p);
                 if multi_peer {
                     let all_sel = state.msg_target == "*";
                     let all_tip = format!(
-                        "Broadcast to everyone ({} colleagues in this room)",
+                        "Share with everyone ({} colleagues in this room)",
                         work_node.members.len()
                     );
                     if composer_recipient_chip(
                         ui,
                         view,
+                        None,
                         None,
                         "Everyone",
                         p.accent,
@@ -407,21 +585,25 @@ pub(super) fn room_composer_ex(
                     .on_hover_text(all_tip)
                     .clicked()
                     {
-                        state.msg_target = "*".to_owned();
+                        if state.msg_target != "*" {
+                            state.msg_target = "*".to_owned();
+                            retargeted = true;
+                        }
                     }
                 }
                 for m in &work_node.members {
                     let sel = state.msg_target == *m;
                     let member_label = view.model.label(m);
-                    let chip_tip = if multi_peer {
-                        format!("Addressed to {member_label}")
-                    } else {
-                        format!("Address {member_label}")
+                    let st = member_presence(m);
+                    let chip_tip = match st {
+                        Some(s) => format!("{member_label} · {}", s.label()),
+                        None => member_label.to_owned(),
                     };
                     if composer_recipient_chip(
                         ui,
                         view,
                         Some(m.as_str()),
+                        st,
                         member_label,
                         view.color(m),
                         sel,
@@ -431,101 +613,73 @@ pub(super) fn room_composer_ex(
                     .on_hover_text(chip_tip)
                     .clicked()
                     {
-                        state.msg_target = m.clone();
+                        if state.msg_target != *m {
+                            state.msg_target = m.clone();
+                            retargeted = true;
+                        }
+                    }
+                }
+                if show_inline_invite && has_invitable {
+                    if composer_invite_pill(ui, !view.busy, p, dark)
+                        .on_hover_text("Invite another colleague from the studio into this room")
+                        .clicked()
+                    {
+                        actions.push(Action::InviteToWork {
+                            work: Some(work_node.id.clone()),
+                            persona: None,
+                        });
                     }
                 }
             });
         }
 
-        let is_broadcast = state.msg_target == "*";
-        let draft_key = (
-            if state.msg_target.is_empty() {
-                "*".to_owned()
-            } else {
-                state.msg_target.clone()
-            },
-            work_node.id.clone(),
-        );
-        if state.msg_drafts.len() > 32 {
-            state
+        if retargeted
+            && state
                 .msg_drafts
-                .retain(|k, v| k == &draft_key || !v.trim().is_empty());
+                .get(&draft_key)
+                .is_some_and(|d| !d.is_empty())
+        {
+            ui.memory_mut(|m| m.request_focus(edit_id));
         }
 
+        let is_broadcast = state.msg_target == "*";
         let recipient_tone = if state.msg_target.is_empty() || is_broadcast {
             p.accent
         } else {
             view.color(&state.msg_target)
         };
 
-        let edit_id = ui.make_persistent_id(("drawer-composer", context_key, &state.msg_target));
         let has_focus = ui.memory(|m| m.has_focus(edit_id));
         let send_shortcut =
             egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
         let shortcut_pressed = has_focus && ui.input_mut(|i| i.consume_shortcut(&send_shortcut));
 
         let hint = if state.msg_target.is_empty() {
-            "No active colleagues in this work yet…".to_owned()
+            "No active colleagues in this room yet…".to_owned()
         } else if is_broadcast {
-            format!("Message everyone ({})…", work_node.members.len())
-        } else if multi_peer {
-            format!("Addressed to {}…", view.model.label(&state.msg_target))
+            format!("Share a thought with everyone ({})…", work_node.members.len())
         } else {
-            format!("Message {}…", view.model.label(&state.msg_target))
+            format!("Share a thought with {}…", view.model.label(&state.msg_target))
         };
 
-        let draft_non_empty = state
+        let draft_len_and_lines = state
             .msg_drafts
             .get(&draft_key)
-            .is_some_and(|d| !d.trim().is_empty());
+            .map(|d| (d.trim().len(), d.lines().count()))
+            .unwrap_or((0, 0));
+        let draft_non_empty = draft_len_and_lines.0 > 0;
+        let desired_rows = if !draft_non_empty {
+            1
+        } else if draft_len_and_lines.1 > 2 || draft_len_and_lines.0 > 96 {
+            3
+        } else if draft_len_and_lines.1 > 1 || draft_len_and_lines.0 > 42 {
+            2
+        } else {
+            1
+        };
         let can_send = !view.busy && !state.msg_target.is_empty() && draft_non_empty;
         let mut trigger_send = shortcut_pressed && can_send;
-        if !state.msg_target.is_empty() && multi_peer {
-            ui.add_space(3.0_f32);
-            let addr_line = if is_broadcast {
-                format!(
-                    "Broadcast to everyone ({} colleagues)",
-                    work_node.members.len()
-                )
-            } else {
-                format!("Addressed to {}", view.model.label(&state.msg_target))
-            };
-            if show_inline_invite && has_invitable {
-                egui::Sides::new()
-                    .height(20.0_f32)
-                    .shrink_left()
-                    .spacing(6.0_f32)
-                    .show(
-                        ui,
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(addr_line).size(10.5_f32).color(p.muted),
-                                )
-                                .truncate(),
-                            );
-                        },
-                        |ui| {
-                            if composer_invite_pill(ui, !view.busy, p, dark)
-                                .on_hover_text(
-                                    "Invite another colleague from the studio into this room",
-                                )
-                                .clicked()
-                            {
-                                actions.push(Action::InviteToWork {
-                                    work: Some(work_node.id.clone()),
-                                    persona: None,
-                                });
-                            }
-                        },
-                    );
-            } else {
-                ui.label(RichText::new(addr_line).size(10.5_f32).color(p.muted));
-            }
-            ui.add_space(5.0_f32);
-        } else {
-            ui.add_space(7.0_f32);
-        }
+        ui.add_space(5.0_f32);
 
         let shell_stroke = if has_focus {
             Stroke::new(1.3_f32, p.ink(recipient_tone))
@@ -536,25 +690,25 @@ pub(super) fn room_composer_ex(
             .fill(p.field)
             .stroke(shell_stroke)
             .corner_radius(egui::CornerRadius::same(9))
-            .inner_margin(egui::Margin::symmetric(9, 7))
+            .inner_margin(egui::Margin::symmetric(9, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.scope(|ui| {
                     ui.style_mut()
                         .text_styles
-                        .insert(egui::TextStyle::Body, FontId::proportional(13.5_f32));
+                        .insert(egui::TextStyle::Body, FontId::proportional(13.0_f32));
                     let draft = state.msg_drafts.entry(draft_key.clone()).or_default();
                     ui.add(
                         egui::TextEdit::multiline(draft)
                             .id(edit_id)
                             .frame(false)
-                            .font(FontId::proportional(13.5_f32))
-                            .desired_rows(2)
+                            .font(FontId::proportional(13.0_f32))
+                            .desired_rows(desired_rows)
                             .desired_width(f32::INFINITY)
-                            .hint_text(RichText::new(hint).size(13.5_f32)),
+                            .hint_text(RichText::new(hint).size(13.0_f32)),
                     );
                 });
-                ui.add_space(5.0_f32);
+                ui.add_space(4.0_f32);
                 let (div_r, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 1.0_f32), Sense::hover());
                 ui.painter().line_segment(
@@ -564,7 +718,7 @@ pub(super) fn room_composer_ex(
                     ],
                     Stroke::new(0.75_f32, p.hairline),
                 );
-                ui.add_space(5.0_f32);
+                ui.add_space(4.0_f32);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0_f32;
                     design::paint_keycap(
@@ -579,16 +733,11 @@ pub(super) fn room_composer_ex(
                     ui.label(RichText::new("send").size(10.5_f32).color(p.muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let send_tip = if state.msg_target.is_empty() {
-                            "No active colleagues in this work yet".to_owned()
+                            "No active colleagues in this room yet".to_owned()
                         } else if is_broadcast {
                             format!(
                                 "Send to all {} colleagues in this room",
                                 work_node.members.len()
-                            )
-                        } else if multi_peer {
-                            format!(
-                                "Send addressed to {}",
-                                view.model.label(&state.msg_target)
                             )
                         } else {
                             format!("Send to {}", view.model.label(&state.msg_target))
@@ -623,40 +772,111 @@ pub(super) fn room_composer_ex(
             if !text.is_empty() {
                 actions.push(Action::SendMessage {
                     work: work_node.id.clone(),
-                    persona: draft_key.0.clone(),
+                    persona: state.msg_target.clone(),
                     text,
                 });
-                state.msg_drafts.remove(&draft_key);
             }
         }
 
-        if !state.msg_target.is_empty()
-            && !is_broadcast
-            && view
+        // Concise Paused vs Stopped recipient notices (distinct semantics!)
+        if !state.msg_target.is_empty() && is_broadcast {
+            let total_members = work_node.members.len();
+            let stopped_members = work_node
+                .members
+                .iter()
+                .filter(|m| {
+                    view.model
+                        .persona_in_work(m, &work_node.id)
+                        .is_some_and(|pr| pr.state == NowState::Stopped)
+                })
+                .count();
+            let paused_members = work_node
+                .members
+                .iter()
+                .filter(|m| {
+                    view.model
+                        .persona_in_work(m, &work_node.id)
+                        .is_some_and(|pr| matches!(pr.state, NowState::Paused | NowState::Canceled))
+                })
+                .count();
+            if stopped_members > 0 {
+                let message = format!(
+                    "Stopped · {stopped_members} of {total_members} cleanly asleep — messages alone won't wake them"
+                );
+                let work_id = work_node.id.clone();
+                paint_stopped_recipient_notice(
+                    ui,
+                    &message,
+                    "Resume all…",
+                    |ui| {
+                        ui.label(
+                            "Review stopped colleagues and request fresh decisions in this room",
+                        );
+                    },
+                    !view.busy,
+                    || Action::ResumeAllIn(work_id),
+                    actions,
+                );
+            } else if paused_members > 0 {
+                let work_scope = format!("work:{}", work_node.id);
+                let resume_scope = if view
+                    .model
+                    .need(&work_scope)
+                    .is_some_and(|n| n.kind == super::super::model::NeedKind::Paused)
+                {
+                    work_scope
+                } else {
+                    "global".to_owned()
+                };
+                paint_paused_queue_notice(ui, resume_scope, !view.busy, actions);
+            }
+        } else if !state.msg_target.is_empty() {
+            let target_state = view
                 .model
                 .persona_in_work(&state.msg_target, &work_node.id)
-                .is_some_and(|pr| pr.state == NowState::Stopped)
-        {
-            let recipient_label = view.model.label(&state.msg_target);
-            let message = format!(
-                "{recipient_label} is stopped · messages alone won't wake a stopped persona"
-            );
-            let target_id = state.msg_target.clone();
-            paint_stopped_recipient_notice(
-                ui,
-                &message,
-                |ui| {
-                    ui.label(format!(
-                        "Review stop and request a fresh decision from {recipient_label}"
-                    ));
-                },
-                !view.busy,
-                || Action::ResumePersonaIn {
-                    work: work_node.id.clone(),
-                    persona: target_id,
-                },
-                actions,
-            );
+                .map(|pr| pr.state);
+            if target_state == Some(NowState::Stopped) {
+                let recipient_label = view.model.label(&state.msg_target);
+                let message = format!(
+                    "Stopped · {recipient_label} is cleanly asleep — messages alone won't wake them"
+                );
+                let target_id = state.msg_target.clone();
+                paint_stopped_recipient_notice(
+                    ui,
+                    &message,
+                    "Wake / Resume…",
+                    |ui| {
+                        ui.label(format!(
+                            "Review stop and request a fresh decision from {recipient_label}"
+                        ));
+                    },
+                    !view.busy,
+                    || Action::ResumePersonaIn {
+                        work: work_node.id.clone(),
+                        persona: target_id,
+                    },
+                    actions,
+                );
+            } else if matches!(target_state, Some(NowState::Paused | NowState::Canceled)) {
+                let persona_scope = format!("persona:{}", state.msg_target);
+                let work_scope = format!("work:{}", work_node.id);
+                let resume_scope = if view
+                    .model
+                    .need(&persona_scope)
+                    .is_some_and(|n| n.kind == super::super::model::NeedKind::Paused)
+                {
+                    persona_scope
+                } else if view
+                    .model
+                    .need(&work_scope)
+                    .is_some_and(|n| n.kind == super::super::model::NeedKind::Paused)
+                {
+                    work_scope
+                } else {
+                    "global".to_owned()
+                };
+                paint_paused_queue_notice(ui, resume_scope, !view.busy, actions);
+            }
         }
     });
 }
@@ -721,14 +941,14 @@ pub(super) fn direct_inline_composer(
                     ui.scope(|ui| {
                         ui.style_mut()
                             .text_styles
-                            .insert(egui::TextStyle::Body, FontId::proportional(13.5_f32));
-                        let hint = format!("Message {persona_label}…");
+                            .insert(egui::TextStyle::Body, FontId::proportional(13.0_f32));
+                        let hint = format!("Share a thought with {persona_label}…");
                         let draft = state.msg_drafts.entry(draft_key.clone()).or_default();
                         let mut resp = ui.add(
                             egui::TextEdit::singleline(draft)
                                 .id(ui.make_persistent_id(("persona-dm", persona_id, work_id)))
-                                .font(FontId::proportional(13.5_f32))
-                                .hint_text(RichText::new(hint).size(13.5_f32))
+                                .font(FontId::proportional(13.0_f32))
+                                .hint_text(RichText::new(hint).size(13.0_f32))
                                 .margin(egui::Margin::symmetric(8, 5))
                                 .desired_width(f32::INFINITY),
                         );
@@ -745,14 +965,6 @@ pub(super) fn direct_inline_composer(
                 });
             },
         );
-        if multi_peer {
-            ui.add_space(3.0_f32);
-            ui.label(
-                RichText::new(format!("Addressed to {persona_label}"))
-                    .size(10.5_f32)
-                    .color(theme::palette(ui).muted),
-            );
-        }
         if trigger_send {
             let text = state
                 .msg_drafts
@@ -765,16 +977,16 @@ pub(super) fn direct_inline_composer(
                     persona: persona_id.to_owned(),
                     text,
                 });
-                state.msg_drafts.remove(&draft_key);
             }
         }
         if persona_state == NowState::Stopped {
             let message = format!(
-                "{persona_label} is stopped · messages alone won't wake a stopped persona"
+                "Stopped · {persona_label} is cleanly asleep — messages alone won't wake them"
             );
             paint_stopped_recipient_notice(
                 ui,
                 &message,
+                "Wake / Resume…",
                 |ui| {
                     ui.label(format!(
                         "Review stop and request a fresh decision from {persona_label}"
@@ -787,6 +999,25 @@ pub(super) fn direct_inline_composer(
                 },
                 actions,
             );
+        } else if matches!(persona_state, NowState::Paused | NowState::Canceled) {
+            let persona_scope = format!("persona:{persona_id}");
+            let work_scope = format!("work:{work_id}");
+            let resume_scope = if view
+                .model
+                .need(&persona_scope)
+                .is_some_and(|n| n.kind == super::super::model::NeedKind::Paused)
+            {
+                persona_scope
+            } else if view
+                .model
+                .need(&work_scope)
+                .is_some_and(|n| n.kind == super::super::model::NeedKind::Paused)
+            {
+                work_scope
+            } else {
+                "global".to_owned()
+            };
+            paint_paused_queue_notice(ui, resume_scope, !view.busy, actions);
         }
     });
 }
@@ -1030,6 +1261,10 @@ pub(super) fn paint_team_agreements_section(
         .iter()
         .filter(|(_, ag)| ag.has_consensus())
         .count();
+    let quorum_agreements = active_items
+        .iter()
+        .filter(|(_, ag)| ag.has_quorum())
+        .count();
 
     let (primary_meta, primary_meta_col, card_tone) = if active_total == 0 {
         (format!("{withdrawn_total} withdrawn"), p.muted, None)
@@ -1044,6 +1279,18 @@ pub(super) fn paint_team_agreements_section(
             format!("✓ {active_total} consensus"),
             p.ink(theme::GREEN),
             Some(theme::GREEN),
+        )
+    } else if quorum_agreements == active_total {
+        (
+            format!("✓ {active_total} quorum"),
+            p.ink(p.accent),
+            Some(p.accent),
+        )
+    } else if quorum_agreements > consensus_agreements {
+        (
+            format!("{quorum_agreements}/{active_total} quorum"),
+            p.ink(p.accent),
+            None,
         )
     } else {
         (
@@ -1100,6 +1347,7 @@ pub(super) fn paint_team_agreements_section(
                 denom
             };
             let has_consensus = ag.has_consensus();
+            let has_quorum = ag.has_quorum();
             let title = non_empty(&ag.title)
                 .map(|t| clip(t, 64))
                 .unwrap_or_else(|| clip(&ag.reference, 40));
@@ -1126,6 +1374,8 @@ pub(super) fn paint_team_agreements_section(
                     p.ink(CORAL)
                 } else if has_consensus {
                     p.ink(theme::GREEN)
+                } else if has_quorum {
+                    p.ink(p.accent)
                 } else {
                     p.muted
                 };
@@ -1139,6 +1389,8 @@ pub(super) fn paint_team_agreements_section(
                     status_pill(ui, &format!("! {} dissent", ag.dissented), CORAL, false);
                 } else if has_consensus {
                     status_pill(ui, "✓ consensus", theme::GREEN, false);
+                } else if has_quorum {
+                    status_pill(ui, "✓ quorum", p.accent, false);
                 }
                 if ag.withdrew > 0 {
                     mono_badge(ui, &format!("{} withdrew", ag.withdrew), p.muted);

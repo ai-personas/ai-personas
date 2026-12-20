@@ -82,7 +82,7 @@ struct VadSlot<'a> {
 fn paint_vad_dial_tile(ui: &mut Ui, slot: &VadSlot<'_>, compact: bool, p: theme::Palette) {
     let dark = p.dark;
     let tile_w = ui.available_width().max(84.0_f32);
-    let tile_h = if compact { 90.0_f32 } else { 104.0_f32 };
+    let tile_h = if compact { 78.0_f32 } else { 104.0_f32 };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(tile_w, tile_h), egui::Sense::hover());
     let painter = ui.painter_at(rect);
 
@@ -113,7 +113,7 @@ fn paint_vad_dial_tile(ui: &mut Ui, slot: &VadSlot<'_>, compact: bool, p: theme:
     );
 
     // Top-left axis label & top-right synaptic coupling micro-tag
-    let header_y = rect.top() + if compact { 11.0_f32 } else { 12.5_f32 };
+    let header_y = rect.top() + if compact { 9.5_f32 } else { 12.5_f32 };
     let header_label = if tile_w < 126.0_f32 {
         match slot.key {
             "valence" => "Val",
@@ -154,15 +154,16 @@ fn paint_vad_dial_tile(ui: &mut Ui, slot: &VadSlot<'_>, compact: bool, p: theme:
     // 220° calibrated bipolar arc (-200° to +20°, 0.0 at -90° = 12 o'clock)
     let center = egui::pos2(
         rect.center().x,
-        rect.top() + if compact { 51.5_f32 } else { 59.5_f32 },
+        rect.top() + if compact { 45.5_f32 } else { 59.5_f32 },
     );
     let radius = if compact {
-        24.5_f32.min((rect.width() * 0.34_f32).max(19.0_f32))
+        21.5_f32.min((rect.width() * 0.34_f32).max(18.0_f32))
     } else {
         27.0_f32.min((rect.width() * 0.35_f32).max(20.0_f32))
     };
-    let readout_size = if compact { 12.5_f32 } else { 13.0_f32 };
-    let micro_y = rect.bottom() - if compact { 10.5_f32 } else { 13.0_f32 };
+    let readout_size = if compact { 11.5_f32 } else { 13.0_f32 };
+    let micro_size = if compact { 9.5_f32 } else { 10.0_f32 };
+    let micro_y = rect.bottom() - if compact { 9.0_f32 } else { 13.0_f32 };
     let start_rad = (-200.0_f32).to_radians();
     let end_rad = (20.0_f32).to_radians();
     let zero_rad = (-90.0_f32).to_radians();
@@ -259,7 +260,7 @@ fn paint_vad_dial_tile(ui: &mut Ui, slot: &VadSlot<'_>, compact: bool, p: theme:
             egui::pos2(center.x, micro_y),
             egui::Align2::CENTER_CENTER,
             vad_micro_label(slot.key, value),
-            FontId::proportional(10.0_f32),
+            FontId::proportional(micro_size),
             p.muted,
         );
 
@@ -299,7 +300,7 @@ fn paint_vad_dial_tile(ui: &mut Ui, slot: &VadSlot<'_>, compact: bool, p: theme:
             egui::pos2(center.x, micro_y),
             egui::Align2::CENTER_CENTER,
             "Unrecorded",
-            FontId::proportional(10.0_f32),
+            FontId::proportional(micro_size),
             p.muted,
         );
         resp.on_hover_text(format!(
@@ -351,15 +352,15 @@ pub(super) fn estimate_vad_meter_height(
         }
     }
     if !any_active {
-        return if compact { 30.0_f32 } else { 34.0_f32 };
+        return if compact { 58.0_f32 } else { 62.0_f32 };
     }
     let coupled_h = match coupled_outputs.len() {
         0 => 0.0_f32,
         1..=2 => 26.0_f32,
         _ => 51.0_f32,
     };
-    // Card inner_margin.y + header (16) + gap (4) + dial tiles (90 compact / 104 spacious)
-    (if compact { 120.0_f32 } else { 138.0_f32 }) + coupled_h
+    // Card inner_margin.y + header (16) + gap (4) + dial tiles (78 compact / 104 spacious)
+    (if compact { 108.0_f32 } else { 138.0_f32 }) + coupled_h
 }
 
 fn vad_wired_in_model(
@@ -481,27 +482,70 @@ pub(super) fn show_mind_stage_vad_meter(
         .collect();
 
     if slots.iter().all(|s| s.value.is_none()) {
-        egui::Frame::new()
-            .fill(p.field)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(10, 6))
+        card(ui)
+            .inner_margin(egui::Margin::symmetric(10, if compact { 5 } else { 6 }))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0_f32;
                 ui.scope(|ui| {
-                    ui.spacing_mut().interact_size.y = 18.0_f32;
-                    ui.horizontal_wrapped(|ui| {
-                        eyebrow(ui, "Affect (VAD)");
-                        ui.label(
-                            RichText::new(if is_what_if {
-                                "No What-If VAD channels enabled"
-                            } else {
-                                "Unrecorded at baseline"
-                            })
-                            .size(11.5_f32)
-                            .color(p.muted),
-                        );
+                    ui.spacing_mut().interact_size.y = 16.0_f32;
+                    ui.horizontal(|ui| {
+                        eyebrow(ui, "Modeled affect · VAD");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(if is_what_if {
+                                    "0/3 preview · k=0"
+                                } else {
+                                    "0/3 untested · k=0"
+                                })
+                                .monospace()
+                                .size(9.5_f32)
+                                .color(p.muted),
+                            );
+                        });
                     });
+                });
+                ui.columns(3, |cols| {
+                    for (idx, slot) in slots.iter().enumerate() {
+                        let col_ui = &mut cols[idx];
+                        let w = col_ui.available_width().max(64.0_f32);
+                        let (r, resp) =
+                            col_ui.allocate_exact_size(egui::vec2(w, 28.0_f32), egui::Sense::hover());
+                        let painter = col_ui.painter_at(r);
+                        painter.rect(
+                            r,
+                            5.0_f32,
+                            if p.dark { p.plinth } else { p.field },
+                            Stroke::new(0.85_f32, p.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let dot_c = egui::pos2(r.left() + 9.0_f32, r.top() + 9.5_f32);
+                        widgets::paint_dashed_circle(
+                            &painter,
+                            dot_c,
+                            3.0_f32,
+                            Stroke::new(0.95_f32, p.muted.gamma_multiply(0.80_f32)),
+                            6,
+                        );
+                        painter.text(
+                            egui::pos2(r.left() + 16.0_f32, r.top() + 9.5_f32),
+                            egui::Align2::LEFT_CENTER,
+                            slot.label,
+                            FontId::proportional(10.0_f32),
+                            p.ink_on(p.muted, if p.dark { p.plinth } else { p.field }),
+                        );
+                        painter.text(
+                            egui::pos2(r.center().x, r.bottom() - 7.5_f32),
+                            egui::Align2::CENTER_CENTER,
+                            "k=0",
+                            FontId::monospace(9.5_f32),
+                            p.muted,
+                        );
+                        resp.on_hover_text(format!(
+                            "{} ({} ↔ {})\nUntested Ignorance (0.00 · k=0) — no finite affective reading on this view.",
+                            slot.label, slot.low, slot.high
+                        ));
+                    }
                 });
             });
         return;
@@ -667,6 +711,8 @@ pub(super) fn render_affective_circumplex_pad(
 
     let (quad_name, quad_tone) = if !active {
         ("Unset · baseline", p.muted)
+    } else if v_cur.abs() < 0.04_f32 && a_cur.abs() < 0.04_f32 {
+        ("Checked Neutral · k=1", TEAL)
     } else if v_cur >= 0.0_f32 && a_cur >= 0.0_f32 {
         ("Energized / Bright", VAD_VALENCE_POS)
     } else if v_cur >= 0.0_f32 && a_cur < 0.0_f32 {
@@ -736,8 +782,12 @@ pub(super) fn render_affective_circumplex_pad(
         let live_active = live_v.is_some() || live_a.is_some();
         let lv = live_v.unwrap_or(0.0_f64).clamp(-1.0_f64, 1.0_f64) as f32;
         let la = live_a.unwrap_or(0.0_f64).clamp(-1.0_f64, 1.0_f64) as f32;
+        let live_checked_neutral =
+            live_active && lv.abs() < 0.04_f32 && la.abs() < 0.04_f32;
         let live_tone = if !live_active {
             persona_hue
+        } else if live_checked_neutral {
+            TEAL
         } else if lv >= 0.0_f32 && la >= 0.0_f32 {
             VAD_VALENCE_POS
         } else if lv >= 0.0_f32 && la < 0.0_f32 {
@@ -812,6 +862,7 @@ pub(super) fn render_affective_circumplex_pad(
         for (q_rect, q_col, q_a, q_b, lbl_pos, align, is_top) in quadrants {
             painter.rect_filled(q_rect, 2.0_f32, p.ink(q_col).gamma_multiply(q_alpha));
             let is_cur_q = live_active
+                && !live_checked_neutral
                 && ((q_rect.left() >= center.x - 0.5_f32) == (lv >= 0.0_f32))
                 && ((q_rect.top() < center.y - 0.5_f32) == (la >= 0.0_f32));
             let lbl_col = if is_cur_q {

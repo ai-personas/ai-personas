@@ -179,40 +179,42 @@ pub(super) fn show(
                 }
                 if !inactive.is_empty() {
                     ui.add_space(2.0_f32);
-                    ui.collapsing(
-                        format!("Earlier human participants · {}", inactive.len()),
-                        |ui| {
-                            for r in &inactive {
-                                ui.horizontal_wrapped(|ui| {
-                                    let (crest, _) = ui.allocate_exact_size(
-                                        egui::Vec2::splat(16.0_f32),
-                                        egui::Sense::hover(),
-                                    );
-                                    paint_human_crest(ui, crest, palette.muted, false);
-                                    ui.label(
-                                        design::medium(s(r, "operator"), 13.0_f32)
-                                            .color(palette.text),
-                                    );
-                                    ui.label(
-                                        RichText::new(if r["state"] == "left" {
-                                            "Left this task"
-                                        } else {
-                                            "Activity ended"
-                                        })
-                                        .size(11.5_f32)
-                                        .color(palette.muted_subtle()),
-                                    );
-                                    if ui
-                                        .link("Record ↗")
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        action = Some(Action::Inspect(s(r, "reference").into()));
-                                    }
-                                });
-                            }
-                        },
-                    );
+                    egui::CollapsingHeader::new(format!(
+                        "Earlier human participants · {}",
+                        inactive.len()
+                    ))
+                    .id_salt(("human-desk-earlier-participants", work))
+                    .show(ui, |ui| {
+                        for r in &inactive {
+                            ui.horizontal_wrapped(|ui| {
+                                let (crest, _) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(16.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                paint_human_crest(ui, crest, palette.muted, false);
+                                ui.label(
+                                    design::medium(s(r, "operator"), 13.0_f32)
+                                        .color(palette.text),
+                                );
+                                ui.label(
+                                    RichText::new(if r["state"] == "left" {
+                                        "Left this task"
+                                    } else {
+                                        "Activity ended"
+                                    })
+                                    .size(11.5_f32)
+                                    .color(palette.muted_subtle()),
+                                );
+                                if ui
+                                    .link("Record ↗")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    action = Some(Action::Inspect(s(r, "reference").into()));
+                                }
+                            });
+                        }
+                    });
                 }
                 return;
             }
@@ -351,39 +353,41 @@ pub(super) fn show(
                 ui.add_space(5.0_f32);
             }
             if !inactive.is_empty() {
-                ui.collapsing(
-                    format!("Earlier human participants · {}", inactive.len()),
-                    |ui| {
-                        for r in &inactive {
-                            ui.horizontal_wrapped(|ui| {
-                                let (crest, _) = ui.allocate_exact_size(
-                                    egui::Vec2::splat(16.0_f32),
-                                    egui::Sense::hover(),
-                                );
-                                paint_human_crest(ui, crest, palette.muted, false);
-                                ui.label(
-                                    design::medium(s(r, "operator"), 13.0_f32).color(palette.text),
-                                );
-                                ui.label(
-                                    RichText::new(if r["state"] == "left" {
-                                        "Left this task"
-                                    } else {
-                                        "Activity ended"
-                                    })
-                                    .size(11.5_f32)
-                                    .color(palette.muted_subtle()),
-                                );
-                                if ui
-                                    .link("Record ↗")
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    action = Some(Action::Inspect(s(r, "reference").into()));
-                                }
-                            });
-                        }
-                    },
-                );
+                egui::CollapsingHeader::new(format!(
+                    "Earlier human participants · {}",
+                    inactive.len()
+                ))
+                .id_salt(("human-desk-earlier-participants", work))
+                .show(ui, |ui| {
+                    for r in &inactive {
+                        ui.horizontal_wrapped(|ui| {
+                            let (crest, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(16.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            paint_human_crest(ui, crest, palette.muted, false);
+                            ui.label(
+                                design::medium(s(r, "operator"), 13.0_f32).color(palette.text),
+                            );
+                            ui.label(
+                                RichText::new(if r["state"] == "left" {
+                                    "Left this task"
+                                } else {
+                                    "Activity ended"
+                                })
+                                .size(11.5_f32)
+                                .color(palette.muted_subtle()),
+                            );
+                            if ui
+                                .link("Record ↗")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                action = Some(Action::Inspect(s(r, "reference").into()));
+                            }
+                        });
+                    }
+                });
             }
             if operator.is_empty() {
                 return;

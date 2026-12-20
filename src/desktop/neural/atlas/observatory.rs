@@ -8,6 +8,11 @@ use super::super::{
 use super::Values;
 use eframe::egui;
 
+pub(super) const ASTROLABE_BRASS: Color32 = Color32::from_rgb(212, 168, 92);
+pub(super) const ASTROLABE_AMETHYST: Color32 = Color32::from_rgb(176, 138, 232);
+pub(super) const ASTROLABE_SAPPHIRE: Color32 = Color32::from_rgb(106, 158, 236);
+pub(super) const ASTROLABE_CRIMSON: Color32 = Color32::from_rgb(224, 96, 108);
+
 #[derive(Clone, Copy)]
 pub(super) struct ConstellationShift {
     pub(super) axis_idx: usize,
@@ -237,18 +242,28 @@ pub(super) fn paint_constellation_observatory(
     dark: bool,
 ) {
     let n = contract.outputs.len();
-    if n == 0 || rect.width() <= 8.0_f32 || rect.height() <= 8.0_f32 {
+    if n == 0
+        || !(rect.width() > 12.0_f32
+            && rect.height() > 12.0_f32
+            && radius.is_finite()
+            && radius > 0.0_f32
+            && center.x.is_finite()
+            && center.y.is_finite())
+    {
         return;
     }
     let focus_idx = focus.min(n.saturating_sub(1));
     let accent_ink = p.ink(theme::ACCENT);
-    let rev_ink = p.ink(p.amber);
+    let brass_ink = p.ink(ASTROLABE_BRASS);
+    let amethyst_ink = p.ink(ASTROLABE_AMETHYST);
+    let sapphire_ink = p.ink(ASTROLABE_SAPPHIRE);
+    let rev_ink = brass_ink;
 
-    // ── Layer 1: Recessed Studio observatory plate + calm specimen chrome ──
+    // ── Layer 1: Nocturnal Atelier observatory plate + recessed sapphire/brass astrolabe well ──
     let plate_fill = if dark { p.field } else { p.canvas };
     let dial_well = p.plinth;
     let plate_border = if dark {
-        p.border.gamma_multiply(0.88_f32)
+        p.border.lerp_to_gamma(amethyst_ink, 0.16_f32)
     } else {
         p.border.lerp_to_gamma(p.muted, 0.24_f32)
     };
@@ -261,6 +276,21 @@ pub(super) fn paint_constellation_observatory(
     );
     design::specimen_card_chrome(painter, rect, 8.0_f32, None, p, dark);
     painter.circle_filled(center, radius + 3.5_f32, dial_well);
+    // Subtle sapphire inner meridian tint separates negative (−1..0) from positive (0..+1) field
+    painter.circle_filled(
+        center,
+        radius * RADAR_ZERO_RATIO,
+        sapphire_ink.gamma_multiply(if dark { 0.055_f32 } else { 0.04_f32 }),
+    );
+    // Outer antique-brass astrolabe bezel ring
+    painter.circle_stroke(
+        center,
+        radius + 3.2_f32,
+        Stroke::new(
+            0.85_f32,
+            brass_ink.gamma_multiply(if dark { 0.34_f32 } else { 0.28_f32 }),
+        ),
+    );
 
     let dir_for = |i: usize| -> egui::Vec2 { radar_dir(i, n) };
     let norm_for = |val: f64| -> f32 {
@@ -276,12 +306,11 @@ pub(super) fn paint_constellation_observatory(
         center + dir_for(i) * r
     };
 
-    // ── Layer 2: 5 calibrated rings + 36 vernier rim ticks + dashed 0.0 meridian + mono scale ──
-    let spoke_stroke = if dark {
-        Stroke::new(0.65_f32, p.border.gamma_multiply(0.54_f32))
-    } else {
-        Stroke::new(0.65_f32, p.muted.gamma_multiply(0.22_f32))
-    };
+    // ── Layer 2: 5 calibrated rings + sapphire dashed 0.0 meridian + brass vernier ticks ──
+    let spoke_stroke = Stroke::new(
+        0.65_f32,
+        sapphire_ink.gamma_multiply(if dark { 0.22_f32 } else { 0.18_f32 }),
+    );
     for i in 0..n {
         let dir = dir_for(i);
         painter.line_segment(
@@ -290,18 +319,13 @@ pub(super) fn paint_constellation_observatory(
         );
     }
 
-    let ring_stroke = if dark {
-        Stroke::new(0.65_f32, p.border.gamma_multiply(0.50_f32))
-    } else {
-        Stroke::new(0.65_f32, p.muted.gamma_multiply(0.22_f32))
-    };
+    let ring_stroke = Stroke::new(
+        0.65_f32,
+        sapphire_ink.gamma_multiply(if dark { 0.20_f32 } else { 0.18_f32 }),
+    );
     let rim_stroke = Stroke::new(
-        1.05_f32,
-        if dark {
-            p.border.lerp_to_gamma(p.muted, 0.24_f32)
-        } else {
-            p.border.lerp_to_gamma(p.muted, 0.36_f32)
-        },
+        1.15_f32,
+        brass_ink.gamma_multiply(if dark { 0.54_f32 } else { 0.48_f32 }),
     );
     for ratio in [0.14_f32, 0.355_f32, 0.785_f32] {
         painter.circle_stroke(center, radius * ratio, ring_stroke);
@@ -309,8 +333,8 @@ pub(super) fn paint_constellation_observatory(
     painter.circle_stroke(center, radius, rim_stroke);
 
     let zero_ring_stroke = Stroke::new(
-        1.05_f32,
-        p.muted.gamma_multiply(if dark { 0.58_f32 } else { 0.68_f32 }),
+        1.1_f32,
+        sapphire_ink.gamma_multiply(if dark { 0.64_f32 } else { 0.68_f32 }),
     );
     widgets::paint_dashed_circle(
         painter,
@@ -322,12 +346,12 @@ pub(super) fn paint_constellation_observatory(
 
     // 36 calibrated vernier rim ticks (every 10°; every 3rd aligns with an axis spoke)
     let major_tick = Stroke::new(
-        1.0_f32,
-        p.muted.gamma_multiply(if dark { 0.62_f32 } else { 0.68_f32 }),
+        1.05_f32,
+        brass_ink.gamma_multiply(if dark { 0.76_f32 } else { 0.72_f32 }),
     );
     let minor_tick = Stroke::new(
         0.7_f32,
-        p.muted.gamma_multiply(if dark { 0.34_f32 } else { 0.38_f32 }),
+        sapphire_ink.gamma_multiply(if dark { 0.34_f32 } else { 0.36_f32 }),
     );
     for (t, &dir) in vernier_dirs_36().iter().enumerate() {
         if t % 3 == 0 {
@@ -571,41 +595,73 @@ pub(super) fn paint_constellation_observatory(
         }
     }
 
-    // ── Layer 4.5: Dashed Opposition Chord on Highest-Divergence Axis for Spotlighted Pair ──
+    // ── Layer 4.5: Dashed Opposition Chord + Crisp `≠` Clash Diamond on Peak Divergence Axis ──
     if hovered_persona.is_none() {
         if let (Some((ia, ib)), Some(op_ax)) = (active_pair, opposition_axis_idx) {
-        if ia < series_pts.len() && ib < series_pts.len() && op_ax < n {
-            if let (Some(pa), Some(pb)) = (series_pts[ia].2[op_ax], series_pts[ib].2[op_ax]) {
-                if pa.distance(pb) >= 4.0_f32 {
-                    painter.line_segment(
-                        [pa, pb],
-                        Stroke::new(
+            if ia < series_pts.len() && ib < series_pts.len() && op_ax < n {
+                if let (Some(pa), Some(pb)) = (series_pts[ia].2[op_ax], series_pts[ib].2[op_ax]) {
+                    let chord_len = pa.distance(pb);
+                    if chord_len >= 4.0_f32 {
+                        painter.line_segment(
+                            [pa, pb],
+                            Stroke::new(
+                                4.4_f32,
+                                brass_ink.gamma_multiply(if dark { 0.26_f32 } else { 0.18_f32 }),
+                            ),
+                        );
+                        painter.extend(egui::Shape::dashed_line(
+                            &[pa, pb],
+                            Stroke::new(1.8_f32, brass_ink),
                             4.0_f32,
-                            rev_ink.gamma_multiply(if dark { 0.24_f32 } else { 0.16_f32 }),
-                        ),
-                    );
-                    painter.extend(egui::Shape::dashed_line(
-                        &[pa, pb],
-                        Stroke::new(1.7_f32, rev_ink),
-                        4.0_f32,
-                        2.5_f32,
-                    ));
-                    for end in [pa, pb] {
-                        let r = 3.2_f32;
-                        painter.add(egui::Shape::convex_polygon(
-                            vec![
-                                egui::pos2(end.x, end.y - r),
-                                egui::pos2(end.x + r, end.y),
-                                egui::pos2(end.x, end.y + r),
-                                egui::pos2(end.x - r, end.y),
-                            ],
-                            dial_well,
-                            Stroke::new(1.25_f32, rev_ink),
+                            2.5_f32,
                         ));
+                        for end in [pa, pb] {
+                            let r = 3.5_f32;
+                            painter.add(egui::Shape::convex_polygon(
+                                vec![
+                                    egui::pos2(end.x, end.y - r),
+                                    egui::pos2(end.x + r, end.y),
+                                    egui::pos2(end.x, end.y + r),
+                                    egui::pos2(end.x - r, end.y),
+                                ],
+                                dial_well,
+                                Stroke::new(1.3_f32, brass_ink),
+                            ));
+                        }
+                        if chord_len >= 18.0_f32 {
+                            let mid = pa.lerp(pb, 0.5_f32);
+                            let dr = 7.4_f32;
+                            painter.add(egui::Shape::convex_polygon(
+                                vec![
+                                    egui::pos2(mid.x, mid.y - dr - 1.5_f32),
+                                    egui::pos2(mid.x + dr + 1.5_f32, mid.y),
+                                    egui::pos2(mid.x, mid.y + dr + 1.5_f32),
+                                    egui::pos2(mid.x - dr - 1.5_f32, mid.y),
+                                ],
+                                amethyst_ink.gamma_multiply(if dark { 0.24_f32 } else { 0.16_f32 }),
+                                Stroke::NONE,
+                            ));
+                            painter.add(egui::Shape::convex_polygon(
+                                vec![
+                                    egui::pos2(mid.x, mid.y - dr),
+                                    egui::pos2(mid.x + dr, mid.y),
+                                    egui::pos2(mid.x, mid.y + dr),
+                                    egui::pos2(mid.x - dr, mid.y),
+                                ],
+                                dial_well,
+                                Stroke::new(1.25_f32, brass_ink),
+                            ));
+                            painter.text(
+                                mid,
+                                egui::Align2::CENTER_CENTER,
+                                "≠",
+                                FontId::monospace(9.5_f32),
+                                brass_ink,
+                            );
+                        }
                     }
                 }
             }
-        }
         }
     }
 
@@ -784,17 +840,17 @@ pub(super) fn paint_constellation_observatory(
             );
         }
     }
-    painter.circle_filled(center, 2.8_f32, dial_well);
+    painter.circle_filled(center, 3.0_f32, dial_well);
     painter.circle_stroke(
         center,
-        2.8_f32,
-        Stroke::new(1.0_f32, p.muted.gamma_multiply(0.70_f32)),
+        3.0_f32,
+        Stroke::new(1.1_f32, brass_ink.gamma_multiply(0.85_f32)),
     );
-    painter.circle_filled(center, 1.25_f32, accent_ink);
+    painter.circle_filled(center, 1.45_f32, amethyst_ink);
 
-    // ── Layer 7.5: Quiet off-spoke "0" and "+1" scale pills in lower diagonal mid-sector ──
-    // Placed well clear of the 12 o'clock spotlight spoke and painted above polygon edges
-    // inside subtle translucent pills so lines never slice through the scale markers.
+    // ── Layer 7.5: Quiet off-spoke "0" and "+1" scale pills in opposite lower diagonal quadrants ──
+    // Opposite lower diagonal quadrants (135° vs 45°) guarantee "0" and "+1" never collide
+    // at any radius and stay clear of both the 12 o'clock spotlight spoke and rim labels.
     let paint_meridian_tag = |angle_deg: f32, r_pos: f32, text: &str| {
         let (sin_a, cos_a) = angle_deg.to_radians().sin_cos();
         let pos = center + egui::vec2(cos_a, sin_a) * r_pos;
@@ -816,26 +872,29 @@ pub(super) fn paint_constellation_observatory(
         );
     };
     paint_meridian_tag(135.0_f32, radius * RADAR_ZERO_RATIO, "0");
-    let one_angle = if radius >= 48.0_f32 {
-        135.0_f32
-    } else {
-        45.0_f32
-    };
-    paint_meridian_tag(one_angle, radius - 4.5_f32, "+1");
+    paint_meridian_tag(45.0_f32, radius - 7.5_f32, "+1");
 
-    // ── Layer 8: 12 calibrated rim axis-code labels with collision separation & reversal pips ──
+    // ── Layer 8: 12 calibrated rim axis-code labels with guaranteed clearance over ticks & clash diamonds ──
     let safe_bounds = rect.shrink2(egui::vec2(6.0_f32, 4.0_f32));
     let mut prepared_labels = Vec::with_capacity(n);
     let mut layout_items = Vec::with_capacity(n);
+    let clash_rim_r = radius + 4.8_f32;
+    let exclusion_r = radius + 3.5_f32;
     for (i, axis) in contract.outputs.iter().enumerate() {
         let dir = dir_for(i);
         let is_focus = i == focus_idx;
         let is_hover = hover_axis == Some(i);
         let is_reversed = reversed_axes.get(i).copied().unwrap_or(false);
+        let is_clash = active_pair.is_some() && opposition_axis_idx == Some(i);
 
-        if is_reversed {
-            let pip_c = center + dir * (radius + 4.5_f32);
-            let r = 2.2_f32;
+        if is_clash || is_reversed {
+            let pip_c = center + dir * clash_rim_r;
+            let r = if is_clash { 3.1_f32 } else { 2.6_f32 };
+            let rim_stroke = if is_clash {
+                Stroke::new(1.05_f32, amethyst_ink)
+            } else {
+                Stroke::new(0.75_f32, dial_well)
+            };
             painter.add(egui::Shape::convex_polygon(
                 vec![
                     egui::pos2(pip_c.x, pip_c.y - r),
@@ -843,20 +902,20 @@ pub(super) fn paint_constellation_observatory(
                     egui::pos2(pip_c.x, pip_c.y + r),
                     egui::pos2(pip_c.x - r, pip_c.y),
                 ],
-                rev_ink,
-                Stroke::NONE,
+                brass_ink,
+                rim_stroke,
             ));
         }
 
         let label_pad = if dir.x.abs() < 0.22_f32 {
-            10.0_f32
+            8.0_f32
         } else {
-            11.0_f32
+            8.5_f32
         };
         let label_color = if is_focus {
             accent_ink
-        } else if is_reversed {
-            rev_ink
+        } else if is_clash || is_reversed {
+            brass_ink
         } else if is_hover {
             p.text
         } else {
@@ -868,7 +927,8 @@ pub(super) fn paint_constellation_observatory(
         layout_items.push((dir, label_pad, galley.size()));
         prepared_labels.push((galley, label_color, is_focus));
     }
-    let placed_rects = layout_radar_perimeter_labels(center, radius, safe_bounds, &layout_items);
+    let placed_rects =
+        layout_radar_perimeter_labels(center, exclusion_r, safe_bounds, &layout_items);
     for ((galley, label_color, is_focus), text_rect) in
         prepared_labels.into_iter().zip(placed_rects)
     {

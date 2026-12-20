@@ -5,8 +5,9 @@ use super::{
     compact_tokens,
     fmt::{
         badge, billed_spend_tag, billing_color, clip_str, colab_cu_balance_tone,
-        colab_live_status_badge, fmt_billed_usd, fmt_market_equiv_usd, fmt_raw_bytes_summary,
-        fmt_tok_s, fmt_tokens_with_unknown, frameless_link, legend_dot, plural, responsive_grid_4,
+        colab_live_status_badge, colab_unprobed_status_badge, fmt_billed_usd,
+        fmt_market_equiv_usd, fmt_raw_bytes_summary, fmt_tok_s, fmt_tokens_with_unknown,
+        fmt_usd_compact_delta, frameless_link, legend_dot, plural, responsive_grid_4,
         responsive_two_col, responsive_two_col_mut, show_instrument_card, show_section_card,
     },
     fmt_duration_ms, fmt_int, fmt_usd, fmt_usd_rate, fmt_usd_short,
@@ -175,6 +176,33 @@ fn mono_label(ui: &mut Ui, text: impl Into<String>, color: Color32) {
     ui.label(RichText::new(text.into()).monospace().size(11.0).color(color));
 }
 
+/// Returns `true` only when a `DragValue` edit is committed (on drag release, focus loss,
+/// or instant non-drag change), avoiding redundant disk writes and full rollup recomputes
+/// on every frame mid-drag.
+fn drag_value_committed(ui: &Ui, resp: &egui::Response) -> bool {
+    let dirty_id = resp.id.with("drag-dirty");
+    let finished = resp.drag_stopped() || resp.lost_focus();
+    if resp.changed() {
+        if !finished && (resp.dragged() || resp.has_focus()) {
+            ui.ctx().data_mut(|d| d.insert_temp(dirty_id, true));
+            return false;
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(dirty_id, false));
+        return true;
+    }
+    if finished {
+        let was_dirty = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(dirty_id))
+            .unwrap_or(false);
+        if was_dirty {
+            ui.ctx().data_mut(|d| d.insert_temp(dirty_id, false));
+            return true;
+        }
+    }
+    false
+}
+
 fn show_kpi_grid_4(
     ui: &mut Ui,
     tiles: &[(&str, String, String, Color32)],
@@ -298,7 +326,7 @@ fn show_economics_verdict_ribbon(
             fmt_billed_usd(r.total.actual_billed_usd, r.total.unreported_cost_calls)
         ));
     } else if colab_active {
-        spend_parts.push("$0 API".to_owned());
+        spend_parts.push("No direct USD API calls".to_owned());
     }
     if cs.total_net_cash_usd > 0.0001 {
         spend_parts.push(format!("{} cloud cash", fmt_usd(cs.total_net_cash_usd)));
@@ -365,7 +393,7 @@ fn show_economics_verdict_ribbon(
                         .push("Colab plan unconfigured (CU spend unknown)".to_owned());
                     if colab.estimated_cu_burned > 0.005 {
                         let est_note = if colab.estimated_cu_cost_usd > 0.0001 {
-                            format!(" · ~{} est.", fmt_usd(colab.estimated_cu_cost_usd))
+                            format!(" (~{} est.)", fmt_usd_short(colab.estimated_cu_cost_usd))
                         } else {
                             String::new()
                         };
@@ -422,14 +450,24 @@ fn show_economics_verdict_ribbon(
             plural(r.accounts.len() as u64, "account", "accounts"),
         )
     };
-    let mut spend_hover_lines = vec![format!(
-        "Direct API billed: {} (measured {} across {} {}, est. {})",
-        fmt_billed_usd(r.total.actual_billed_usd, r.total.unreported_cost_calls),
-        fmt_usd(r.total.measured_billed_usd),
-        r.total.measured_cost_calls,
-        plural(r.total.measured_cost_calls, "call", "calls"),
-        fmt_usd(r.total.estimated_billed_usd),
-    )];
+    let direct_api_line = if r.total.measured_cost_calls > 0
+        || r.total.estimated_billed_usd > 1e-9
+        || r.total.has_unknown_cost()
+    {
+        format!(
+            "Direct API billed: {} (measured {} across {} {}, est. {})",
+            fmt_billed_usd(r.total.actual_billed_usd, r.total.unreported_cost_calls),
+            fmt_usd(r.total.measured_billed_usd),
+            r.total.measured_cost_calls,
+            plural(r.total.measured_cost_calls, "call", "calls"),
+            fmt_usd(r.total.estimated_billed_usd),
+        )
+    } else if r.total.calls == 0 {
+        "Direct API billed: — (no calls in scope)".to_owned()
+    } else {
+        "Direct API billed: none (no direct USD API charges in scope)".to_owned()
+    };
+    let mut spend_hover_lines = vec![direct_api_line];
     if r.total.unreported_cost_calls > 0 {
         spend_hover_lines.push(format!(
             "Unknown/unreported API cost: {} {}",
@@ -639,7 +677,7 @@ fn show_economics_verdict_ribbon(
             "<$0.0001".to_owned()
         };
         (lbl, p.teal)
-    } else if has_verified_zero_spend {
+    } else if r.total.calls > 0 && has_verified_zero_spend {
         ("$0.00".to_owned(), p.green)
     } else if r.total.calls == 0 {
         ("—".to_owned(), p.muted)
@@ -891,17 +929,20 @@ fn show_econ_overview_pillar(
                                     }
                                 } else {
                                     let lower_prov = acct.provider_label.to_ascii_lowercase();
-                                    let retrieving_copy = if lower_prov.contains("colab") {
-                                        "Plan: Retrieving live from Google Colab CLI…"
-                                    } else if lower_prov.contains("chatgpt")
-                                        || lower_prov.contains("openai")
-                                        || lower_prov.contains("codex")
-                                    {
-                                        "Plan: Retrieving live from Codex…"
+                                    if lower_prov.contains("colab") {
+                                        let (lbl, tone, tip) = colab_unprobed_status_badge(ctrl, p);
+                                        badge(ui, lbl, tone, p).on_hover_text(tip);
                                     } else {
-                                        "Plan: Retrieving live from provider…"
-                                    };
-                                    badge(ui, retrieving_copy, p.amber, p);
+                                        let retrieving_copy = if lower_prov.contains("chatgpt")
+                                            || lower_prov.contains("openai")
+                                            || lower_prov.contains("codex")
+                                        {
+                                            "Plan: Retrieving live from Codex…"
+                                        } else {
+                                            "Plan: Retrieving live from provider…"
+                                        };
+                                        badge(ui, retrieving_copy, p.amber, p);
+                                    }
                                 }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -928,7 +969,7 @@ fn show_econ_overview_pillar(
                                             mono_label(
                                                 ui,
                                                 format!(
-                                                    "Plan {}/mo → Hypothetical API {mkt_str}{}",
+                                                    "Plan {}/mo | Est. API equiv. {mkt_str}{}",
                                                     fmt_usd_short(m),
                                                     eff_m
                                                         .map(|e| format!(" ({}/1M)", fmt_usd(e)))
@@ -941,7 +982,7 @@ fn show_econ_overview_pillar(
                                             mono_label(
                                                 ui,
                                                 format!(
-                                                    "Prior-month plan unrecorded ({}/mo current) → Hypothetical API {mkt_str}",
+                                                    "Prior-month plan unrecorded ({}/mo current) | Est. API equiv. {mkt_str}",
                                                     fmt_usd_short(m),
                                                 ),
                                                 p.ink_on(p.amber, p.panel),
@@ -951,7 +992,7 @@ fn show_econ_overview_pillar(
                                             mono_label(
                                                 ui,
                                                 format!(
-                                                    "Verified $0/mo plan → Hypothetical API {mkt_str}",
+                                                    "Verified $0/mo plan | Est. API equiv. {mkt_str}",
                                                 ),
                                                 p.ink_on(p.green, p.panel),
                                             );
@@ -960,7 +1001,7 @@ fn show_econ_overview_pillar(
                                             mono_label(
                                                 ui,
                                                 format!(
-                                                    "Plan spend unknown → Hypothetical API {mkt_str}",
+                                                    "Plan spend unknown | Est. API equiv. {mkt_str}",
                                                 ),
                                                 p.ink_on(p.amber, p.panel),
                                             );
@@ -1046,7 +1087,7 @@ fn show_econ_overview_pillar(
                                     let (lbl, tone) = if acct.metrics.has_unknown_cost() {
                                         (
                                             format!(
-                                                "Actual {} → Hypothetical API {}",
+                                                "Actual {} | Est. API equiv. {}",
                                                 fmt_billed_usd(
                                                     acct.metrics.actual_billed_usd,
                                                     acct.metrics.unreported_cost_calls,
@@ -1059,10 +1100,12 @@ fn show_econ_overview_pillar(
                                             ),
                                             p.amber,
                                         )
+                                    } else if acct.metrics.calls == 0 {
+                                        ("Idle in scope · 0 calls".to_owned(), p.muted)
                                     } else {
                                         (
                                             format!(
-                                                "Actual $0.00 → Hypothetical API {}",
+                                                "Free tier (no API charge) | Est. API equiv. {}",
                                                 fmt_market_equiv_usd(
                                                     acct.metrics.market_equiv_usd,
                                                     acct.metrics.total_tokens,
@@ -1134,12 +1177,8 @@ fn show_econ_overview_pillar(
                                     let (lbl, tone) = colab_live_status_badge(live, p);
                                     badge(ui, lbl, tone, p).on_hover_text(&live.status_summary);
                                 } else {
-                                    badge(
-                                        ui,
-                                        "Plan: Retrieving live from Google Colab CLI…",
-                                        p.amber,
-                                        p,
-                                    );
+                                    let (lbl, tone, tip) = colab_unprobed_status_badge(ctrl, p);
+                                    badge(ui, lbl, tone, p).on_hover_text(tip);
                                 }
                                 if let Some(rem_cu) = acct.verified_remaining_cu {
                                     let cu_lbl = match acct.verified_included_cu.filter(|&v| v > 0.0)
@@ -1178,12 +1217,15 @@ fn show_econ_overview_pillar(
                                     {
                                         "plan unknown".to_owned()
                                     } else {
-                                        format!("~{} est.", fmt_usd(acct.colab_estimated_cu_cost_usd))
+                                        format!(
+                                            "~{} est.",
+                                            fmt_usd_short(acct.colab_estimated_cu_cost_usd)
+                                        )
                                     };
                                     mono_label(
                                         ui,
                                         format!(
-                                            "$0 API · ~{:.2} CU ({cu_cost_tag}) → Hypothetical API {}",
+                                            "No direct USD API calls · ~{:.2} CU Colab ({cu_cost_tag}) | Est. API equiv. {}",
                                             acct.colab_estimated_cu_burned,
                                             fmt_market_equiv_usd(
                                                 acct.metrics.market_equiv_usd,
@@ -1244,14 +1286,14 @@ fn show_econ_overview_pillar(
                                     let (label_txt, tone) = if !power_rate_configured {
                                         (
                                             format!(
-                                                "Power unknown (rate unconfigured) → Hypothetical API {mkt_str}"
+                                                "Power unknown (rate unconfigured) | Est. API equiv. {mkt_str}"
                                             ),
                                             p.amber,
                                         )
                                     } else if acct_power_usd >= 0.0001 {
                                         (
                                             format!(
-                                                "Est. power {} ($0 API) → Hypothetical API {mkt_str}",
+                                                "Est. power {} (no API charge) | Est. API equiv. {mkt_str}",
                                                 fmt_usd(acct_power_usd),
                                             ),
                                             p.teal,
@@ -1259,14 +1301,14 @@ fn show_econ_overview_pillar(
                                     } else if acct.metrics.elapsed_ms_total > 0 {
                                         (
                                             format!(
-                                                "Est. power <$0.0001 ($0 API) → Hypothetical API {mkt_str}"
+                                                "Est. power <$0.0001 (no API charge) | Est. API equiv. {mkt_str}"
                                             ),
                                             p.teal,
                                         )
                                     } else {
                                         (
                                             format!(
-                                                "Power unmeasured → Hypothetical API {mkt_str}"
+                                                "Power unmeasured | Est. API equiv. {mkt_str}"
                                             ),
                                             p.amber,
                                         )
@@ -1423,11 +1465,7 @@ fn show_econ_overview_pillar(
                 );
                 ui.add_space(3.0);
                 if ls.calls == 0 {
-                    mono_label(
-                        ui,
-                        "Actual local usage: 0 calls · 0 tok · $0.00 power · $0.00 hypothetical API.",
-                        p.muted,
-                    );
+                    mono_label(ui, "Idle in scope · 0 calls · 0 tok", p.muted);
                 } else {
                     let speed_suffix =
                         fmt_tok_s(ls.avg_measured_decode_tok_s, ls.effective_output_tok_s)
@@ -1507,12 +1545,8 @@ fn show_econ_colab_section(
                 let (lbl, tone) = colab_live_status_badge(live, p);
                 badge(ui, lbl, tone, p).on_hover_text(&live.status_summary);
             } else if ctrl.has_colab_workspace() {
-                badge(
-                    ui,
-                    "Plan: Retrieving live from Google Colab CLI…",
-                    p.amber,
-                    p,
-                );
+                let (lbl, tone, tip) = colab_unprobed_status_badge(ctrl, p);
+                badge(ui, lbl, tone, p).on_hover_text(tip);
             }
             if let Some(rate) = colab.live_consumption_rate_hourly.filter(|&v| v > 0.0) {
                 badge(ui, &format!("{rate:.2} CU/hr live"), p.teal, p);
@@ -1568,7 +1602,7 @@ fn show_econ_colab_section(
                     }
                 });
             ui.label(RichText::new("Valuation:").size(11.0).color(p.muted));
-            if ui
+            let val_resp = ui
                 .add(
                     egui::DragValue::new(&mut ctrl.config.colab_hosting.usd_per_cu)
                         .speed(0.005)
@@ -1579,9 +1613,8 @@ fn show_econ_colab_section(
                 )
                 .on_hover_text(
                     "Reference USD per Compute Unit (published PAYG rate is ~$0.10/CU = $9.99 / 100 CU).",
-                )
-                .changed()
-            {
+                );
+            if drag_value_committed(ui, &val_resp) {
                 changed = true;
             }
             ui.separator();
@@ -1603,18 +1636,17 @@ fn show_econ_colab_section(
                 ctrl.config.colab_hosting.use_manual_hours = true;
                 changed = true;
             }
-            if ctrl.config.colab_hosting.use_manual_hours
-                && ui
-                    .add(
-                        egui::DragValue::new(&mut ctrl.config.colab_hosting.manual_runtime_hours)
-                            .speed(0.25)
-                            .range(0.0..=100_000.0)
-                            .suffix(" h")
-                            .fixed_decimals(1),
-                    )
-                    .changed()
-            {
-                changed = true;
+            if ctrl.config.colab_hosting.use_manual_hours {
+                let hrs_resp = ui.add(
+                    egui::DragValue::new(&mut ctrl.config.colab_hosting.manual_runtime_hours)
+                        .speed(0.25)
+                        .range(0.0..=100_000.0)
+                        .suffix(" h")
+                        .fixed_decimals(1),
+                );
+                if drag_value_committed(ui, &hrs_resp) {
+                    changed = true;
+                }
             }
         });
 
@@ -1656,7 +1688,8 @@ fn show_econ_colab_section(
                     live.status_summary.clone()
                 }
             } else if ctrl.has_colab_workspace() {
-                "Retrieving live CU from Google Colab CLI…".to_owned()
+                let (lbl, _, _) = colab_unprobed_status_badge(ctrl, p);
+                lbl.to_owned()
             } else {
                 "No Colab workspaces detected yet".to_owned()
             };
@@ -1686,14 +1719,27 @@ fn show_econ_colab_section(
             } else {
                 String::new()
             };
-            format!(
-                "{}{} vs API · {}{cache_note}",
-                if colab.savings_vs_api_usd >= 0.0 {
-                    "+"
+            let cu_minus_api = colab.estimated_cu_cost_usd - colab.hypothetical_api_usd;
+            let vs_api = if colab.hypothetical_api_usd > 1e-6 {
+                let pct = (cu_minus_api.abs() / colab.hypothetical_api_usd) * 100.0;
+                if cu_minus_api > 1e-6 {
+                    format!(
+                        "+{} (~{pct:.0}% above API)",
+                        fmt_usd_compact_delta(cu_minus_api)
+                    )
+                } else if cu_minus_api < -1e-6 {
+                    format!(
+                        "-{} (~{pct:.0}% below API)",
+                        fmt_usd_compact_delta(-cu_minus_api)
+                    )
                 } else {
-                    ""
-                },
-                fmt_usd(colab.savings_vs_api_usd),
+                    "~parity with API".to_owned()
+                }
+            } else {
+                "API equiv. unavailable".to_owned()
+            };
+            format!(
+                "Est. CU vs API: {vs_api} · {}{cache_note}",
                 colab
                     .effective_usd_per_m_tokens
                     .map(|e| format!("{}/1M tok", fmt_usd(e)))
@@ -1727,8 +1773,12 @@ fn show_econ_colab_section(
                 },
             ),
             (
-                "HYPOTHETICAL API VALUE",
-                format!("~{}", fmt_usd(colab.hypothetical_api_usd)),
+                "EST. API EQUIV.",
+                if colab.total_tokens > 0 {
+                    format!("~{}", fmt_usd(colab.hypothetical_api_usd))
+                } else {
+                    "—".to_owned()
+                },
                 hyp_sub,
                 if colab.hypothetical_api_usd > 0.0 {
                     p.accent
@@ -1875,17 +1925,33 @@ fn show_econ_colab_section(
                                 p.teal,
                             ),
                             (
-                                "HYPOTHETICAL API PRICE",
-                                format!("~{}", fmt_usd(rt.hypothetical_api_usd)),
-                                format!(
-                                    "Delta {}{} vs commercial API",
-                                    if rt.hypothetical_api_usd >= rt.estimated_cu_cost_usd {
-                                        "+"
+                                "EST. API EQUIV.",
+                                if rt.total_tokens > 0 {
+                                    format!("~{}", fmt_usd(rt.hypothetical_api_usd))
+                                } else {
+                                    "—".to_owned()
+                                },
+                                {
+                                    let diff = rt.estimated_cu_cost_usd - rt.hypothetical_api_usd;
+                                    if rt.hypothetical_api_usd > 1e-6 {
+                                        let pct = (diff.abs() / rt.hypothetical_api_usd) * 100.0;
+                                        if diff > 1e-6 {
+                                            format!(
+                                                "Est. CU vs API: +{} (~{pct:.0}% above API)",
+                                                fmt_usd_compact_delta(diff)
+                                            )
+                                        } else if diff < -1e-6 {
+                                            format!(
+                                                "Est. CU vs API: -{} (~{pct:.0}% below API)",
+                                                fmt_usd_compact_delta(-diff)
+                                            )
+                                        } else {
+                                            "Est. CU vs API: ~parity".to_owned()
+                                        }
                                     } else {
-                                        ""
-                                    },
-                                    fmt_usd(rt.hypothetical_api_usd - rt.estimated_cu_cost_usd),
-                                ),
+                                        "API equiv. unavailable".to_owned()
+                                    }
+                                },
                                 p.accent,
                             ),
                             (
@@ -2101,16 +2167,14 @@ fn show_econ_cloud_pillar(
                                 if remove_x_btn(ui, "Remove this credit account", p) {
                                     remove_idx = Some(idx);
                                 }
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut src.amount_usd)
-                                            .speed(1.0)
-                                            .range(0.0..=1_000_000.0)
-                                            .prefix("$")
-                                            .fixed_decimals(2),
-                                    )
-                                    .changed()
-                                {
+                                let amt_resp = ui.add(
+                                    egui::DragValue::new(&mut src.amount_usd)
+                                        .speed(1.0)
+                                        .range(0.0..=1_000_000.0)
+                                        .prefix("$")
+                                        .fixed_decimals(2),
+                                );
+                                if drag_value_committed(ui, &amt_resp) {
                                     changed = true;
                                 }
                                 if let Some(a) = alloc {
@@ -2121,7 +2185,7 @@ fn show_econ_cloud_pillar(
                                             fmt_usd(a.remaining_usd)
                                         )
                                     } else {
-                                        format!("$0.00 used · {} left", fmt_usd(a.remaining_usd))
+                                        format!("Unused · {} left", fmt_usd(a.remaining_usd))
                                     };
                                     ui.label(
                                         RichText::new(status)
@@ -2596,7 +2660,7 @@ fn show_econ_cloud_pillar(
         if ctrl.config.cloud_hosting.deployed_instances.is_empty() {
             show_plinth_callout(
                 ui,
-                "No deployed cloud LLM instances tracked yet (0 actual cloud calls · 0 tokens · $0.00 billed).",
+                "No deployed cloud LLM instances tracked yet (Idle in scope · 0 calls · 0 tok).",
                 false,
                 11.5,
                 "Click \"+ Register Deployed Cloud LLM\" above when you spin up vLLM / Ollama / SGLang on a cloud GPU to track its actual uptime cost, credit burn on that account, token volume, and hypothetical commercial API price.",
@@ -2646,18 +2710,17 @@ fn show_econ_cloud_pillar(
                                 if remove_x_btn(ui, "Remove deployed instance", p) {
                                     remove_inst = Some(idx);
                                 }
-                                if inst.use_manual_hours
-                                    && ui
-                                        .add(
-                                            egui::DragValue::new(&mut inst.manual_uptime_hours)
-                                                .speed(0.25)
-                                                .range(0.0..=100_000.0)
-                                                .suffix(" h")
-                                                .fixed_decimals(1),
-                                        )
-                                        .changed()
-                                {
-                                    changed = true;
+                                if inst.use_manual_hours {
+                                    let up_resp = ui.add(
+                                        egui::DragValue::new(&mut inst.manual_uptime_hours)
+                                            .speed(0.25)
+                                            .range(0.0..=100_000.0)
+                                            .suffix(" h")
+                                            .fixed_decimals(1),
+                                    );
+                                    if drag_value_committed(ui, &up_resp) {
+                                        changed = true;
+                                    }
                                 }
                                 if ui
                                     .selectable_label(inst.use_manual_hours, "Manual hrs")
@@ -2771,13 +2834,13 @@ fn show_econ_local_pillar(
     let hw = ctrl.local_hw.clone();
     let ls = &r.local_summary;
 
-    // Schedule 0.5 Hz live vitals polling ONLY while the Local Rig tab is actively visible (0.0 Hz everywhere else!)
-    let vitals_refresh = if ctrl.live_vitals.len() < 2 {
-        Duration::from_millis(500)
-    } else {
-        Duration::from_secs(2)
-    };
-    ui.ctx().request_repaint_after(vitals_refresh);
+    // Poll vitals strictly until the 2-sample CPU delta is populated or while LLM calls
+    // are actively in flight, preserving strict 0.0 Hz idle repaint discipline.
+    if ctrl.live_vitals.len() < 2 {
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+    } else if r.total.in_flight > 0 {
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
+    }
 
     // Section A: Real Hardware Specs Detected on This Exact Machine
     show_section_card(ui, p, Some(p.teal), |ui| {
@@ -2970,31 +3033,33 @@ fn show_econ_local_pillar(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(10.0, 5.0);
             ui.label(RichText::new("Load Watts:").size(11.0).color(p.muted));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut ctrl.config.local_hosting.load_watts)
-                        .speed(5.0)
-                        .range(10.0..=5000.0)
-                        .suffix(" W")
-                        .fixed_decimals(0),
-                )
-                .changed()
-            {
+            let watts_resp = ui.add(
+                egui::DragValue::new(&mut ctrl.config.local_hosting.load_watts)
+                    .speed(5.0)
+                    .range(10.0..=5000.0)
+                    .suffix(" W")
+                    .fixed_decimals(0),
+            );
+            if watts_resp.changed() {
+                ctrl.config.local_hosting.user_customized = true;
+            }
+            if drag_value_committed(ui, &watts_resp) {
                 ctrl.config.local_hosting.user_customized = true;
                 changed = true;
             }
             ui.label(RichText::new("Utility Rate:").size(11.0).color(p.muted));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut ctrl.config.local_hosting.electricity_usd_per_kwh)
-                        .speed(0.01)
-                        .range(0.0..=2.0)
-                        .prefix("$")
-                        .suffix("/kWh")
-                        .fixed_decimals(2),
-                )
-                .changed()
-            {
+            let kwh_resp = ui.add(
+                egui::DragValue::new(&mut ctrl.config.local_hosting.electricity_usd_per_kwh)
+                    .speed(0.01)
+                    .range(0.0..=2.0)
+                    .prefix("$")
+                    .suffix("/kWh")
+                    .fixed_decimals(2),
+            );
+            if kwh_resp.changed() {
+                ctrl.config.local_hosting.user_customized = true;
+            }
+            if drag_value_committed(ui, &kwh_resp) {
                 ctrl.config.local_hosting.user_customized = true;
                 changed = true;
             }
@@ -3026,18 +3091,17 @@ fn show_econ_local_pillar(
                 ctrl.config.local_hosting.use_manual_hours = true;
                 changed = true;
             }
-            if ctrl.config.local_hosting.use_manual_hours
-                && ui
-                    .add(
-                        egui::DragValue::new(&mut ctrl.config.local_hosting.manual_hours)
-                            .speed(0.25)
-                            .range(0.0..=100_000.0)
-                            .suffix(" h")
-                            .fixed_decimals(1),
-                    )
-                    .changed()
-            {
-                changed = true;
+            if ctrl.config.local_hosting.use_manual_hours {
+                let hrs_resp = ui.add(
+                    egui::DragValue::new(&mut ctrl.config.local_hosting.manual_hours)
+                        .speed(0.25)
+                        .range(0.0..=100_000.0)
+                        .suffix(" h")
+                        .fixed_decimals(1),
+                );
+                if drag_value_committed(ui, &hrs_resp) {
+                    changed = true;
+                }
             }
         });
 
@@ -3074,7 +3138,11 @@ fn show_econ_local_pillar(
             ),
             (
                 "ACTUAL ELECTRICITY COST",
-                fmt_usd(ls.actual_power_usd),
+                if ls.calls == 0 {
+                    "—".to_owned()
+                } else {
+                    fmt_usd(ls.actual_power_usd)
+                },
                 if ls.elapsed_ms_total > 0 {
                     format!(
                         "{:.2}h × {}/hr ({:.0}W · {} compute)",
@@ -3098,8 +3166,12 @@ fn show_econ_local_pillar(
                 },
             ),
             (
-                "HYPOTHETICAL API PRICE",
-                format!("~{}", fmt_usd(ls.hypothetical_api_usd)),
+                "EST. API EQUIV.",
+                if ls.calls == 0 {
+                    "—".to_owned()
+                } else {
+                    format!("~{}", fmt_usd(ls.hypothetical_api_usd))
+                },
                 hyp_sub,
                 if ls.hypothetical_api_usd > 0.0 {
                     p.accent
@@ -3116,7 +3188,7 @@ fn show_econ_local_pillar(
                         fmt_usd(ls.savings_vs_api_usd)
                     )
                 } else {
-                    "$0.00".to_owned()
+                    "—".to_owned()
                 },
                 ls.effective_usd_per_m_tokens
                     .map(|e| format!("Effective {}/1M tok (electricity)", fmt_usd(e)))

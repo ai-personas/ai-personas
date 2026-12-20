@@ -48,15 +48,19 @@ pub(in crate::neural) fn observed(
         let seq = e["event"]
             .as_i64()
             .ok_or_else(|| failure("Missing command result event"))?;
-        let (digest, operation, result, call, ordinal): (String, String, String, String, i64) = db.query_row(
-            "SELECT e.digest,o.operation,o.result,i.id,o.ordinal FROM events e JOIN outbox o ON o.id=?4
-             AND o.invocation=e.invocation AND o.work=e.work AND o.actor=e.actor
-             JOIN invocations i ON i.id=o.invocation AND i.actor=e.actor AND i.work=e.work
-             WHERE e.seq=?1 AND e.work=?2 AND e.actor=?3 AND e.target=e.actor AND e.kind='tool_result'
-             AND o.state='completed' AND i.state='accepted'",
-            params![seq, seen.work, seen.actor, body["effect"].as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+        let (digest, operation, result, call, ordinal): (String, String, String, String, i64) = {
+            let mut stmt = db.prepare_cached(
+                "SELECT e.digest,o.operation,o.result,i.id,o.ordinal FROM events e JOIN outbox o ON o.id=?4
+                 AND o.invocation=e.invocation AND o.work=e.work AND o.actor=e.actor
+                 JOIN invocations i ON i.id=o.invocation AND i.actor=e.actor AND i.work=e.work
+                 WHERE e.seq=?1 AND e.work=?2 AND e.actor=?3 AND e.target=e.actor AND e.kind='tool_result'
+                 AND o.state='completed' AND i.state='accepted'",
+            )?;
+            stmt.query_row(
+                params![seq, seen.work, seen.actor, body["effect"].as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?
+        };
         let command: Value = store::object(db, &operation)?;
         let returned: Value = store::object(db, &result)?;
         let record = store::exact(db, receipt)?;
@@ -74,11 +78,10 @@ pub(in crate::neural) fn observed(
             }
             json!(commands::Run::deserialize(&command["input"])?)
         };
-        let size: i64 = db.query_row(
-            "SELECT length(bytes) FROM objects WHERE digest=?1",
-            [reference.strip_prefix("object:")],
-            |r| r.get(0),
-        )?;
+        let size: i64 = {
+            let mut stmt = db.prepare_cached("SELECT length(bytes) FROM objects WHERE digest=?1")?;
+            stmt.query_row([reference.strip_prefix("object:")], |r| r.get(0))?
+        };
         if e["digest"] != digest
             || e["invocation"] != call
             || e["experience"] != format!("experience:event-{seq}@1")
@@ -139,6 +142,9 @@ fn previous_command(
     current: &Snapshot,
     reference: &str,
 ) -> Result<Option<Value>> {
+    if !reference.starts_with("object:") {
+        return Ok(None);
+    }
     let continuity = tray::decision_continuity(&current.data);
     let Some(cues) =
         continuity["same_tool_sequence"]["results_available_to_previous_decision"].as_array()
@@ -151,19 +157,204 @@ fn previous_command(
     {
         return Ok(None);
     }
-    let call: Option<String> = db
-        .query_row(
+    let call: Option<String> = {
+        let mut stmt = db.prepare_cached(
             "SELECT id FROM invocations WHERE actor=?1 AND work=?2 AND state='accepted'
-         AND rowid < (SELECT rowid FROM invocations WHERE id=?3 AND actor=?1 AND work=?2) ORDER BY rowid DESC LIMIT 1",
+             AND rowid < (SELECT rowid FROM invocations WHERE id=?3 AND actor=?1 AND work=?2) ORDER BY rowid DESC LIMIT 1",
+        )?;
+        stmt.query_row(
             params![current.actor, current.work, current.invocation],
             |r| r.get(0),
         )
-        .optional()?;
+        .optional()?
+    };
     let Some(call) = call else {
         return Ok(None);
     };
     let accepted = provider_evidence::accepted(db, &current.actor, &call, true)?;
     observed(db, &accepted.snapshot, reference, Some(cues))
+}
+
+struct ToolCaptureCandidate {
+    seq: i64,
+    ev_actor: String,
+    ev_digest: String,
+    op_digest: String,
+    res_digest: String,
+    call: String,
+    ordinal: i64,
+    tool: String,
+}
+
+fn map_tool_capture_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<ToolCaptureCandidate> {
+    Ok(ToolCaptureCandidate {
+        seq: row.get(0)?,
+        ev_actor: row.get(1)?,
+        ev_digest: row.get(2)?,
+        op_digest: row.get(3)?,
+        res_digest: row.get(4)?,
+        call: row.get(5)?,
+        ordinal: row.get(6)?,
+        tool: row.get(7)?,
+    })
+}
+
+fn verify_tool_capture_candidate(
+    db: &Connection,
+    current: &Snapshot,
+    reference: &str,
+    digest: &str,
+    size: i64,
+    cand: &ToolCaptureCandidate,
+) -> Result<Option<Value>> {
+    // Load only `returned` first so we skip loading potentially large `op_digest`
+    // payloads (e.g. `workspace.write` file bodies) unless `returned` matches `reference`.
+    let returned: Value = store::object(db, &cand.res_digest)?;
+    let tool = cand.tool.as_str();
+    let pre_match: Option<(&'static str, Option<String>)> = match tool {
+        "workspace.bundle" => {
+            if returned["reference"] == reference {
+                (returned["format"] == "zip" && returned["bytes"].as_i64() == Some(size))
+                    .then_some(("reference", None))
+            } else if returned["manifest"] == reference {
+                (returned["format"] == "zip" && returned["reference"].is_string())
+                    .then_some(("manifest", None))
+            } else {
+                None
+            }
+        }
+        "workspace.write" | "workspace.edit" => {
+            if returned["object"] == reference
+                && returned["sha256"] == digest
+                && returned["bytes"].as_i64() == Some(size)
+            {
+                Some((
+                    "object",
+                    returned["path"].as_str().map(str::to_owned),
+                ))
+            } else {
+                None
+            }
+        }
+        "image.read" => {
+            if returned["reference"] == reference
+                && returned["image_blob"] == digest
+                && returned["bytes"].as_i64() == Some(size)
+                && returned["mime"].is_string()
+                && returned["path"].is_string()
+            {
+                Some(("reference", None))
+            } else {
+                None
+            }
+        }
+        "web.fetch" => {
+            if returned["reference"] == reference
+                && (returned["capture_complete"] == true || returned["body_complete"] == true)
+            {
+                Some((
+                    "reference",
+                    returned["final_url"].as_str().map(str::to_owned),
+                ))
+            } else {
+                None
+            }
+        }
+        "web.search" => {
+            if returned["reference"] == reference {
+                Some(("reference", None))
+            } else {
+                None
+            }
+        }
+        "web.browse" => {
+            if returned["reference"] == reference {
+                Some((
+                    "reference",
+                    returned["final_url"].as_str().map(str::to_owned),
+                ))
+            } else if returned["links_reference"] == reference {
+                Some((
+                    "links_reference",
+                    returned["final_url"].as_str().map(str::to_owned),
+                ))
+            } else if returned["screenshot_reference"] == reference {
+                Some((
+                    "screenshot_reference",
+                    returned["final_url"].as_str().map(str::to_owned),
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let Some((field, mut source_path)) = pre_match else {
+        return Ok(None);
+    };
+    let body: Value = store::object(db, &cand.ev_digest)?;
+    let command: Value = store::object(db, &cand.op_digest)?;
+    if matches!(tool, "workspace.write" | "workspace.edit") {
+        let paths_match = match (
+            returned["path"].as_str(),
+            command["input"]["path"].as_str(),
+        ) {
+            (Some(ret_path), Some(cmd_path)) => {
+                ret_path == cmd_path
+                    || crate::neural::workspace::normalize_relative_path(ret_path)
+                        .ok()
+                        .zip(
+                            crate::neural::workspace::normalize_relative_path(cmd_path).ok(),
+                        )
+                        .is_some_and(|(a, b)| a == b)
+            }
+            _ => false,
+        };
+        if !paths_match {
+            return Ok(None);
+        }
+    } else if tool == "image.read" {
+        source_path = command["input"]["path"].as_str().map(str::to_owned);
+    }
+    let acting = provider_evidence::accepted(db, &cand.ev_actor, &cand.call, true)?;
+    let chosen = usize::try_from(cand.ordinal)
+        .ok()
+        .and_then(|idx| acting.response["operations"].get(idx));
+    if body["context"] != "complete"
+        || body["tool"].as_str() != Some(tool)
+        || body["result"] != format!("object:{}", cand.res_digest)
+        || command["tool"] != tool
+        || command["id"] != body["operation"]
+        || acting.snapshot.work != current.work
+        || acting.snapshot.model.is_none()
+        || chosen.is_none_or(|op| {
+            op["id"] != command["id"]
+                || op["tool"] != tool
+                || op["input"] != command["input"]
+        })
+    {
+        return Err(failure(
+            "The observed tool capture differs from its completed receipt",
+        ));
+    }
+    let mut witness = json!({
+        "tool": tool,
+        "event": format!("experience:event-{}@1", cand.seq),
+        "invocation": format!("experience:{}@1", cand.call),
+        "tool_result": format!("object:{}", cand.res_digest),
+        "field": field,
+        "object": reference,
+        "bytes": size,
+    });
+    if cand.ev_actor != current.actor
+        || matches!(tool, "web.fetch" | "web.search" | "web.browse")
+    {
+        witness["captured_by"] = json!(cand.ev_actor);
+    }
+    if let Some(path) = source_path {
+        witness["source_path"] = json!(path);
+    }
+    Ok(Some(witness))
 }
 
 /// Verify a byte object emitted by a completed workspace/image/web tool receipt
@@ -179,198 +370,153 @@ fn recorded_tool_capture(
     let Some(digest) = reference.strip_prefix("object:") else {
         return Ok(None);
     };
-    let Some(size): Option<i64> = db
-        .query_row(
-            "SELECT length(bytes) FROM objects WHERE digest=?1",
-            [digest],
-            |r| r.get(0),
-        )
-        .optional()?
-    else {
+    let Some(size): Option<i64> = ({
+        let mut stmt = db.prepare_cached("SELECT length(bytes) FROM objects WHERE digest=?1")?;
+        stmt.query_row([digest], |r| r.get(0)).optional()?
+    }) else {
         return Ok(None);
     };
     let own_cutoff = current.cursor.min(current.observation_through);
     let peer_cutoff = current.observation_through;
     let allow_shared_web = tray::participation(&current.data)["accepted"] == true
         || store::is_accepted_participant(db, &current.work, &current.actor)?;
-    let mut stmt = db.prepare(
-        "SELECT e.seq, e.actor, e.digest, o.operation, o.result, i.id, o.ordinal
-         FROM events e
-         JOIN objects eb ON eb.digest = e.digest
-         JOIN outbox o ON o.invocation = e.invocation
-          AND o.work = e.work
-          AND o.actor = e.actor
-          AND o.id = CASE WHEN json_valid(CAST(eb.bytes AS TEXT))
-                          THEN json_extract(CAST(eb.bytes AS TEXT), '$.effect') END
-         JOIN invocations i ON i.id = o.invocation
-          AND i.actor = e.actor
-          AND i.work = e.work
-         WHERE e.work = ?1
-           AND e.target = e.actor
-           AND e.kind = 'tool_result'
-           AND o.state = 'completed'
-           AND o.result IS NOT NULL
-           AND i.state = 'accepted'
-           AND i.rowid < (SELECT rowid FROM invocations WHERE id = ?4 AND actor = ?2 AND work = ?1)
-           AND json_valid(CAST(eb.bytes AS TEXT))
-           AND json_extract(CAST(eb.bytes AS TEXT), '$.context') = 'complete'
-           AND (
-             (
-               e.actor = ?2
-               AND e.seq <= ?3
-               AND json_extract(CAST(eb.bytes AS TEXT), '$.tool') IN (
-                   'workspace.bundle', 'workspace.write', 'workspace.edit', 'image.read',
-                   'web.fetch', 'web.search', 'web.browse'
+
+    // Fast path: O(1) primary-key lookup via `object_provenance(digest, source_event_seq)`.
+    let indexed_candidates: Vec<ToolCaptureCandidate> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT e.seq, e.actor, e.digest, o.operation, o.result, i.id, o.ordinal,
+                    json_extract(CAST(eb.bytes AS TEXT), '$.tool')
+             FROM object_provenance p
+             JOIN events e ON e.seq = p.source_event_seq
+             JOIN objects eb ON eb.digest = e.digest
+             JOIN outbox o ON o.invocation = e.invocation
+              AND o.work = e.work
+              AND o.actor = e.actor
+              AND o.id = CASE WHEN json_valid(CAST(eb.bytes AS TEXT))
+                              THEN json_extract(CAST(eb.bytes AS TEXT), '$.effect') END
+             JOIN invocations i ON i.id = o.invocation
+              AND i.actor = e.actor
+              AND i.work = e.work
+             WHERE p.digest = ?1
+               AND p.work = ?2
+               AND e.work = ?2
+               AND e.target = e.actor
+               AND e.kind = 'tool_result'
+               AND o.state = 'completed'
+               AND o.result IS NOT NULL
+               AND i.state = 'accepted'
+               AND i.rowid < (SELECT rowid FROM invocations WHERE id = ?5 AND actor = ?3 AND work = ?2)
+               AND json_valid(CAST(eb.bytes AS TEXT))
+               AND json_extract(CAST(eb.bytes AS TEXT), '$.context') = 'complete'
+               AND (
+                 (
+                   e.actor = ?3
+                   AND e.seq <= ?4
+                   AND json_extract(CAST(eb.bytes AS TEXT), '$.tool') IN (
+                       'workspace.bundle', 'workspace.write', 'workspace.edit', 'image.read',
+                       'web.fetch', 'web.search', 'web.browse'
+                   )
+                 )
+                 OR (
+                   ?6
+                   AND e.actor != ?3
+                   AND e.seq <= ?7
+                   AND json_extract(CAST(eb.bytes AS TEXT), '$.tool') IN (
+                       'web.fetch', 'web.search', 'web.browse'
+                   )
+                 )
                )
-             )
-             OR (
-               ?5
-               AND e.actor != ?2
-               AND e.seq <= ?6
-               AND json_extract(CAST(eb.bytes AS TEXT), '$.tool') IN (
-                   'web.fetch', 'web.search', 'web.browse'
-               )
-             )
-           )
-         ORDER BY e.seq DESC",
-    )?;
-    let mut rows = stmt.query(params![
-        current.work,
-        current.actor,
-        own_cutoff,
-        current.invocation,
-        allow_shared_web,
-        peer_cutoff
-    ])?;
-    while let Some(row) = rows.next()? {
-        let seq: i64 = row.get(0)?;
-        let ev_actor: String = row.get(1)?;
-        let ev_digest: String = row.get(2)?;
-        let op_digest: String = row.get(3)?;
-        let res_digest: String = row.get(4)?;
-        let call: String = row.get(5)?;
-        let ordinal: i64 = row.get(6)?;
-        let body: Value = store::object(db, &ev_digest)?;
-        let Some(tool) = body["tool"].as_str() else {
-            continue;
-        };
-        let command: Value = store::object(db, &op_digest)?;
-        let returned: Value = store::object(db, &res_digest)?;
-        let matched = match tool {
-            "workspace.bundle" => {
-                if returned["reference"] == reference {
-                    (returned["format"] == "zip" && returned["bytes"].as_i64() == Some(size))
-                        .then_some(("reference", None))
-                } else if returned["manifest"] == reference {
-                    (returned["format"] == "zip" && returned["reference"].is_string())
-                        .then_some(("manifest", None))
-                } else {
-                    None
-                }
-            }
-            "workspace.write" | "workspace.edit" => {
-                if returned["object"] == reference {
-                    let paths_match = match (
-                        returned["path"].as_str(),
-                        command["input"]["path"].as_str(),
-                    ) {
-                        (Some(ret_path), Some(cmd_path)) => {
-                            ret_path == cmd_path
-                                || crate::neural::workspace::normalize_relative_path(ret_path)
-                                    .ok()
-                                    .zip(
-                                        crate::neural::workspace::normalize_relative_path(cmd_path)
-                                            .ok(),
-                                    )
-                                    .is_some_and(|(a, b)| a == b)
-                        }
-                        _ => false,
-                    };
-                    (returned["sha256"] == digest
-                        && returned["bytes"].as_i64() == Some(size)
-                        && paths_match)
-                        .then(|| ("object", returned["path"].as_str()))
-                } else {
-                    None
-                }
-            }
-            "image.read" => {
-                if returned["reference"] == reference {
-                    (returned["image_blob"] == digest
-                        && returned["bytes"].as_i64() == Some(size)
-                        && returned["mime"].is_string()
-                        && returned["path"].is_string())
-                    .then(|| ("reference", command["input"]["path"].as_str()))
-                } else {
-                    None
-                }
-            }
-            "web.fetch" => {
-                if returned["reference"] == reference && returned["body_complete"] == true {
-                    Some(("reference", returned["final_url"].as_str()))
-                } else {
-                    None
-                }
-            }
-            "web.search" => {
-                if returned["reference"] == reference {
-                    Some(("reference", None))
-                } else {
-                    None
-                }
-            }
-            "web.browse" => {
-                if returned["reference"] == reference {
-                    Some(("reference", returned["final_url"].as_str()))
-                } else if returned["links_reference"] == reference {
-                    Some(("links_reference", returned["final_url"].as_str()))
-                } else if returned["screenshot_reference"] == reference {
-                    Some(("screenshot_reference", returned["final_url"].as_str()))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        let Some((field, source_path)) = matched else {
-            continue;
-        };
-        let acting = provider_evidence::accepted(db, &ev_actor, &call, true)?;
-        let chosen = usize::try_from(ordinal)
-            .ok()
-            .and_then(|idx| acting.response["operations"].get(idx));
-        if body["context"] != "complete"
-            || body["result"] != format!("object:{res_digest}")
-            || command["tool"] != tool
-            || command["id"] != body["operation"]
-            || acting.snapshot.work != current.work
-            || acting.snapshot.model.is_none()
-            || chosen.is_none_or(|op| {
-                op["id"] != command["id"]
-                    || op["tool"] != tool
-                    || op["input"] != command["input"]
-            })
+             ORDER BY e.seq DESC",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    digest,
+                    current.work,
+                    current.actor,
+                    own_cutoff,
+                    current.invocation,
+                    allow_shared_web,
+                    peer_cutoff
+                ],
+                map_tool_capture_candidate,
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    for cand in &indexed_candidates {
+        if let Some(witness) =
+            verify_tool_capture_candidate(db, current, reference, digest, size, cand)?
         {
-            return Err(failure(
-                "The observed tool capture differs from its completed receipt",
-            ));
+            return Ok(Some(witness));
         }
-        let mut witness = json!({
-            "tool": tool,
-            "event": format!("experience:event-{seq}@1"),
-            "invocation": format!("experience:{call}@1"),
-            "tool_result": format!("object:{res_digest}"),
-            "field": field,
-            "object": reference,
-            "bytes": size,
-        });
-        if ev_actor != current.actor || matches!(tool, "web.fetch" | "web.search" | "web.browse") {
-            witness["captured_by"] = json!(ev_actor);
+    }
+
+    // Legacy fallback scan for unindexed captures written before `object_provenance`.
+    let legacy_candidates: Vec<ToolCaptureCandidate> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT e.seq, e.actor, e.digest, o.operation, o.result, i.id, o.ordinal,
+                    json_extract(CAST(eb.bytes AS TEXT), '$.tool')
+             FROM events e
+             JOIN objects eb ON eb.digest = e.digest
+             JOIN outbox o ON o.invocation = e.invocation
+              AND o.work = e.work
+              AND o.actor = e.actor
+              AND o.id = CASE WHEN json_valid(CAST(eb.bytes AS TEXT))
+                              THEN json_extract(CAST(eb.bytes AS TEXT), '$.effect') END
+             JOIN invocations i ON i.id = o.invocation
+              AND i.actor = e.actor
+              AND i.work = e.work
+             WHERE e.work = ?1
+               AND e.target = e.actor
+               AND e.kind = 'tool_result'
+               AND o.state = 'completed'
+               AND o.result IS NOT NULL
+               AND i.state = 'accepted'
+               AND i.rowid < (SELECT rowid FROM invocations WHERE id = ?4 AND actor = ?2 AND work = ?1)
+               AND json_valid(CAST(eb.bytes AS TEXT))
+               AND json_extract(CAST(eb.bytes AS TEXT), '$.context') = 'complete'
+               AND (
+                 (
+                   e.actor = ?2
+                   AND e.seq <= ?3
+                   AND json_extract(CAST(eb.bytes AS TEXT), '$.tool') IN (
+                       'workspace.bundle', 'workspace.write', 'workspace.edit', 'image.read',
+                       'web.fetch', 'web.search', 'web.browse'
+                   )
+                 )
+                 OR (
+                   ?5
+                   AND e.actor != ?2
+                   AND e.seq <= ?6
+                   AND json_extract(CAST(eb.bytes AS TEXT), '$.tool') IN (
+                       'web.fetch', 'web.search', 'web.browse'
+                   )
+                 )
+               )
+             ORDER BY e.seq DESC",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    current.work,
+                    current.actor,
+                    own_cutoff,
+                    current.invocation,
+                    allow_shared_web,
+                    peer_cutoff
+                ],
+                map_tool_capture_candidate,
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    for cand in &legacy_candidates {
+        if let Some(witness) =
+            verify_tool_capture_candidate(db, current, reference, digest, size, cand)?
+        {
+            return Ok(Some(witness));
         }
-        if let Some(path) = source_path {
-            witness["source_path"] = json!(path);
-        }
-        return Ok(Some(witness));
     }
     Ok(None)
 }

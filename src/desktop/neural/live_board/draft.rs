@@ -31,18 +31,6 @@ impl<'a> Draft<'a> {
         theme::glyph(ui, Icon::Conversation, ink);
         ui.label(design::semibold("Draft reply", 13.0_f32).color(ink))
             .on_hover_text("Reply text received during this call.");
-        if self.truncated {
-            let caret_col = phosphor_caret_color(ui, p, bg);
-            ui.add(
-                egui::Label::new(
-                    RichText::new("▍")
-                        .monospace()
-                        .size(12.5_f32)
-                        .color(caret_col),
-                )
-                .selectable(false),
-            );
-        }
     }
 
     fn excerpt_label(&self, ui: &mut Ui, truncate: bool) {
@@ -50,7 +38,7 @@ impl<'a> Draft<'a> {
             return;
         }
         let mut label = egui::Label::new(
-            RichText::new("Beginning only")
+            RichText::new("Latest tail")
                 .small()
                 .color(theme::palette(ui).muted),
         );
@@ -58,7 +46,7 @@ impl<'a> Draft<'a> {
             label = label.truncate();
         }
         ui.add(label)
-            .on_hover_text("The preview shows the beginning of this reply.");
+            .on_hover_text("Showing the latest 4 KB tail of this live reply.");
     }
 
     fn body(&self, ui: &mut Ui, height: f32) {
@@ -86,30 +74,28 @@ impl<'a> Draft<'a> {
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
                     document::message_markdown(ui, self.text);
-                    if !self.truncated {
-                        let caret_col = phosphor_caret_color(ui, p, bg);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0_f32;
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("▍")
-                                        .monospace()
-                                        .size(13.0_f32)
-                                        .color(caret_col),
-                                )
-                                .selectable(false),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("streaming")
-                                        .monospace()
-                                        .size(10.5_f32)
-                                        .color(p.ink_on(TEAL, bg)),
-                                )
-                                .selectable(false),
-                            );
-                        });
-                    }
+                    let caret_col = phosphor_caret_color(ui, p, bg);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("▍")
+                                    .monospace()
+                                    .size(13.0_f32)
+                                    .color(caret_col),
+                            )
+                            .selectable(false),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("streaming")
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(p.ink_on(TEAL, bg)),
+                            )
+                            .selectable(false),
+                        );
+                    });
                 })
                 .response
             });

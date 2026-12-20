@@ -107,7 +107,7 @@ fn location(
     let p = theme::palette(ui);
     let picking_this = picker.pending_tag() == Some(&field);
     let label = ui.label(design::semibold(title, 12.5_f32).color(p.text));
-    ui.add_space(2.0_f32);
+    ui.add_space(4.0_f32);
     let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if ui
@@ -196,7 +196,6 @@ impl App {
         design::modal_sheet(ctx, &mut open, spec, |ui| {
             let p = theme::palette(ui);
             let accent_ink = p.ink(p.accent);
-            let teal_ink = p.ink(p.teal);
             let sheet_w = ui.available_width();
 
             let error_reserve = if self.error.is_some() { 64.0_f32 } else { 0.0_f32 };
@@ -251,7 +250,7 @@ impl App {
                             }
                         });
                     }
-                    ui.add_space(8.0_f32);
+                    ui.add_space(11.0_f32);
                     edited |= location(
                         ui,
                         ctx,
@@ -266,10 +265,10 @@ impl App {
                     design::divider_h(ui);
                     ui.add_space(10.0_f32);
 
-                    // Section 02: Project workspace binding (flat editorial section)
+                    // Section 02: Project workspace binding (unified warm eyebrow tone)
                     ui.label(design::caption(
                         "02 · Project files for future work",
-                        teal_ink,
+                        accent_ink,
                     ));
                     ui.add_space(5.0_f32);
                     edited |= ui
@@ -391,6 +390,17 @@ impl App {
                             }
                         }
                     }
+                    ui.add_space(8.0_f32);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Preserves exact compass weights, epochs, open promises & stopped states — never fabricates history.",
+                            )
+                            .size(11.5_f32)
+                            .color(p.muted_subtle()),
+                        )
+                        .wrap(),
+                    );
                     ui.add_space(4.0_f32);
                 });
 
@@ -422,7 +432,12 @@ impl App {
             } else {
                 format!("Still needed: {}.", missing.join(", "))
             };
-            let status_hue = if ready { theme::GREEN } else { p.accent };
+            let guidance_text = if form.archive.trim().is_empty() && form.destination.trim().is_empty()
+            {
+                "Select archive & destination folder".to_owned()
+            } else {
+                format!("Select {}", missing.join(" & "))
+            };
             let shortcut_keycap = if cfg!(target_os = "macos") {
                 "⌘↵"
             } else {
@@ -457,16 +472,22 @@ impl App {
                         design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        design::pill_tag(
-                            ui,
-                            if ready { "READY" } else { "SETUP" },
-                            status_hue,
-                            true,
-                            true,
-                        );
-                        if ready && sheet_w >= 380.0_f32 {
-                            ui.add_space(4.0_f32);
-                            design::paint_keycap(ui, shortcut_keycap, p);
+                        if ready {
+                            design::pill_tag(ui, "READY", theme::GREEN, true, true);
+                            if sheet_w >= 380.0_f32 {
+                                ui.add_space(4.0_f32);
+                                design::paint_keycap(ui, shortcut_keycap, p);
+                            }
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&guidance_text)
+                                        .size(12.0_f32)
+                                        .color(p.muted_subtle()),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&guidance_text);
                         }
                     });
                 });

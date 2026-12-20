@@ -32,7 +32,10 @@ const INLINE_MAX_IFRAMES: usize = 8;
 const INLINE_IFRAMES_MAX_BYTES: usize = 1024;
 const INLINE_TITLE_MAX_BYTES: usize = 240;
 const MAX_ACTIONS: usize = 20;
-const DEFAULT_POOL_SIZE: usize = 3;
+const DEFAULT_POOL_SIZE: usize = 4;
+const MIN_POOL_SIZE: usize = 2;
+const MAX_POOL_SIZE: usize = 8;
+const MAX_POOL_QUEUE_WAIT: Duration = Duration::from_secs(180);
 const MAX_DAEMON_LINE_BYTES: usize = 16 * 1024 * 1024;
 const DAEMON_STDERR_RING_BYTES: usize = 16 * 1024;
 const DAEMON_WORKER_MAX_IDLE: Duration = Duration::from_secs(300);
@@ -155,7 +158,8 @@ pub fn cache_key(input: &Browse) -> Option<String> {
     if input.fresh || !input.actions.is_empty() {
         return None;
     }
-    let parsed_url = crate::http_fetch::parse_url(&input.url).ok()?;
+    let mut parsed_url = crate::http_fetch::parse_url(&input.url).ok()?;
+    parsed_url.set_fragment(None);
     let norm_opt = |opt: &Option<String>| {
         opt.as_deref()
             .map(str::trim)
@@ -170,8 +174,6 @@ pub fn cache_key(input: &Browse) -> Option<String> {
         "selector": norm_opt(&input.selector),
         "screenshot": input.screenshot,
         "full_page": input.screenshot && input.full_page,
-        "query": norm_opt(&input.query),
-        "link_filter": norm_opt(&input.link_filter),
     });
     let bytes = serde_json::to_vec(&canonical).ok()?;
     let digest = crate::store::sha256_bytes(&bytes);
@@ -208,7 +210,7 @@ struct DaemonWorker {
     child: tokio::process::Child,
     #[cfg(any(unix, windows))]
     pgid: Option<u32>,
-    stdin: tokio::process::ChildStdin,
+    stdin: Option<tokio::process::ChildStdin>,
     stdout: BufReader<tokio::process::ChildStdout>,
     stderr_ring: Arc<Mutex<VecDeque<u8>>>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
@@ -277,7 +279,7 @@ impl DaemonWorker {
             child,
             #[cfg(any(unix, windows))]
             pgid,
-            stdin,
+            stdin: Some(stdin),
             stdout: BufReader::new(stdout),
             stderr_ring,
             stderr_task,
@@ -316,9 +318,29 @@ impl DaemonWorker {
     }
 
     async fn exchange(&mut self, line_payload: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
-        self.stdin.write_all(line_payload).await?;
-        self.stdin.flush().await?;
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "browser daemon stdin closed")
+        })?;
+        stdin.write_all(line_payload).await?;
+        stdin.flush().await?;
         read_bounded_line(&mut self.stdout, MAX_DAEMON_LINE_BYTES).await
+    }
+
+    fn request_graceful_stop(&mut self) {
+        // Closing stdin signals clean EOF exit to the daemon loop.
+        drop(self.stdin.take());
+        #[cfg(unix)]
+        if let Some(pid) = self
+            .pgid
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&p| p > 1)
+        {
+            unsafe {
+                // Signal the Python daemon leader so its handler runs `session.shutdown()`
+                // and Playwright cleans up `/tmp/playwright_chromiumdev_profile-*`.
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
     }
 
     fn kill_sync(&mut self) {
@@ -326,17 +348,32 @@ impl DaemonWorker {
             task.abort();
         }
         if !self.reaped {
-            #[cfg(any(unix, windows))]
-            if let Some(pid) = self.pgid {
-                kill_process_group_sync(pid);
-            }
-            let _ = self.child.start_kill();
-            let deadline = Instant::now() + Duration::from_millis(250);
+            self.request_graceful_stop();
+            let grace_deadline = Instant::now() + SHUTDOWN_REAP_WAIT_MAX;
+            let mut exited_cleanly = false;
             loop {
                 match self.child.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
-                    Ok(None) if Instant::now() >= deadline => break,
+                    Ok(Some(_)) | Err(_) => {
+                        exited_cleanly = true;
+                        break;
+                    }
+                    Ok(None) if Instant::now() >= grace_deadline => break,
                     Ok(None) => std::thread::sleep(SHUTDOWN_REAP_POLL),
+                }
+            }
+            if !exited_cleanly {
+                #[cfg(any(unix, windows))]
+                if let Some(pid) = self.pgid {
+                    kill_process_group_sync(pid);
+                }
+                let _ = self.child.start_kill();
+                let deadline = Instant::now() + Duration::from_millis(250);
+                loop {
+                    match self.child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) if Instant::now() >= deadline => break,
+                        Ok(None) => std::thread::sleep(SHUTDOWN_REAP_POLL),
+                    }
                 }
             }
             self.reaped = true;
@@ -345,6 +382,12 @@ impl DaemonWorker {
 
     async fn kill_and_wait(&mut self) {
         if !self.reaped {
+            // Close stdin and send SIGTERM with a brief grace wait so Playwright can
+            // run browser.close() and delete `/tmp/playwright_chromiumdev_profile-*`.
+            if let Some(mut stdin) = self.stdin.take() {
+                let _ = stdin.shutdown().await;
+                drop(stdin);
+            }
             #[cfg(unix)]
             if let Some(pid) = self
                 .pgid
@@ -352,21 +395,37 @@ impl DaemonWorker {
                 .filter(|&p| p > 1)
             {
                 unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGTERM);
                 }
             }
-            #[cfg(windows)]
-            if let Some(pid) = self.pgid {
-                let mut tk = tokio::process::Command::new("taskkill");
-                tk.args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                crate::platform::configure_tokio_no_window(&mut tk);
-                let _ = tk.status().await;
+            let exited_cleanly = matches!(
+                tokio::time::timeout(SHUTDOWN_REAP_WAIT_MAX, self.child.wait()).await,
+                Ok(Ok(_))
+            );
+            if !exited_cleanly {
+                #[cfg(unix)]
+                if let Some(pid) = self
+                    .pgid
+                    .and_then(|id| i32::try_from(id).ok())
+                    .filter(|&p| p > 1)
+                {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                }
+                #[cfg(windows)]
+                if let Some(pid) = self.pgid {
+                    let mut tk = tokio::process::Command::new("taskkill");
+                    tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    crate::platform::configure_tokio_no_window(&mut tk);
+                    let _ = tk.status().await;
+                }
+                let _ = self.child.kill().await;
+                let _ = self.child.wait().await;
             }
-            let _ = self.child.kill().await;
-            let _ = self.child.wait().await;
             self.reaped = true;
         }
         if let Some(task) = self.stderr_task.take() {
@@ -479,6 +538,7 @@ enum PoolCallError {
     FallbackRequired {
         attempted_execution: bool,
         daemon_stderr: Option<String>,
+        exec_elapsed: Duration,
     },
 }
 
@@ -507,7 +567,7 @@ impl BrowserWorkerPool {
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(DEFAULT_POOL_SIZE)
-                .clamp(2, 4);
+                .clamp(MIN_POOL_SIZE, MAX_POOL_SIZE);
             Self {
                 permits: tokio::sync::Semaphore::new(size),
                 idle: Mutex::new(Vec::with_capacity(size)),
@@ -522,10 +582,13 @@ impl BrowserWorkerPool {
 
     pub fn shutdown_browser_workers(&self) {
         self.shutdown_epoch.fetch_add(1, Ordering::AcqRel);
-        let workers: Vec<DaemonWorker> = {
+        let mut workers: Vec<DaemonWorker> = {
             let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
+        for worker in &mut workers {
+            worker.request_graceful_stop();
+        }
         for mut worker in workers {
             worker.kill_sync();
         }
@@ -622,8 +685,8 @@ impl BrowserWorkerPool {
 
     async fn acquire_permit<'a, F, Fut>(
         &'a self,
-        deadline: tokio::time::Instant,
-        timeout_secs: u64,
+        queue_deadline: tokio::time::Instant,
+        queue_timeout_secs: u64,
         stopped: &mut F,
     ) -> std::result::Result<tokio::sync::SemaphorePermit<'a>, PoolCallError>
     where
@@ -632,7 +695,7 @@ impl BrowserWorkerPool {
     {
         let acquire_fut = self.permits.acquire();
         tokio::pin!(acquire_fut);
-        let timeout_sleep = tokio::time::sleep_until(deadline);
+        let timeout_sleep = tokio::time::sleep_until(queue_deadline);
         tokio::pin!(timeout_sleep);
         let mut stop_interval = tokio::time::interval(Duration::from_millis(200));
         stop_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -644,10 +707,13 @@ impl BrowserWorkerPool {
                     return permit.map_err(|_| PoolCallError::FallbackRequired {
                         attempted_execution: false,
                         daemon_stderr: None,
+                        exec_elapsed: Duration::ZERO,
                     });
                 }
                 _ = &mut timeout_sleep => {
-                    return Err(PoolCallError::TimedOut(format!("timed out after {timeout_secs}s")));
+                    return Err(PoolCallError::TimedOut(format!(
+                        "timed out waiting for a browser worker slot after {queue_timeout_secs}s"
+                    )));
                 }
                 _ = stop_interval.tick() => {
                     if stopped().await {
@@ -737,9 +803,19 @@ impl BrowserWorkerPool {
         if stopped().await {
             return Err(PoolCallError::Cancelled);
         }
-        let deadline = tokio::time::Instant::now() + timeout;
+        let queue_timeout = timeout.saturating_mul(2).min(MAX_POOL_QUEUE_WAIT);
+        let queue_deadline = tokio::time::Instant::now() + queue_timeout;
+        let _permit = self
+            .acquire_permit(queue_deadline, queue_timeout.as_secs(), stopped)
+            .await?;
+        if stopped().await {
+            return Err(PoolCallError::Cancelled);
+        }
+        // Start execution deadline AFTER acquiring a pool permit so queue wait
+        // never drains the browse budget or SIGKILLs a freshly acquired warm daemon.
+        let exec_started = tokio::time::Instant::now();
+        let deadline = exec_started + timeout;
         let timeout_secs = timeout.as_secs();
-        let _permit = self.acquire_permit(deadline, timeout_secs, stopped).await?;
 
         let mut line_payload = Vec::with_capacity(payload.len() + 1);
         for &b in payload {
@@ -762,6 +838,7 @@ impl BrowserWorkerPool {
                             return Err(PoolCallError::FallbackRequired {
                                 attempted_execution: false,
                                 daemon_stderr: None,
+                                exec_elapsed: Duration::ZERO,
                             });
                         }
                     },
@@ -773,6 +850,7 @@ impl BrowserWorkerPool {
                         return Err(PoolCallError::FallbackRequired {
                             attempted_execution: true,
                             daemon_stderr: last_daemon_stderr,
+                            exec_elapsed: exec_started.elapsed(),
                         });
                     }
                 }
@@ -812,6 +890,7 @@ impl BrowserWorkerPool {
 
             match exchange_outcome {
                 Ok(Ok(Some(line))) if !line.is_empty() => {
+                    active_guard.clear_pid_before_reap();
                     self.checkin(worker, epoch).await;
                     drop(active_guard);
                     return Ok((line, attempt > 0));
@@ -837,6 +916,7 @@ impl BrowserWorkerPool {
                     return Err(PoolCallError::FallbackRequired {
                         attempted_execution: true,
                         daemon_stderr: last_daemon_stderr,
+                        exec_elapsed: exec_started.elapsed(),
                     });
                 }
                 Ok(Err(io_err)) => {
@@ -869,6 +949,7 @@ impl BrowserWorkerPool {
                     return Err(PoolCallError::FallbackRequired {
                         attempted_execution: true,
                         daemon_stderr: last_daemon_stderr,
+                        exec_elapsed: exec_started.elapsed(),
                     });
                 }
                 Err(pool_err) => {
@@ -883,6 +964,7 @@ impl BrowserWorkerPool {
         Err(PoolCallError::FallbackRequired {
             attempted_execution: true,
             daemon_stderr: last_daemon_stderr,
+            exec_elapsed: exec_started.elapsed(),
         })
     }
 }
@@ -949,11 +1031,16 @@ fn select_inline_text(text: &str, query: Option<&str>) -> (String, bool, Option<
     let match_count = scored_lines.len();
     scored_lines.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+    const MAX_REJECTED_CANDIDATES: usize = 32;
     let context_radius = 3usize;
     let mut chosen: Vec<(usize, usize)> = Vec::new();
+    let mut rejected = 0usize;
     for (line_idx, _score) in scored_lines {
         let start = line_idx.saturating_sub(context_radius);
         let end = (line_idx + context_radius).min(lines.len().saturating_sub(1));
+        if chosen.iter().any(|&(s, e)| start >= s && end <= e) {
+            continue;
+        }
 
         let mut candidate = chosen.clone();
         candidate.push((start, end));
@@ -978,7 +1065,12 @@ fn select_inline_text(text: &str, query: Option<&str>) -> (String, bool, Option<
             .sum();
         if est_bytes <= INLINE_TEXT_EXCERPT_BYTES || chosen.is_empty() {
             chosen = merged;
-            if est_bytes >= INLINE_TEXT_EXCERPT_BYTES {
+            if est_bytes >= INLINE_TEXT_EXCERPT_BYTES.saturating_sub(128) {
+                break;
+            }
+        } else {
+            rejected += 1;
+            if rejected >= MAX_REJECTED_CANDIDATES {
                 break;
             }
         }
@@ -1113,6 +1205,87 @@ fn select_inline_links(
     (selected, complete, None)
 }
 
+pub(super) fn reproject_cached_receipt(
+    db: &rusqlite::Connection,
+    receipt: &mut Value,
+    query: Option<&str>,
+    link_filter: Option<&str>,
+) -> Result<()> {
+    let worker_text_truncated = receipt["worker_text_truncated"] == true;
+    let worker_links_truncated = receipt["worker_links_truncated"] == true;
+    let link_labels_truncated = receipt["link_labels_truncated"] == true;
+    let links_dropped_over_limit = receipt["links_dropped_over_limit"].as_u64().unwrap_or(0);
+    let iframe_urls_truncated = receipt["iframe_urls_truncated"] == true;
+    let iframes_omitted = receipt["iframes_omitted"].as_u64().unwrap_or(0);
+    let title_truncated = receipt["title_truncated"] == true;
+
+    let text_bytes = receipt["reference"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("object:"))
+        .map(|digest| super::store::bytes(db, digest))
+        .transpose()?;
+    let links_bytes = receipt["links_reference"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("object:"))
+        .map(|digest| super::store::bytes(db, digest))
+        .transpose()?;
+
+    let mut body_complete = receipt["body_complete"] == true;
+    if let Some(bytes) = text_bytes {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let (excerpt, inline_body_complete, query_match_lines) =
+                select_inline_text(text, query);
+            body_complete = inline_body_complete && !worker_text_truncated;
+            receipt["text_excerpt"] = json!(excerpt);
+            receipt["text_truncated"] = json!(!body_complete);
+            receipt["body_complete"] = json!(body_complete);
+            if let Some(obj) = receipt.as_object_mut() {
+                match query_match_lines {
+                    Some(matches) => {
+                        obj.insert("query_matching_lines".into(), json!(matches));
+                    }
+                    None => {
+                        obj.remove("query_matching_lines");
+                    }
+                }
+            }
+        }
+    }
+
+    let mut links_complete = receipt["links_complete"] == true;
+    if let Some(bytes) = links_bytes {
+        if let Ok(links) = serde_json::from_slice::<Vec<Value>>(&bytes) {
+            let (inline_links, inline_links_complete, matched_link_count) =
+                select_inline_links(&links, link_filter, query);
+            links_complete = inline_links_complete
+                && !worker_links_truncated
+                && !link_labels_truncated
+                && links_dropped_over_limit == 0;
+            receipt["links"] = json!(inline_links);
+            receipt["links_complete"] = json!(links_complete);
+            receipt["links_truncated"] = json!(!links_complete);
+            if let Some(obj) = receipt.as_object_mut() {
+                match matched_link_count {
+                    Some(matched) => {
+                        obj.insert("matched_link_count".into(), json!(matched));
+                    }
+                    None => {
+                        obj.remove("matched_link_count");
+                    }
+                }
+            }
+        }
+    }
+
+    let lead_only_not_full_read = !body_complete
+        || !links_complete
+        || iframe_urls_truncated
+        || iframes_omitted > 0
+        || title_truncated;
+    receipt["lead_only_not_full_read"] = json!(lead_only_not_full_read);
+    Ok(())
+}
+
 fn initial_receipt(input: &Browse, started: i64) -> Value {
     json!({
         "requested_url": input.url,
@@ -1201,8 +1374,7 @@ fn finalize_worker_outcome(
                     Some(val) => (val.clone(), false),
                     None => (Value::Null, false),
                 };
-                let body_complete =
-                    inline_body_complete && !worker_text_truncated && !chrome_excluded;
+                let body_complete = inline_body_complete && !worker_text_truncated;
                 let links_complete = inline_links_complete
                     && !worker_links_truncated
                     && !link_labels_truncated
@@ -1304,7 +1476,7 @@ fn finalize_worker_outcome(
                 receipt["finished"] = json!(now());
                 receipt["elapsed_ms"] = json!(elapsed_ms);
                 let links_json = (!links.is_empty())
-                    .then(|| serde_json::to_vec_pretty(&links))
+                    .then(|| serde_json::to_vec(&links))
                     .transpose()?;
                 Ok((
                     receipt,
@@ -1364,7 +1536,6 @@ where
         match resolve_worker_launch_spec(WORKER, workspace_dir, WorkerEnvProfile::WebBrowse)? {
             Err(reason) => Err(WorkerError::plain(redact_worker_text(&reason))),
             Ok(spec) => {
-                let started_at = tokio::time::Instant::now();
                 match BrowserWorkerPool::global()
                     .execute(&spec, &payload, process_timeout, allow_retry, &mut stopped)
                     .await
@@ -1379,13 +1550,13 @@ where
                     Err(PoolCallError::FallbackRequired {
                         attempted_execution,
                         daemon_stderr,
+                        exec_elapsed,
                     }) => {
                         if attempted_execution {
                             automatic_retry = true;
                         }
-                        let elapsed = started_at.elapsed();
                         let rem = process_timeout
-                            .saturating_sub(elapsed)
+                            .saturating_sub(exec_elapsed)
                             .max(Duration::from_secs(5));
                         let fallback_res = run_python_worker_async(
                             WORKER,

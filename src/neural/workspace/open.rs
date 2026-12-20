@@ -40,6 +40,7 @@ impl Source {
 pub struct OpenedFile {
     pub path: String,
     pub reference: String,
+    #[serde(default)]
     pub sha256: String,
     pub bytes: usize,
     pub start: usize,
@@ -92,13 +93,16 @@ pub(crate) fn capture(
         }
     }
     store.transaction(|db| {
-        let objects = captured
-            .iter()
-            .map(|(path, data)| {
-                store::put_bytes(db, "application/octet-stream", data)
-                    .map(|digest| (path.clone(), digest))
-            })
-            .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+        let mut pre_existing_objects = BTreeSet::new();
+        let mut objects = std::collections::BTreeMap::new();
+        for (path, data) in &captured {
+            let digest = crate::store::sha256_bytes(data);
+            if object_exists_in_store(db, &format!("object:{digest}"))? {
+                pre_existing_objects.insert(digest.clone());
+            }
+            store::put_prehashed_bytes(db, &digest, "application/octet-stream", data)?;
+            objects.insert(path.clone(), digest);
+        }
         let files = sources
             .iter()
             .map(|(path, start, end, ranged)| {
@@ -115,16 +119,25 @@ pub(crate) fn capture(
             })
             .collect::<Vec<_>>();
         // Check the same view preparation will use (including protected
-        // historical provider metadata) before replacing the last good set.
+        // historical provider metadata) before replacing the last good set,
+        // without re-reading up to 16 MiB into a throwaway serde_json::Value.
+        let mut checked_digests = BTreeSet::new();
         for f in &files {
-            let (read_start, read_end) = if f.ranged {
-                (Some(f.start), Some(f.end))
-            } else {
-                (None, None)
-            };
-            if !context::read_for(db, Some(actor), &f.reference, read_start, read_end)?
-                ["text"]
-                .is_string()
+            let data = &captured[&f.path];
+            if f.start == 0 && f.end == data.len() && context::image_media(data).is_some() {
+                return Err(failure(
+                    "Select a readable text resource; previous selection retained",
+                ));
+            }
+            if !checked_digests.insert(f.sha256.as_str()) {
+                continue;
+            }
+            let needs_scope_check = pre_existing_objects.contains(&f.sha256)
+                || data.len() <= 4 * 1024 * 1024
+                || is_digest_referenced_in_store(db, &f.sha256)?;
+            if needs_scope_check
+                && !context::read_for(db, Some(actor), &f.reference, Some(0), Some(0))?["text"]
+                    .is_string()
             {
                 return Err(failure(
                     "Select a readable text resource; previous selection retained",
@@ -156,38 +169,23 @@ fn object_exists_in_store(db: &Connection, reference: &str) -> Result<bool> {
     Ok(stmt.exists([digest])?)
 }
 
-fn is_explicitly_deleted_object(db: &Connection, digest: &str) -> bool {
-    if digest.is_empty() {
-        return false;
-    }
-    if store::is_explicitly_deleted(db, digest).unwrap_or(false) {
-        return true;
-    }
-    if store::head(db, "object_deletion", digest)
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        return true;
-    }
-    db.prepare_cached(
-        "SELECT 1 FROM events WHERE kind IN ('object_deleted', 'object_purged') AND digest=?1 LIMIT 1",
-    )
-    .and_then(|mut stmt| stmt.exists([digest]))
-    .unwrap_or(false)
+fn is_digest_referenced_in_store(db: &Connection, digest: &str) -> Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM versions WHERE digest=?1)
+             OR EXISTS(SELECT 1 FROM object_provenance WHERE digest=?1)
+             OR EXISTS(SELECT 1 FROM events WHERE digest=?1)
+             OR EXISTS(SELECT 1 FROM invocations WHERE snapshot=?1 OR response=?1 OR receipt=?1)
+             OR EXISTS(SELECT 1 FROM deletion_tombstone WHERE digest=?1)",
+    )?;
+    Ok(stmt.query_row([digest], |r| r.get::<_, bool>(0))?)
 }
 
-fn missing_object_stub(
-    db: &Connection,
+fn base_stub(
     f: &OpenedFile,
     opened_sha256: &str,
     freshness: &DiskFreshness,
+    note: &str,
 ) -> Value {
-    let loss_kind = if is_explicitly_deleted_object(db, opened_sha256) {
-        "explicitly_deleted"
-    } else {
-        "accidental_source_loss"
-    };
     let deleted_on_disk = matches!(freshness, DiskFreshness::Deleted);
     let stale_on_disk = !matches!(freshness, DiskFreshness::Fresh | DiskFreshness::Unchecked);
     let (current_disk_sha256, current_disk_bytes, disk_check_error) = match freshness {
@@ -197,28 +195,11 @@ fn missing_object_stub(
             (None, None, None)
         }
     };
-    let note = match (deleted_on_disk, loss_kind) {
-        (true, "explicitly_deleted") => {
-            "Retained source object was explicitly deleted (cannot be reconstructed from hash) and the file was deleted on disk; call workspace.open with an updated paths list (or paths: []) to close this entry."
-        }
-        (true, _) => {
-            "Retained source object is missing from the store (accidental source loss; cannot be reconstructed from hash) and the file was deleted on disk; call workspace.open with an updated paths list (or paths: []) to close this entry."
-        }
-        (false, "explicitly_deleted") => {
-            "Retained source object was explicitly deleted from the store and cannot be reconstructed from its SHA-256 hash; call workspace.open to re-capture from disk or close this entry."
-        }
-        (false, _) => {
-            "Retained source object is missing from the store (accidental source loss; raw bytes cannot be reconstructed from its SHA-256 hash); call workspace.open to re-capture from disk or close this entry."
-        }
-    };
     let mut stub = json!({
         "reference": f.reference,
         "content_object": f.reference,
         "bytes": f.bytes,
         "body_not_supplied": true,
-        "object_missing": true,
-        "source_loss_kind": loss_kind,
-        "bytes_reconstructible_from_hash": false,
         "opened_sha256": opened_sha256,
         "stale_on_disk": stale_on_disk,
         "deleted_on_disk": deleted_on_disk,
@@ -235,45 +216,99 @@ fn missing_object_stub(
     stub
 }
 
+fn missing_object_stub(
+    db: &Connection,
+    f: &OpenedFile,
+    opened_sha256: &str,
+    freshness: &DiskFreshness,
+) -> Result<Value> {
+    let loss_kind = if store::is_explicitly_deleted(db, opened_sha256)? {
+        "explicitly_deleted"
+    } else {
+        "accidental_source_loss"
+    };
+    let deleted_on_disk = matches!(freshness, DiskFreshness::Deleted);
+    let note = match (deleted_on_disk, loss_kind) {
+        (true, "explicitly_deleted") => {
+            "Retained source object was explicitly deleted (cannot be reconstructed from hash) and the file was deleted on disk; call workspace.open with an updated paths list (or paths: []) to close this entry."
+        }
+        (true, _) => {
+            "Retained source object is missing from the store (accidental source loss; cannot be reconstructed from hash) and the file was deleted on disk; call workspace.open with an updated paths list (or paths: []) to close this entry."
+        }
+        (false, "explicitly_deleted") => {
+            "Retained source object was explicitly deleted from the store and cannot be reconstructed from its SHA-256 hash; call workspace.open to re-capture from disk or close this entry."
+        }
+        (false, _) => {
+            "Retained source object is missing from the store (accidental source loss; raw bytes cannot be reconstructed from its SHA-256 hash); call workspace.open to re-capture from disk or close this entry."
+        }
+    };
+    let mut stub = base_stub(f, opened_sha256, freshness, note);
+    stub["object_missing"] = json!(true);
+    stub["source_loss_kind"] = json!(loss_kind);
+    stub["bytes_reconstructible_from_hash"] = json!(false);
+    Ok(stub)
+}
+
 fn read_error_stub(
     f: &OpenedFile,
     opened_sha256: &str,
     freshness: &DiskFreshness,
     err: &crate::neural::Error,
 ) -> Value {
-    let deleted_on_disk = matches!(freshness, DiskFreshness::Deleted);
-    let stale_on_disk = !matches!(freshness, DiskFreshness::Fresh | DiskFreshness::Unchecked);
-    let (current_disk_sha256, current_disk_bytes, disk_check_error) = match freshness {
-        DiskFreshness::Modified { sha256, bytes } => (Some(sha256.as_str()), Some(*bytes), None),
-        DiskFreshness::Unreadable(msg) => (None, None, Some(msg.as_str())),
-        DiskFreshness::Fresh | DiskFreshness::Deleted | DiskFreshness::Unchecked => {
-            (None, None, None)
-        }
-    };
     let live = crate::secret_hygiene::collect_live_secrets(&[]);
     let detail = crate::secret_hygiene::redact_text(&err.to_string(), &live).text;
-    let mut stub = json!({
-        "reference": f.reference,
-        "content_object": f.reference,
-        "bytes": f.bytes,
-        "body_not_supplied": true,
-        "object_missing": false,
-        "read_error": true,
-        "error": detail,
-        "opened_sha256": opened_sha256,
-        "stale_on_disk": stale_on_disk,
-        "deleted_on_disk": deleted_on_disk,
-        "current_disk_sha256": current_disk_sha256,
-        "current_disk_bytes": current_disk_bytes,
-        "note": "Retained source object is present in the store, but reading it failed (not source loss); inspect the error or call workspace.open to reopen or close this entry.",
-    });
-    if let Some(disk_err) = disk_check_error {
-        stub["disk_check_error"] = json!(disk_err);
-    }
-    if f.ranged {
-        stub["selected_range"] = json!({"start": f.start, "end": f.end});
-    }
+    let mut stub = base_stub(
+        f,
+        opened_sha256,
+        freshness,
+        "Retained source object is present in the store, but reading it failed (not source loss); inspect the error or call workspace.open to reopen or close this entry.",
+    );
+    stub["object_missing"] = json!(false);
+    stub["read_error"] = json!(true);
+    stub["error"] = json!(detail);
     stub
+}
+
+fn handle_resource_error(
+    db: &Connection,
+    f: &OpenedFile,
+    opened_sha256: &str,
+    freshness: &DiskFreshness,
+    err: crate::neural::Error,
+    missing_object_count: &mut usize,
+    read_error_count: &mut usize,
+) -> Result<Value> {
+    if !object_exists_in_store(db, &f.reference)? {
+        *missing_object_count += 1;
+        missing_object_stub(db, f, opened_sha256, freshness)
+    } else {
+        *read_error_count += 1;
+        Ok(read_error_stub(f, opened_sha256, freshness, &err))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum DiskProbeResult {
+    Present { sha256: String, bytes: u64 },
+    NotFound,
+    Unreadable(String),
+}
+
+pub(crate) type DiskProbeCache =
+    std::collections::BTreeMap<(std::path::PathBuf, String), DiskProbeResult>;
+
+pub(crate) fn probe_disk_file(dir: &Path, path: &str) -> DiskProbeResult {
+    match hash_file_streaming(dir, path) {
+        Ok((sha256, bytes)) => DiskProbeResult::Present { sha256, bytes },
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == ErrorKind::NotFound) =>
+        {
+            DiskProbeResult::NotFound
+        }
+        Err(err) => DiskProbeResult::Unreadable(err.to_string()),
+    }
 }
 
 pub(crate) fn supply_with_freshness(
@@ -283,41 +318,57 @@ pub(crate) fn supply_with_freshness(
     working_dir: Option<&Path>,
     recovery: bool,
     selected: &mut Vec<Value>,
+    disk_cache: &mut DiskProbeCache,
+    allow_disk_io: bool,
 ) -> Result<Option<Value>> {
     let Some(view) = store::head(db, "project_view", &format!("{work}/{actor}"))? else {
         return Ok(None);
     };
     let edition = view.reference.handle();
     let files: Vec<OpenedFile> = serde_json::from_value(view.body["files"].clone())?;
-    let live_dir = working_dir
-        .or_else(|| view.body["directory"].as_str().map(Path::new))
-        .filter(|dir| dir.is_dir());
+    let live_dir = working_dir.or_else(|| {
+        view.body["directory"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(Path::new)
+    });
     let mut stale_count = 0usize;
     let mut deleted_count = 0usize;
     let mut missing_object_count = 0usize;
     let mut read_error_count = 0usize;
     for f in &files {
-        let opened_sha256 = f.sha256.as_str();
+        let opened_sha256 = if !f.sha256.is_empty() {
+            f.sha256.as_str()
+        } else {
+            f.reference.strip_prefix("object:").unwrap_or("")
+        };
         let freshness = if let Some(dir) = live_dir {
-            match hash_file_streaming(dir, &f.path) {
-                Ok((current_sha, current_len)) => {
-                    if !opened_sha256.is_empty() && current_sha != opened_sha256 {
-                        DiskFreshness::Modified {
-                            sha256: current_sha,
-                            bytes: current_len,
-                        }
+            let key = (dir.to_path_buf(), f.path.clone());
+            let probe = if let Some(cached) = disk_cache.get(&key) {
+                Some(cached.clone())
+            } else if allow_disk_io {
+                let res = probe_disk_file(dir, &f.path);
+                disk_cache.insert(key, res.clone());
+                Some(res)
+            } else {
+                None
+            };
+            match probe {
+                Some(DiskProbeResult::Present { sha256, bytes }) => {
+                    if opened_sha256.is_empty() {
+                        DiskFreshness::Unreadable(
+                            "Opened file record is missing its SHA-256 digest; cannot verify disk freshness"
+                                .to_owned(),
+                        )
+                    } else if sha256 != opened_sha256 {
+                        DiskFreshness::Modified { sha256, bytes }
                     } else {
                         DiskFreshness::Fresh
                     }
                 }
-                Err(err)
-                    if err
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|io| io.kind() == ErrorKind::NotFound) =>
-                {
-                    DiskFreshness::Deleted
-                }
-                Err(err) => DiskFreshness::Unreadable(err.to_string()),
+                Some(DiskProbeResult::NotFound) => DiskFreshness::Deleted,
+                Some(DiskProbeResult::Unreadable(msg)) => DiskFreshness::Unreadable(msg),
+                None => DiskFreshness::Unchecked,
             }
         } else {
             DiskFreshness::Unchecked
@@ -335,7 +386,7 @@ pub(crate) fn supply_with_freshness(
         let object_present = object_exists_in_store(db, &f.reference)?;
         let mut resource = if !object_present {
             missing_object_count += 1;
-            missing_object_stub(db, f, opened_sha256, &freshness)
+            missing_object_stub(db, f, opened_sha256, &freshness)?
         } else if is_stale {
             match context::reference_metadata(db, &f.reference) {
                 Ok(mut metadata) => {
@@ -374,15 +425,15 @@ pub(crate) fn supply_with_freshness(
                     }
                     metadata
                 }
-                Err(err) => {
-                    if !object_exists_in_store(db, &f.reference).unwrap_or(true) {
-                        missing_object_count += 1;
-                        missing_object_stub(db, f, opened_sha256, &freshness)
-                    } else {
-                        read_error_count += 1;
-                        read_error_stub(f, opened_sha256, &freshness, &err)
-                    }
-                }
+                Err(err) => handle_resource_error(
+                    db,
+                    f,
+                    opened_sha256,
+                    &freshness,
+                    err,
+                    &mut missing_object_count,
+                    &mut read_error_count,
+                )?,
             }
         } else if recovery {
             match context::reference_metadata(db, &f.reference) {
@@ -395,15 +446,15 @@ pub(crate) fn supply_with_freshness(
                     metadata["deleted_on_disk"] = json!(false);
                     metadata
                 }
-                Err(err) => {
-                    if !object_exists_in_store(db, &f.reference).unwrap_or(true) {
-                        missing_object_count += 1;
-                        missing_object_stub(db, f, opened_sha256, &freshness)
-                    } else {
-                        read_error_count += 1;
-                        read_error_stub(f, opened_sha256, &freshness, &err)
-                    }
-                }
+                Err(err) => handle_resource_error(
+                    db,
+                    f,
+                    opened_sha256,
+                    &freshness,
+                    err,
+                    &mut missing_object_count,
+                    &mut read_error_count,
+                )?,
             }
         } else {
             let (read_start, read_end) = if f.ranged {
@@ -418,15 +469,15 @@ pub(crate) fn supply_with_freshness(
                     read["deleted_on_disk"] = json!(false);
                     read
                 }
-                Err(err) => {
-                    if !object_exists_in_store(db, &f.reference).unwrap_or(true) {
-                        missing_object_count += 1;
-                        missing_object_stub(db, f, opened_sha256, &freshness)
-                    } else {
-                        read_error_count += 1;
-                        read_error_stub(f, opened_sha256, &freshness, &err)
-                    }
-                }
+                Err(err) => handle_resource_error(
+                    db,
+                    f,
+                    opened_sha256,
+                    &freshness,
+                    err,
+                    &mut missing_object_count,
+                    &mut read_error_count,
+                )?,
             }
         };
         resource["workspace_path"] = json!(f.path);

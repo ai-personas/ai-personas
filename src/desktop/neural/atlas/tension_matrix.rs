@@ -2,7 +2,11 @@
 use super::super::{
     design, excerpt, theme, title, Color32, FontId, RichText, Stroke, Ui, TEAL,
 };
-use super::{observatory::ConstellationSeries, FlowLedger};
+use super::observatory::{
+    ConstellationSeries, ASTROLABE_AMETHYST, ASTROLABE_BRASS, ASTROLABE_CRIMSON,
+    ASTROLABE_SAPPHIRE,
+};
+use crate::desktop::flow::PairFlowEdge;
 use eframe::egui;
 
 #[derive(Clone, Copy)]
@@ -10,6 +14,27 @@ pub(super) struct TrackBead<'a> {
     pub(super) name: &'a str,
     pub(super) hue: Color32,
     pub(super) value: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct PairFlowStats {
+    pub(super) ab_total: u32,
+    pub(super) ba_total: u32,
+    pub(super) problem_count: u32,
+}
+
+impl PairFlowStats {
+    pub(super) fn from_edges(ab: Option<&PairFlowEdge>, ba: Option<&PairFlowEdge>) -> Self {
+        Self {
+            ab_total: ab.map_or(0, |e| e.total),
+            ba_total: ba.map_or(0, |e| e.total),
+            problem_count: ab.map_or(0, |e| e.problem_count) + ba.map_or(0, |e| e.problem_count),
+        }
+    }
+
+    pub(super) fn total(self) -> u32 {
+        self.ab_total + self.ba_total
+    }
 }
 
 #[derive(Clone)]
@@ -21,10 +46,12 @@ pub(super) struct PairTension {
     pub(super) total_axes: usize,
     pub(super) opposing_count: usize,
     pub(super) top_axes: Vec<(usize, String, f64, f64, f64)>,
+    pub(super) flow: PairFlowStats,
 }
 
 pub(super) struct CachedPairMatrix {
     pub(super) report_generation: u64,
+    pub(super) flow_generation: u64,
     pub(super) member_sig: Vec<(String, u64)>,
     pub(super) pairs: Vec<PairTension>,
 }
@@ -302,9 +329,9 @@ fn tension_heat_colors(
     dark: bool,
 ) -> (Color32, Color32, Color32) {
     let t = (mean_l1 / 1.0_f64).clamp(0.0_f64, 1.0_f64) as f32;
-    let low_col = p.ink(TEAL);
-    let mid_col = p.ink(p.amber);
-    let high_col = p.ink(theme::ACCENT);
+    let low_col = p.ink(ASTROLABE_SAPPHIRE);
+    let mid_col = p.ink(ASTROLABE_BRASS);
+    let high_col = p.ink(ASTROLABE_CRIMSON);
     let heat_hue = if t < 0.40_f32 {
         let u = t / 0.40_f32;
         low_col.lerp_to_gamma(mid_col, u)
@@ -355,9 +382,9 @@ fn paint_tension_scale_legend(ui: &mut Ui, p: theme::Palette, dark: bool) {
     if bar.width() > 6.0_f32 {
         let mid_x = bar.center().x;
         let alpha = if dark { 0.80_f32 } else { 0.86_f32 };
-        let c0 = p.ink(TEAL).gamma_multiply(alpha * 0.78_f32);
-        let c1 = p.ink(p.amber).gamma_multiply(alpha);
-        let c2 = p.ink(theme::ACCENT).gamma_multiply(alpha);
+        let c0 = p.ink(ASTROLABE_SAPPHIRE).gamma_multiply(alpha * 0.80_f32);
+        let c1 = p.ink(ASTROLABE_BRASS).gamma_multiply(alpha);
+        let c2 = p.ink(ASTROLABE_CRIMSON).gamma_multiply(alpha);
         let mut mesh = egui::Mesh::default();
         mesh.colored_vertex(egui::pos2(bar.left(), bar.top()), c0);
         mesh.colored_vertex(egui::pos2(mid_x, bar.top()), c1);
@@ -388,7 +415,6 @@ pub(super) fn paint_tension_matrix_panel(
     ui: &mut Ui,
     constellation: &[ConstellationSeries<'_>],
     pairs: &[PairTension],
-    flow: &FlowLedger,
     peak_pair_idx: Option<usize>,
     active_pair_indices: Option<(usize, usize)>,
     caption: &str,
@@ -400,8 +426,8 @@ pub(super) fn paint_tension_matrix_panel(
     if constellation.len() < 2 || pairs.is_empty() {
         return None;
     }
-    let gold_ink = p.ink(p.amber);
-    let accent_ink = p.ink(theme::ACCENT);
+    let brass_ink = p.ink(ASTROLABE_BRASS);
+    let amethyst_ink = p.ink(ASTROLABE_AMETHYST);
     let mut hovered_pair_owners: Option<(String, String)> = None;
 
     ui.scope(|ui| {
@@ -435,15 +461,22 @@ pub(super) fn paint_tension_matrix_panel(
                     (i, peak)
                 })
                 .collect();
-            max_div.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let mut picked: Vec<usize> = max_div.into_iter().take(6).map(|(i, _)| i).collect();
+            max_div.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut picked: Vec<usize> = Vec::with_capacity(6);
             if let Some((ia, ib)) = active_pair_indices {
-                for idx in [ia, ib] {
-                    if !picked.contains(&idx) {
-                        if let Some(last) = picked.last_mut() {
-                            *last = idx;
-                        }
-                    }
+                if ia < constellation.len() {
+                    picked.push(ia);
+                }
+                if ib < constellation.len() && ib != ia {
+                    picked.push(ib);
+                }
+            }
+            for (idx, _) in max_div {
+                if picked.len() >= 6 {
+                    break;
+                }
+                if !picked.contains(&idx) {
+                    picked.push(idx);
                 }
             }
             picked.sort_unstable();
@@ -469,7 +502,10 @@ pub(super) fn paint_tension_matrix_panel(
             } else {
                 (idx_b, idx_a)
             };
-            pairs.iter().find(|pt| pt.a == lo && pt.b == hi)
+            pairs
+                .binary_search_by_key(&(lo, hi), |pt| (pt.a, pt.b))
+                .ok()
+                .map(|idx| &pairs[idx])
         };
 
         let col_hdr_h = 17.0_f32;
@@ -694,9 +730,9 @@ pub(super) fn paint_tension_matrix_panel(
 
                         painter.rect_filled(cr, 4.0_f32, fill);
                         let stroke = if is_selected {
-                            Stroke::new(1.7_f32, gold_ink)
+                            Stroke::new(1.7_f32, brass_ink)
                         } else if is_hovered {
-                            Stroke::new(1.4_f32, accent_ink)
+                            Stroke::new(1.4_f32, amethyst_ink)
                         } else {
                             Stroke::new(0.85_f32, border)
                         };
@@ -719,19 +755,19 @@ pub(super) fn paint_tension_matrix_panel(
                             text_col,
                         );
                         if pt.opposing_count > 0 {
-                            let opp_ink = p.ink_on(p.amber, fill);
+                            let opp_ink = p.ink_on(ASTROLABE_BRASS, fill);
                             if show_opp_label {
                                 painter.text(
-                                    egui::pos2(cr.right() - 5.5_f32, cr.bottom() - 4.0_f32),
+                                    egui::pos2(cr.right() - 5.0_f32, cr.bottom() - 3.5_f32),
                                     egui::Align2::RIGHT_BOTTOM,
-                                    format!("↔{}", pt.opposing_count),
+                                    format!("≠{}", pt.opposing_count),
                                     FontId::monospace(9.0_f32),
                                     opp_ink,
                                 );
                             } else {
-                                // Crisp corner diamond pip when cell is compact
-                                let dc = egui::pos2(cr.right() - 6.0_f32, cr.bottom() - 6.0_f32);
-                                let dr = 2.6_f32;
+                                // Crisp faceted brass clash diamond pip when cell is compact
+                                let dc = egui::pos2(cr.right() - 5.8_f32, cr.bottom() - 5.8_f32);
+                                let dr = 2.8_f32;
                                 painter.add(egui::Shape::convex_polygon(
                                     vec![
                                         egui::pos2(dc.x, dc.y - dr),
@@ -740,25 +776,18 @@ pub(super) fn paint_tension_matrix_panel(
                                         egui::pos2(dc.x - dr, dc.y),
                                     ],
                                     opp_ink,
-                                    Stroke::NONE,
+                                    Stroke::new(0.75_f32, dial_well),
                                 ));
                             }
                         }
 
-                        // Flow-Tension Fusion: subtle real FlowLedger traffic pip in bottom-left corner
-                        let (ab, ba) = flow.pair_summary(
-                            constellation[ri].owner,
-                            constellation[ci].owner,
-                        );
-                        let flow_total =
-                            ab.map_or(0, |e| e.total) + ba.map_or(0, |e| e.total);
+                        // Cached Flow-Tension Fusion traffic pip (0 String allocs/frame!)
+                        let flow_total = pt.flow.total();
                         if flow_total > 0 {
-                            let flow_problems = ab.map_or(0, |e| e.problem_count)
-                                + ba.map_or(0, |e| e.problem_count);
-                            let pip_col = if flow_problems > 0 {
-                                p.ink_on(p.amber, fill)
+                            let pip_col = if pt.flow.problem_count > 0 {
+                                p.ink_on(ASTROLABE_BRASS, fill)
                             } else {
-                                p.ink_on(TEAL, fill)
+                                p.ink_on(ASTROLABE_SAPPHIRE, fill)
                             };
                             let pc = egui::pos2(cr.left() + 5.0_f32, cr.bottom() - 5.0_f32);
                             if flow_total >= 4 {
@@ -793,12 +822,10 @@ pub(super) fn paint_tension_matrix_panel(
                                 pt.total_axes
                             ));
                         }
-                        let (ab, ba) = flow.pair_summary(sa.owner, sb.owner);
-                        let ab_n = ab.map_or(0, |e| e.total);
-                        let ba_n = ba.map_or(0, |e| e.total);
+                        let ab_n = pt.flow.ab_total;
+                        let ba_n = pt.flow.ba_total;
                         if ab_n + ba_n > 0 {
-                            let probs = ab.map_or(0, |e| e.problem_count)
-                                + ba.map_or(0, |e| e.problem_count);
+                            let probs = pt.flow.problem_count;
                             let prob_str = if probs > 0 {
                                 format!(" · ⚠ {probs} problem(s)")
                             } else {
@@ -845,19 +872,19 @@ pub(super) fn paint_tension_matrix_panel(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 2.0_f32);
             ui.label(
-                RichText::new("↔ / ◆ opposing axes")
+                RichText::new("≠ / ◆ opposing axes")
                     .monospace()
                     .size(9.5_f32)
-                    .color(p.ink(p.amber)),
+                    .color(brass_ink),
             )
-            .on_hover_text("Top-right cell mark: number of axes where the pair leans in opposite signs (or diamond pip in compact cells).");
+            .on_hover_text("Bottom-right cell mark: number of axes where the pair leans in opposite signs (or faceted brass diamond pip in compact cells).");
             ui.label(
-                RichText::new("● flow traffic (amber = issues)")
+                RichText::new("● flow traffic (brass = issues)")
                     .monospace()
                     .size(9.5_f32)
-                    .color(p.ink(TEAL)),
+                    .color(p.ink(ASTROLABE_SAPPHIRE)),
             )
-            .on_hover_text("Bottom-left cell dot: recorded inter-persona FlowLedger messages (teal = clean, amber = with problems).");
+            .on_hover_text("Bottom-left cell dot: recorded inter-persona FlowLedger messages (sapphire = clean, brass = with problems).");
         });
 
         if !caption.is_empty() {
@@ -881,17 +908,17 @@ pub(super) fn paint_tension_matrix_panel(
             let sb = &constellation[pt.b];
             let is_active = active_pair_indices == Some((pt.a, pt.b));
             let card_edge = if is_active {
-                gold_ink.gamma_multiply(0.65_f32)
+                brass_ink.gamma_multiply(0.65_f32)
             } else {
                 p.border.gamma_multiply(0.70_f32)
             };
             let card_fill = if is_active {
                 p.panel
-                    .lerp_to_gamma(gold_ink, if dark { 0.08_f32 } else { 0.055_f32 })
+                    .lerp_to_gamma(brass_ink, if dark { 0.08_f32 } else { 0.055_f32 })
             } else {
                 p.field
             };
-            let card_gold = p.ink_on(p.amber, card_fill);
+            let card_gold = p.ink_on(ASTROLABE_BRASS, card_fill);
             let card_teal = p.ink_on(TEAL, card_fill);
             let card_accent = p.ink_on(theme::ACCENT, card_fill);
             let card_text = p.ink_on(p.text, card_fill);

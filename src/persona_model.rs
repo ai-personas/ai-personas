@@ -259,7 +259,7 @@ impl ModelPackage {
         Ok(())
     }
 
-    fn check_coordinate(
+    pub(crate) fn check_coordinate(
         &self,
         contract: &FeatureContract,
         tensor: Tensor,
@@ -437,7 +437,8 @@ impl ModelPackage {
 
     pub fn patch(&self, contract: &FeatureContract, patch: &ParameterPatch) -> Result<Self> {
         self.validate(contract)?;
-        if patch.expected_model != self.digest()?
+        let current = self.digest()?;
+        if patch.expected_model != current
             || patch.reason.trim().is_empty()
             || patch.edits.is_empty()
         {
@@ -485,7 +486,7 @@ impl ModelPackage {
                 value,
             })
             .collect();
-        candidate.predecessor = Some(self.digest()?);
+        candidate.predecessor = Some(current);
         candidate.intent = patch.reason.clone();
         candidate.evidence = patch.evidence.clone();
         candidate.canonicalize();
@@ -865,12 +866,16 @@ impl Evaluation {
     }
 }
 
-fn clean_zero(v: f64) -> f64 {
+pub(crate) fn clean_zero(v: f64) -> f64 {
     if v == 0.0 {
         0.0
     } else {
         v
     }
+}
+
+pub(crate) fn round3(v: f64) -> f64 {
+    clean_zero((v * 1000.0).round() / 1000.0)
 }
 
 fn relu(v: f64) -> f64 {

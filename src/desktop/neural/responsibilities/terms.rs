@@ -60,6 +60,7 @@ fn entry(
     e: &Value,
     member_labels: &BTreeMap<&str, &str>,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    cohort_colors: &BTreeMap<String, Color32>,
     subject: &str,
     action: &mut Option<Action>,
 ) {
@@ -98,9 +99,10 @@ fn entry(
                 let author_name = member_label(member_labels, author);
                 let (sig_r, _) =
                     ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
-                paint_member_sigil(ui, sig_r, author, author_name, sigils);
+                paint_member_sigil(ui, sig_r, author, author_name, sigils, cohort_colors);
                 ui.label(
-                    design::semibold(author_name, 12.5_f32).color(p.ink(persona_color(author))),
+                    design::semibold(author_name, 12.5_f32)
+                        .color(p.ink(cohort_color(cohort_colors, author))),
                 )
                 .on_hover_text(author);
             }
@@ -111,9 +113,10 @@ fn entry(
             let subj_name = member_label(member_labels, subject);
             let (sig_r, _) =
                 ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
-            paint_member_sigil(ui, sig_r, subject, subj_name, sigils);
+            paint_member_sigil(ui, sig_r, subject, subj_name, sigils, cohort_colors);
             ui.label(
-                design::semibold(subj_name, 12.5_f32).color(p.ink(persona_color(subject))),
+                design::semibold(subj_name, 12.5_f32)
+                    .color(p.ink(cohort_color(cohort_colors, subject))),
             )
             .on_hover_text(subject);
         }
@@ -219,7 +222,11 @@ pub(super) fn show(
     cursor: i64,
     members: &[Value],
     member_controls: &BTreeMap<String, MemberControl>,
+    member_dispositions: &HashMap<String, MemberDisposition>,
+    undisturbed_neighbors: &[(String, String)],
+    ended: bool,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    cohort_colors: &BTreeMap<String, Color32>,
     panel: &mut Option<Panel>,
 ) -> Option<Action> {
     let mut action = None;
@@ -250,12 +257,13 @@ pub(super) fn show(
         for m in members {
             let actor = s(m, "actor");
             let label = member_label(&member_labels, actor);
-            let hue = persona_color(actor);
+            let hue = cohort_color(cohort_colors, actor);
             let is_stopped = m["state"] == "accepted"
                 && matches!(s(&m["continuation"], "kind"), "stop" | "stopped");
             let hold = (m["state"] == "accepted" && !is_stopped)
                 .then(|| member_controls.get(actor))
                 .flatten();
+            let disp = member_dispositions.get(actor);
             let (status, pip_col, status_tone) = if let Some(hold) = hold {
                 if hold.state == "canceled" {
                     ("Joined · canceled", theme::ACCENT, Some(theme::ACCENT))
@@ -266,9 +274,37 @@ pub(super) fn show(
                 ("Resume requested", palette.amber, None)
             } else if m["state"] == "accepted" {
                 match s(&m["continuation"], "kind") {
-                    "stop" => ("Stopped after finishing", palette.muted, None),
-                    "wait" => ("Joined · waiting", TEAL, None),
-                    _ => ("Joined · active", theme::GREEN, None),
+                    "stop" | "stopped" => {
+                        if disp.is_some_and(|d| d.owns_claimed_complete > 0 && d.owns_active == 0) {
+                            ("Owner · Claimed complete · Stopped", PURPLE, None)
+                        } else if disp.is_some_and(|d| d.owns_active > 0) {
+                            ("Owner · Stopped", palette.amber, Some(palette.amber))
+                        } else if disp.is_some_and(|d| d.handed_off) {
+                            ("Handed off · Stopped", palette.muted, None)
+                        } else {
+                            ("Stopped after finishing", palette.muted, None)
+                        }
+                    }
+                    "wait" => {
+                        if disp.is_some_and(|d| d.owns_active > 0) {
+                            ("Owner · Waiting", TEAL, None)
+                        } else if disp.is_some_and(|d| d.owns_claimed_complete > 0) {
+                            ("Owner · Claimed complete · Waiting", PURPLE, None)
+                        } else if disp.is_some_and(|d| d.handed_off) {
+                            ("Handed off · Waiting", TEAL, None)
+                        } else {
+                            ("Joined · waiting", TEAL, None)
+                        }
+                    }
+                    _ => {
+                        if disp.is_some_and(|d| d.owns_active > 0) {
+                            ("Owner · Active", theme::GREEN, None)
+                        } else if disp.is_some_and(|d| d.owns_claimed_complete > 0) {
+                            ("Owner · Claimed complete", PURPLE, None)
+                        } else {
+                            ("Joined · active", theme::GREEN, None)
+                        }
+                    }
                 }
             } else {
                 match s(m, "state") {
@@ -322,7 +358,7 @@ pub(super) fn show(
                                 egui::Vec2::splat(20.0_f32),
                                 egui::Sense::hover(),
                             );
-                            paint_member_sigil(ui, sig_rect, actor, label, sigils);
+                            paint_member_sigil(ui, sig_rect, actor, label, sigils, cohort_colors);
                             ui.add(
                                 egui::Label::new(
                                     design::semibold(label, 12.5_f32).color(if on {
@@ -414,6 +450,99 @@ pub(super) fn show(
             });
         }
     });
+    if !undisturbed_neighbors.is_empty() {
+        ui.add_space(4.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+            let count = undisturbed_neighbors.len();
+            let names_preview = if count <= 5 {
+                undisturbed_neighbors
+                    .iter()
+                    .map(|(_, label)| label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                let shown = undisturbed_neighbors
+                    .iter()
+                    .take(4)
+                    .map(|(_, label)| label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{shown}, +{} more", count - 4)
+            };
+            let full_tip = format!(
+                "Born personas not invited to this activity (undisturbed in hallway):\n{}",
+                undisturbed_neighbors
+                    .iter()
+                    .map(|(_, label)| label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let quiet_text = format!(
+                "{} undisturbed in hallway · {names_preview}",
+                counted(count as u64, "neighbor", "neighbors")
+            );
+            ui.label(
+                RichText::new(quiet_text)
+                    .size(11.5_f32)
+                    .color(palette.muted),
+            )
+            .on_hover_text(&full_tip);
+            if !ended {
+                ui.menu_button("+ Invite…", |ui| {
+                    ui.set_min_width(190.0_f32);
+                    let p = theme::palette(ui);
+                    ui.label(design::caption("Invite a hallway neighbor", p.muted));
+                    ui.add_space(3.0_f32);
+                    design::divider_h(ui);
+                    ui.add_space(3.0_f32);
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0_f32)
+                        .show(ui, |ui| {
+                            for (actor, label) in undisturbed_neighbors {
+                                let clicked = ui
+                                    .push_id(("invite-neighbor", actor.as_str()), |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                            let (sig_r, _) = ui.allocate_exact_size(
+                                                egui::Vec2::splat(18.0_f32),
+                                                egui::Sense::hover(),
+                                            );
+                                            paint_member_sigil(
+                                                ui,
+                                                sig_r,
+                                                actor,
+                                                label,
+                                                sigils,
+                                                cohort_colors,
+                                            );
+                                            ui.add(
+                                                egui::Button::new(
+                                                    design::semibold(label.as_str(), 12.5_f32)
+                                                        .color(p.ink_on(
+                                                            cohort_color(cohort_colors, actor),
+                                                            p.panel,
+                                                        )),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(actor.as_str())
+                                            .clicked()
+                                        })
+                                        .inner
+                                    })
+                                    .inner;
+                                if clicked {
+                                    action = Some(Action::Invite(actor.clone()));
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+            }
+        });
+    }
     if let Some(person) = select {
         *panel = person.map(|actor| Panel::open(ui.ctx(), root, work, actor));
     }
@@ -422,7 +551,7 @@ pub(super) fn show(
     p.receive();
     let mut refresh = false;
     let mut close = false;
-    let actor_hue = persona_color(&p.actor);
+    let actor_hue = cohort_color(cohort_colors, &p.actor);
     ui.add_space(6.0_f32);
     let terms_card = egui::Frame::new()
         .fill(palette.panel)
@@ -455,7 +584,7 @@ pub(super) fn show(
                 let label = member_label(&member_labels, &p.actor);
                 let (sig_rect, _) =
                     ui.allocate_exact_size(egui::Vec2::splat(26.0_f32), egui::Sense::hover());
-                paint_member_sigil(ui, sig_rect, &p.actor, label, sigils);
+                paint_member_sigil(ui, sig_rect, &p.actor, label, sigils, cohort_colors);
                 ui.label(
                     design::semibold(label, 19.0_f32)
                         .color(palette.ink_on(actor_hue, palette.panel)),
@@ -538,7 +667,7 @@ pub(super) fn show(
                 let c = &member["continuation"];
                 if let Some(reason) = c["purpose"].as_str().or(c["reason"].as_str()) {
                     let cont_label = match s(c, "kind") {
-                        "stop" => "Stopped after finishing",
+                        "stop" | "stopped" => "Stopped after finishing",
                         "wait" => "Waiting for next signal",
                         "ready" if active_hold.is_some() => "Ready on resume (held while paused)",
                         "ready" => "Ready to continue",
@@ -549,7 +678,9 @@ pub(super) fn show(
                         other if !other.is_empty() => other,
                         _ => "Continuation",
                     };
-                    ui.collapsing(format!("Recorded continuation · {cont_label}"), |ui| {
+                    egui::CollapsingHeader::new(format!("Recorded continuation · {cont_label}"))
+                        .id_salt(("participation-terms-continuation", work, p.actor.as_str()))
+                        .show(ui, |ui| {
                         scoped_markdown(ui, reason, 13.5_f32);
                         if c["kind"] == "wait" {
                             ui.horizontal_wrapped(|ui| {
@@ -628,7 +759,15 @@ pub(super) fn show(
                     }
                     for e in items(page, "entries") {
                         ui.push_id(e["event"].as_i64(), |ui| {
-                            entry(ui, e, &member_labels, sigils, &p.actor, &mut action)
+                            entry(
+                                ui,
+                                e,
+                                &member_labels,
+                                sigils,
+                                cohort_colors,
+                                &p.actor,
+                                &mut action,
+                            )
                         });
                     }
                 }

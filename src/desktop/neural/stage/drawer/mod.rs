@@ -181,6 +181,50 @@ impl PersonaChapter {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RequestDisposition {
+    #[default]
+    Observation,
+    Complete,
+    Unable,
+}
+
+impl RequestDisposition {
+    const ALL: [Self; 3] = [Self::Observation, Self::Complete, Self::Unable];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Observation => "Observation",
+            Self::Complete => "Complete",
+            Self::Unable => "Unable",
+        }
+    }
+
+    fn cta_label(self) -> &'static str {
+        match self {
+            Self::Observation => "Send observation",
+            Self::Complete => "Report complete",
+            Self::Unable => "Report unable",
+        }
+    }
+
+    fn response(self) -> ai_personas::neural::human_requests::Response {
+        match self {
+            Self::Observation => ai_personas::neural::human_requests::Response::Contribute,
+            Self::Complete => ai_personas::neural::human_requests::Response::Complete,
+            Self::Unable => ai_personas::neural::human_requests::Response::Unable,
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Observation => "Share an observation without closing the request…",
+            Self::Complete => "Summarize completion for the requester…",
+            Self::Unable => "Explain why this step cannot be completed…",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     msg_drafts: BTreeMap<(String, String), String>,
@@ -191,6 +235,7 @@ pub(crate) struct State {
     return_delivery: String,
     request_reply: String,
     request_ref: String,
+    request_disposition: RequestDisposition,
     delivery_search: String,
     delivery_search_work: String,
     show_all_outcomes_work: String,
@@ -396,6 +441,73 @@ pub(super) fn drawer_scroll_body(
     drawer_scroll_body_resettable(ui, id_salt, top_margin, bottom_margin, false, add_contents);
 }
 
+/// 4-stop alpha gradient fade `Mesh` ramping to **100% opaque `panel_bg`** (`alpha = 255`)
+/// strictly inside the scroll viewport so zero text descenders can bleed through or get
+/// hard-sliced against the `More` or `Back to top` strips.
+fn paint_vertical_scroll_fade_mesh(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    panel_bg: Color32,
+    fade_to_bottom: bool,
+) {
+    let h = rect.height();
+    let w = rect.width();
+    if h <= 0.5_f32 || w <= 0.5_f32 {
+        return;
+    }
+    let (r, g, b) = (panel_bg.r(), panel_bg.g(), panel_bg.b());
+    // Nonlinear 4-stop ease-in curve: gentle feathered top, rapid dissolve, 100% solid seal.
+    const STOPS: [(f32, u8); 4] = [
+        (0.00_f32, 0),
+        (0.38_f32, 64),
+        (0.74_f32, 204),
+        (1.00_f32, 255),
+    ];
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(8);
+    mesh.reserve_triangles(6);
+    for (idx, &(t, alpha)) in STOPS.iter().enumerate() {
+        let y = if fade_to_bottom {
+            rect.top() + h * t
+        } else {
+            rect.bottom() - h * t
+        };
+        let col = if alpha == 0 {
+            Color32::TRANSPARENT
+        } else if alpha == 255 {
+            Color32::from_rgb(r, g, b)
+        } else {
+            Color32::from_rgba_unmultiplied(r, g, b, alpha)
+        };
+        mesh.colored_vertex(pos2(rect.left(), y), col);
+        mesh.colored_vertex(pos2(rect.right(), y), col);
+        if idx > 0 {
+            let prev = ((idx - 1) * 2) as u32;
+            let curr = (idx * 2) as u32;
+            mesh.add_triangle(prev, prev + 1, curr + 1);
+            mesh.add_triangle(prev, curr + 1, curr);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Crisp painted 7.5×4px vector chevron replacing blurry monospace `▾`/`▴` glyphs.
+fn paint_scroll_chevron(painter: &egui::Painter, center: egui::Pos2, down: bool, color: Color32) {
+    let half_w = 3.75_f32;
+    let half_h = 2.0_f32;
+    let (y_edge, y_tip) = if down {
+        (center.y - half_h, center.y + half_h)
+    } else {
+        (center.y + half_h, center.y - half_h)
+    };
+    let pts = vec![
+        pos2(center.x - half_w, y_edge),
+        pos2(center.x, y_tip),
+        pos2(center.x + half_w, y_edge),
+    ];
+    painter.add(egui::Shape::line(pts, Stroke::new(1.4_f32, color)));
+}
+
 /// Variant of `drawer_scroll_body` that can deterministically reset its vertical
 /// scroll position to `0.0` (clearing offset, target animation, and velocity) and
 /// renders any top/bottom scroll-navigation pills inside dedicated non-overlapping
@@ -409,7 +521,7 @@ pub(super) fn drawer_scroll_body_resettable(
     add_contents: impl FnOnce(&mut Ui),
 ) {
     const TOP_STRIP_H: f32 = 24.0_f32;
-    const BOTTOM_STRIP_H: f32 = 28.0_f32;
+    const BOTTOM_STRIP_H: f32 = 26.0_f32;
 
     let avail = ui.available_rect_before_wrap().intersect(ui.clip_rect());
     if avail.height() <= 1.0_f32 || avail.width() <= 1.0_f32 {
@@ -441,7 +553,7 @@ pub(super) fn drawer_scroll_body_resettable(
             ui.set_clip_rect(outer_r);
 
             let actual_h = outer_r.height();
-            let allow_strips = outer_r.width() >= 72.0_f32 && actual_h >= 120.0_f32;
+            let allow_strips = outer_r.width() >= 72.0_f32 && actual_h >= 96.0_f32;
             let show_top = allow_strips && prev_top && !reset_to_top;
             let show_bottom = allow_strips && prev_bottom;
             let top_h = if show_top { TOP_STRIP_H } else { 0.0_f32 };
@@ -548,33 +660,39 @@ pub(super) fn drawer_scroll_body_resettable(
             }
 
             let panel_bg = Color32::from_rgb(p.panel.r(), p.panel.g(), p.panel.b());
+            let scroll_clip = scroll_rect.intersect(outer_r);
 
-            // Subtle 8px internal fade inside the scroll viewport right above the bottom divider
-            if show_bottom && next_bottom {
-                let scroll_clip = scroll_rect.intersect(outer_r);
-                let fade_h = 8.0_f32.min(scroll_clip.height());
-                if fade_h > 0.5_f32 && scroll_clip.width() > 0.5_f32 {
+            // 18px 4-stop fade strictly BELOW `Back to top` ramping from 100% opaque `panel_bg` -> 0
+            if show_top && next_top {
+                let top_fade_h = 18.0_f32.min(scroll_clip.height() * 0.35_f32);
+                if top_fade_h > 0.5_f32 && scroll_clip.width() > 0.5_f32 {
                     let fade_rect = egui::Rect::from_min_max(
-                        pos2(scroll_clip.left(), scroll_clip.bottom() - fade_h),
+                        scroll_clip.min,
+                        pos2(scroll_clip.right(), scroll_clip.top() + top_fade_h),
+                    );
+                    paint_vertical_scroll_fade_mesh(
+                        &ui.painter().with_clip_rect(scroll_clip),
+                        fade_rect,
+                        panel_bg,
+                        false,
+                    );
+                }
+            }
+
+            // 28px 4-stop fade strictly ABOVE `More` ramping to 100% opaque `panel_bg`
+            if show_bottom && next_bottom {
+                let bot_fade_h = 28.0_f32.min(scroll_clip.height() * 0.45_f32);
+                if bot_fade_h > 0.5_f32 && scroll_clip.width() > 0.5_f32 {
+                    let fade_rect = egui::Rect::from_min_max(
+                        pos2(scroll_clip.left(), scroll_clip.bottom() - bot_fade_h),
                         scroll_clip.max,
                     );
-                    let top_col = Color32::TRANSPARENT;
-                    let bot_col = Color32::from_rgba_unmultiplied(
-                        panel_bg.r(),
-                        panel_bg.g(),
-                        panel_bg.b(),
-                        if dark { 184 } else { 196 },
+                    paint_vertical_scroll_fade_mesh(
+                        &ui.painter().with_clip_rect(scroll_clip),
+                        fade_rect,
+                        panel_bg,
+                        true,
                     );
-                    let mut mesh = egui::Mesh::default();
-                    mesh.colored_vertex(fade_rect.left_top(), top_col);
-                    mesh.colored_vertex(fade_rect.right_top(), top_col);
-                    mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
-                    mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
-                    mesh.add_triangle(0, 1, 2);
-                    mesh.add_triangle(0, 2, 3);
-                    ui.painter()
-                        .with_clip_rect(scroll_clip)
-                        .add(egui::Shape::mesh(mesh));
                 }
             }
 
@@ -593,9 +711,9 @@ pub(super) fn drawer_scroll_body_resettable(
                             pos2(top_rect.left(), top_rect.bottom() - 0.5_f32),
                             pos2(top_rect.right(), top_rect.bottom() - 0.5_f32),
                         ],
-                        Stroke::new(1.0_f32, p.border),
+                        Stroke::new(0.85_f32, p.hairline),
                     );
-                    let galley = egui::WidgetText::from(design::mono_bold("▴ Back to top", 9.5_f32))
+                    let galley = egui::WidgetText::from(design::mono_bold("Back to top", 9.5_f32))
                         .into_galley(
                             ui,
                             Some(egui::TextWrapMode::Extend),
@@ -603,7 +721,8 @@ pub(super) fn drawer_scroll_body_resettable(
                             egui::TextStyle::Small,
                         );
                     let gsz = galley.size();
-                    let pill_w = (gsz.x + 14.0_f32)
+                    let chev_zone = 10.0_f32;
+                    let pill_w = (gsz.x + chev_zone + 14.0_f32)
                         .ceil()
                         .min((top_rect.width() - 8.0_f32).max(24.0_f32));
                     let pill_h = 18.0_f32;
@@ -647,9 +766,17 @@ pub(super) fn drawer_scroll_body_resettable(
                         Stroke::new(0.8_f32, border),
                         egui::StrokeKind::Inside,
                     );
+                    let content_w = chev_zone + gsz.x;
+                    let content_left = pill_rect.center().x - content_w * 0.5_f32;
+                    paint_scroll_chevron(
+                        &painter,
+                        pos2(content_left + 3.0_f32, pill_rect.center().y),
+                        false,
+                        ink,
+                    );
                     painter.galley(
                         pos2(
-                            pill_rect.center().x - gsz.x * 0.5_f32,
+                            content_left + chev_zone,
                             pill_rect.center().y - gsz.y * 0.5_f32,
                         ),
                         galley,
@@ -662,8 +789,9 @@ pub(super) fn drawer_scroll_body_resettable(
                 }
             }
 
-            // Dedicated non-overlapping solid 28px bottom footer strip strictly below the
-            // scroll viewport (matching `scroll_body_with_footer` so prose is never overlapped)
+            // Dedicated non-overlapping solid bottom footer strip strictly below the
+            // 28px 100%-opaque fade (no redundant top seam line so composers below never
+            // show a double horizontal divider seam).
             if show_bottom {
                 let bottom_rect = egui::Rect::from_min_max(
                     pos2(outer_r.left(), scroll_bottom),
@@ -674,14 +802,7 @@ pub(super) fn drawer_scroll_body_resettable(
                     let painter = ui.painter().with_clip_rect(bottom_clip);
                     painter.rect_filled(bottom_rect, 0.0_f32, panel_bg);
                     if next_bottom && bottom_clip.height() >= 18.0_f32 {
-                        painter.line_segment(
-                            [
-                                pos2(bottom_rect.left(), bottom_rect.top() + 0.5_f32),
-                                pos2(bottom_rect.right(), bottom_rect.top() + 0.5_f32),
-                            ],
-                            Stroke::new(1.0_f32, p.border),
-                        );
-                        let galley = egui::WidgetText::from(design::mono_bold("▾ More", 9.5_f32))
+                        let galley = egui::WidgetText::from(design::mono_bold("More", 9.5_f32))
                             .into_galley(
                                 ui,
                                 Some(egui::TextWrapMode::Extend),
@@ -689,12 +810,13 @@ pub(super) fn drawer_scroll_body_resettable(
                                 egui::TextStyle::Small,
                             );
                         let gsz = galley.size();
-                        let pill_w = (gsz.x + 14.0_f32)
+                        let chev_zone = 10.0_f32;
+                        let pill_w = (gsz.x + chev_zone + 14.0_f32)
                             .ceil()
                             .min((bottom_rect.width() - 8.0_f32).max(24.0_f32));
                         let pill_h = 18.0_f32;
                         let pill_rect = egui::Rect::from_center_size(
-                            pos2(bottom_rect.center().x, bottom_rect.center().y + 0.5_f32),
+                            pos2(bottom_rect.center().x, bottom_rect.center().y),
                             vec2(pill_w.max(24.0_f32), pill_h),
                         );
                         let hit_h = 24.0_f32.min((bottom_rect.height() - 2.0_f32).max(22.0_f32));
@@ -731,9 +853,17 @@ pub(super) fn drawer_scroll_body_resettable(
                             Stroke::new(0.8_f32, border),
                             egui::StrokeKind::Inside,
                         );
+                        let content_w = chev_zone + gsz.x;
+                        let content_left = pill_rect.center().x - content_w * 0.5_f32;
+                        paint_scroll_chevron(
+                            &painter,
+                            pos2(content_left + 3.0_f32, pill_rect.center().y + 0.25_f32),
+                            true,
+                            ink,
+                        );
                         painter.galley(
                             pos2(
-                                pill_rect.center().x - gsz.x * 0.5_f32,
+                                content_left + chev_zone,
                                 pill_rect.center().y - gsz.y * 0.5_f32,
                             ),
                             galley,
@@ -788,7 +918,31 @@ fn utf8_tail_ellipsis(text: &str, max_chars: usize, keep_chars: usize) -> String
     }
     if exceeded {
         if let Some(start) = keep_start {
-            return format!("…{}", trimmed[start..].trim_start());
+            // Advance to a clean whitespace boundary so we never slice mid-word (e.g. `…eritas's`).
+            let tail = &trimmed[start..];
+            let starts_clean = start == 0
+                || trimmed[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            let slice = if starts_clean {
+                tail.trim_start()
+            } else if let Some(ws_pos) = tail
+                .char_indices()
+                .take(28)
+                .find(|&(_, c)| c.is_whitespace())
+                .map(|(i, _)| i)
+            {
+                let after = tail[ws_pos..].trim_start();
+                if after.is_empty() {
+                    tail.trim_start()
+                } else {
+                    after
+                }
+            } else {
+                tail.trim_start()
+            };
+            return format!("…{slice}");
         }
     }
     trimmed.to_owned()
@@ -1604,7 +1758,7 @@ fn pill_label(
     let pad_l = if dot.is_some() { 14.0_f32 } else { 7.0_f32 };
     let pad_r = 7.0_f32;
     let pad_y = 2.0_f32;
-    let max_text_w = (ui.max_rect().width() - pad_l - pad_r).max(36.0_f32);
+    let max_text_w = (ui.available_width() - pad_l - pad_r).max(32.0_f32);
     let galley = egui::WidgetText::from(rich).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
@@ -2012,7 +2166,7 @@ fn persona_chip(ui: &mut Ui, view: &View, id: &str, focus: &mut Focus) {
 fn humanize_token(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed == "claimed_complete" {
-        return "Complete".to_owned();
+        return "Claimed complete".to_owned();
     }
     if trimmed == "follow_through_gap" {
         return "Follow-through gap".to_owned();
@@ -3032,18 +3186,40 @@ fn request(
         return;
     };
     let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
 
-    // Reset transient reply draft when switching requests
-    if state.request_ref != reference {
-        state.request_ref = reference.to_owned();
+    // Reset transient reply draft & disposition only when switching to a different request ID
+    // (preserve draft across same-request revision advances like `Take request` @1 -> @2).
+    let base_req_id = reference
+        .rsplit_once('@')
+        .map_or(reference, |(id, _)| id);
+    if state.request_ref != base_req_id {
+        state.request_ref = base_req_id.to_owned();
         state.request_reply.clear();
+        state.request_disposition = RequestDisposition::Observation;
     }
+
+    let req_state_raw = n
+        .request_state
+        .as_deref()
+        .and_then(non_empty)
+        .unwrap_or("open");
+    let claimed_by = n.claimed_by.as_deref().and_then(non_empty);
+    let is_claimed = claimed_by.is_some()
+        || req_state_raw.eq_ignore_ascii_case("in_progress")
+        || req_state_raw.eq_ignore_ascii_case("claimed");
+    let state_label = if req_state_raw.eq_ignore_ascii_case("in_progress") {
+        "In progress".to_owned()
+    } else {
+        humanize_token(req_state_raw)
+    };
+    let state_tone = if is_claimed { TEAL } else { p.amber };
 
     heading(
         ui,
         "Needs you · Request",
         Some(p.amber),
-        None,
+        n.request_revision.filter(|&r| r > 0).map(|r| format!("v{r}")).as_deref(),
         &n.title,
         focus,
         actions,
@@ -3051,13 +3227,13 @@ fn request(
     );
     hairline_divider(ui);
 
-    // Bottom-pinned inline reply composer BEFORE `drawer_scroll_body` so the reply
+    // Bottom-pinned Human Action Boundary composer BEFORE `drawer_scroll_body` so the reply
     // editor never jumps or scrolls off-screen when request details change height.
     let avail_before_composer = ui.available_rect_before_wrap().intersect(ui.clip_rect());
     let composer_panel =
         egui::TopBottomPanel::bottom(egui::Id::new(("drawer-request-composer", reference)))
             .resizable(false)
-            .default_height(116.0_f32)
+            .default_height(148.0_f32)
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
                 left: 0,
@@ -3067,8 +3243,71 @@ fn request(
             }))
             .show_inside(ui, |ui| {
                 hairline_divider(ui);
-                section(ui, "Your reply");
-                editorial_card(ui, None, |ui| {
+                section(ui, "Human action");
+                editorial_card(ui, Some(p.amber), |ui| {
+                    // Explicit Human Action Boundary: Take request when unclaimed + explicit
+                    // disposition pills (`Observation` | `Complete` | `Unable`) so we NEVER
+                    // silently guess Complete vs Contribute.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
+                        if !is_claimed {
+                            if compact_action_button(ui, "Take request", TEAL, !view.busy)
+                                .on_hover_text(
+                                    "Claim responsibility for this outside step so teammates know you hold it",
+                                )
+                                .clicked()
+                            {
+                                let note = state.request_reply.trim().to_owned();
+                                actions.push(Action::RespondRequest {
+                                    request: reference.to_owned(),
+                                    response: ai_personas::neural::human_requests::Response::Take,
+                                    note,
+                                });
+                                state.request_reply.clear();
+                            }
+                        }
+                        for disp in RequestDisposition::ALL {
+                            let active = state.request_disposition == disp;
+                            let tone = match disp {
+                                RequestDisposition::Observation => p.accent,
+                                RequestDisposition::Complete => theme::GREEN,
+                                RequestDisposition::Unable => CORAL,
+                            };
+                            let fill = if active {
+                                dual_wash(p, dark, tone)
+                            } else {
+                                p.field
+                            };
+                            let ink = if active {
+                                p.ink_on(tone, fill)
+                            } else {
+                                p.muted
+                            };
+                            let border = if active {
+                                dual_border(p, dark, tone)
+                            } else {
+                                p.hairline
+                            };
+                            let btn = egui::Button::new(if active {
+                                design::semibold(disp.label(), 10.8_f32).color(ink)
+                            } else {
+                                design::medium(disp.label(), 10.8_f32).color(ink)
+                            })
+                            .fill(fill)
+                            .stroke(Stroke::new(if active { 1.0_f32 } else { 0.75_f32 }, border))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .min_size(vec2(0.0_f32, 21.0_f32));
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                state.request_disposition = disp;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0_f32);
+
                     let edit_id = ui.make_persistent_id(("request-reply", reference));
                     let has_focus = ui.memory(|m| m.has_focus(edit_id));
                     let shortcut =
@@ -3079,10 +3318,10 @@ fn request(
                     ui.add(
                         egui::TextEdit::multiline(&mut state.request_reply)
                             .id(edit_id)
-                            .desired_rows(3)
+                            .desired_rows(2)
                             .desired_width(f32::INFINITY)
                             .margin(egui::Margin::symmetric(8, 6))
-                            .hint_text("Write your response to unblock the team…"),
+                            .hint_text(state.request_disposition.hint()),
                     );
                     ui.add_space(6.0_f32);
 
@@ -3091,7 +3330,9 @@ fn request(
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0_f32, 4.0_f32);
                         if ui
-                            .add_enabled_ui(can_send, |ui| theme::primary_btn(ui, "Send reply"))
+                            .add_enabled_ui(can_send, |ui| {
+                                theme::primary_btn(ui, state.request_disposition.cta_label())
+                            })
                             .inner
                             .clicked()
                         {
@@ -3115,6 +3356,7 @@ fn request(
                         let note = state.request_reply.trim().to_owned();
                         actions.push(Action::RespondRequest {
                             request: reference.to_owned(),
+                            response: state.request_disposition.response(),
                             note,
                         });
                         state.request_reply.clear();
@@ -3129,24 +3371,151 @@ fn request(
     }
 
     drawer_scroll_body(ui, ("stage-drawer-request", reference), 4, 24, |ui| {
-        // Persona & Work chips
+        // Requester sigil & identity + Work chip + State / Holder / Revision pills
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
             if let Some(pid) = &n.persona {
                 if model.persona(pid).is_some() {
+                    let (sig_r, _) =
+                        ui.allocate_exact_size(vec2(18.0_f32, 18.0_f32), Sense::hover());
+                    view.paint_sigil(ui, sig_r, pid);
                     persona_chip(ui, view, pid, focus);
                 }
             }
             if let Some(wid) = &n.work {
                 work_chip(ui, model, wid, focus);
             }
+            status_pill(ui, &state_label, state_tone, false);
+            if let Some(holder) = claimed_by {
+                mono_badge(ui, &format!("Taken by {holder}"), TEAL);
+            } else {
+                mono_badge(ui, "Unclaimed", p.amber);
+            }
+            if let Some(rev) = n.request_revision.filter(|&r| r > 0) {
+                mono_badge(ui, &format!("v{rev}"), p.muted);
+            }
         });
 
-        if !n.detail.trim().is_empty() {
-            section(ui, "Details");
+        let instructions = n
+            .action_instructions
+            .as_deref()
+            .and_then(non_empty)
+            .or_else(|| non_empty(&n.detail));
+        if let Some(body) = instructions {
+            section(ui, "What is needed");
             editorial_card(ui, Some(p.amber), |ui| {
-                drawer_markdown(ui, &n.detail);
+                drawer_markdown(ui, body);
             });
+        }
+
+        if let Some(ret) = n.return_requested.as_deref().and_then(non_empty) {
+            section(ui, "Return requested");
+            editorial_card(ui, Some(TEAL), |ui| {
+                drawer_markdown(ui, ret);
+            });
+        }
+
+        if !n.request_artifacts.is_empty() {
+            section_with_meta(
+                ui,
+                &format!("Pinned files ({})", n.request_artifacts.len()),
+                None,
+            );
+            editorial_card(ui, None, |ui| {
+                for (idx, art) in n.request_artifacts.iter().enumerate() {
+                    if idx > 0 {
+                        hairline_divider(ui);
+                    }
+                    let probe_target = non_empty(&art.path)
+                        .or_else(|| non_empty(&art.name))
+                        .unwrap_or(&art.reference);
+                    let pres = crate::desktop::renderers::probe_path(
+                        probe_target,
+                        non_empty(&art.media),
+                    );
+                    let badge_txt = if pres.tag != "FILE" {
+                        pres.tag
+                    } else {
+                        non_empty(art.badge).unwrap_or(pres.tag)
+                    };
+                    let badge_col = if pres.tag == "PDF" {
+                        theme::GREEN
+                    } else if pres.tag != "FILE" {
+                        pres.color
+                    } else {
+                        Color32::from_rgb(art.color[0], art.color[1], art.color[2])
+                    };
+                    let display_name = non_empty(&art.name)
+                        .or_else(|| non_empty(&art.path).map(short_path_leaf))
+                        .unwrap_or(&art.reference);
+                    let size_meta = art.size.map(format_bytes);
+
+                    let row_resp = ui
+                        .scope(|ui| {
+                            egui::Sides::new()
+                                .shrink_left()
+                                .spacing(8.0_f32)
+                                .show(
+                                    ui,
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                        mono_badge(ui, badge_txt, badge_col);
+                                        ui.add(
+                                            egui::Label::new(
+                                                design::semibold(display_name, 12.0_f32)
+                                                    .color(p.text),
+                                            )
+                                            .truncate()
+                                            .selectable(false),
+                                        );
+                                    },
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                        if let Some(sz) = size_meta {
+                                            ui.label(
+                                                RichText::new(sz)
+                                                    .monospace()
+                                                    .size(10.0_f32)
+                                                    .color(p.muted),
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new("Open ↗")
+                                                .size(10.5_f32)
+                                                .color(p.ink(p.accent)),
+                                        );
+                                    },
+                                );
+                        })
+                        .response;
+                    let hit = ui
+                        .interact(
+                            row_resp.rect.expand2(vec2(3.0_f32, 2.0_f32)),
+                            ui.make_persistent_id(("request-pinned-file", reference, &art.reference)),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(probe_target);
+                    if hit.hovered() {
+                        ui.painter().rect_stroke(
+                            hit.rect,
+                            5,
+                            Stroke::new(0.85_f32, p.border_for(badge_col)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if hit.clicked() {
+                        actions.push(Action::OpenResource(art.reference.clone()));
+                    }
+                }
+            });
+        }
+
+        if let Some(dref) = n.linked_delivery.as_deref().and_then(non_empty) {
+            if model.delivery(dref).is_some() {
+                section(ui, "Linked delivery");
+                delivery_card(ui, view, dref, focus, true);
+            }
         }
     });
 }

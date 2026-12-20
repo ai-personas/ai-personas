@@ -242,6 +242,156 @@ impl SwimlaneCache {
     }
 }
 
+#[derive(Default)]
+struct StanceWhisperCache {
+    work: String,
+    snapshot_generation: u64,
+    decisions_len: usize,
+    last_decision_inv: String,
+    /// Pre-formatted whisper (`"↑ a  ·  ↑ b"`), tooltip (`"↑ a · ↑ b"`), and contextual flag keyed by invocation ID.
+    by_invocation: std::collections::HashMap<String, (String, String, bool)>,
+    /// Pre-formatted fallback whisper, tooltip, and contextual flag keyed by persona actor ID for `self.work`.
+    by_actor: std::collections::HashMap<String, (String, String, bool)>,
+    /// Index into `App::character_decisions` of the latest decision per actor in `self.work`.
+    latest_decision_by_actor: std::collections::HashMap<String, usize>,
+}
+
+impl StanceWhisperCache {
+    fn format_entry(drives: &[String], contextual: bool) -> Option<(String, String, bool)> {
+        if drives.is_empty() {
+            return None;
+        }
+        let card = drives
+            .iter()
+            .map(|d| format!("↑ {d}"))
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        let tip = format!("↑ {}", drives.join(" · ↑ "));
+        Some((card, tip, contextual))
+    }
+
+    fn sync(
+        &mut self,
+        work: &str,
+        snapshot_generation: u64,
+        decisions: &[Value],
+        participations: &[Value],
+        evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
+        characters: &BTreeMap<String, Arc<data::Character>>,
+    ) {
+        let last_inv = decisions
+            .last()
+            .and_then(|d| d["invocation"].as_str())
+            .unwrap_or("");
+        if self.work == work
+            && self.snapshot_generation == snapshot_generation
+            && self.decisions_len == decisions.len()
+            && self.last_decision_inv == last_inv
+        {
+            return;
+        }
+        self.work.clear();
+        self.work.push_str(work);
+        self.snapshot_generation = snapshot_generation;
+        self.decisions_len = decisions.len();
+        self.last_decision_inv.clear();
+        self.last_decision_inv.push_str(last_inv);
+        self.by_invocation.clear();
+        self.by_actor.clear();
+        self.latest_decision_by_actor.clear();
+
+        // Single reverse pass: latest decision per actor in `work` + dominant poles per invocation.
+        for (idx, d) in decisions.iter().enumerate().rev() {
+            if d["work"].as_str() == Some(work) {
+                if let Some(actor) = d["actor"].as_str().filter(|a| !a.is_empty()) {
+                    self.latest_decision_by_actor
+                        .entry(actor.to_owned())
+                        .or_insert(idx);
+                }
+            }
+            let Some(inv) = d["invocation"].as_str().filter(|i| !i.is_empty()) else {
+                continue;
+            };
+            if self.by_invocation.contains_key(inv) {
+                continue;
+            }
+            let contextual = d["basis"].as_str() == Some("contextual");
+            let drives: Vec<String> = d
+                .get("character_state")
+                .and_then(|st| st.get("dominant_poles"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    item.get("axis")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.as_str())
+                })
+                .map(journal::clean_axis_label)
+                .filter(|s| !s.is_empty())
+                .take(3)
+                .collect();
+            if let Some(entry) = Self::format_entry(&drives, contextual) {
+                self.by_invocation.insert(inv.to_owned(), entry);
+            }
+        }
+
+        // Pre-index fallback drives per actor: work participation's last_evaluation first, then baseline.
+        for r in participations {
+            let b = &r["body"];
+            if b["work"].as_str() != Some(work) {
+                continue;
+            }
+            let Some(actor) = b["persona"].as_str().filter(|a| !a.is_empty()) else {
+                continue;
+            };
+            if self.by_actor.contains_key(actor) {
+                continue;
+            }
+            if let Some(ev) = b["last_evaluation"]
+                .as_str()
+                .and_then(|eref| evaluations.get(eref))
+            {
+                let drives: Vec<String> = widgets::top_drives(ev, 3)
+                    .into_iter()
+                    .map(|(axis, _)| journal::clean_axis_label(&axis))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if let Some(entry) = Self::format_entry(&drives, true) {
+                    self.by_actor.insert(actor.to_owned(), entry);
+                }
+            }
+        }
+        for (actor, ch) in characters {
+            if self.by_actor.contains_key(actor) {
+                continue;
+            }
+            let drives: Vec<String> = widgets::top_drives(&ch.baseline, 3)
+                .into_iter()
+                .map(|(axis, _)| journal::clean_axis_label(&axis))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(entry) = Self::format_entry(&drives, false) {
+                self.by_actor.insert(actor.clone(), entry);
+            }
+        }
+    }
+
+    fn lookup(&self, invocation: &str, actor: &str) -> Option<(&str, &str, bool)> {
+        if !invocation.is_empty() {
+            if let Some((card, tip, ctx)) = self.by_invocation.get(invocation) {
+                return Some((card.as_str(), tip.as_str(), *ctx));
+            }
+        }
+        if !actor.is_empty() {
+            if let Some((card, tip, ctx)) = self.by_actor.get(actor) {
+                return Some((card.as_str(), tip.as_str(), *ctx));
+            }
+        }
+        None
+    }
+}
+
 pub(super) struct Board {
     view: View,
     scope: String,
@@ -260,6 +410,7 @@ pub(super) struct Board {
     file_count: usize,
     problem_count: usize,
     swimlane: SwimlaneCache,
+    stance_whispers: StanceWhisperCache,
     hold: Option<Hold>,
     limit: usize,
     jump_to_latest: bool,
@@ -290,6 +441,7 @@ impl Default for Board {
             file_count: 0,
             problem_count: 0,
             swimlane: SwimlaneCache::default(),
+            stance_whispers: StanceWhisperCache::default(),
             hold: None,
             limit: PAGE,
             jump_to_latest: true,
@@ -1065,62 +1217,58 @@ enum SwimlaneAction {
     FilterPersona(String),
 }
 
-fn stance_whisper_drives(
-    decisions: &[Value],
-    invocation: &str,
-    actor: &str,
-    work: &str,
-    participations: &[Value],
-    evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
-    characters: &BTreeMap<String, data::Character>,
-) -> Vec<String> {
-    if !invocation.is_empty() {
-        if let Some(d) = decisions
-            .iter()
-            .rev()
-            .find(|d| d["invocation"].as_str() == Some(invocation))
-        {
-            let from_state: Vec<String> = d
-                .get("character_state")
-                .and_then(|st| st.get("dominant_poles"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|item| item.get("axis").and_then(Value::as_str).or_else(|| item.as_str()))
-                .map(journal::clean_axis_label)
-                .filter(|s| !s.is_empty())
-                .take(3)
-                .collect();
-            if !from_state.is_empty() {
-                return from_state;
+fn collapse_object_hashes(text: &str) -> (String, Vec<String>) {
+    if !text.contains("object:") {
+        return (text.to_owned(), Vec::new());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut refs: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("object:") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + "object:".len()..];
+        let hex_len = after.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+        if hex_len >= 16 {
+            let full = &rest[pos..pos + "object:".len() + hex_len];
+            out.push_str("object:");
+            out.push_str(&after[..8]);
+            out.push('…');
+            if refs.len() < 4 && !refs.iter().any(|r| r == full) {
+                refs.push(full.to_owned());
             }
+            rest = &after[hex_len..];
+        } else {
+            out.push_str("object:");
+            rest = after;
         }
     }
-    if actor.is_empty() {
-        return Vec::new();
+    out.push_str(rest);
+    (out, refs)
+}
+
+fn short_drive_label(key: &str) -> &str {
+    match key {
+        "exploration" => "Exp",
+        "persistence" => "Per",
+        "initiative" => "Ini",
+        "challenge" => "Chl",
+        "verification" => "Ver",
+        "detail" => "Det",
+        "collaboration" => "Col",
+        "integration" => "Int",
+        "revision" => "Rev",
+        "clarification" | "clarity" => "Clr",
+        "assertiveness" => "Asr",
+        "warmth" => "Wrm",
+        other => other.get(..3).unwrap_or(other),
     }
-    let eval = participations
-        .iter()
-        .map(|r| &r["body"])
-        .find(|b| b["work"] == work && b["persona"] == actor)
-        .and_then(|b| b["last_evaluation"].as_str())
-        .and_then(|eref| evaluations.get(eref))
-        .or_else(|| characters.get(actor).map(|c| &c.baseline));
-    eval.map(|ev| {
-        widgets::top_drives(ev, 3)
-            .into_iter()
-            .map(|(axis, _)| journal::clean_axis_label(&axis))
-            .filter(|s| !s.is_empty())
-            .collect()
-    })
-    .unwrap_or_default()
 }
 
 impl App {
     fn causal_swimlane(&self, ui: &mut Ui, has_live_stream: bool) -> Option<SwimlaneAction> {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let width = ui.available_width().clamp(156.0_f32, 340.0_f32);
+        let width = ui.available_width().clamp(186.0_f32, 360.0_f32);
         let height = 28.0_f32;
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
@@ -1161,15 +1309,47 @@ impl App {
             Stroke::new(0.75_f32, p.specular),
         );
 
-        let inner = rect.shrink2(egui::vec2(7.0_f32, 4.5_f32));
+        let count = recent_indices.len();
+        let label_txt = if width >= 250.0_f32 {
+            format!("PULSE · {count} TURNS")
+        } else {
+            format!("PULSE · {count}")
+        };
+        let lbl_col = if has_live_stream { p.ink(TEAL) } else { p.muted };
+        let lbl_galley = painter.layout_no_wrap(
+            label_txt,
+            FontId::monospace(9.5_f32),
+            lbl_col,
+        );
+        let lbl_w = lbl_galley.size().x + 12.0_f32;
+        painter.galley(
+            egui::pos2(
+                rect.left() + 7.0_f32,
+                rect.center().y - lbl_galley.size().y * 0.5_f32,
+            ),
+            lbl_galley,
+            lbl_col,
+        );
+        let div_x = rect.left() + lbl_w + 1.0_f32;
+        painter.line_segment(
+            [
+                egui::pos2(div_x, rect.top() + 5.0_f32),
+                egui::pos2(div_x, rect.bottom() - 5.0_f32),
+            ],
+            Stroke::new(0.7_f32, p.hairline),
+        );
+
+        let inner = egui::Rect::from_min_max(
+            egui::pos2((div_x + 5.0_f32).min(rect.right() - 16.0_f32), rect.top() + 4.5_f32),
+            egui::pos2(rect.right() - 7.0_f32, rect.bottom() - 4.5_f32),
+        );
         let mid_y = inner.center().y;
         painter.hline(inner.x_range(), mid_y, Stroke::new(0.6_f32, p.hairline));
 
         let live_tail_w = if has_live_stream { 12.0_f32 } else { 0.0_f32 };
         let track_w = (inner.width() - live_tail_w).max(12.0_f32);
-        let count = recent_indices.len();
         let slot_w = if count > 0 {
-            (track_w / count as f32).clamp(3.0_f32, 6.8_f32)
+            (track_w / count as f32).clamp(2.6_f32, 6.4_f32)
         } else {
             5.0_f32
         };
@@ -1415,17 +1595,12 @@ impl App {
                 tip.push_str(&format!(" · {heading}"));
             }
             if is_persona {
-                let drives = stance_whisper_drives(
-                    &self.character_decisions,
-                    s(ev, "invocation"),
-                    actor,
-                    &self.work,
-                    self.records("participation"),
-                    &self.snapshot.evaluations,
-                    &self.snapshot.characters,
-                );
-                if !drives.is_empty() {
-                    tip.push_str(&format!("\nStance: ↑ {}", drives.join(" · ↑ ")));
+                if let Some((_, tip_str, _)) = self
+                    .live_board
+                    .stance_whispers
+                    .lookup(s(ev, "invocation"), actor)
+                {
+                    tip.push_str(&format!("\nStance: {tip_str}"));
                 }
             }
             let body_txt = event_text(ev).trim();
@@ -1564,7 +1739,7 @@ impl App {
                 earlier(ui);
             }
         });
-        ui.add_space(6.0_f32);
+        ui.add_space(4.0_f32);
         match self.live_board.view {
             View::Work => false,
             View::Live => { self.studio_live(ui); true }
@@ -1584,6 +1759,18 @@ impl App {
         }
         let now = ai_personas::neural::now();
         self.live_board.observe(&self.snapshot.active, &self.runner_observation);
+        let participations = self.snapshot.status["participation"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        self.live_board.stance_whispers.sync(
+            &self.work,
+            self.snapshot_generation,
+            &self.character_decisions,
+            participations,
+            &self.snapshot.evaluations,
+            &self.snapshot.characters,
+        );
         let people = self.live_people();
         let wide_heading = ui.available_width() >= WIDE && ui.available_height() >= 300.0_f32;
         self.live_heading(ui, &people, now, wide_heading);
@@ -1601,10 +1788,10 @@ impl App {
             }
             egui::TopBottomPanel::bottom("live-message-composer")
                 .frame(egui::Frame::new().inner_margin(egui::Margin {
-                    top: 6,
+                    top: 4,
                     ..Default::default()
                 }))
-                .default_height(98.0_f32)
+                .default_height(84.0_f32)
                 .resizable(false)
                 .show_separator_line(false)
                 .show_inside(ui, |ui| self.live_composer(ui));
@@ -1852,15 +2039,19 @@ impl App {
         let mut swimlane_action: Option<SwimlaneAction> = None;
         let can_review = self.dialog.is_none() && !self.busy;
 
+        let workers_active = !calls.is_empty() || !working.is_empty() || following || runner_seen;
+        let has_resumable = blocked.is_none() && self.has_resumable_participants();
+        let quiescent_with_blockers = !workers_active
+            && (waiting_count > 0 || stopped_count > 0 || has_resumable);
         let ribbon = egui::Frame::new()
             .fill(p.header)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(8)
             .inner_margin(egui::Margin {
-                left: 14,
-                right: 12,
-                top: 8,
-                bottom: 8,
+                left: 12,
+                right: 10,
+                top: 5,
+                bottom: 5,
             })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1941,55 +2132,109 @@ impl App {
                         }
                     }
                     if !ended && blocked.is_none() {
-                        if ui
-                            .add_enabled(
-                                !self.busy,
-                                egui::Button::new(
-                                    RichText::new("Pause")
-                                        .size(12.0_f32)
-                                        .color(p.ink(theme::ACCENT)),
+                        if workers_active {
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new(
+                                        RichText::new("Pause")
+                                            .size(12.0_f32)
+                                            .color(p.ink(theme::ACCENT)),
+                                    )
+                                    .small(),
                                 )
-                                .small(),
-                            )
-                            .on_hover_text("Pause scheduling for this activity (in-flight calls settle)")
-                            .clicked()
-                        {
-                            set_work_control = Some((
-                                "paused",
-                                "Operator paused activity scheduling in Live Command Room",
-                            ));
-                        }
-                        if ui
-                            .add_enabled(
-                                !self.busy,
-                                egui::Button::new(
-                                    RichText::new("Cancel")
-                                        .size(12.0_f32)
-                                        .color(p.ink(PEER_CONCERN_COLOR)),
+                                .on_hover_text(
+                                    "Pause scheduling for this activity (in-flight calls settle)",
                                 )
-                                .small(),
+                                .clicked()
+                            {
+                                set_work_control = Some((
+                                    "paused",
+                                    "Operator paused activity scheduling in Live Command Room",
+                                ));
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new(
+                                        RichText::new("Cancel")
+                                            .size(12.0_f32)
+                                            .color(p.ink(PEER_CONCERN_COLOR)),
+                                    )
+                                    .small(),
+                                )
+                                .on_hover_text(
+                                    "Cancel scheduling for this activity and abort in-flight work",
+                                )
+                                .clicked()
+                            {
+                                set_work_control = Some((
+                                    "canceled",
+                                    "Operator canceled activity scheduling in Live Command Room",
+                                ));
+                            }
+                        } else {
+                            // Tuck idle Pause/Cancel cleanly when 0 workers are running
+                            ui.menu_button(
+                                RichText::new("⋯").size(12.5_f32).color(p.muted),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new("Scheduling controls")
+                                            .small()
+                                            .color(p.muted),
+                                    );
+                                    if ui
+                                        .add_enabled(!self.busy, egui::Button::new("Pause activity"))
+                                        .on_hover_text(
+                                            "Pause scheduling for this activity (in-flight calls settle)",
+                                        )
+                                        .clicked()
+                                    {
+                                        set_work_control = Some((
+                                            "paused",
+                                            "Operator paused activity scheduling in Live Command Room",
+                                        ));
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy,
+                                            egui::Button::new(
+                                                RichText::new("Cancel activity")
+                                                    .color(p.ink(PEER_CONCERN_COLOR)),
+                                            ),
+                                        )
+                                        .on_hover_text(
+                                            "Cancel scheduling for this activity and abort in-flight work",
+                                        )
+                                        .clicked()
+                                    {
+                                        set_work_control = Some((
+                                            "canceled",
+                                            "Operator canceled activity scheduling in Live Command Room",
+                                        ));
+                                        ui.close();
+                                    }
+                                },
                             )
-                            .on_hover_text(
-                                "Cancel scheduling for this activity and abort in-flight work",
-                            )
-                            .clicked()
-                        {
-                            set_work_control = Some((
-                                "canceled",
-                                "Operator canceled activity scheduling in Live Command Room",
-                            ));
+                            .response
+                            .on_hover_text("Activity scheduling controls (Pause / Cancel)");
                         }
                     }
-                    if blocked.is_none()
-                        && self.has_resumable_participants()
-                        && ui
-                            .add_enabled(
+                    if has_resumable {
+                        let resume_resp = if quiescent_with_blockers {
+                            ui.add_enabled_ui(!self.busy && self.dialog.is_none(), |ui| {
+                                theme::tinted_btn(ui, "Resume all…", theme::ACCENT)
+                            })
+                            .inner
+                        } else {
+                            ui.add_enabled(
                                 !self.busy && self.dialog.is_none(),
-                                egui::Button::new(
-                                    RichText::new("Resume all…").size(12.0_f32),
-                                )
-                                .small(),
+                                egui::Button::new(RichText::new("Resume all…").size(12.0_f32))
+                                    .small(),
                             )
+                        };
+                        if resume_resp
                             .on_hover_text(
                                 "Review everyone waiting or stopped in this activity before requesting new decisions.",
                             )
@@ -1997,8 +2242,9 @@ impl App {
                                 "Finish the current action or close its form first.",
                             )
                             .clicked()
-                    {
-                        self.review_resume_all();
+                        {
+                            self.review_resume_all();
+                        }
                     }
                     if following {
                         if ui
@@ -2015,11 +2261,18 @@ impl App {
                             self.finish_following();
                         }
                     } else if !ended && blocked.is_none() && !self.running && !runner_seen {
-                        if ui
-                            .add_enabled(
+                        let run_resp = if quiescent_with_blockers {
+                            ui.add_enabled_ui(self.can_start_run(), |ui| {
+                                theme::ghost_btn(ui, "Run workspace")
+                            })
+                            .inner
+                        } else {
+                            ui.add_enabled(
                                 self.can_start_run(),
                                 theme::primary("Run workspace"),
                             )
+                        };
+                        if run_resp
                             .on_hover_text(
                                 "Run eligible turns across this workspace and listen for live updates",
                             )
@@ -2597,8 +2850,13 @@ impl App {
                 ui.set_max_height((avail_h - 20.0_f32).max(40.0_f32));
                 ui.horizontal_wrapped(|ui| {
                     theme::glyph(ui, Icon::People, p.muted);
+                    let roster_title = if self.toolchain.is_empty() {
+                        "Ensemble"
+                    } else {
+                        "Ensemble & tools"
+                    };
                     ui.add(
-                        egui::Label::new(design::semibold("Ensemble & tools", 15.5_f32).color(p.text))
+                        egui::Label::new(design::semibold(roster_title, 15.0_f32).color(p.text))
                             .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     let count_text = if self.toolchain.total_tools > 0 {
@@ -2636,7 +2894,7 @@ impl App {
                             ui.set_width(scroll_w);
                             if !self.toolchain.is_empty() {
                                 widgets::toolchain_strip(ui, &self.toolchain, "live", 10, true);
-                                ui.add_space(6.0_f32);
+                                ui.add_space(5.0_f32);
                             }
                             if people.is_empty() {
                                 ui.weak("No participants in this activity.");
@@ -2650,22 +2908,29 @@ impl App {
                                             && s(c, "scope").strip_prefix("persona:")
                                                 == Some(person.as_str())
                                     });
+                                    let hue = self.color(person);
+                                    let is_filtered = self.live_board.person == *person;
                                     let stripe = if working {
                                         p.ink(TEAL)
                                     } else if paused {
                                         p.ink(PEER_CONCERN_COLOR)
                                     } else {
-                                        p.ink(self.color(person))
+                                        p.ink(hue)
+                                    };
+                                    let card_border = if is_filtered {
+                                        p.border_for(hue)
+                                    } else {
+                                        p.border
                                     };
                                     let inner = egui::Frame::new()
                                         .fill(p.field)
-                                        .stroke(Stroke::new(1.0_f32, p.border))
+                                        .stroke(Stroke::new(1.0_f32, card_border))
                                         .corner_radius(6)
                                         .inner_margin(egui::Margin {
-                                            left: 11,
+                                            left: 10,
                                             right: 8,
-                                            top: 8,
-                                            bottom: 8,
+                                            top: 5,
+                                            bottom: 5,
                                         })
                                         .show(ui, |ui| {
                                             ui.set_min_width(ui.available_width());
@@ -2674,15 +2939,15 @@ impl App {
                                     let rect = inner.response.rect.shrink(1.0_f32);
                                     ui.painter().line_segment(
                                         [
-                                            rect.left_top() + egui::vec2(1.25_f32, 6.0_f32),
-                                            rect.left_bottom() + egui::vec2(1.25_f32, -6.0_f32),
+                                            rect.left_top() + egui::vec2(1.25_f32, 5.0_f32),
+                                            rect.left_bottom() + egui::vec2(1.25_f32, -5.0_f32),
                                         ],
                                         Stroke::new(2.5_f32, stripe),
                                     );
-                                    ui.add_space(6.0_f32);
+                                    ui.add_space(4.0_f32);
                                 });
                             }
-                            ui.add_space(14.0_f32);
+                            ui.add_space(10.0_f32);
                         });
                 });
             });
@@ -2691,7 +2956,8 @@ impl App {
     fn live_person(&mut self, ui: &mut Ui, person: &str, now: i64) {
         let p = theme::palette(ui);
         let name = self.label(person).to_owned();
-        let color = p.ink(self.color(person));
+        let hue = self.color(person);
+        let color = p.ink(hue);
         let open_activity = self
             .records("work")
             .iter()
@@ -2711,50 +2977,18 @@ impl App {
         let is_paused = self.records("controls").iter().any(|c| {
             c["state"] != "running" && s(c, "scope").strip_prefix("persona:") == Some(person)
         });
-        let mut open_profile = false;
-        ui.horizontal(|ui| {
-            let (sig_rect, sig_resp) =
-                ui.allocate_exact_size(egui::Vec2::splat(30.0_f32), egui::Sense::click());
-            self.paint_persona_sigil(ui, sig_rect, person, Some(self.work.as_str()));
-            if sig_resp
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("Open {name}"))
-                .clicked()
-            {
-                open_profile = true;
-            }
-            let width = (ui.available_width() - 34.0_f32).max(35.0_f32);
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, 28.0_f32),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_min_width(width);
-                    if ui
-                        .add(
-                            egui::Label::new(
-                                design::semibold(&name, theme::BODY_TEXT).color(p.text),
-                            )
-                                .truncate()
-                                .sense(egui::Sense::click()),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!("{name} · open persona"))
-                        .clicked()
-                    {
-                        open_profile = true;
-                    }
-                },
-            );
-            if can_message
-                && theme::icon_button(ui, Icon::Conversation, &format!("Message {name}")).clicked()
-            {
-                self.address_in_live(person);
-            }
-        });
-        if open_profile {
-            self.show_person(person);
-        }
-        // Compact timeline filter toggle + live Mind Strip (Epoch + Appraisal Basis + top 3 live character drives)
+        let worker = self.runner_observation.has_worker(&self.work, person);
+        let has_active_call = self
+            .snapshot
+            .active
+            .iter()
+            .any(|c| c["work"] == self.work && c["actor"] == person);
+        let has_active_effect = self
+            .snapshot
+            .active_effects
+            .iter()
+            .any(|e| e["work"] == self.work && e["actor"] == person);
+        let is_live = worker || has_active_call || has_active_effect;
         let filtered = self.live_board.person == person;
         let epoch = self
             .records("personas")
@@ -2764,11 +2998,6 @@ impl App {
             .filter(|&e| e > 0);
         let (live_eval, base_eval, basis_code, basis_label) =
             widgets::persona_live_eval(self, person, Some(&self.work));
-        let mut toggle_filter = false;
-        let mut open_lab = false;
-        let mut enable_paused = false;
-        let mut review_choice = None;
-        let can_review = self.dialog.is_none() && !self.busy;
         let rev_state = part_rec
             .as_ref()
             .and_then(|r| dialogs::RecipientState::read(r, open_activity));
@@ -2776,111 +3005,237 @@ impl App {
             .as_ref()
             .map(|r| s(&r["body"]["continuation"], "kind"))
             .unwrap_or("");
-        ui.add_space(3.0_f32);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0_f32;
-            let filter_btn = egui::Button::new(
-                RichText::new(if filtered { "Filtered" } else { "Filter" })
-                    .size(11.0_f32)
-                    .color(if filtered { color } else { p.text }),
-            )
-            .small()
-            .selected(filtered);
-            if ui
-                .add(filter_btn)
-                .on_hover_text(if filtered {
-                    format!("Showing {name} in timeline · click to show everyone")
-                } else {
-                    format!("Focus timeline on {name}")
-                })
-                .clicked()
-            {
-                toggle_filter = true;
-            }
-            if let Some(ep) = epoch {
-                epoch_badge(ui, ep, color);
-            }
-            if epoch.is_some() || live_eval.is_some() {
-                theme::badge(
-                    ui,
-                    if basis_code == "contextual" {
-                        "Contextual"
-                    } else {
-                        basis_label
-                    },
-                    if basis_code == "contextual" {
-                        TEAL
-                    } else {
-                        p.muted
-                    },
-                );
-                if ui
-                    .link(RichText::new("Mind →").size(11.0_f32))
-                    .on_hover_text("Inspect live character network in Character Lab")
-                    .clicked()
-                {
-                    open_lab = true;
-                }
-            }
-            if is_paused {
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new(
-                            RichText::new("Enable")
-                                .size(11.0_f32)
-                                .color(p.ink(PEER_CONCERN_COLOR)),
-                        )
-                        .small(),
-                    )
-                    .on_hover_text(format!("Re-enable scheduling for {name}"))
-                    .clicked()
-                {
-                    enable_paused = true;
-                }
-            } else if let Some(dialogs::RecipientState::Review(choice)) = rev_state {
-                let lbl = if cont_kind == "wait" {
-                    "Wake…"
-                } else {
-                    "Resume…"
-                };
-                if ui
-                    .add_enabled(
-                        can_review,
-                        egui::Button::new(
-                            RichText::new(lbl)
-                                .size(11.0_f32)
-                                .color(p.ink(theme::ACCENT)),
-                        )
-                        .small(),
-                    )
-                    .on_hover_text(format!("Review {name}’s chosen continuation and wake/resume"))
-                    .clicked()
-                {
-                    review_choice = Some(choice);
-                }
-            }
-        });
-        if let Some(ev) = live_eval {
-            let drives = widgets::top_drives(ev, 3)
-                .into_iter()
-                .map(|(k, v)| {
-                    let delta = if basis_code == "contextual" {
-                        base_eval
-                            .and_then(|b| b.outputs.get(&k))
-                            .map(|b| v - b.value)
-                            .filter(|d| d.abs() >= 0.08_f64)
-                    } else {
-                        None
-                    };
-                    match delta {
-                        Some(d) => format!("{} {:+.2} ({:+.2})", title(&k), v, d),
-                        None => format!("{} {:+.2}", title(&k), v),
+        let is_waiting = open_activity
+            && part_rec
+                .as_ref()
+                .is_some_and(|r| work_status::current_wait(&r["body"]));
+
+        let (status_lbl, status_col) = if is_live {
+            ("● Live", TEAL)
+        } else if is_paused {
+            ("⏸ Paused", PEER_CONCERN_COLOR)
+        } else if is_waiting || matches!(cont_kind, "wait" | "waiting") {
+            ("◔ Waiting", theme::ACCENT)
+        } else if cont_kind == "stop" {
+            ("○ Stopped", p.muted)
+        } else {
+            ("· Ready", p.muted)
+        };
+        let state_detail = self.persona_state(person);
+
+        let mut open_profile = false;
+        let mut toggle_filter = false;
+        let mut open_lab = false;
+        let mut enable_paused = false;
+        let mut review_choice = None;
+        let mut message_clicked = false;
+        let can_review = self.dialog.is_none() && !self.busy;
+
+        // Row 1 (~24px): sigil + Name + semantic status pill + [E1] + Message icon button
+        egui::Sides::new()
+            .shrink_left()
+            .height(24.0_f32)
+            .spacing(4.0_f32)
+            .show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    let (sig_rect, sig_resp) =
+                        ui.allocate_exact_size(egui::Vec2::splat(22.0_f32), egui::Sense::click());
+                    self.paint_persona_sigil(ui, sig_rect, person, Some(self.work.as_str()));
+                    if sig_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("Open {name} profile"))
+                        .clicked()
+                    {
+                        open_profile = true;
                     }
-                })
-                .collect::<Vec<_>>()
-                .join(" · ");
-            ui.label(RichText::new(drives).monospace().size(10.5_f32).color(p.muted));
+                    let name_resp = ui
+                        .add(
+                            egui::Label::new(
+                                design::semibold(&name, 13.0_f32)
+                                    .color(if filtered { color } else { p.text }),
+                            )
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if filtered {
+                            format!("{name} · filtered in live stream · click to show everyone")
+                        } else {
+                            format!("{name} · click to filter live stream")
+                        });
+                    if name_resp.clicked() {
+                        toggle_filter = true;
+                    }
+                    // Compact semantic status pill (○ Stopped / ◔ Waiting / ● Live)
+                    let st_fill = p.wash(status_col);
+                    let st_ink = p.ink_on(status_col, st_fill);
+                    egui::Frame::new()
+                        .fill(st_fill)
+                        .stroke(Stroke::new(0.7_f32, p.border_for(status_col)))
+                        .corner_radius(4)
+                        .inner_margin(egui::Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(status_lbl).size(10.0_f32).color(st_ink));
+                        })
+                        .response
+                        .on_hover_text(&state_detail);
+                    if let Some(ep) = epoch {
+                        epoch_badge(ui, ep, color);
+                    }
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0_f32;
+                    if can_message
+                        && theme::icon_button(ui, Icon::Conversation, &format!("Message {name}"))
+                            .clicked()
+                    {
+                        message_clicked = true;
+                    }
+                },
+            );
+
+        // Row 2 (~20px): compact 2-drive micro-bar on left + right-aligned Resume… / Wake… / Enable (zero orphan wrap!)
+        ui.add_space(2.0_f32);
+        egui::Sides::new()
+            .shrink_left()
+            .height(20.0_f32)
+            .spacing(4.0_f32)
+            .show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    if let Some(ev) = live_eval {
+                        let top2 = widgets::top_drives(ev, 2);
+                        let is_ctx = basis_code == "contextual";
+                        let basis_col = if is_ctx { TEAL } else { p.muted };
+                        let tip_lines = widgets::top_drives(ev, 3)
+                            .into_iter()
+                            .map(|(k, v)| {
+                                let delta = if is_ctx {
+                                    base_eval
+                                        .and_then(|b| b.outputs.get(&k))
+                                        .map(|b| v - b.value)
+                                        .filter(|d| d.abs() >= 0.08_f64)
+                                } else {
+                                    None
+                                };
+                                match delta {
+                                    Some(d) => format!("{} {:+.2} ({:+.2})", title(&k), v, d),
+                                    None => format!("{} {:+.2}", title(&k), v),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let basis_tag = if is_ctx { "Live weather" } else { basis_label };
+                        let strip_resp = ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                // Tiny basis dot (teal = live weather, muted = baseline)
+                                let (dr, _) = ui.allocate_exact_size(
+                                    egui::vec2(6.0_f32, 12.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(dr.center(), 2.3_f32, p.ink(basis_col));
+                                for (k, v) in &top2 {
+                                    let short_k = short_drive_label(k);
+                                    let bar_frac = (v.abs() as f32).clamp(0.1_f32, 1.0_f32);
+                                    let bar_col = if *v >= 0.0 {
+                                        p.ink(TEAL)
+                                    } else {
+                                        p.ink(PURPLE)
+                                    };
+                                    ui.label(
+                                        RichText::new(short_k)
+                                            .size(10.0_f32)
+                                            .color(p.muted),
+                                    );
+                                    let (br, _) = ui.allocate_exact_size(
+                                        egui::vec2(20.0_f32, 8.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    let track = egui::Rect::from_center_size(
+                                        br.center(),
+                                        egui::vec2(br.width(), 3.5_f32),
+                                    );
+                                    ui.painter().rect_filled(track, 1.5_f32, p.hairline);
+                                    let fill_r = egui::Rect::from_min_size(
+                                        track.min,
+                                        egui::vec2(track.width() * bar_frac, track.height()),
+                                    );
+                                    ui.painter().rect_filled(fill_r, 1.5_f32, bar_col);
+                                }
+                            })
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "{basis_tag}\n{tip_lines}\nClick to inspect in Character Lab"
+                            ));
+                        if strip_resp.clicked() {
+                            open_lab = true;
+                        }
+                    } else if epoch.is_some() {
+                        if ui
+                            .link(RichText::new("Mind →").size(10.5_f32))
+                            .on_hover_text("Inspect character network in Character Lab")
+                            .clicked()
+                        {
+                            open_lab = true;
+                        }
+                    }
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0_f32;
+                    if is_paused {
+                        if ui
+                            .add_enabled(
+                                !self.busy,
+                                egui::Button::new(
+                                    RichText::new("Enable")
+                                        .size(10.5_f32)
+                                        .color(p.ink(PEER_CONCERN_COLOR)),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text(format!("Re-enable scheduling for {name}"))
+                            .clicked()
+                        {
+                            enable_paused = true;
+                        }
+                    } else if let Some(dialogs::RecipientState::Review(choice)) = rev_state {
+                        let lbl = if cont_kind == "wait" {
+                            "Wake…"
+                        } else {
+                            "Resume…"
+                        };
+                        if ui
+                            .add_enabled(
+                                can_review,
+                                egui::Button::new(
+                                    RichText::new(lbl)
+                                        .size(10.5_f32)
+                                        .color(p.ink(theme::ACCENT)),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text(format!(
+                                "Review {name}'s chosen continuation and wake/resume"
+                            ))
+                            .clicked()
+                        {
+                            review_choice = Some(choice);
+                        }
+                    }
+                },
+            );
+
+        if open_profile {
+            self.show_person(person);
+        }
+        if message_clicked {
+            self.address_in_live(person);
         }
         if toggle_filter {
             if filtered {
@@ -3033,14 +3388,10 @@ impl App {
             self.open_resource(ui.ctx(), reference);
         }
         if !occupied {
-            let part = self
-                .records("participation")
-                .iter()
+            let part = part_rec
+                .as_ref()
                 .map(|r| &r["body"])
-                .find(|b| b["work"] == self.work && b["persona"] == person)
                 .unwrap_or(&Value::Null);
-            let state = self.persona_state(person);
-            ui.label(design::semibold(state, 13.0_f32).color(p.muted));
             let continuation = &part["continuation"];
             let reason = continuation["reason"]
                 .as_str()
@@ -3049,89 +3400,99 @@ impl App {
             let still_here = part["accepted"] == true
                 && part["departure"].is_null()
                 && part["closed_by_activity"].is_null();
-            let open = still_here
-                && !self
-                    .records("work")
-                    .iter()
-                    .any(|r| r["body"]["id"] == self.work && r["body"]["phase"] == "dissolved");
+            let open = still_here && open_activity;
+            // Row 3 (compact single-line stance/reason + hover for full markdown & latest decision)
+            let last_dec = self
+                .live_board
+                .stance_whispers
+                .latest_decision_by_actor
+                .get(person)
+                .and_then(|&idx| self.character_decisions.get(idx));
+            let last_inv = last_dec.map(|d| s(d, "invocation").to_owned());
+            let last_stamp = last_dec.map(|d| s(d, "accepted_utc").to_owned());
             if open && !reason.trim().is_empty() {
-                let preview = excerpt(reason, 100);
-                ui.add(egui::Label::new(RichText::new(preview).size(12.0_f32).color(p.muted)).wrap())
-                    .on_hover_ui(|ui| {
-                        ui.set_max_width(ui.spacing().tooltip_width);
-                        document::message_markdown(ui, reason);
-                    });
+                let preview = excerpt(reason, 84);
+                let resp = ui.add(
+                    egui::Label::new(RichText::new(preview).size(11.5_f32).color(p.muted))
+                        .truncate()
+                        .sense(if last_inv.is_some() {
+                            egui::Sense::click()
+                        } else {
+                            egui::Sense::hover()
+                        }),
+                );
+                let resp = resp.on_hover_ui(|ui| {
+                    ui.set_max_width(ui.spacing().tooltip_width);
+                    document::message_markdown(ui, reason);
+                    if let Some(ref st) = last_stamp {
+                        if !st.is_empty() {
+                            ui.add_space(4.0_f32);
+                            ui.weak(format!("Latest decision · {st} (click to inspect)"));
+                        }
+                    }
+                });
+                if let Some(ref inv) = last_inv {
+                    if !inv.is_empty()
+                        && resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        self.open_resource(ui.ctx(), format!("experience:{inv}@1"));
+                    }
+                }
+            } else if let Some(ref inv) = last_inv {
+                if !inv.is_empty() {
+                    let stamp = last_stamp.as_deref().unwrap_or("");
+                    let short_t = stamp.get(..16).unwrap_or(stamp);
+                    let label = if short_t.is_empty() {
+                        "Latest decision".to_owned()
+                    } else {
+                        format!("Latest decision · {short_t}")
+                    };
+                    if text_action(ui, &label).on_hover_text(stamp).clicked() {
+                        self.open_resource(ui.ctx(), format!("experience:{inv}@1"));
+                    }
+                }
             }
             if open && matches!(s(continuation, "kind"), "wait" | "waiting") {
                 let mut steps = Vec::new();
-                let mut names: Vec<_> = continuation["on_events"]
+                for v in continuation["on_events"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
-                    .map(|v| {
-                        let Some((id, revision)) = v.strip_prefix("human_request:").and_then(|h| h.rsplit_once('@')) else {
-                            return wake_event_name(v);
-                        };
-                        let Some(request) = self.records("human_requests").iter()
-                            .find(|r| r["reference"]["id"] == id && r["body"]["work"] == self.work) else {
-                            return v.to_owned();
-                        };
-                        let title = s(&request["body"], "title");
-                        let (condition, detail) = if request["body"]["requester"] == person {
-                            ("human return", format!("Waiting for a human update on {title} (selected edition {revision})."))
-                        } else if let Some(seen) = part["peer_request_cursors"][id].as_i64() {
-                            ("outside step changes", format!("Following {title} after edition {seen}. A new edition gives this peer the register status, not the human’s report."))
-                        } else {
-                            return v.to_owned();
-                        };
-                        steps.push((id.to_owned(), title.to_owned(), detail));
-                        condition.to_owned()
-                    })
-                    .collect();
-                names.extend(peer_wakes(continuation, |id| self.label(id)));
-                let mut triggers = if names.is_empty() {
-                    "any new arrival".into()
-                } else {
-                    names.join(" or ")
-                };
-                if let Some(at) = continuation["wake_at_unix"].as_i64() {
-                    let relative = if at > now {
-                        format!("in {}", age(at - now))
-                    } else {
-                        format!("{} ago", age(now.saturating_sub(at)))
+                {
+                    let Some((id, revision)) = v
+                        .strip_prefix("human_request:")
+                        .and_then(|h| h.rsplit_once('@'))
+                    else {
+                        continue;
                     };
-                    triggers.push_str(&format!(" or {} ({relative})", time_label(at)));
+                    let Some(request) = self
+                        .records("human_requests")
+                        .iter()
+                        .find(|r| r["reference"]["id"] == id && r["body"]["work"] == self.work)
+                    else {
+                        continue;
+                    };
+                    let req_title = s(&request["body"], "title");
+                    let detail = if request["body"]["requester"] == person {
+                        format!(
+                            "Waiting for a human update on {req_title} (edition {revision})."
+                        )
+                    } else {
+                        format!("Following {req_title} (edition {revision}).")
+                    };
+                    steps.push((id.to_owned(), req_title.to_owned(), detail));
                 }
-                small_text(ui, format!("Wake conditions · {triggers}"));
-                for (id, title, detail) in steps {
-                    let label = format!("{} ↗", excerpt(&title, 54));
-                    if text_action(ui, &label).on_hover_text(format!("{detail}\nOpen the current request in Needs you.")).clicked() {
+                for (id, req_title, detail) in steps {
+                    let label = format!("↗ {}", excerpt(&req_title, 42));
+                    if text_action(ui, &label)
+                        .on_hover_text(format!("{detail}\nOpen in Needs you."))
+                        .clicked()
+                    {
                         self.show_human_request(&id);
                     }
-                }
-            }
-            if let Some(last) = self
-                .character_decisions
-                .iter()
-                .rev()
-                .find(|d| d["work"] == self.work && d["actor"] == person)
-            {
-                let stamp = s(last, "accepted_utc");
-                let date = if last["accepted"]
-                    .as_i64()
-                    .is_some_and(|t| t.div_euclid(86400) == now.div_euclid(86400))
-                {
-                    stamp.get(11..16)
-                } else {
-                    stamp.get(..16)
-                };
-                let label = date.map_or_else(
-                    || "Latest decision".to_owned(),
-                    |t| format!("Latest decision · {t} UTC"),
-                );
-                if text_action(ui, &label).on_hover_text(stamp).clicked() {
-                    self.open_resource(ui.ctx(), format!("experience:{}@1", s(last, "invocation")));
                 }
             }
         }
@@ -4031,17 +4392,11 @@ impl App {
                                 timeline_timestamp(ui, event, seq, p, &mut action);
                             });
                             if persona {
-                                let inv = s(event, "invocation");
-                                let drives = stance_whisper_drives(
-                                    &self.character_decisions,
-                                    inv,
-                                    actor,
-                                    &self.work,
-                                    self.records("participation"),
-                                    &self.snapshot.evaluations,
-                                    &self.snapshot.characters,
-                                );
-                                if !drives.is_empty() {
+                                if let Some((whisper, _, is_ctx)) = self
+                                    .live_board
+                                    .stance_whispers
+                                    .lookup(s(event, "invocation"), actor)
+                                {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0_f32;
                                         ui.label(
@@ -4049,19 +4404,16 @@ impl App {
                                                 .size(11.0_f32)
                                                 .color(p.muted),
                                         );
-                                        let whisper = drives
-                                            .iter()
-                                            .map(|d| format!("↑ {d}"))
-                                            .collect::<Vec<_>>()
-                                            .join("  ·  ");
                                         ui.label(
                                             RichText::new(whisper)
                                                 .size(11.0_f32)
                                                 .color(p.ink(TEAL)),
                                         )
-                                        .on_hover_text(
-                                            "Recorded leading character drives steering this turn",
-                                        );
+                                        .on_hover_text(if is_ctx {
+                                            "Passing weather · recorded leading drives steering this turn"
+                                        } else {
+                                            "Enduring baseline · recorded leading drives steering this turn"
+                                        });
                                     });
                                 }
                             }
@@ -4369,13 +4721,47 @@ impl App {
                     document::message_markdown(ui, text);
                 }
             } else {
-                let preview = document::excerpt(text, limit);
+                let (collapsed_text, object_refs) = collapse_object_hashes(text);
+                let preview = document::excerpt(&collapsed_text, limit);
                 let preview_size = if voice == TurnVoice::ToolAction {
                     12.5_f32
                 } else {
-                    15.0_f32
+                    14.5_f32
                 };
                 ui.add(egui::Label::new(RichText::new(preview).size(preview_size)).wrap());
+                if !object_refs.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                        for obj_ref in &object_refs {
+                            let short = obj_ref
+                                .strip_prefix("object:")
+                                .and_then(|h| h.get(..8))
+                                .map(|h| format!("object:{h}…"))
+                                .unwrap_or_else(|| obj_ref.clone());
+                            let fill = p.field;
+                            let resp = egui::Frame::new()
+                                .fill(fill)
+                                .stroke(Stroke::new(0.75_f32, p.border))
+                                .corner_radius(4)
+                                .inner_margin(egui::Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&short)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(p.ink(p.accent)),
+                                    );
+                                })
+                                .response
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("{obj_ref}\nClick to inspect object"));
+                            if resp.clicked() {
+                                *action = Some(EventAction::Open(obj_ref.clone()));
+                            }
+                        }
+                    });
+                }
             }
             if let Some(r) = self.message_editions(ui, text) {
                 *action = Some(if r.starts_with("delivery:") {
@@ -4726,9 +5112,16 @@ impl App {
             || packet_changes_edition.is_some();
 
         ui.horizontal_wrapped(|ui| {
-            let mut has_primary = false;
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            let mut primary_count = 0usize;
+            let sep_primary = |ui: &mut Ui, n: &mut usize| {
+                if *n > 0 {
+                    ui.label(RichText::new("·").size(11.0_f32).color(p.muted_subtle()));
+                }
+                *n += 1;
+            };
             if full_text || original.is_some() {
-                has_primary = true;
+                sep_primary(ui, &mut primary_count);
                 if text_action(
                     ui,
                     if expanded {
@@ -4745,7 +5138,7 @@ impl App {
                 }
             }
             if persona && event["target"] == "user" && matches!(kind, "message" | "reply") {
-                has_primary = true;
+                sep_primary(ui, &mut primary_count);
                 if text_action(ui, "Reply").clicked() {
                     *action = Some(EventAction::Reply(
                         actor.into(),
@@ -4768,13 +5161,13 @@ impl App {
                         && !b["closed_by_activity"].is_string()
                 })
             {
-                has_primary = true;
+                sep_primary(ui, &mut primary_count);
                 if text_action(ui, &format!("Message {who}")).clicked() {
                     *action = Some(EventAction::Address(actor.into()));
                 }
             }
             if let Some(id) = human_request_id {
-                has_primary = true;
+                sep_primary(ui, &mut primary_count);
                 if text_action(ui, "Current request →")
                     .on_hover_text("Open the latest status and materials, not the historical edition")
                     .clicked()
@@ -4787,7 +5180,7 @@ impl App {
                     .as_str()
                     .filter(|r| r.starts_with("command_run:"))
                 {
-                    has_primary = true;
+                    sep_primary(ui, &mut primary_count);
                     let full_prog = tool_result::command_program(result);
                     let prog = full_prog
                         .map(desktop_fmt::short_path_leaf)
@@ -4817,20 +5210,20 @@ impl App {
                     }
                 }
                 if let Some(pdf) = result["pdf"].as_str() {
-                    has_primary = true;
+                    sep_primary(ui, &mut primary_count);
                     if text_action(ui, "Open printed PDF").clicked() {
                         *action = Some(EventAction::Open(pdf.into()));
                     }
                 }
                 if let Some(image) = result["page_image"].as_str() {
-                    has_primary = true;
+                    sep_primary(ui, &mut primary_count);
                     if text_action(ui, "Open rendered page").clicked() {
                         *action = Some(EventAction::Open(image.into()));
                     }
                 }
             }
             if kind == "package_review" {
-                has_primary = true;
+                sep_primary(ui, &mut primary_count);
                 if text_action(ui, "Read finding")
                     .on_hover_text("Read the published finding and the exact subject it assessed")
                     .clicked()
@@ -4845,17 +5238,25 @@ impl App {
                 if let Some(package) =
                     body["delivery"].as_str().or(body["reference"].as_str())
                 {
-                    has_primary = true;
+                    sep_primary(ui, &mut primary_count);
                     if text_action(ui, "Open package").clicked() {
                         *action = Some(EventAction::Package(package.into()));
                     }
                 }
             }
             if has_secondary {
-                if has_primary {
+                if primary_count > 0 {
                     design::divider_v(ui, 12.0_f32);
                 }
+                let mut secondary_count = 0usize;
+                let sep_secondary = |ui: &mut Ui, n: &mut usize| {
+                    if *n > 0 {
+                        ui.label(RichText::new("·").size(11.0_f32).color(p.muted_subtle()));
+                    }
+                    *n += 1;
+                };
                 if has_delivery_receipt {
+                    sep_secondary(ui, &mut secondary_count);
                     let label = if peer_msg {
                         "Peer exchange"
                     } else if feedback_reference(event).is_some() {
@@ -4867,14 +5268,20 @@ impl App {
                         *action = Some(EventAction::Receipt(seq));
                     }
                 }
-                if has_resume_receipt && provenance_action(ui, "Decision request receipt").clicked()
-                {
-                    *action = Some(EventAction::Receipt(seq));
+                if has_resume_receipt {
+                    sep_secondary(ui, &mut secondary_count);
+                    if provenance_action(ui, "Decision request receipt").clicked() {
+                        *action = Some(EventAction::Receipt(seq));
+                    }
                 }
-                if has_rejection && provenance_action(ui, "Inspect rejected response").clicked() {
-                    *action = Some(EventAction::Rejection(seq));
+                if has_rejection {
+                    sep_secondary(ui, &mut secondary_count);
+                    if provenance_action(ui, "Inspect rejected response").clicked() {
+                        *action = Some(EventAction::Rejection(seq));
+                    }
                 }
                 if let Some(reference) = provider_receipt {
+                    sep_secondary(ui, &mut secondary_count);
                     if provenance_action(ui, "Provider receipt")
                         .on_hover_text(reference)
                         .clicked()
@@ -4883,7 +5290,23 @@ impl App {
                     }
                 }
                 if let Some(parent) = reply_parent {
-                    if provenance_action(ui, "In reply to")
+                    sep_secondary(ui, &mut secondary_count);
+                    let parent_seq = parent
+                        .strip_prefix("experience:event-")
+                        .and_then(|r| r.split('@').next())
+                        .and_then(|n| n.parse::<i64>().ok());
+                    let parent_actor = parent_seq.and_then(|pseq| {
+                        self.events
+                            .iter()
+                            .rev()
+                            .find(|e| e["event"].as_i64() == Some(pseq))
+                            .map(|e| self.event_author(e))
+                    });
+                    let reply_lbl = match parent_actor {
+                        Some(ref pa) if !pa.is_empty() => format!("In reply to {pa} ↗"),
+                        _ => "Parent turn ↗".to_owned(),
+                    };
+                    if provenance_action(ui, &reply_lbl)
                         .on_hover_text(parent)
                         .clicked()
                     {
@@ -4891,6 +5314,7 @@ impl App {
                     }
                 }
                 if let Some(edition) = packet_changes_edition {
+                    sep_secondary(ui, &mut secondary_count);
                     if provenance_action(ui, "Packet changes at issue")
                         .on_hover_text(edition)
                         .clicked()

@@ -210,12 +210,12 @@ impl RenderInput {
         if let Some(buf) = &self.bytes {
             let cap = (max_bytes as usize).min(buf.len());
             let truncated = buf.len() > cap;
-            let decoded = decode_text_bytes(&buf[..cap])
+            let decoded = decode_text_bytes_inner(&buf[..cap], truncated)
                 .ok_or_else(|| "File bytes are not valid UTF-8 or UTF-16 text.".to_owned())?;
             return Ok((decoded, truncated));
         }
         let (raw, truncated) = self.read_bytes_capped(max_bytes)?;
-        let decoded = decode_text_vec(raw)
+        let decoded = decode_text_vec_inner(raw, truncated)
             .ok_or_else(|| "File bytes are not valid UTF-8 or UTF-16 text.".to_owned())?;
         Ok((decoded, truncated))
     }
@@ -270,12 +270,12 @@ fn decode_latin1_fallback(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_text_vec(raw: Vec<u8>) -> Option<String> {
+fn decode_text_vec_inner(raw: Vec<u8>, truncated: bool) -> Option<String> {
     if raw.starts_with(&[0xff, 0xfe])
         || raw.starts_with(&[0xfe, 0xff])
         || raw.starts_with(&[0xef, 0xbb, 0xbf])
     {
-        return decode_text_bytes(&raw);
+        return decode_text_bytes_inner(&raw, truncated);
     }
     let sample = &raw[..raw.len().min(4096)];
     if !looks_like_text_bytes(sample) {
@@ -283,18 +283,34 @@ fn decode_text_vec(raw: Vec<u8>) -> Option<String> {
     }
     match String::from_utf8(raw) {
         Ok(s) => Some(s),
-        Err(e) => Some(decode_latin1_fallback(e.as_bytes())),
+        Err(e) => {
+            let err = e.utf8_error();
+            let valid = err.valid_up_to();
+            let bytes = e.as_bytes();
+            if err.error_len().is_none()
+                && (truncated || bytes[..valid].iter().any(|&b| b >= 0x80))
+            {
+                let mut raw = e.into_bytes();
+                raw.truncate(valid);
+                return String::from_utf8(raw).ok();
+            }
+            Some(decode_latin1_fallback(bytes))
+        }
     }
 }
 
 pub fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
+    decode_text_bytes_inner(bytes, false)
+}
+
+fn decode_text_bytes_inner(bytes: &[u8], truncated: bool) -> Option<String> {
     if let Some((rest, le)) = bytes
         .strip_prefix(&[0xff, 0xfe])
         .map(|s| (s, true))
         .or_else(|| bytes.strip_prefix(&[0xfe, 0xff]).map(|s| (s, false)))
     {
         let even = rest.len() - (rest.len() % 2);
-        let units: Vec<u16> = rest[..even]
+        let mut units: Vec<u16> = rest[..even]
             .chunks_exact(2)
             .map(|c| {
                 if le {
@@ -304,16 +320,33 @@ pub fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
                 }
             })
             .collect();
+        if truncated && units.last().is_some_and(|&u| (0xD800..=0xDBFF).contains(&u)) {
+            units.pop();
+        }
         return Some(String::from_utf16_lossy(&units));
     }
-    let body = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    let (body, has_utf8_bom) = match bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        Some(rest) => (rest, true),
+        None => (bytes, false),
+    };
     let sample = &body[..body.len().min(4096)];
     if !looks_like_text_bytes(sample) {
         return None;
     }
     match std::str::from_utf8(body) {
         Ok(s) => Some(s.to_owned()),
-        Err(_) => Some(decode_latin1_fallback(body)),
+        Err(err) => {
+            let valid = err.valid_up_to();
+            if err.error_len().is_none()
+                && (truncated || has_utf8_bom || body[..valid].iter().any(|&b| b >= 0x80))
+            {
+                return std::str::from_utf8(&body[..valid]).ok().map(str::to_owned);
+            }
+            if has_utf8_bom {
+                return Some(String::from_utf8_lossy(body).into_owned());
+            }
+            Some(decode_latin1_fallback(body))
+        }
     }
 }
 

@@ -58,9 +58,15 @@ pub(super) fn verify(
     let author = r["author"]
         .as_str()
         .ok_or_else(|| failure("Missing reviewer"))?;
-    let (order, version_call): (i64, Option<String>) = db.query_row(
-        "SELECT rowid,invocation FROM versions WHERE kind='package_review' AND id=?1 AND revision=?2 AND digest=?3",
-        params![record.reference.id, record.reference.revision, record.reference.digest], |row| Ok((row.get(0)?,row.get(1)?)))?;
+    let (order, version_call): (i64, Option<String>) = {
+        let mut stmt = db.prepare_cached(
+            "SELECT rowid,invocation FROM versions WHERE kind='package_review' AND id=?1 AND revision=?2 AND digest=?3",
+        )?;
+        stmt.query_row(
+            params![record.reference.id, record.reference.revision, record.reference.digest],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+    };
     let sender = match (r["author_kind"].as_str(), version_call.as_deref()) {
         (Some("persona"), Some(call)) if r["decision"] == call => author.to_owned(),
         (Some("operator"), None) if r["decision"].is_null() => format!("operator:{author}"),
@@ -123,19 +129,55 @@ pub(super) fn verify(
     if version_call.is_none() {
         public["published_record"] = json!(format!("object:{}", record.reference.digest));
     }
-    let mut q = db.prepare_cached("SELECT seq,work,actor,target,e.digest,e.invocation,e.created FROM events e JOIN objects b ON b.digest=e.digest WHERE e.kind='package_review' AND CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.reference') END=?1 ORDER BY seq")?;
-    let mut rows = q.query([&reference])?;
-    let first = rows
-        .next()?
-        .ok_or_else(|| failure("Missing review publication"))?;
-    let sequence: i64 = first.get(0)?;
-    let created = first.get(6)?;
+    type EventRow = (i64, String, String, String, String, Option<String>, i64);
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<EventRow> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+        ))
+    };
+    let matched_rows: Vec<EventRow> = if let Some(call) = version_call.as_deref() {
+        let mut q = db.prepare_cached(
+            "SELECT seq,work,actor,target,e.digest,e.invocation,e.created
+             FROM events e JOIN objects b ON b.digest=e.digest
+             WHERE e.invocation=?2 AND e.kind='package_review'
+               AND CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.reference') END=?1
+             ORDER BY seq
+             LIMIT 3",
+        )?;
+        let collected = q
+            .query_map(params![&reference, call], map_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    } else {
+        let mut q = db.prepare_cached(
+            "SELECT seq,work,actor,target,e.digest,e.invocation,e.created
+             FROM events e JOIN objects b ON b.digest=e.digest
+             WHERE e.work=?2 AND e.kind='package_review' AND e.invocation IS NULL
+               AND CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.reference') END=?1
+             ORDER BY seq
+             LIMIT 3",
+        )?;
+        let collected = q
+            .query_map(params![&reference, work], map_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    };
+    let mut rows = matched_rows.into_iter();
+    let (sequence, first_work, first_actor, first_target, first_digest, first_invocation, created) =
+        rows.next()
+            .ok_or_else(|| failure("Missing review publication"))?;
     if issue.is_some_and(|s| sequence <= s.issue.sequence)
-        || first.get_ref(1)?.as_str()? != work
-        || first.get_ref(2)?.as_str()? != sender
-        || first.get_ref(3)?.as_str()? != "*"
-        || first.get::<_, Option<String>>(5)? != version_call
-        || store::object::<Value>(db, first.get_ref(4)?.as_str()?)? != public
+        || first_work != work
+        || first_actor != sender
+        || first_target != "*"
+        || first_invocation != version_call
+        || store::object::<Value>(db, &first_digest)? != public
     {
         return Err(failure(if issue.is_some() {
             "Review has no matching public notice after issue"
@@ -147,17 +189,16 @@ pub(super) fn verify(
         .map(|s| &s.issue.record.body)
         .filter(|b| version_call.is_some() && b["work"] != work && b["owner"] != author);
     let returned = if let Some(destination) = destination {
-        let second = rows
-            .next()?
-            .ok_or_else(|| failure("Missing return to issuer"))?;
-        let seq: i64 = second.get(0)?;
+        let (seq, second_work, second_actor, second_target, second_digest, second_invocation, _) =
+            rows.next()
+                .ok_or_else(|| failure("Missing return to issuer"))?;
         let notice = addressed(&public, edition.as_deref().unwrap(), work);
         if seq <= sequence
-            || destination["work"] != second.get_ref(1)?.as_str()?
-            || second.get_ref(2)?.as_str()? != author
-            || destination["owner"] != second.get_ref(3)?.as_str()?
-            || second.get::<_, Option<String>>(5)? != version_call
-            || store::object::<Value>(db, second.get_ref(4)?.as_str()?)? != notice
+            || destination["work"] != second_work
+            || second_actor != author
+            || destination["owner"] != second_target
+            || second_invocation != version_call
+            || store::object::<Value>(db, &second_digest)? != notice
         {
             return Err(failure(
                 "Addressed return differs from the published finding",
@@ -167,7 +208,7 @@ pub(super) fn verify(
     } else {
         None
     };
-    if rows.next()?.is_some() {
+    if rows.next().is_some() {
         return Err(failure("Ambiguous publication of this finding"));
     }
     let mut author_label = None;
@@ -215,7 +256,12 @@ pub(super) fn verify(
     } else {
         // There is no model choice for an operator. The public notice commits
         // to the exact record digest. Do not use today's head to date the report.
-        let revision: i64 = db.query_row("SELECT revision FROM versions WHERE kind='work' AND id=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 1", params![work, order], |row| row.get(0))?;
+        let revision: i64 = {
+            let mut stmt = db.prepare_cached(
+                "SELECT revision FROM versions WHERE kind='work' AND id=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 1",
+            )?;
+            stmt.query_row(params![work, order], |row| row.get(0))?
+        };
         let brief = store::exact(db, &format!("work:{work}@{revision}"))?;
         if r["reporting_mandate"] != brief.reference.handle() {
             return Err(failure("The finding identifies another reporting brief"));

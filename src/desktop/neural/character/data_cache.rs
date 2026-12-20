@@ -75,6 +75,33 @@ struct CachedCharacterCounts {
     data: Arc<CharacterCountsData>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct SixRungProofKey {
+    root: PathBuf,
+    persona: String,
+    epoch: u64,
+    snapshot_generation: u64,
+    character_numerical: String,
+    has_previous: bool,
+    has_epoch1: bool,
+    has_epoch1_baseline: bool,
+    events_len: usize,
+    first_event_seq: Option<i64>,
+    last_event_seq: Option<i64>,
+    decisions_len: usize,
+    last_decision_order: Option<i64>,
+    adoptions_len: usize,
+    development_len: usize,
+    assessments_len: usize,
+    candidates_len: usize,
+}
+
+#[derive(Clone)]
+struct CachedSixRungProof {
+    key: SixRungProofKey,
+    proof: Arc<super::evolution::SixRungProof>,
+}
+
 #[derive(Clone)]
 struct CachedCharacterState {
     root: PathBuf,
@@ -252,7 +279,9 @@ impl App {
         }
         let next_is_contextual = self
             .evaluation(InputView::Next)
-            .is_some_and(|(_, contextual)| contextual);
+            .is_some_and(|(eval, contextual)| {
+                contextual && eval.appraisal.features.values().any(|f| f.value.is_some())
+            });
         let recorded_is_contextual =
             self.evaluation(InputView::Recorded)
                 .is_some_and(|(eval, contextual)| {
@@ -408,6 +437,56 @@ impl App {
             );
         });
         data
+    }
+
+    pub(in crate::desktop::neural) fn cached_six_rung_proof(
+        &self,
+        ui: &Ui,
+        character: &data::Character,
+        epoch: u64,
+    ) -> Arc<super::evolution::SixRungProof> {
+        let key = SixRungProofKey {
+            root: self.root.clone(),
+            persona: self.persona.clone(),
+            epoch,
+            snapshot_generation: self.snapshot_generation,
+            character_numerical: character.numerical.clone(),
+            has_previous: character.previous.is_some(),
+            has_epoch1: character.epoch1.is_some(),
+            has_epoch1_baseline: character.epoch1_baseline.is_some(),
+            events_len: self.events.len(),
+            first_event_seq: self.events.first().and_then(|e| e["event"].as_i64()),
+            last_event_seq: self.events.last().and_then(|e| e["event"].as_i64()),
+            decisions_len: self.character_decisions.len(),
+            last_decision_order: self
+                .character_decisions
+                .last()
+                .and_then(|d| d["order"].as_i64()),
+            adoptions_len: self.records("adoptions").len(),
+            development_len: self.records("development").len(),
+            assessments_len: self.snapshot.assessments.len(),
+            candidates_len: self.snapshot.candidates.len(),
+        };
+        let cache_id = egui::Id::new("character-lab-six-rung-proof");
+        if let Some(cached) = ui
+            .ctx()
+            .data(|d| d.get_temp::<CachedSixRungProof>(cache_id))
+        {
+            if cached.key == key {
+                return Arc::clone(&cached.proof);
+            }
+        }
+        let proof = Arc::new(self.six_rung_proof_summary(character, epoch));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                cache_id,
+                CachedSixRungProof {
+                    key,
+                    proof: Arc::clone(&proof),
+                },
+            );
+        });
+        proof
     }
 
     #[allow(clippy::too_many_arguments)]

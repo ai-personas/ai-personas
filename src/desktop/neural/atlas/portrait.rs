@@ -127,6 +127,7 @@ fn sigil_axes(inclinations: &Values) -> Option<[f32; 12]> {
 pub(super) fn show(
     ui: &mut Ui,
     entry: &Entry,
+    fallback_label: Option<&str>,
     hue: Color32,
     contract: &FeatureContract,
     arch_by_package: &BTreeMap<String, ArchSummary>,
@@ -167,15 +168,19 @@ pub(super) fn show(
             Reading::Available { profile, epochs } => (profile, epochs.as_slice()),
             Reading::Pending { profile } => (profile, &[][..]),
             Reading::Unavailable { reason } => {
+                let display_name = fallback_label
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(entry.owner.as_str());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0_f32;
                     let (mark_rect, mark_resp) =
                         ui.allocate_exact_size(egui::vec2(34.0_f32, 34.0_f32), egui::Sense::click());
                     let spec = design::PersonaSigilSpec::seeded(&entry.owner);
-                    design::persona_sigil(ui, mark_rect, &entry.owner, hue, &spec);
+                    design::persona_sigil(ui, mark_rect, display_name, hue, &spec);
                     if mark_resp
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!("Open {} profile", entry.owner))
+                        .on_hover_text(format!("Open {display_name} profile"))
                         .clicked()
                     {
                         action = Some(Action::Profile(entry.owner.clone()));
@@ -184,26 +189,80 @@ pub(super) fn show(
                         ui.spacing_mut().item_spacing.y = 0.0_f32;
                         ui.add(
                             egui::Label::new(
-                                design::display(entry.owner.as_str(), 25.0_f32).color(ink),
+                                design::safe_display(display_name, 24.0_f32, ink),
                             )
-                                .wrap(),
+                            .wrap(),
                         );
-                        ui.label(
-                            RichText::new(&entry.owner)
-                                .monospace()
-                                .size(10.0_f32)
-                                .color(p.muted),
-                        );
+                        if !display_name.eq_ignore_ascii_case(&entry.owner) {
+                            ui.label(
+                                RichText::new(&entry.owner)
+                                    .monospace()
+                                    .size(10.0_f32)
+                                    .color(p.muted),
+                            );
+                        }
                     });
                 });
                 ui.add_space(6.0_f32);
                 design::state_card(
                     ui,
                     design::StateKind::Error,
-                    "Evidence unavailable",
-                    reason,
-                    |_| {},
+                    "Character history unreadable",
+                    "This persona's retained record could not be verified for Atlas comparison.",
+                    |ui| {
+                        if ui
+                            .small_button("Open profile")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            action = Some(Action::Profile(entry.owner.clone()));
+                        }
+                        if ui
+                            .small_button("Retry")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            action = Some(Action::Retry);
+                        }
+                    },
                 );
+                if !reason.trim().is_empty() {
+                    ui.add_space(4.0_f32);
+                    egui::CollapsingHeader::new(
+                        RichText::new("Technical detail")
+                            .size(11.0_f32)
+                            .color(p.muted),
+                    )
+                    .id_salt(("atlas-unavail-detail", &entry.owner))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::Frame::new()
+                            .fill(p.field)
+                            .stroke(Stroke::new(0.85_f32, p.border))
+                            .corner_radius(5)
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(reason.as_str())
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(3.0_f32);
+                                if ui
+                                    .small_button("Copy diagnostic")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(reason.clone());
+                                }
+                            });
+                    });
+                }
                 return;
             }
         };
@@ -215,7 +274,15 @@ pub(super) fn show(
                 .unwrap_or(active)
         });
 
-        // 1. Editorial Masthead: Optical Persona Sigil + Instrument Serif Name + Painted Epoch Ring Badge
+        // 1. Editorial Masthead: Optical Persona Sigil + Editorial Name + Painted Epoch Ring Badge
+        let display_name = if !profile.label.trim().is_empty() {
+            profile.label.as_str()
+        } else {
+            fallback_label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(entry.owner.as_str())
+        };
         let render_identity = |ui: &mut Ui, action: &mut Option<Action>| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0_f32;
@@ -236,10 +303,10 @@ pub(super) fn show(
                         }
                     }
                 }
-                design::persona_sigil(ui, mark_rect, &profile.label, hue, &spec);
+                design::persona_sigil(ui, mark_rect, display_name, hue, &spec);
                 if mark_resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(format!("Open {} profile ({})", profile.label, entry.owner))
+                    .on_hover_text(format!("Open {display_name} profile ({})", entry.owner))
                     .clicked()
                 {
                     *action = Some(Action::Profile(entry.owner.clone()));
@@ -247,15 +314,17 @@ pub(super) fn show(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0_f32;
                     ui.add(
-                        egui::Label::new(design::display(&profile.label, 25.0_f32).color(ink))
+                        egui::Label::new(design::safe_display(display_name, 24.0_f32, ink))
                             .wrap(),
                     );
-                    ui.label(
-                        RichText::new(&entry.owner)
-                            .monospace()
-                            .size(10.0_f32)
-                            .color(p.muted),
-                    );
+                    if !display_name.eq_ignore_ascii_case(&entry.owner) {
+                        ui.label(
+                            RichText::new(&entry.owner)
+                                .monospace()
+                                .size(10.0_f32)
+                                .color(p.muted),
+                        );
+                    }
                 });
             });
         };

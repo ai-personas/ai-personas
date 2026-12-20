@@ -1,11 +1,18 @@
 //! Persona-chosen retrieval of an exact source. HTTP status, the server's
 //! declaration and a recognizable file header are independent observations.
 use super::{failure, now, Result};
-use reqwest::{header, redirect, Client};
+use reqwest::{
+    dns::{Addrs, Name, Resolve, Resolving},
+    header, redirect, Client,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::{
+    io::Read as _,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -36,10 +43,27 @@ pub enum Signature {
 impl Signature {
     fn identify(bytes: &[u8]) -> Option<Self> {
         // Read bytes, never the URL/filename or a server's Content-Type claim.
-        let text = bytes
+        let mut text = bytes
             .strip_prefix(b"\xef\xbb\xbf")
             .unwrap_or(bytes)
             .trim_ascii_start();
+        loop {
+            if text.starts_with(b"<!--") {
+                let after = skip_comment(text, 4);
+                text = text[after..].trim_ascii_start();
+            } else if text.starts_with(b"<?xml")
+                && text
+                    .get(5)
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'?')
+            {
+                let Some(end_rel) = text[5..].windows(2).position(|w| w == b"?>") else {
+                    break;
+                };
+                text = text[5 + end_rel + 2..].trim_ascii_start();
+            } else {
+                break;
+            }
+        }
         if [b"<!doctype html".as_slice(), b"<html"].iter().any(|tag| {
             text.get(..tag.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(tag))
@@ -94,6 +118,8 @@ pub fn cache_key(input: &Fetch) -> Option<String> {
     }
     let mut parsed = crate::http_fetch::parse_url(&input.url).ok()?;
     parsed.set_fragment(None);
+    // Keep `expect` in the cache key because cached receipts are returned directly
+    // without re-evaluating `expected_signature` / `signature_matches`.
     let canonical = json!({
         "url": parsed.as_str(),
         "expect": input.expect,
@@ -112,8 +138,300 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_REDIRECTS: usize = 10;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONTENT_ENCODINGS: usize = 3;
 const INLINE_FETCH_EXCERPT_BYTES: usize = 4 * 1024;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+const DEFAULT_FETCH_MAX_CONCURRENT: usize = 8;
+const MIN_FETCH_MAX_CONCURRENT: usize = 1;
+const MAX_FETCH_MAX_CONCURRENT: usize = 32;
+const FETCH_QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
+
+static WEB_FETCH_SEMAPHORE: std::sync::OnceLock<tokio::sync::Semaphore> =
+    std::sync::OnceLock::new();
+
+fn web_fetch_semaphore() -> &'static tokio::sync::Semaphore {
+    WEB_FETCH_SEMAPHORE.get_or_init(|| {
+        let max_concurrent = std::env::var("AI_PERSONAS_FETCH_MAX_CONCURRENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_FETCH_MAX_CONCURRENT)
+            .clamp(MIN_FETCH_MAX_CONCURRENT, MAX_FETCH_MAX_CONCURRENT);
+        tokio::sync::Semaphore::new(max_concurrent)
+    })
+}
+
+struct SafePublicDnsResolver;
+
+impl Resolve for SafePublicDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let trimmed = host.trim_end_matches('.');
+            let url_str = if trimmed.contains(':') && !trimmed.starts_with('[') {
+                format!("https://[{trimmed}]/")
+            } else {
+                format!("https://{trimmed}/")
+            };
+            let synthetic_url = crate::http_fetch::parse_url(&url_str).map_err(failure)?;
+            let mut addresses = crate::http_fetch::resolve_and_validate(&synthetic_url)
+                .await
+                .map_err(failure)?;
+            for addr in &mut addresses {
+                addr.set_port(0);
+            }
+            let addrs: Addrs = Box::new(addresses.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+static SHARED_WEB_CLIENT: std::sync::OnceLock<std::result::Result<Client, String>> =
+    std::sync::OnceLock::new();
+
+fn shared_web_client() -> Result<&'static Client> {
+    let entry = SHARED_WEB_CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .retry(reqwest::retry::never())
+            .redirect(redirect::Policy::none())
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Some(Duration::from_secs(60)))
+            .dns_resolver(Arc::new(SafePublicDnsResolver))
+            .build()
+            .map_err(|e| format!("Failed to build shared web.fetch HTTP client: {e}"))
+    });
+    match entry {
+        Ok(client) => Ok(client),
+        Err(msg) => Err(failure(msg.clone())),
+    }
+}
+
+fn parse_content_encodings(encoding: Option<&str>) -> Vec<String> {
+    encoding
+        .unwrap_or("")
+        .split(',')
+        .map(|tok| tok.trim().to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty() && tok != "identity")
+        .collect()
+}
+
+fn inflate_raw_deflate(
+    deflate_bytes: &[u8],
+    expected_crc32: Option<u32>,
+    uncompressed_hint: u32,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let comp_len = u32::try_from(deflate_bytes.len())
+        .map_err(|_| failure("Compressed response body too large to decode"))?;
+    let mut header = [0u8; 30];
+    header[0..4].copy_from_slice(&0x0403_4b50u32.to_le_bytes());
+    header[4..6].copy_from_slice(&20u16.to_le_bytes());
+    header[8..10].copy_from_slice(&8u16.to_le_bytes());
+    header[14..18].copy_from_slice(&expected_crc32.unwrap_or(0).to_le_bytes());
+    header[18..22].copy_from_slice(&comp_len.to_le_bytes());
+    header[22..26].copy_from_slice(&uncompressed_hint.to_le_bytes());
+    let mut chained = std::io::Cursor::new(header).chain(std::io::Cursor::new(deflate_bytes));
+    let mut entry = zip::read::read_zipfile_from_stream(&mut chained)
+        .map_err(|e| failure(format!("Failed to initialize deflate decoder: {e}")))?
+        .ok_or_else(|| failure("Failed to initialize deflate stream"))?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match entry.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err(failure(format!(
+                        "Decompressed response body exceeds the {} MiB retrieval cap",
+                        max_bytes / (1024 * 1024)
+                    )));
+                }
+                out.try_reserve(n)?;
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(err)
+                if expected_crc32.is_none()
+                    && err.kind() == std::io::ErrorKind::InvalidData
+                    && err.to_string() == "Invalid checksum" =>
+            {
+                break;
+            }
+            Err(err) => {
+                return Err(failure(format!("Failed to decompress response body: {err}")));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decompress_gzip(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw.len() < 18 || raw[0] != 0x1f || raw[1] != 0x8b || raw[2] != 8 {
+        return Err(failure("Invalid gzip header in HTTP response"));
+    }
+    let flg = raw[3];
+    if (flg & 0xe0) != 0 {
+        return Err(failure("Unsupported reserved gzip header flags"));
+    }
+    let trailer_start = raw.len() - 8;
+    let mut pos = 10usize;
+    if (flg & 0x04) != 0 {
+        if pos + 2 > trailer_start {
+            return Err(failure("Truncated gzip FEXTRA header"));
+        }
+        let xlen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+        pos = pos.saturating_add(2).saturating_add(xlen);
+        if pos > trailer_start {
+            return Err(failure("Truncated gzip FEXTRA payload"));
+        }
+    }
+    if (flg & 0x08) != 0 {
+        let Some(rel) = raw[pos..trailer_start].iter().position(|&b| b == 0) else {
+            return Err(failure("Unterminated gzip FNAME header"));
+        };
+        pos += rel + 1;
+    }
+    if (flg & 0x10) != 0 {
+        let Some(rel) = raw[pos..trailer_start].iter().position(|&b| b == 0) else {
+            return Err(failure("Unterminated gzip FCOMMENT header"));
+        };
+        pos += rel + 1;
+    }
+    if (flg & 0x02) != 0 {
+        pos += 2;
+        if pos > trailer_start {
+            return Err(failure("Truncated gzip FHCRC header"));
+        }
+    }
+    let expected_crc = u32::from_le_bytes([
+        raw[trailer_start],
+        raw[trailer_start + 1],
+        raw[trailer_start + 2],
+        raw[trailer_start + 3],
+    ]);
+    let expected_isize = u32::from_le_bytes([
+        raw[trailer_start + 4],
+        raw[trailer_start + 5],
+        raw[trailer_start + 6],
+        raw[trailer_start + 7],
+    ]);
+    let out = inflate_raw_deflate(
+        &raw[pos..trailer_start],
+        Some(expected_crc),
+        expected_isize,
+        max_bytes,
+    )?;
+    if (out.len() as u32) != expected_isize {
+        return Err(failure("Gzip decompressed size mismatch"));
+    }
+    Ok(out)
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in bytes {
+        a = (a + u32::from(byte)) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
+    (b << 16) | a
+}
+
+fn decompress_deflate(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw.len() >= 6 {
+        let cmf = raw[0];
+        let flg = raw[1];
+        let cm = cmf & 0x0f;
+        let cinfo = cmf >> 4;
+        let check = (u16::from(cmf) << 8) | u16::from(flg);
+        if cm == 8 && cinfo <= 7 && check % 31 == 0 && (flg & 0x20) == 0 {
+            let trailer_start = raw.len() - 4;
+            let expected_adler = u32::from_be_bytes([
+                raw[trailer_start],
+                raw[trailer_start + 1],
+                raw[trailer_start + 2],
+                raw[trailer_start + 3],
+            ]);
+            match inflate_raw_deflate(&raw[2..trailer_start], None, 0, max_bytes) {
+                Ok(out) if adler32(&out) == expected_adler => return Ok(out),
+                Err(err) if err.to_string().contains("retrieval cap") => return Err(err),
+                _ => {}
+            }
+        }
+    }
+    inflate_raw_deflate(raw, None, 0, max_bytes)
+}
+
+fn decompress_zstd(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(std::io::Cursor::new(raw))
+        .map_err(|e| failure(format!("Failed to initialize zstd decoder: {e}")))?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err(failure(format!(
+                        "Decompressed response body exceeds the {} MiB retrieval cap",
+                        max_bytes / (1024 * 1024)
+                    )));
+                }
+                out.try_reserve(n)?;
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(err) => {
+                return Err(failure(format!(
+                    "Failed to decompress zstd response body: {err}"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+enum DecodeOutcome {
+    Identity,
+    Decoded(Vec<u8>),
+    Unsupported,
+}
+
+fn decode_content_encodings(
+    raw: &[u8],
+    encodings: &[String],
+    max_bytes: usize,
+) -> Result<DecodeOutcome> {
+    if encodings.is_empty() {
+        return Ok(DecodeOutcome::Identity);
+    }
+    if encodings.len() > MAX_CONTENT_ENCODINGS
+        || !encodings
+            .iter()
+            .all(|e| matches!(e.as_str(), "gzip" | "x-gzip" | "deflate" | "zstd"))
+    {
+        return Ok(DecodeOutcome::Unsupported);
+    }
+    let mut data = raw.to_vec();
+    for enc in encodings.iter().rev() {
+        data = match enc.as_str() {
+            "gzip" | "x-gzip" => decompress_gzip(&data, max_bytes)?,
+            "deflate" => decompress_deflate(&data, max_bytes)?,
+            "zstd" => decompress_zstd(&data, max_bytes)?,
+            _ => unreachable!(),
+        };
+    }
+    Ok(DecodeOutcome::Decoded(data))
+}
 
 fn starts_with_tag(bytes: &[u8], pos: usize, name: &[u8]) -> bool {
     bytes
@@ -351,10 +669,14 @@ fn html_visible_preview(html: &str, max_bytes: usize) -> (String, bool) {
     (out, false)
 }
 
-pub(super) async fn fetch(
+pub(super) async fn fetch<F, Fut>(
     input: Fetch,
-    mut stopped: impl FnMut() -> bool,
-) -> Result<(Value, Option<Body>)> {
+    mut stopped: F,
+) -> Result<(Value, Option<Body>)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let url = input.validate()?;
     let started_instant = Instant::now();
     let mut receipt = json!({"requested_url":input.url, "expected_signature":input.expect,
@@ -362,24 +684,32 @@ pub(super) async fn fetch(
         "body_complete":false, "body_supplied":false, "lead_only_not_full_read":true,
         "received_bytes":Value::Null, "total_bytes":0,
         "request_attempted":false, "automatic_retry":false});
+    if stopped().await {
+        receipt["finished"] = json!(now());
+        receipt["elapsed_ms"] = json!(started_instant.elapsed().as_millis() as u64);
+        receipt["failure"] = json!("cancelled");
+        return Ok((receipt, None));
+    }
     let operation = async {
+        let _permit = tokio::time::timeout(
+            FETCH_QUEUE_WAIT_TIMEOUT,
+            web_fetch_semaphore().acquire(),
+        )
+        .await
+        .map_err(|_| {
+            failure(format!(
+                "Timed out waiting for a web.fetch concurrency slot after {}s",
+                FETCH_QUEUE_WAIT_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|_| failure("web.fetch concurrency limiter closed"))?;
+        let client = shared_web_client()?;
         let mut current_url = url;
         let mut visited = std::collections::BTreeSet::new();
         visited.insert(current_url.as_str().to_owned());
         let mut final_response = None;
         for hops in 0..=MAX_REDIRECTS {
-            let addresses = crate::http_fetch::resolve_and_validate(&current_url)
-                .await
-                .map_err(failure)?;
-            let mut builder = Client::builder()
-                .connect_timeout(CONNECT_TIMEOUT)
-                .read_timeout(READ_TIMEOUT)
-                .retry(reqwest::retry::never())
-                .redirect(redirect::Policy::none());
-            if let Some(url::Host::Domain(host)) = current_url.host() {
-                builder = builder.resolve_to_addrs(host, &addresses);
-            }
-            let client = builder.build()?;
+            crate::http_fetch::validate_url_host(&current_url).map_err(failure)?;
             receipt["request_attempted"] = json!(true);
             let resp = client
                 .get(current_url.clone())
@@ -388,7 +718,7 @@ pub(super) async fn fetch(
                     "application/pdf,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 )
                 .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-                .header(header::ACCEPT_ENCODING, "identity")
+                .header(header::ACCEPT_ENCODING, "gzip, deflate, zstd")
                 .header(header::USER_AGENT, DEFAULT_USER_AGENT)
                 .send()
                 .await?;
@@ -432,9 +762,7 @@ pub(super) async fn fetch(
                 .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
         };
         let encoding = field(header::CONTENT_ENCODING);
-        let identity = encoding
-            .as_deref()
-            .is_none_or(|v| v.trim().eq_ignore_ascii_case("identity"));
+        let encodings = parse_content_encodings(encoding.as_deref());
         let final_url = crate::secret_hygiene::strip_url_userinfo(response.url().as_str())
             .unwrap_or_else(|| response.url().as_str().to_owned());
         receipt["final_url"] = json!(final_url);
@@ -442,12 +770,6 @@ pub(super) async fn fetch(
         receipt["http_success"] = json!(status.is_success());
         receipt["content_type"] = json!(field(header::CONTENT_TYPE));
         receipt["content_encoding"] = json!(encoding);
-        if !identity {
-            let enc_label = encoding.as_deref().unwrap_or("unknown").trim();
-            receipt["content_encoding_note"] = json!(format!(
-                "Server returned Content-Encoding: {enc_label} despite Accept-Encoding: identity; retained raw encoded bytes without decompressing, so signature inspection and inline text preview were skipped."
-            ));
-        }
         if let Some(declared) = response
             .content_length()
             .filter(|&len| len > MAX_BODY_BYTES as u64)
@@ -470,9 +792,37 @@ pub(super) async fn fetch(
             bytes.try_reserve(chunk.len())?;
             bytes.extend_from_slice(&chunk);
         }
+        let wire_len = bytes.len();
+        let decoded = match decode_content_encodings(&bytes, &encodings, MAX_BODY_BYTES) {
+            Ok(DecodeOutcome::Identity) => true,
+            Ok(DecodeOutcome::Decoded(decompressed)) => {
+                bytes = decompressed;
+                receipt["wire_bytes"] = json!(wire_len);
+                true
+            }
+            Ok(DecodeOutcome::Unsupported) => {
+                let enc_label = encoding.as_deref().unwrap_or("unknown").trim();
+                receipt["content_encoding_note"] = json!(format!(
+                    "Server returned unsupported Content-Encoding: {enc_label} despite Accept-Encoding: gzip, deflate, zstd; retained raw encoded bytes without decompressing, so signature inspection and inline text preview were skipped."
+                ));
+                false
+            }
+            Err(err) => {
+                if !status.is_success() && !err.to_string().contains("retrieval cap") {
+                    let enc_label = encoding.as_deref().unwrap_or("unknown").trim();
+                    receipt["content_encoding_note"] = json!(format!(
+                        "Server returned Content-Encoding: {enc_label} on HTTP {} that could not be decompressed ({err}); retained raw bytes.",
+                        status.as_u16()
+                    ));
+                    false
+                } else {
+                    return Err(err);
+                }
+            }
+        };
         let capture_complete = true;
         receipt["received_bytes"] = json!(bytes.len());
-        let signature = if identity {
+        let signature = if decoded {
             Signature::identify(&bytes)
         } else {
             None
@@ -489,14 +839,14 @@ pub(super) async fn fetch(
             receipt["failure"] = json!("expected_header_not_observed");
         }
         let media = signature.map(Signature::media).unwrap_or_else(|| {
-            if identity && std::str::from_utf8(&bytes).is_ok() {
+            if decoded && std::str::from_utf8(&bytes).is_ok() {
                 "text/plain; charset=utf-8"
             } else {
                 "application/octet-stream"
             }
         });
-        let mut inline_complete = identity && bytes.is_empty();
-        if identity {
+        let mut inline_complete = decoded && bytes.is_empty();
+        if decoded {
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 if signature == Some(Signature::Html) {
                     let (preview, truncated) =
@@ -526,8 +876,11 @@ pub(super) async fn fetch(
         Ok::<_, super::Error>(Body { media, bytes })
     };
     let cancellation = async {
-        while !stopped() {
+        loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
+            if stopped().await {
+                break;
+            }
         }
     };
     let result = tokio::select! {

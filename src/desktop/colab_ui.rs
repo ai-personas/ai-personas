@@ -41,8 +41,48 @@ const PIP_INSTALL_COLAB_CMD: &str = "pip install google-colab-cli";
 const UV_INSTALL_URL: &str = "https://docs.astral.sh/uv/getting-started/installation/";
 const DEFER_LIFECYCLE_TOOLTIP: &str = "A turn is currently active. Use \"Finish Turn & Switch\" to apply Colab VM changes safely after the turn finishes.";
 
+const LIVE_SECRETS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct CachedLiveSecrets {
+    collected_at: std::time::Instant,
+    secrets: Arc<ai_personas::secret_hygiene::LiveSecretSet>,
+}
+
+static LIVE_SECRETS_CACHE: OnceLock<Mutex<Option<CachedLiveSecrets>>> = OnceLock::new();
+
+pub(crate) fn invalidate_live_secrets_cache() {
+    if let Some(cache) = LIVE_SECRETS_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
+pub(crate) fn cached_live_secrets() -> Arc<ai_personas::secret_hygiene::LiveSecretSet> {
+    let cache = LIVE_SECRETS_CACHE.get_or_init(|| Mutex::new(None));
+    let now = std::time::Instant::now();
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.as_ref() {
+            if now.saturating_duration_since(entry.collected_at) < LIVE_SECRETS_CACHE_TTL {
+                return Arc::clone(&entry.secrets);
+            }
+        }
+    }
+    let fresh = Arc::new(ai_personas::secret_hygiene::collect_live_secrets(&[]));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedLiveSecrets {
+            collected_at: now,
+            secrets: Arc::clone(&fresh),
+        });
+    }
+    fresh
+}
+
 fn scrub_secrets(input: &str) -> String {
-    let live = ai_personas::secret_hygiene::collect_live_secrets(&[]);
+    if input.is_empty() {
+        return String::new();
+    }
+    let live = cached_live_secrets();
     ai_personas::secret_hygiene::redact_text(input, &live).text
 }
 
@@ -625,6 +665,7 @@ impl ColabPanel {
         cfg: &WorkspaceColabConfig,
         active_model: Option<&str>,
     ) {
+        invalidate_live_secrets_cache();
         self.workspace_cfg_applied = true;
         if let Some(live) = runtime::load_live_colab_state() {
             self.cached_live_state = Some(live);
@@ -1323,6 +1364,18 @@ impl ColabPanel {
         self.auto_stop_on_exit
     }
 
+    fn toggle_auto_stop_on_exit(&mut self) {
+        self.auto_stop_on_exit = !self.auto_stop_on_exit;
+        let updated = self.auto_stop_on_exit;
+        if let Some(live) = self.cached_live_state.as_mut() {
+            live.auto_stop_on_exit = updated;
+        }
+        std::thread::spawn(move || {
+            colab_cli::update_live_auto_stop_on_exit(updated);
+        });
+        self.user_edited = true;
+    }
+
     pub fn allow_low_tier_fallback(&self) -> bool {
         self.allow_low_tier_fallback
     }
@@ -1532,6 +1585,7 @@ impl ColabPanel {
                     return false;
                 }
                 runtime::set_session_hf_token(Some(tok));
+                invalidate_live_secrets_cache();
                 self.session_hf_token_set = true;
                 zeroize_string(&mut self.hf_token_input);
                 self.notice = Some(
@@ -1541,6 +1595,7 @@ impl ColabPanel {
             }
             HfTokenAction::Clear => {
                 runtime::set_session_hf_token(None);
+                invalidate_live_secrets_cache();
                 self.session_hf_token_set = false;
                 zeroize_string(&mut self.hf_token_input);
                 self.notice = Some(if runtime::has_effective_hf_token() {
@@ -2358,6 +2413,7 @@ impl ColabPanel {
         if self.busy_public_api {
             return;
         }
+        invalidate_live_secrets_cache();
         self.busy_public_api = true;
         self.error = None;
         let tx = self.tx.clone();
@@ -2605,6 +2661,7 @@ impl ColabPanel {
             return;
         }
         zeroize_string(&mut self.login_code_input);
+        invalidate_live_secrets_cache();
         if let Some(cmd_tx) = self.login_cmd_tx.take() {
             self.busy_login_submit = true;
             self.error = None;
@@ -3060,8 +3117,10 @@ impl ColabPanel {
             port,
             auto_stop_on_exit: self.auto_stop_on_exit,
             allow_low_tier_fallback: self.allow_low_tier_fallback,
+            allow_fallback_model_reselect: true,
         };
 
+        invalidate_live_secrets_cache();
         self.busy_starting = true;
         self.pending_restart_after_cancel = false;
         self.started_target = Some(self.current_target_spec());
@@ -3388,6 +3447,7 @@ impl ColabPanel {
                     if seq != self.auth_seq {
                         continue;
                     }
+                    invalidate_live_secrets_cache();
                     self.busy_auth = false;
                     // Preserve cached email if a background refresh returned SignedIn without email.
                     let signed_in_mode = if let ColabAuthStatus::SignedIn {
@@ -3620,6 +3680,7 @@ impl ColabPanel {
                     if seq != self.login_seq {
                         continue;
                     }
+                    invalidate_live_secrets_cache();
                     self.busy_login_submit = false;
                     self.login_cmd_tx = None;
                     self.login_prompt = None;
@@ -3923,6 +3984,7 @@ impl ColabPanel {
                     }
                 }
                 WorkerMsg::PublicApiConfigured(res) => {
+                    invalidate_live_secrets_cache();
                     self.busy_public_api = false;
                     match res {
                         Ok(status) => {
@@ -3952,6 +4014,7 @@ impl ColabPanel {
                     if gen != self.start_gen {
                         continue;
                     }
+                    invalidate_live_secrets_cache();
                     self.busy_starting = false;
                     let was_cancelled = self.cancel.load(Ordering::Acquire);
                     self.progress = None;
@@ -4264,6 +4327,11 @@ impl ColabPanel {
                 self.trigger_stop(ctx);
                 ui.ctx().request_repaint();
             }
+            if running_action.toggle_auto_stop && can_edit {
+                self.toggle_auto_stop_on_exit();
+                changed = true;
+                ui.ctx().request_repaint();
+            }
             if running_action.use_running && self.apply_running_instance_to_selection() {
                 changed = true;
                 ui.ctx().request_repaint();
@@ -4304,11 +4372,13 @@ impl ColabPanel {
         let mut do_submit_code = false;
         let mut do_cancel_login = false;
         let mut do_stop = false;
+        let mut do_toggle_auto_stop = false;
         let mut auth_mode_changed = false;
         let mut copied_adc_cmd = false;
         let mut low_cu_switch_t4 = false;
         let mut low_cu_switch_cpu = false;
 
+        let signed_in_compact = self.is_signed_in() && !self.cli_missing();
         let auth_tone = match &self.auth_status {
             Some(ColabAuthStatus::SignedIn { .. }) => p.green,
             Some(ColabAuthStatus::CliMissing { .. } | ColabAuthStatus::Error { .. }) => p.coral,
@@ -4322,362 +4392,532 @@ impl ColabPanel {
             .fill(p.panel)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(9)
-            .inner_margin(egui::Margin::symmetric(12, 10))
+            .inner_margin(if signed_in_compact {
+                egui::Margin::symmetric(11, 7)
+            } else {
+                egui::Margin::symmetric(12, 9)
+            })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
 
-                // Header row: emblem + auth pill + CU balance + right-pinned [Refresh] & [Auth: OAuth2|ADC]
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
-                    paint_colab_emblem(ui, auth_tone, p, dark);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0_f32;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
-                            ui.label(
-                                design::semibold("Google Colab CLI", 13.0_f32).color(p.text),
-                            );
-                            match &self.auth_status {
-                                Some(ColabAuthStatus::SignedIn { email, .. }) => {
-                                    let lbl = match email.as_deref().filter(|e| !e.is_empty()) {
-                                        Some(e) => format!("SIGNED IN ({e})"),
-                                        None => "SIGNED IN".to_owned(),
-                                    };
-                                    design::pill_tag(ui, &lbl, p.green, true, true);
-                                }
-                                Some(ColabAuthStatus::SignedOut { .. }) => {
-                                    design::pill_tag(ui, "SIGN IN REQUIRED", p.amber, true, true);
-                                }
-                                Some(ColabAuthStatus::CliMissing { .. }) => {
-                                    design::pill_tag(ui, "CLI NOT FOUND", p.coral, true, true);
-                                }
-                                Some(ColabAuthStatus::ScopeIncomplete { .. }) => {
-                                    design::pill_tag(ui, "SCOPE INCOMPLETE", p.amber, true, true);
-                                }
-                                Some(ColabAuthStatus::Error { .. }) => {
-                                    design::pill_tag(ui, "AUTH ERROR", p.coral, true, true);
-                                }
-                                None => {
-                                    design::pill_tag(ui, "CHECKING AUTH…", p.teal, true, false);
-                                }
+                let auth_subtitle = match &self.auth_status {
+                    Some(ColabAuthStatus::SignedIn {
+                        cli_version,
+                        expires_in_min,
+                        ..
+                    }) => {
+                        let mut parts = Vec::new();
+                        if let Some(v) = cli_version.as_deref().filter(|s| !s.is_empty()) {
+                            parts.push(format!("colab {v}"));
+                        }
+                        if let Some(mins) = expires_in_min {
+                            parts.push(format!("token valid ~{mins}m"));
+                        }
+                        if !self.sessions.is_empty() {
+                            let n = self.sessions.len();
+                            parts.push(format!(
+                                "{n} remote {}",
+                                if n == 1 { "session" } else { "sessions" }
+                            ));
+                        }
+                        if parts.is_empty() {
+                            "Authenticated with Google Colab CLI.".to_owned()
+                        } else {
+                            parts.join(" · ")
+                        }
+                    }
+                    Some(ColabAuthStatus::SignedOut { hint, .. }) => hint.clone(),
+                    Some(ColabAuthStatus::CliMissing { install_hint }) => install_hint.clone(),
+                    Some(ColabAuthStatus::ScopeIncomplete {
+                        missing_scopes,
+                        hint,
+                        ..
+                    }) => {
+                        if missing_scopes.is_empty() {
+                            hint.clone()
+                        } else {
+                            format!("{hint} (missing: {})", missing_scopes.join(", "))
+                        }
+                    }
+                    Some(ColabAuthStatus::Error { detail, .. }) => scrub_secrets(detail),
+                    None => {
+                        "Probing local `colab` CLI, Google account auth, and Compute Units…"
+                            .to_owned()
+                    }
+                };
+
+                let paint_cu_telemetry_pill = |ui: &mut Ui, compact_cu: bool| {
+                    if let Some(usage) = self
+                        .usage_info
+                        .as_ref()
+                        .filter(|u| u.balance_compute_units.is_finite())
+                    {
+                        let bal = usage.balance_compute_units;
+                        let active_n = usage.active_assignments;
+                        let no_active_vm = active_n == 0
+                            && (!usage.consumption_rate_hourly.is_finite()
+                                || usage.consumption_rate_hourly <= 0.0);
+                        let rate_unreported = active_n > 0
+                            && (!usage.consumption_rate_hourly.is_finite()
+                                || usage.consumption_rate_hourly <= 0.0);
+                        let (rate, rate_is_live, rate_has_active) =
+                            if usage.consumption_rate_hourly.is_finite()
+                                && usage.consumption_rate_hourly > 0.0
+                            {
+                                (usage.consumption_rate_hourly, true, true)
+                            } else if no_active_vm {
+                                (0.0, false, false)
+                            } else if let Some((ms_rate, ms_live)) = self.active_cu_rate() {
+                                (ms_rate, ms_live, true)
+                            } else {
+                                (0.0, false, false)
+                            };
+                        let cu_text = if rate_has_active && rate_is_live {
+                            if compact_cu {
+                                format!("{bal:.1} CU · {rate:.2}/hr")
+                            } else {
+                                format!("{bal:.1} CU · {rate:.2} CU/hr live")
                             }
-                            if let Some(usage) = &self.usage_info {
-                                let bal = usage.balance_compute_units;
-                                let active_n = usage.active_assignments;
-                                let no_active_vm = active_n == 0
-                                    && (!usage.consumption_rate_hourly.is_finite()
-                                        || usage.consumption_rate_hourly <= 0.0);
-                                let rate_unreported = active_n > 0
-                                    && (!usage.consumption_rate_hourly.is_finite()
-                                        || usage.consumption_rate_hourly <= 0.0);
-                                let (rate, rate_is_live, rate_has_active) =
-                                    if usage.consumption_rate_hourly.is_finite()
-                                        && usage.consumption_rate_hourly > 0.0
-                                    {
-                                        (usage.consumption_rate_hourly, true, true)
-                                    } else if no_active_vm {
-                                        (0.0, false, false)
-                                    } else if let Some((ms_rate, ms_live)) = self.active_cu_rate() {
-                                        (ms_rate, ms_live, true)
-                                    } else {
-                                        (0.0, false, false)
-                                    };
-                                let cu_text = if rate_has_active && rate_is_live {
-                                    format!("{bal:.1} CU · {rate:.2} CU/hr live")
-                                } else if rate_has_active {
-                                    format!("{bal:.1} CU · ~{rate:.2} CU/hr ref")
-                                } else if rate_unreported {
-                                    format!("{bal:.1} CU · rate unreported")
-                                } else {
-                                    format!("{bal:.1} CU · 0.00 CU/hr (no active VM)")
-                                };
-                                let cu_tone = if bal < 5.0 {
-                                    p.coral
-                                } else if bal < 25.0 {
-                                    p.amber
-                                } else {
-                                    p.teal
-                                };
-                                design::pill_tag(ui, &cu_text, cu_tone, true, false).on_hover_ui(
-                                    move |ui| {
-                                        let tp = theme::palette(ui);
-                                        ui.set_max_width(310.0_f32);
-                                        ui.label(
-                                            design::semibold(
-                                                "Google Colab Compute Units",
-                                                12.0_f32,
-                                            )
-                                            .color(tp.text),
-                                        );
-                                        let rate_desc = if rate_has_active && rate_is_live {
-                                            format_cu_rate_label(rate, true)
-                                        } else if rate_has_active && rate_unreported {
-                                            format!(
-                                                "{} (live rate unreported)",
-                                                format_cu_rate_label(rate, false)
-                                            )
-                                        } else if rate_has_active {
-                                            format_cu_rate_label(rate, false)
-                                        } else if rate_unreported {
-                                            "rate unreported".to_owned()
-                                        } else {
-                                            "0.00 CU/hr (no active VM)".to_owned()
-                                        };
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Live balance: {bal:.2} CU · Burn: {rate_desc}"
-                                            ))
-                                            .monospace()
-                                            .size(11.0_f32)
-                                            .color(tp.muted),
-                                        );
-                                        if rate > 0.01 && bal > 0.0 {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Est. remaining at current burn: ~{:.1} hr",
-                                                    bal / rate
-                                                ))
-                                                .monospace()
-                                                .size(11.0_f32)
-                                                .color(tp.muted),
-                                            );
-                                        }
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Active Colab assignments: {active_n}"
-                                            ))
-                                            .monospace()
-                                            .size(11.0_f32)
-                                            .color(tp.muted),
+                        } else if rate_has_active {
+                            if compact_cu {
+                                format!("{bal:.1} CU · ~{rate:.2}/hr")
+                            } else {
+                                format!("{bal:.1} CU · ~{rate:.2} CU/hr est.")
+                            }
+                        } else if rate_unreported {
+                            format!("{bal:.1} CU · rate unreported")
+                        } else if compact_cu {
+                            format!("{bal:.1} CU")
+                        } else {
+                            format!("{bal:.1} CU · 0.00 CU/hr (no active VM)")
+                        };
+                        let cu_resp = if bal < 5.0 {
+                            design::pill_tag(ui, &cu_text, p.coral, true, false)
+                        } else if bal < 25.0 {
+                            design::pill_tag(ui, &cu_text, p.amber, true, false)
+                        } else {
+                            paint_neutral_mono_pill(ui, &cu_text, p)
+                        };
+                        cu_resp.on_hover_ui(move |ui| {
+                            let tp = theme::palette(ui);
+                            ui.set_max_width(310.0_f32);
+                            ui.label(
+                                design::semibold("Google Colab Compute Units", 12.0_f32)
+                                    .color(tp.text),
+                            );
+                            let rate_desc = if rate_has_active && rate_is_live {
+                                format_cu_rate_label(rate, true)
+                            } else if rate_has_active && rate_unreported {
+                                format!(
+                                    "{} (live rate unreported)",
+                                    format_cu_rate_label(rate, false)
+                                )
+                            } else if rate_has_active {
+                                format_cu_rate_label(rate, false)
+                            } else if rate_unreported {
+                                "rate unreported".to_owned()
+                            } else {
+                                "0.00 CU/hr (no active VM)".to_owned()
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Live balance: {bal:.2} CU · Burn: {rate_desc}"
+                                ))
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(tp.muted),
+                            );
+                            if rate > 0.01 && bal > 0.0 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Est. remaining at current burn: ~{:.1} hr",
+                                        bal / rate
+                                    ))
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(tp.muted),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(format!("Active Colab assignments: {active_n}"))
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(tp.muted),
+                            );
+                        });
+                    } else if let Some(ms) = self.active_managed_state() {
+                        let bal_opt = ms.cu_balance_snapshot.filter(|b| b.is_finite());
+                        let rate_opt = self.active_cu_rate();
+                        if bal_opt.is_some() || rate_opt.is_some() {
+                            let cu_text = match (bal_opt, rate_opt) {
+                                (Some(bal), Some((r, live))) => {
+                                    format!(
+                                        "~{bal:.1} CU (at boot) · {}",
+                                        format_cu_rate_label(r, live)
+                                    )
+                                }
+                                (None, Some((r, live))) => format_cu_rate_label(r, live),
+                                (Some(bal), None) => format!("~{bal:.1} CU (at boot)"),
+                                (None, None) => String::new(),
+                            };
+                            let cu_resp = match bal_opt {
+                                Some(bal) if bal < 5.0 => {
+                                    design::pill_tag(ui, &cu_text, p.coral, true, false)
+                                }
+                                Some(bal) if bal < 25.0 => {
+                                    design::pill_tag(ui, &cu_text, p.amber, true, false)
+                                }
+                                _ => paint_neutral_mono_pill(ui, &cu_text, p),
+                            };
+                            cu_resp.on_hover_text(
+                                "Boot-time balance snapshot from session.json while live Colab usage is probing…",
+                            );
+                        }
+                    }
+                };
+
+                let paint_probe_warn_and_spinner = |ui: &mut Ui| {
+                    if self.usage_probe_error.is_some() || self.sessions_probe_error.is_some() {
+                        let warn_lbl = match (
+                            self.usage_probe_error.is_some(),
+                            self.sessions_probe_error.is_some(),
+                        ) {
+                            (true, true) => "USAGE & VM PROBE FAILED",
+                            (true, false) => "USAGE PROBE FAILED",
+                            (false, true) => "VM LIST FAILED",
+                            (false, false) => "",
+                        };
+                        let mut hover_parts = Vec::new();
+                        if let Some(err) = self.usage_probe_error.as_deref() {
+                            hover_parts.push(format!("Usage probe error: {err}"));
+                        }
+                        if let Some(err) = self.sessions_probe_error.as_deref() {
+                            hover_parts.push(format!("Session listing error: {err}"));
+                        }
+                        design::pill_tag(ui, warn_lbl, p.amber, true, true)
+                            .on_hover_text(hover_parts.join("\n\n"));
+                    }
+                    if self.busy_auth
+                        || self.busy_installing
+                        || self.busy_login_start
+                        || self.in_flight_probe
+                        || self.pending_probe
+                        || !self.probed_once
+                    {
+                        design::inline_calm_spinner(ui, 12.0_f32, auth_tone);
+                    }
+                };
+
+                if signed_in_compact {
+                    // Sleek 1-row signed-in header: emblem + title + email + neutral CU pill | Auth: [OAuth2|ADC] + ghost Refresh + ghost Re-sign in
+                    let signed_in_email = match &self.auth_status {
+                        Some(ColabAuthStatus::SignedIn { email, .. }) => {
+                            email.as_deref().filter(|e| !e.is_empty())
+                        }
+                        _ => None,
+                    };
+                    let signed_in_hover = match signed_in_email {
+                        Some(e) => format!("Signed in as {e}\n{auth_subtitle}"),
+                        None => auth_subtitle.clone(),
+                    };
+                    let paint_compact_left = |ui: &mut Ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                        paint_colab_emblem(ui, auth_tone, 22.0_f32, p, dark);
+                        ui.label(design::semibold("Google Colab CLI", 12.5_f32).color(p.text))
+                            .on_hover_text(&signed_in_hover);
+                        design::pill_tag(ui, "SIGNED IN", p.green, true, true)
+                            .on_hover_text(&signed_in_hover);
+                        if let Some(email) = signed_in_email {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(email).size(11.0_f32).color(p.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&signed_in_hover);
+                        }
+                        paint_cu_telemetry_pill(ui, true);
+                        paint_probe_warn_and_spinner(ui);
+                    };
+                    let busy_auth = self.busy_auth;
+                    let busy_login_start = self.busy_login_start;
+                    let busy_login_submit = self.busy_login_submit;
+                    let mut auth_mode_local = self.auth_mode;
+                    let paint_auth_mode_group =
+                        |ui: &mut Ui, auth_mode: &mut ColabAuthMode, auth_mode_changed: &mut bool| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                ui.label(RichText::new("Auth:").size(11.0_f32).color(p.muted));
+                                let prev_mode = *auth_mode;
+                                ui.add_enabled_ui(
+                                    can_edit
+                                        && !busy_auth
+                                        && !busy_login_start
+                                        && !busy_login_submit,
+                                    |ui| {
+                                        design::segmented_tabs(
+                                            ui,
+                                            "colab-auth-mode-tabs",
+                                            auth_mode,
+                                            &[
+                                                (ColabAuthMode::OAuth2, "OAuth2", None),
+                                                (ColabAuthMode::Adc, "ADC", None),
+                                            ],
+                                            Some(p.teal),
                                         );
                                     },
                                 );
-                            } else if let Some(ms) = self.active_managed_state() {
-                                let bal_opt = ms.cu_balance_snapshot.filter(|b| b.is_finite());
-                                let rate_opt = self.active_cu_rate();
-                                if bal_opt.is_some() || rate_opt.is_some() {
-                                    let cu_text = match (bal_opt, rate_opt) {
-                                        (Some(bal), Some((r, live))) => {
-                                            format!(
-                                                "~{bal:.1} CU (at boot) · {}",
-                                                format_cu_rate_label(r, live)
-                                            )
-                                        }
-                                        (None, Some((r, live))) => format_cu_rate_label(r, live),
-                                        (Some(bal), None) => format!("~{bal:.1} CU (at boot)"),
-                                        (None, None) => String::new(),
-                                    };
-                                    let cu_tone = match bal_opt {
-                                        Some(bal) if bal < 5.0 => p.coral,
-                                        Some(bal) if bal < 25.0 => p.amber,
-                                        _ => p.teal,
-                                    };
-                                    design::pill_tag(ui, &cu_text, cu_tone, true, false)
-                                        .on_hover_text(
-                                            "Boot-time balance snapshot from session.json while live Colab usage is probing…",
-                                        );
+                                if *auth_mode != prev_mode {
+                                    *auth_mode_changed = true;
                                 }
-                            }
-                            if self.usage_probe_error.is_some()
-                                || self.sessions_probe_error.is_some()
-                            {
-                                let warn_lbl = match (
-                                    self.usage_probe_error.is_some(),
-                                    self.sessions_probe_error.is_some(),
-                                ) {
-                                    (true, true) => "USAGE & VM PROBE FAILED",
-                                    (true, false) => "USAGE PROBE FAILED",
-                                    (false, true) => "VM LIST FAILED",
-                                    (false, false) => "",
-                                };
-                                let mut hover_parts = Vec::new();
-                                if let Some(err) = self.usage_probe_error.as_deref() {
-                                    hover_parts.push(format!("Usage probe error: {err}"));
-                                }
-                                if let Some(err) = self.sessions_probe_error.as_deref() {
-                                    hover_parts.push(format!("Session listing error: {err}"));
-                                }
-                                design::pill_tag(ui, warn_lbl, p.amber, true, true)
-                                    .on_hover_text(hover_parts.join("\n\n"));
-                            }
-                            if self.busy_auth
-                                || self.busy_installing
-                                || self.busy_login_start
-                                || self.in_flight_probe
-                                || self.pending_probe
-                                || !self.probed_once
-                            {
-                                design::inline_calm_spinner(ui, 12.0_f32, auth_tone);
-                                if self.busy_auth && self.is_signed_in() {
-                                    ui.label(
-                                        RichText::new("Refreshing…")
-                                            .size(10.5_f32)
-                                            .color(p.muted),
-                                    );
-                                }
-                            }
-                        });
-
-                        let subtitle = match &self.auth_status {
-                            Some(ColabAuthStatus::SignedIn {
-                                cli_version,
-                                expires_in_min,
-                                ..
-                            }) => {
-                                let mut parts = Vec::new();
-                                if let Some(v) = cli_version.as_deref().filter(|s| !s.is_empty()) {
-                                    parts.push(format!("colab {v}"));
-                                }
-                                if let Some(mins) = expires_in_min {
-                                    parts.push(format!("token valid ~{mins}m"));
-                                }
-                                if !self.sessions.is_empty() {
-                                    let n = self.sessions.len();
-                                    parts.push(format!(
-                                        "{n} remote {}",
-                                        if n == 1 { "session" } else { "sessions" }
-                                    ));
-                                }
-                                if parts.is_empty() {
-                                    "Authenticated with Google Colab CLI.".to_owned()
-                                } else {
-                                    parts.join(" · ")
-                                }
-                            }
-                            Some(ColabAuthStatus::SignedOut { hint, .. }) => hint.clone(),
-                            Some(ColabAuthStatus::CliMissing { install_hint }) => {
-                                install_hint.clone()
-                            }
-                            Some(ColabAuthStatus::ScopeIncomplete {
-                                missing_scopes,
-                                hint,
-                                ..
-                            }) => {
-                                if missing_scopes.is_empty() {
-                                    hint.clone()
-                                } else {
-                                    format!(
-                                        "{hint} (missing: {})",
-                                        missing_scopes.join(", ")
-                                    )
-                                }
-                            }
-                            Some(ColabAuthStatus::Error { detail, .. }) => scrub_secrets(detail),
-                            None => {
-                                "Probing local `colab` CLI, Google account auth, and Compute Units…"
-                                    .to_owned()
-                            }
+                            });
                         };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(subtitle).size(11.0_f32).color(p.muted),
-                            )
-                            .wrap(),
-                        );
-                    });
-                });
-
-                ui.add_space(7.0_f32);
-                // Action row: [Sign in] / [Install Colab CLI] + [Auth: OAuth2 | ADC] + [Refresh]
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                    if self.cli_missing() {
-                        let lbl = if self.busy_installing {
-                            "Installing Colab CLI…"
+                    let paint_refresh_btn = |ui: &mut Ui, do_refresh_all: &mut bool| {
+                        let refresh_lbl = if busy_auth {
+                            "Refreshing…"
                         } else {
-                            "Install Colab CLI"
+                            "Refresh"
                         };
                         if ui
-                            .add_enabled_ui(can_edit && !self.busy_installing, |ui| {
-                                theme::tinted_btn(ui, lbl, p.accent)
+                            .add_enabled_ui(can_edit && !busy_auth, |ui| {
+                                theme::ghost_btn(ui, refresh_lbl)
                             })
                             .inner
-                            .on_hover_text("Install official Google Colab CLI via `uv tool install`")
+                            .on_hover_text(
+                                "Re-check Colab CLI auth, Compute Units balance, active remote sessions, and local bridge status.",
+                            )
                             .clicked()
                         {
-                            do_install_cli = true;
+                            *do_refresh_all = true;
                         }
-                    } else if self.auth_mode == ColabAuthMode::OAuth2 {
-                        let sign_in_lbl = if self.busy_login_start {
-                            "Starting sign-in…"
-                        } else if self.is_signed_in() {
-                            "Re-sign in"
-                        } else {
-                            "Sign in"
+                    };
+                    let paint_resign_btn =
+                        |ui: &mut Ui, auth_mode: ColabAuthMode, do_begin_login: &mut bool| {
+                            if auth_mode == ColabAuthMode::OAuth2 {
+                                let sign_in_lbl = if busy_login_start {
+                                    "Starting…"
+                                } else {
+                                    "Re-sign in"
+                                };
+                                if ui
+                                    .add_enabled_ui(
+                                        can_edit && !busy_login_start && !busy_login_submit,
+                                        |ui| theme::ghost_btn(ui, sign_in_lbl),
+                                    )
+                                    .inner
+                                    .on_hover_text(
+                                        "Start a fresh Google Colab CLI OAuth2 sign-in flow.",
+                                    )
+                                    .clicked()
+                                {
+                                    *do_begin_login = true;
+                                }
+                            }
                         };
-                        let sign_tone = if self.is_signed_in() {
-                            p.teal
+
+                    if ui.available_width() >= 660.0_f32 {
+                        egui::Sides::new()
+                            .height(26.0_f32)
+                            .spacing(8.0_f32)
+                            .shrink_left()
+                            .show(
+                                ui,
+                                |ui| paint_compact_left(ui),
+                                |ui| {
+                                    // `Sides` lays out the right closure right-to-left:
+                                    // paint rightmost button first so screen order is
+                                    // `Auth: [OAuth2 | ADC]   Refresh   Re-sign in`.
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                                    paint_resign_btn(ui, auth_mode_local, &mut do_begin_login);
+                                    paint_refresh_btn(ui, &mut do_refresh_all);
+                                    paint_auth_mode_group(
+                                        ui,
+                                        &mut auth_mode_local,
+                                        &mut auth_mode_changed,
+                                    );
+                                },
+                            );
+                    } else {
+                        ui.horizontal_wrapped(|ui| paint_compact_left(ui));
+                        ui.add_space(4.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                            paint_auth_mode_group(
+                                ui,
+                                &mut auth_mode_local,
+                                &mut auth_mode_changed,
+                            );
+                            paint_refresh_btn(ui, &mut do_refresh_all);
+                            paint_resign_btn(ui, auth_mode_local, &mut do_begin_login);
+                        });
+                    }
+                    self.auth_mode = auth_mode_local;
+                } else {
+                    // Expanded onboarding/error header when signed out, CLI missing, or probing
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
+                        paint_colab_emblem(ui, auth_tone, 30.0_f32, p, dark);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0_f32;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                ui.label(
+                                    design::semibold("Google Colab CLI", 13.0_f32).color(p.text),
+                                );
+                                match &self.auth_status {
+                                    Some(ColabAuthStatus::SignedIn { email, .. }) => {
+                                        let lbl = match email.as_deref().filter(|e| !e.is_empty()) {
+                                            Some(e) => format!("SIGNED IN ({e})"),
+                                            None => "SIGNED IN".to_owned(),
+                                        };
+                                        design::pill_tag(ui, &lbl, p.green, true, true);
+                                    }
+                                    Some(ColabAuthStatus::SignedOut { .. }) => {
+                                        design::pill_tag(
+                                            ui,
+                                            "SIGN IN REQUIRED",
+                                            p.amber,
+                                            true,
+                                            true,
+                                        );
+                                    }
+                                    Some(ColabAuthStatus::CliMissing { .. }) => {
+                                        design::pill_tag(ui, "CLI NOT FOUND", p.coral, true, true);
+                                    }
+                                    Some(ColabAuthStatus::ScopeIncomplete { .. }) => {
+                                        design::pill_tag(
+                                            ui,
+                                            "SCOPE INCOMPLETE",
+                                            p.amber,
+                                            true,
+                                            true,
+                                        );
+                                    }
+                                    Some(ColabAuthStatus::Error { .. }) => {
+                                        design::pill_tag(ui, "AUTH ERROR", p.coral, true, true);
+                                    }
+                                    None => {
+                                        design::pill_tag(
+                                            ui,
+                                            "CHECKING AUTH…",
+                                            p.teal,
+                                            true,
+                                            false,
+                                        );
+                                    }
+                                }
+                                paint_cu_telemetry_pill(ui, false);
+                                paint_probe_warn_and_spinner(ui);
+                            });
+
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&auth_subtitle)
+                                        .size(11.0_f32)
+                                        .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+
+                    ui.add_space(6.0_f32);
+                    // Action row: [Sign in] / [Install Colab CLI] + [Auth: OAuth2 | ADC] + [Refresh]
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                        if self.cli_missing() {
+                            let lbl = if self.busy_installing {
+                                "Installing Colab CLI…"
+                            } else {
+                                "Install Colab CLI"
+                            };
+                            if ui
+                                .add_enabled_ui(can_edit && !self.busy_installing, |ui| {
+                                    theme::tinted_btn(ui, lbl, p.accent)
+                                })
+                                .inner
+                                .on_hover_text(
+                                    "Install official Google Colab CLI via `uv tool install`",
+                                )
+                                .clicked()
+                            {
+                                do_install_cli = true;
+                            }
+                        } else if self.auth_mode == ColabAuthMode::OAuth2 {
+                            let sign_in_lbl = if self.busy_login_start {
+                                "Starting sign-in…"
+                            } else {
+                                "Sign in"
+                            };
+                            if ui
+                                .add_enabled_ui(
+                                    can_edit && !self.busy_login_start && !self.busy_login_submit,
+                                    |ui| theme::tinted_btn(ui, sign_in_lbl, p.green),
+                                )
+                                .inner
+                                .on_hover_text(
+                                    "Start Google Colab CLI OAuth2 sign-in flow and paste the Google authorization code below.",
+                                )
+                                .clicked()
+                            {
+                                do_begin_login = true;
+                            }
+                        } else if !self.is_signed_in() {
+                            if theme::ghost_btn(ui, "Copy gcloud ADC cmd")
+                                .on_hover_text(
+                                    "Copy the `gcloud auth application-default login` command with the required Google Colab scopes.",
+                                )
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(GCLOUD_ADC_LOGIN_CMD.to_owned());
+                                copied_adc_cmd = true;
+                            }
+                        }
+
+                        // Auth mode toggle: [Auth: OAuth2 | ADC]
+                        ui.label(RichText::new("Auth:").size(11.0_f32).color(p.muted));
+                        let prev_mode = self.auth_mode;
+                        ui.add_enabled_ui(
+                            can_edit
+                                && !self.busy_auth
+                                && !self.busy_login_start
+                                && !self.busy_login_submit,
+                            |ui| {
+                                design::segmented_tabs(
+                                    ui,
+                                    "colab-auth-mode-tabs",
+                                    &mut self.auth_mode,
+                                    &[
+                                        (ColabAuthMode::OAuth2, "OAuth2", None),
+                                        (ColabAuthMode::Adc, "ADC", None),
+                                    ],
+                                    Some(p.teal),
+                                );
+                            },
+                        );
+                        if self.auth_mode != prev_mode {
+                            auth_mode_changed = true;
+                        }
+
+                        let refresh_lbl = if self.busy_auth {
+                            "Refreshing…"
                         } else {
-                            p.green
+                            "Refresh"
                         };
                         if ui
-                            .add_enabled_ui(
-                                can_edit && !self.busy_login_start && !self.busy_login_submit,
-                                |ui| theme::tinted_btn(ui, sign_in_lbl, sign_tone),
-                            )
+                            .add_enabled_ui(can_edit && !self.busy_auth, |ui| {
+                                theme::ghost_btn(ui, refresh_lbl)
+                            })
                             .inner
                             .on_hover_text(
-                                "Start Google Colab CLI OAuth2 sign-in flow and paste the Google authorization code below.",
+                                "Re-check Colab CLI auth, Compute Units balance, active remote sessions, and local bridge status.",
                             )
                             .clicked()
                         {
-                            do_begin_login = true;
+                            do_refresh_all = true;
                         }
-                    } else if !self.is_signed_in() {
-                        if theme::ghost_btn(ui, "Copy gcloud ADC cmd")
-                            .on_hover_text(
-                                "Copy the `gcloud auth application-default login` command with the required Google Colab scopes.",
-                            )
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(GCLOUD_ADC_LOGIN_CMD.to_owned());
-                            copied_adc_cmd = true;
-                        }
-                    }
-
-                    // Auth mode toggle: [Auth: OAuth2 | ADC]
-                    ui.label(RichText::new("Auth:").size(11.0_f32).color(p.muted));
-                    let prev_mode = self.auth_mode;
-                    ui.add_enabled_ui(
-                        can_edit
-                            && !self.busy_auth
-                            && !self.busy_login_start
-                            && !self.busy_login_submit,
-                        |ui| {
-                            design::segmented_tabs(
-                                ui,
-                                "colab-auth-mode-tabs",
-                                &mut self.auth_mode,
-                                &[
-                                    (ColabAuthMode::OAuth2, "OAuth2", None),
-                                    (ColabAuthMode::Adc, "ADC", None),
-                                ],
-                                Some(p.teal),
-                            );
-                        },
-                    );
-                    if self.auth_mode != prev_mode {
-                        auth_mode_changed = true;
-                    }
-
-                    let refresh_lbl = if self.busy_auth {
-                        "Refreshing…"
-                    } else {
-                        "Refresh"
-                    };
-                    if ui
-                        .add_enabled_ui(can_edit && !self.busy_auth, |ui| {
-                            theme::ghost_btn(ui, refresh_lbl)
-                        })
-                        .inner
-                        .on_hover_text(
-                            "Re-check Colab CLI auth, Compute Units balance, active remote sessions, and local bridge status.",
-                        )
-                        .clicked()
-                    {
-                        do_refresh_all = true;
-                    }
-                });
+                    });
+                }
 
                 // Interactive OAuth code-paste drawer when `ColabLoginSession` is awaiting code
                 if let Some(prompt) = self.login_prompt.clone() {
@@ -4855,15 +5095,16 @@ impl ColabPanel {
                 // Bottom Session Status Strip inside the auth card (omitted when the dedicated
                 // Current Running Instance card above is already showing live runtime details).
                 if !showing_running_card {
-                    ui.add_space(7.0_f32);
+                    ui.add_space(if signed_in_compact { 4.0_f32 } else { 6.0_f32 });
                     design::divider_h(ui);
-                    ui.add_space(6.0_f32);
+                    ui.add_space(if signed_in_compact { 4.0_f32 } else { 5.0_f32 });
                     let live_cu_rate = self.active_cu_rate();
+                    let selected_cu_rate = self.selected_cu_rate();
                     let probing_bridge = !self.probed_once
                         || self.in_flight_probe
                         || self.pending_probe
                         || self.server_status.is_none();
-                    if paint_session_status_strip(
+                    let strip_action = paint_session_status_strip(
                         ui,
                         SessionStatusStrip {
                             status: self.server_status.as_ref(),
@@ -4871,6 +5112,7 @@ impl ColabPanel {
                             sessions: &self.sessions,
                             endpoint_base: &self.endpoint_base,
                             live_cu_rate,
+                            selected_cu_rate: Some(selected_cu_rate),
                             probing_bridge,
                             busy_starting: self.busy_starting,
                             busy_stopping: self.busy_stopping,
@@ -4879,8 +5121,12 @@ impl ColabPanel {
                             defer_lifecycle_actions: self.defer_lifecycle_actions,
                         },
                         p,
-                    ) {
+                    );
+                    if strip_action.stop_clicked {
                         do_stop = true;
+                    }
+                    if strip_action.toggle_auto_stop {
+                        do_toggle_auto_stop = true;
                     }
                 }
             })
@@ -4893,6 +5139,12 @@ impl ColabPanel {
             p,
             dark,
         );
+
+        if do_toggle_auto_stop && can_edit {
+            self.toggle_auto_stop_on_exit();
+            changed = true;
+            ui.ctx().request_repaint();
+        }
 
         if copied_adc_cmd {
             self.notice =
@@ -4995,7 +5247,8 @@ impl ColabPanel {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!(
-                                    "Unlock your system keyring so `colab` can access OAuth2 credentials, or switch to Google Cloud ADC below.\n{detail}"
+                                    "Unlock your system keyring so `colab` can access OAuth2 credentials, or switch to Google Cloud ADC below.\n{}",
+                                    scrub_secrets(&detail),
                                 ))
                                 .size(11.0_f32)
                                 .color(p.muted),
@@ -5405,7 +5658,7 @@ impl ColabPanel {
         }
 
         // 2. GPU / TPU / CPU Hardware Selector + Serving Engine Selector
-        ui.add_space(7.0_f32);
+        ui.add_space(5.0_f32);
         let accel_tone_for = |accel: ColabAccelerator| {
             if accel.is_tpu() {
                 p.purple
@@ -5419,7 +5672,7 @@ impl ColabPanel {
             .fill(p.panel)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(9)
-            .inner_margin(egui::Margin::symmetric(12, 10))
+            .inner_margin(egui::Margin::symmetric(11, 7))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 // Reserve the header slot above the two-pass chip row so clicking any
@@ -5480,9 +5733,9 @@ impl ColabPanel {
                 let (header_rect, _) =
                     ui.allocate_exact_size(egui::vec2(header_avail_w, header_h), Sense::hover());
 
-                ui.add_space(5.0_f32);
+                ui.add_space(4.0_f32);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 5.0_f32);
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
                     // Pass 1: allocate all chip slots and apply click mutations before any paint.
                     let mut chip_slots: Vec<(HardwareChoice, Color32, Rect, egui::Response)> =
                         Vec::with_capacity(HARDWARE_CHOICES.len());
@@ -5497,7 +5750,7 @@ impl ColabPanel {
                             choice.label,
                             can_edit,
                             11.5_f32,
-                            24.0_f32,
+                            23.0_f32,
                         );
                         let resp = resp.on_hover_ui(move |ui| {
                             let tp = theme::palette(ui);
@@ -5553,16 +5806,17 @@ impl ColabPanel {
                     if self.accelerator.supports_high_mem()
                         && self.accelerator != ColabAccelerator::A100
                     {
-                        // Reserve width for "✓ High-RAM" so toggling never shifts or clips on click frame.
-                        let (rect, resp) = allocate_toggle_chip_slot(
+                        // Separate boolean High-RAM option from mutually exclusive accelerator radios.
+                        design::divider_v(ui, 18.0_f32);
+                        let (rect, resp) = allocate_checkbox_chip_slot(
                             ui,
-                            "✓ High-RAM",
+                            "High-RAM",
                             can_edit,
                             11.5_f32,
-                            24.0_f32,
+                            23.0_f32,
                         );
                         let resp = resp.on_hover_text(
-                            "Request High-RAM Colab runtime shape for this accelerator",
+                            "Toggle High-RAM Colab runtime shape for this accelerator",
                         );
                         if can_edit && resp.clicked() {
                             self.high_mem = !self.high_mem;
@@ -5598,16 +5852,11 @@ impl ColabPanel {
                         );
                     }
                     if let Some((rect, resp)) = high_mem_slot {
-                        let hr_label = if self.high_mem {
-                            "✓ High-RAM"
-                        } else {
-                            "High-RAM"
-                        };
-                        paint_toggle_chip_slot(
+                        paint_checkbox_chip_slot(
                             ui,
                             rect,
                             &resp,
-                            hr_label,
+                            "High-RAM",
                             self.high_mem,
                             can_edit,
                             p.amber,
@@ -5854,7 +6103,7 @@ impl ColabPanel {
                     }
                 }
 
-                ui.add_space(8.0_f32);
+                ui.add_space(5.0_f32);
                 let current_accel = self.accelerator;
                 let current_high_mem = self.high_mem;
                 ui.horizontal_wrapped(|ui| {
@@ -5879,6 +6128,12 @@ impl ColabPanel {
                             let msg = if supported {
                                 format!(
                                     "Use {} on {}",
+                                    eng.label(),
+                                    current_accel.short_label(current_high_mem)
+                                )
+                            } else if eng.is_tpu_native() && !current_accel.is_tpu() {
+                                format!(
+                                    "TPU only — {} is not supported on {}",
                                     eng.label(),
                                     current_accel.short_label(current_high_mem)
                                 )
@@ -6008,7 +6263,7 @@ impl ColabPanel {
                     let sel_ranked = (!sel_id.is_empty())
                         .then(|| self.ranked.iter().find(|m| m.spec.model_id == sel_id))
                         .flatten();
-                    ui.add_space(7.0_f32);
+                    ui.add_space(5.0_f32);
                     paint_colab_memory_readiness_meter(
                         ui,
                         self.accelerator,
@@ -6497,7 +6752,7 @@ impl ColabPanel {
             );
 
         // Live HF Hub Search (GGUF + Safetensors) + Refresh HF Catalog + Sort Tabs + Runnable Filter
-        ui.add_space(7.0_f32);
+        ui.add_space(5.0_f32);
         let mut do_search = false;
         let mut do_refresh_catalog = false;
         let has_query = !self.search_query.trim().is_empty();
@@ -6514,11 +6769,7 @@ impl ColabPanel {
                 } else {
                     "Refresh HF Catalog"
                 };
-                if ui
-                    .add_enabled_ui(can_edit && !self.busy_trending, |ui| {
-                        theme::ghost_btn(ui, catalog_lbl)
-                    })
-                    .inner
+                if secondary_outline_btn(ui, catalog_lbl, can_edit && !self.busy_trending, p)
                     .on_hover_text(
                         "Fetch latest trending Hugging Face GGUF & safetensors models (cached 6h) and reload ~/.config/ai-personas/models.json.",
                     )
@@ -6592,7 +6843,7 @@ impl ColabPanel {
             ui.ctx().request_repaint();
         }
 
-        ui.add_space(5.0_f32);
+        ui.add_space(4.0_f32);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
             if design::segmented_tabs(
@@ -6609,20 +6860,16 @@ impl ColabPanel {
             ) {
                 ui.ctx().request_repaint();
             }
-            if toggle_chip_sized(
+            if checkbox_chip_sized(
                 ui,
-                if self.runnable_only {
-                    "✓ Runnable only"
-                } else {
-                    "Runnable only"
-                },
+                "Runnable only",
                 self.runnable_only,
                 can_edit,
                 p.green,
                 p,
-                12.5_f32,
-                32.0_f32,
-                7,
+                12.0_f32,
+                26.0_f32,
+                6,
             )
             .on_hover_text(
                 "Strictly hide any model that exceeds the selected accelerator's usable memory or is incompatible with this hardware/engine",
@@ -7283,7 +7530,7 @@ impl ColabPanel {
         let mut toggle_expand_gguf = false;
 
         if active_gguf {
-            ui.add_space(6.0_f32);
+            ui.add_space(4.0_f32);
             let total_gguf = indices.len();
             let show_gguf_expand = !filtering_by_search && total_gguf > visible_cap;
             let visible_gguf: Vec<usize> = if show_gguf_expand && !self.show_all_gguf {
@@ -8312,29 +8559,200 @@ impl ColabPanel {
 }
 
 /// Vector Google Colab dual-infinity/cloud-compute emblem.
-fn paint_colab_emblem(ui: &mut Ui, tone: Color32, p: theme::Palette, dark: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0_f32), Sense::hover());
+fn paint_colab_emblem(ui: &mut Ui, tone: Color32, size: f32, p: theme::Palette, dark: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
+    let scale = (size / 30.0_f32).clamp(0.6_f32, 1.5_f32);
     let painter = ui.painter();
     let well = p.wash(tone);
     let ink = p.ink_on(tone, well);
     painter.rect(
         rect,
-        7.0_f32,
+        (7.0_f32 * scale).max(4.5_f32),
         well,
         Stroke::new(1.0_f32, p.border_for(tone)),
         egui::StrokeKind::Inside,
     );
     let c = rect.center();
-    let r = 4.6_f32;
-    let left_c = Pos2::new(c.x - 3.6_f32, c.y);
-    let right_c = Pos2::new(c.x + 3.6_f32, c.y);
+    let r = 4.6_f32 * scale;
+    let dx = 3.6_f32 * scale;
+    let left_c = Pos2::new(c.x - dx, c.y);
+    let right_c = Pos2::new(c.x + dx, c.y);
     let fill = ink.gamma_multiply(if dark { 0.22_f32 } else { 0.14_f32 });
-    painter.circle(left_c, r, fill, Stroke::new(1.4_f32, ink));
-    painter.circle(right_c, r, fill, Stroke::new(1.4_f32, ink));
-    painter.circle_filled(c, 1.8_f32, ink);
+    painter.circle(left_c, r, fill, Stroke::new((1.4_f32 * scale).max(1.1_f32), ink));
+    painter.circle(right_c, r, fill, Stroke::new((1.4_f32 * scale).max(1.1_f32), ink));
+    painter.circle_filled(c, (1.8_f32 * scale).max(1.3_f32), ink);
+}
+
+fn paint_neutral_mono_pill(ui: &mut Ui, text: &str, p: theme::Palette) -> egui::Response {
+    let galley = egui::WidgetText::from(
+        RichText::new(text).monospace().size(10.5_f32).color(p.text),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let sz = egui::vec2(
+        (galley.size().x + 12.0_f32).ceil(),
+        (galley.size().y + 6.0_f32).max(19.0_f32).ceil(),
+    );
+    let (rect, resp) = ui.allocate_exact_size(sz, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            5.0_f32,
+            p.plinth,
+            Stroke::new(0.85_f32, p.hairline),
+            egui::StrokeKind::Inside,
+        );
+        let pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5_f32,
+            rect.center().y - galley.size().y * 0.5_f32,
+        );
+        painter.galley(pos, galley, p.text);
+    }
+    resp
+}
+
+fn secondary_outline_btn(
+    ui: &mut Ui,
+    label: &str,
+    enabled: bool,
+    p: theme::Palette,
+) -> egui::Response {
+    let fill = if enabled { p.header } else { p.panel };
+    let ink = if enabled { p.text } else { p.muted };
+    let border = if enabled { p.border } else { p.hairline };
+    let btn = egui::Button::new(design::medium(label, 12.0_f32).color(ink))
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(6)
+        .min_size(egui::vec2(0.0_f32, 26.0_f32))
+        .wrap_mode(egui::TextWrapMode::Extend);
+    let resp = ui.add_enabled(enabled, btn);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Interactive 1-click toggle chip for `auto_stop_on_exit` right beside the bridge/runtime status.
+/// Returns `true` when clicked and editable.
+fn paint_auto_stop_toggle_chip(
+    ui: &mut Ui,
+    auto_stop_on_exit: bool,
+    can_edit: bool,
+    cu_rate: Option<(f64, bool)>,
+    p: theme::Palette,
+) -> bool {
+    let (label, fill, border, ink, dot_col) = if auto_stop_on_exit {
+        (
+            "✓ Auto-stop on exit: ON",
+            p.plinth,
+            p.border,
+            p.ink_on(p.muted, p.plinth),
+            None,
+        )
+    } else {
+        let wash = p.wash(p.amber);
+        let amber_ink = p.ink_on(p.amber, wash);
+        (
+            "Auto-stop on exit: OFF",
+            wash,
+            p.border_for(p.amber),
+            amber_ink,
+            Some(amber_ink),
+        )
+    };
+    let text_rt = if auto_stop_on_exit {
+        RichText::new(label).monospace().size(10.5_f32).color(ink)
+    } else {
+        design::mono_bold(label, 10.5_f32).color(ink)
+    };
+    let galley = egui::WidgetText::from(text_rt).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let dot_extra = if dot_col.is_some() { 10.0_f32 } else { 0.0_f32 };
+    let sz = egui::vec2(
+        (galley.size().x + 14.0_f32 + dot_extra).ceil(),
+        (galley.size().y + 6.0_f32).max(20.0_f32).ceil(),
+    );
+    let sense = if can_edit {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(sz, sense);
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let active_fill = if can_edit && resp.hovered() {
+            fill.lerp_to_gamma(p.hover, if p.dark { 0.35_f32 } else { 0.25_f32 })
+        } else {
+            fill
+        };
+        let active_border = if can_edit && resp.hovered() {
+            border.lerp_to_gamma(ink, 0.35_f32)
+        } else {
+            border
+        };
+        painter.rect(
+            rect,
+            5.0_f32,
+            active_fill,
+            Stroke::new(0.9_f32, active_border),
+            egui::StrokeKind::Inside,
+        );
+        let mut tx = rect.left() + 7.0_f32;
+        if let Some(dc) = dot_col {
+            let dot_c = Pos2::new(tx + 3.0_f32, rect.center().y);
+            painter.circle_filled(dot_c, 2.7_f32, dc);
+            tx += dot_extra;
+        }
+        painter.galley(
+            Pos2::new(tx, rect.center().y - galley.size().y * 0.5_f32),
+            galley,
+            ink,
+        );
+    }
+    let resp = if can_edit {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let rate_hint = cu_rate
+        .filter(|(r, _)| r.is_finite() && *r > 0.0)
+        .map(|(r, live)| format!(" ({})", format_cu_rate_label(r, live)))
+        .unwrap_or_default();
+    let hover = if auto_stop_on_exit {
+        let prefix = if can_edit { "Click to turn OFF.\n" } else { "" };
+        format!(
+            "{prefix}Auto-stop on exit is ON: closing Persona Studio will automatically stop the managed Colab VM to avoid idle Compute Unit burn."
+        )
+    } else {
+        let prefix = if can_edit { "Click to turn ON.\n" } else { "" };
+        format!(
+            "{prefix}Auto-stop on exit is OFF: closing Persona Studio will NOT stop this Colab VM, so it keeps burning Compute Units{rate_hint} until stopped. (Controls Studio-exit shutdown only — Google Colab's own remote idle timeout applies separately.)"
+        )
+    };
+    let resp = resp.on_hover_text(hover);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            can_edit,
+            auto_stop_on_exit,
+            label,
+        )
+    });
+    can_edit && resp.clicked()
 }
 
 fn paint_left_accent_spine(ui: &Ui, rect: Rect, color: Color32) {
@@ -8553,7 +8971,7 @@ fn format_cu_rate_label(cu_hr: f64, is_live: bool) -> String {
     if is_live {
         format!("{cu_hr:.2} CU/hr live")
     } else {
-        format!("~{cu_hr:.2} CU/hr ref")
+        format!("~{cu_hr:.2} CU/hr est.")
     }
 }
 
@@ -8675,6 +9093,7 @@ struct RunningInstanceAction {
     stop_vm: bool,
     use_running: bool,
     copied_model: bool,
+    toggle_auto_stop: bool,
     retry_requested: Option<(ColabAccelerator, bool)>,
 }
 
@@ -8895,10 +9314,8 @@ fn paint_running_instance_card(
                 if probing_bridge && !busy_stopping {
                     design::inline_calm_spinner(ui, 11.0_f32, spine_tone);
                 }
-                if !auto_stop_on_exit {
-                    design::pill_tag(ui, "STAYS ON AT EXIT", p.amber, true, true).on_hover_text(
-                        "Exit auto-stop is off: closing Persona Studio will NOT stop this Colab VM, so it keeps burning Compute Units until stopped. (Controls Studio-exit shutdown only — Google Colab's own remote idle timeout applies separately.)",
-                    );
+                if paint_auto_stop_toggle_chip(ui, auto_stop_on_exit, can_edit, live_cu_rate, p) {
+                    action.toggle_auto_stop = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
@@ -9129,6 +9546,7 @@ struct SessionStatusStrip<'a> {
     sessions: &'a [ColabSessionEntry],
     endpoint_base: &'a str,
     live_cu_rate: Option<(f64, bool)>,
+    selected_cu_rate: Option<(f64, bool)>,
     probing_bridge: bool,
     busy_starting: bool,
     busy_stopping: bool,
@@ -9137,17 +9555,24 @@ struct SessionStatusStrip<'a> {
     defer_lifecycle_actions: bool,
 }
 
+#[derive(Default)]
+struct SessionStatusStripAction {
+    stop_clicked: bool,
+    toggle_auto_stop: bool,
+}
+
 fn paint_session_status_strip(
     ui: &mut Ui,
     strip: SessionStatusStrip<'_>,
     p: theme::Palette,
-) -> bool {
+) -> SessionStatusStripAction {
     let SessionStatusStrip {
         status,
         live_state,
         sessions,
         endpoint_base,
         live_cu_rate,
+        selected_cu_rate,
         probing_bridge,
         busy_starting,
         busy_stopping,
@@ -9155,7 +9580,7 @@ fn paint_session_status_strip(
         can_edit,
         defer_lifecycle_actions,
     } = strip;
-    let mut stop_clicked = false;
+    let mut action = SessionStatusStripAction::default();
     let mut fallback_pill: Option<(String, Option<String>)> = None;
     let push_managed_parts = |ms: &ManagedColabState,
                               parts: &mut Vec<String>,
@@ -9388,10 +9813,14 @@ fn paint_session_status_strip(
                 }
             });
         }
-        if !auto_stop_on_exit {
-            design::pill_tag(ui, "STAYS ON AT EXIT", p.amber, true, true).on_hover_text(
-                "Exit auto-stop is off: closing Persona Studio will NOT stop this Colab VM, so it keeps burning Compute Units until stopped. (Controls Studio-exit shutdown only — Google Colab's own remote idle timeout applies separately.)",
-            );
+        if paint_auto_stop_toggle_chip(
+            ui,
+            auto_stop_on_exit,
+            can_edit,
+            live_cu_rate.or(selected_cu_rate),
+            p,
+        ) {
+            action.toggle_auto_stop = true;
         }
     });
     if has_stoppable {
@@ -9417,11 +9846,11 @@ fn paint_session_status_strip(
                 stop_resp
             };
             if stop_resp.clicked() {
-                stop_clicked = true;
+                action.stop_clicked = true;
             }
         });
     }
-    stop_clicked
+    action
 }
 
 /// 2-track truthful Colab Accelerator (VRAM / HBM) & stacked Host RAM Readiness Meter
@@ -9568,7 +9997,7 @@ fn paint_colab_memory_readiness_meter(
                             req,
                             true,
                             p.coral,
-                            format!("{req:.1} GB · exceeds {accel_cap_unit}"),
+                            format!("{req:.1} / {accel_cap_unit} · exceeds"),
                             false,
                             r_spill,
                             true,
@@ -9617,17 +10046,9 @@ fn paint_colab_memory_readiness_meter(
             let idle_gguf =
                 accelerator.is_tpu() && resolved_engine == ColabServingEngine::LlamaServer;
             let note = if idle_gguf {
-                format!("Idle (Host CPU GGUF) · {} GB", fmt_gb(accel_cap_gb))
+                format!("0.0 / {accel_cap_unit} · CPU GGUF")
             } else if has_accel_mem {
-                if has_distinct_usable {
-                    format!(
-                        "{} GB usable / {} GB",
-                        fmt_gb(accel_usable_gb),
-                        fmt_gb(accel_cap_gb)
-                    )
-                } else {
-                    format!("{} GB available", fmt_gb(accel_cap_gb))
-                }
+                format!("0.0 / {accel_cap_unit}")
             } else {
                 String::new()
             };
@@ -9639,7 +10060,7 @@ fn paint_colab_memory_readiness_meter(
                 idle_gguf,
                 0.0,
                 false,
-                p.accent,
+                p.teal,
             )
         };
 
@@ -9762,18 +10183,23 @@ fn paint_colab_memory_readiness_meter(
     };
 
     let paint_ram_track = |ui: &mut Ui| {
-        let right_note = if ram_used_gb > 0.0 {
-            format!(
-                "Model: {ram_used_gb:.1} GB · {ram_avail_gb:.1} GB usable / {} GB",
-                fmt_gb(ram_total_gb)
-            )
+        let ram_cap_unit = format!("{} GB usable", fmt_gb(ram_avail_gb));
+        let right_note = if ram_overflow {
+            format!("{ram_used_gb:.1} / {ram_cap_unit} · exceeds")
         } else {
-            format!("{ram_avail_gb:.1} GB usable / {} GB", fmt_gb(ram_total_gb))
+            format!("{ram_used_gb:.1} / {ram_cap_unit}")
         };
-        let model_ink = p.ink(if ram_overflow { p.coral } else { ram_bar_tone });
-        let os_fill = p
-            .muted
-            .gamma_multiply(if dark { 0.42_f32 } else { 0.34_f32 });
+        let ratio = if ram_avail_gb > 0.05 {
+            (ram_used_gb / ram_avail_gb) as f32
+        } else {
+            0.0_f32
+        };
+        let fill_frac = if ram_overflow {
+            1.0_f32
+        } else {
+            ratio.clamp(0.0_f32, 1.0_f32)
+        };
+        let bar_ink = p.ink(if ram_overflow { p.coral } else { ram_bar_tone });
 
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 3.0_f32;
@@ -9801,60 +10227,10 @@ fn paint_colab_memory_readiness_meter(
             let (rect, bar_resp) = ui.allocate_exact_size(egui::vec2(w, 7.0_f32), Sense::hover());
             let painter = ui.painter();
             let track_bg = if dark { p.plinth } else { p.header };
-            painter.rect_filled(rect, 3.5_f32, track_bg);
-
-            let os_frac = (os_used_gb / ram_total_gb) as f32;
-            let model_frac = (ram_used_gb / ram_total_gb) as f32;
-            let mut os_w = (rect.width() * os_frac.clamp(0.0_f32, 1.0_f32)).min(rect.width());
-            if ram_overflow && rect.width() - os_w < 10.0_f32 {
-                os_w = (rect.width() - 10.0_f32).max(0.0_f32);
-            }
-            if os_w > 1.0_f32 {
-                let os_rect = Rect::from_min_size(rect.min, egui::vec2(os_w, rect.height()));
-                let os_corners = egui::CornerRadius {
-                    nw: 3,
-                    sw: 3,
-                    ne: if ram_used_gb > 0.0 { 0 } else { 3 },
-                    se: if ram_used_gb > 0.0 { 0 } else { 3 },
-                };
-                painter.rect_filled(os_rect, os_corners, os_fill);
-            }
-            if ram_used_gb > 0.0 {
-                let model_left = rect.left() + os_w;
-                let max_model_w = (rect.right() - model_left).max(0.0_f32);
-                let model_w = if ram_overflow {
-                    max_model_w
-                } else {
-                    (rect.width() * model_frac.clamp(0.0_f32, 1.0_f32))
-                        .max(4.0_f32)
-                        .min(max_model_w)
-                };
-                if model_w > 0.5_f32 {
-                    let model_rect = Rect::from_min_size(
-                        Pos2::new(model_left, rect.top()),
-                        egui::vec2(model_w, rect.height()),
-                    );
-                    let model_corners = egui::CornerRadius {
-                        nw: if os_w > 1.0_f32 { 0 } else { 3 },
-                        sw: if os_w > 1.0_f32 { 0 } else { 3 },
-                        ne: 3,
-                        se: 3,
-                    };
-                    painter.rect_filled(model_rect, model_corners, model_ink);
-                }
-                if os_w > 2.0_f32 && model_left < rect.right() - 1.0_f32 {
-                    painter.line_segment(
-                        [
-                            Pos2::new(model_left, rect.top() + 0.5_f32),
-                            Pos2::new(model_left, rect.bottom() - 0.5_f32),
-                        ],
-                        Stroke::new(1.0_f32, p.panel),
-                    );
-                }
-            }
-            painter.rect_stroke(
+            painter.rect(
                 rect,
                 3.5_f32,
+                track_bg,
                 Stroke::new(
                     0.75_f32,
                     if ram_overflow {
@@ -9865,6 +10241,12 @@ fn paint_colab_memory_readiness_meter(
                 ),
                 egui::StrokeKind::Inside,
             );
+            if fill_frac > 0.005_f32 {
+                let fill_w = (rect.width() * fill_frac).max(6.0_f32).min(rect.width());
+                let fill_rect =
+                    Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
+                painter.rect_filled(fill_rect, 3.5_f32, bar_ink);
+            }
 
             let headroom_gb = (ram_avail_gb - ram_used_gb).max(0.0);
             let over_gb = (ram_used_gb - ram_avail_gb).max(0.0);
@@ -9875,23 +10257,25 @@ fn paint_colab_memory_readiness_meter(
                     design::semibold("Colab VM Host RAM breakdown", 12.0_f32).color(tp.text),
                 );
                 ui.label(
-                    RichText::new(format!("VM OS & Jupyter reserve: ~{os_used_gb:.1} GB"))
+                    RichText::new(format!(
+                        "{} GB VM RAM · ~{os_used_gb:.1} GB OS reserve · {} GB usable",
+                        fmt_gb(ram_total_gb),
+                        fmt_gb(ram_avail_gb),
+                    ))
+                    .monospace()
+                    .size(11.0_f32)
+                    .color(tp.muted),
+                );
+                ui.label(
+                    RichText::new(format!("Estimated model host RAM: {ram_used_gb:.1} GB"))
                         .monospace()
                         .size(11.0_f32)
-                        .color(tp.muted),
+                        .color(if ram_overflow {
+                            tp.ink(tp.coral)
+                        } else {
+                            tp.text
+                        }),
                 );
-                if ram_used_gb > 0.0 {
-                    ui.label(
-                        RichText::new(format!("Model host RAM placement: {ram_used_gb:.1} GB"))
-                            .monospace()
-                            .size(11.0_f32)
-                            .color(if ram_overflow {
-                                tp.ink(tp.coral)
-                            } else {
-                                tp.text
-                            }),
-                    );
-                }
                 if ram_overflow {
                     ui.label(
                         RichText::new(format!(
@@ -10377,8 +10761,8 @@ fn paint_gguf_specimen_row(
             .inner_margin(egui::Margin {
                 left: 11,
                 right: 10,
-                top: 7,
-                bottom: 7,
+                top: 5,
+                bottom: 5,
             })
             .begin(ui);
         {
@@ -11612,6 +11996,47 @@ fn toggle_chip_sized(
     min_h: f32,
     corner_radius: u8,
 ) -> egui::Response {
+    if !enabled {
+        // Keep disabled chips legible (>= 3.5:1 muted ink on panel) with subtle hairline chrome.
+        let fill = p.panel;
+        let ink = p.ink_on(p.muted_subtle(), fill);
+        let border = p.hairline;
+        let galley = egui::WidgetText::from(design::medium(label, font_size).color(ink))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            );
+        let pad = ui.spacing().button_padding;
+        let sz = egui::vec2(
+            (galley.size().x + pad.x * 2.0_f32).ceil(),
+            (galley.size().y + pad.y * 2.0_f32)
+                .max(min_h)
+                .max(ui.spacing().interact_size.y)
+                .ceil(),
+        );
+        let (rect, resp) = ui.allocate_exact_size(sz, Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            painter.rect(
+                rect,
+                corner_radius,
+                fill,
+                Stroke::new(0.85_f32, border),
+                egui::StrokeKind::Inside,
+            );
+            let pos = egui::pos2(
+                rect.center().x - galley.size().x * 0.5_f32,
+                rect.center().y - galley.size().y * 0.5_f32,
+            );
+            painter.galley(pos, galley, ink);
+        }
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, false, selected, label)
+        });
+        return resp;
+    }
     let fill = if selected {
         p.panel
             .lerp_to_gamma(tone, if p.dark { 0.28 } else { 0.18 })
@@ -11640,15 +12065,185 @@ fn toggle_chip_sized(
         .corner_radius(corner_radius)
         .min_size(egui::vec2(0.0_f32, min_h))
         .wrap_mode(egui::TextWrapMode::Extend);
-    let resp = ui.add_enabled(enabled, btn);
+    let resp = ui.add(btn);
     if resp.clicked() {
         ui.ctx().request_repaint();
     }
-    if enabled {
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+const CHECKBOX_CHIP_BOX_W: f32 = 11.0_f32;
+const CHECKBOX_CHIP_BOX_GAP: f32 = 6.0_f32;
+
+fn allocate_checkbox_chip_slot(
+    ui: &mut Ui,
+    label: &str,
+    enabled: bool,
+    font_size: f32,
+    min_h: f32,
+) -> (Rect, egui::Response) {
+    let measure_galley = egui::WidgetText::from(design::semibold(label, font_size)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let pad = ui.spacing().button_padding;
+    let sz = egui::vec2(
+        (measure_galley.size().x + CHECKBOX_CHIP_BOX_W + CHECKBOX_CHIP_BOX_GAP + pad.x * 2.0_f32)
+            .ceil(),
+        (measure_galley.size().y + pad.y * 2.0_f32)
+            .max(min_h)
+            .max(ui.spacing().interact_size.y)
+            .ceil(),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(sz, sense);
+    let resp = if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         resp
+    };
+    (rect, resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_checkbox_chip_slot(
+    ui: &Ui,
+    rect: Rect,
+    resp: &egui::Response,
+    label: &str,
+    checked: bool,
+    enabled: bool,
+    tone: Color32,
+    p: theme::Palette,
+    font_size: f32,
+    corner_radius: u8,
+) {
+    if ui.is_rect_visible(rect) {
+        let mut fill = if checked {
+            p.panel
+                .lerp_to_gamma(tone, if p.dark { 0.24 } else { 0.16 })
+        } else if enabled && resp.hovered() {
+            p.hover
+        } else {
+            p.header
+        };
+        let mut ink = if checked {
+            p.ink_on(tone, fill)
+        } else {
+            p.text
+        };
+        let mut border = if checked {
+            p.border
+                .lerp_to_gamma(ink, if p.dark { 0.55 } else { 0.45 })
+        } else if enabled && resp.hovered() {
+            p.border.lerp_to_gamma(p.muted, 0.45)
+        } else {
+            p.border
+        };
+        if !enabled {
+            let alpha = ui.visuals().disabled_alpha();
+            fill = fill.gamma_multiply(alpha);
+            ink = ink.gamma_multiply(alpha);
+            border = border.gamma_multiply(alpha);
+        }
+        let text = if checked {
+            design::semibold(label, font_size).color(ink)
+        } else {
+            design::medium(label, font_size).color(ink)
+        };
+        let galley = egui::WidgetText::from(text).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            corner_radius,
+            fill,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        if enabled && resp.has_focus() {
+            painter.rect_stroke(
+                rect.expand(1.5_f32),
+                corner_radius.saturating_add(1),
+                Stroke::new(1.25_f32, p.accent),
+                egui::StrokeKind::Outside,
+            );
+        }
+
+        let content_w = CHECKBOX_CHIP_BOX_W + CHECKBOX_CHIP_BOX_GAP + galley.size().x;
+        let start_x = rect.center().x - content_w * 0.5_f32;
+        let box_rect = Rect::from_center_size(
+            egui::pos2(start_x + CHECKBOX_CHIP_BOX_W * 0.5_f32, rect.center().y),
+            egui::vec2(CHECKBOX_CHIP_BOX_W, CHECKBOX_CHIP_BOX_W),
+        );
+        if checked {
+            painter.rect_filled(box_rect, 2.5_f32, ink);
+            let check_col = if p.dark { p.panel } else { p.field };
+            let p1 = Pos2::new(box_rect.left() + 2.4_f32, box_rect.center().y + 0.3_f32);
+            let p2 = Pos2::new(box_rect.center().x - 0.8_f32, box_rect.bottom() - 2.6_f32);
+            let p3 = Pos2::new(box_rect.right() - 2.3_f32, box_rect.top() + 2.7_f32);
+            painter.line_segment([p1, p2], Stroke::new(1.5_f32, check_col));
+            painter.line_segment([p2, p3], Stroke::new(1.5_f32, check_col));
+        } else {
+            painter.rect(
+                box_rect,
+                2.5_f32,
+                p.field,
+                Stroke::new(1.0_f32, p.muted),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let text_pos = egui::pos2(
+            start_x + CHECKBOX_CHIP_BOX_W + CHECKBOX_CHIP_BOX_GAP,
+            rect.center().y - galley.size().y * 0.5_f32,
+        );
+        painter.galley(text_pos, galley, ink);
     }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, checked, label)
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn checkbox_chip_sized(
+    ui: &mut Ui,
+    label: &str,
+    checked: bool,
+    enabled: bool,
+    tone: Color32,
+    p: theme::Palette,
+    font_size: f32,
+    min_h: f32,
+    corner_radius: u8,
+) -> egui::Response {
+    let (rect, resp) = allocate_checkbox_chip_slot(ui, label, enabled, font_size, min_h);
+    paint_checkbox_chip_slot(
+        ui,
+        rect,
+        &resp,
+        label,
+        checked,
+        enabled,
+        tone,
+        p,
+        font_size,
+        corner_radius,
+    );
+    if enabled && resp.clicked() {
+        ui.ctx().request_repaint();
+    }
+    resp
 }
 
 fn allocate_toggle_chip_slot(

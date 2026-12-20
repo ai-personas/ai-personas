@@ -78,9 +78,9 @@ impl App {
                             f32::INFINITY,
                             egui::FontSelection::Default,
                         );
-                        let pill_w = (galley.size().x + 30.0_f32).ceil();
+                        let pill_w = (galley.size().x + 32.0_f32).ceil();
                         let (pill_rect, pill_resp) = ui.allocate_exact_size(
-                            egui::vec2(pill_w, 24.0_f32),
+                            egui::vec2(pill_w, 26.0_f32),
                             Sense::click(),
                         );
                         pill_resp.widget_info(|| {
@@ -103,20 +103,42 @@ impl App {
                             Stroke::new(
                                 1.0_f32,
                                 p.border
-                                    .lerp_to_gamma(p.muted, if dark { 0.28_f32 } else { 0.36_f32 }),
+                                    .lerp_to_gamma(p.muted, if dark { 0.28_f32 } else { 0.55_f32 }),
                             )
                         };
                         ui.painter().rect(
                             pill_rect,
-                            12.0_f32,
+                            13.0_f32,
                             pill_fill,
                             pill_border,
                             egui::StrokeKind::Inside,
                         );
-                        let dot_c = Pos2::new(pill_rect.left() + 11.0_f32, pill_rect.center().y);
-                        ui.painter().circle_filled(dot_c, 4.2_f32, p.panel);
-                        ui.painter()
-                            .circle_stroke(dot_c, 4.2_f32, Stroke::new(1.2_f32, p.accent));
+                        // Paint crisp crescent moon (Graphite Dark) or 8-ray sun-compass (Paper Light).
+                        let glyph_c = Pos2::new(pill_rect.left() + 12.0_f32, pill_rect.center().y);
+                        let glyph_col = p.ink_on(p.accent, pill_fill);
+                        if dark {
+                            ui.painter().circle_filled(glyph_c, 4.4_f32, glyph_col);
+                            ui.painter().circle_filled(
+                                Pos2::new(glyph_c.x + 2.1_f32, glyph_c.y - 1.5_f32),
+                                3.7_f32,
+                                pill_fill,
+                            );
+                        } else {
+                            ui.painter().circle_filled(glyph_c, 2.5_f32, glyph_col);
+                            for k in 0..8 {
+                                let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
+                                let (sin_a, cos_a) = ang.sin_cos();
+                                let inner = 3.6_f32;
+                                let outer = if k % 2 == 0 { 5.4_f32 } else { 4.7_f32 };
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(glyph_c.x + cos_a * inner, glyph_c.y + sin_a * inner),
+                                        Pos2::new(glyph_c.x + cos_a * outer, glyph_c.y + sin_a * outer),
+                                    ],
+                                    Stroke::new(1.05_f32, glyph_col),
+                                );
+                            }
+                        }
                         let fg = if pill_resp.hovered() {
                             p.text
                         } else {
@@ -125,7 +147,7 @@ impl App {
                         let gh = galley.size().y;
                         ui.painter().galley(
                             Pos2::new(
-                                pill_rect.left() + 20.0_f32,
+                                pill_rect.left() + 22.0_f32,
                                 pill_rect.center().y - gh * 0.5_f32,
                             ),
                             galley,
@@ -226,7 +248,16 @@ impl App {
                         if !self.create_mode
                             && ui
                                 .add_enabled_ui(!self.busy, |ui| {
-                                    theme::primary_btn(ui, "+ New workspace")
+                                    ui.scope(|ui| {
+                                        ui.spacing_mut().interact_size.y = 26.0_f32;
+                                        ui.spacing_mut().button_padding = egui::vec2(11.0_f32, 3.0_f32);
+                                        let v = &mut ui.visuals_mut().widgets;
+                                        v.inactive.corner_radius = egui::CornerRadius::same(7);
+                                        v.hovered.corner_radius = egui::CornerRadius::same(7);
+                                        v.active.corner_radius = egui::CornerRadius::same(7);
+                                        theme::primary_btn(ui, "+ New workspace")
+                                    })
+                                    .inner
                                 })
                                 .inner
                                 .clicked()
@@ -234,23 +265,9 @@ impl App {
                             start_create_bar = true;
                         }
 
+                        // Fixed-width utility buttons anchor flush-right BEFORE the dynamic Observatory
+                        // pill so telemetry hydration expands leftward with 0.0px shift on every button.
                         if wide_bar {
-                            if crate::desktop::llm_tracker::ui::paint_topbar_pill(
-                                ui,
-                                &self.llm_tracker.global_summary,
-                                true,
-                                false,
-                                p,
-                                dark,
-                            ) {
-                                self.show_global_tracker = !self.show_global_tracker;
-                                if self.show_global_tracker {
-                                    self.restore_desk = None;
-                                    self.open_path = false;
-                                    self.llm_tracker.force_refresh();
-                                }
-                                ctx.request_repaint();
-                            }
                             if ui
                                 .add(top_bar_action("File viewer", p, dark))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -290,6 +307,23 @@ impl App {
                                     ui.close();
                                 }
                             });
+                            top_bar_divider(ui, p);
+                            if crate::desktop::llm_tracker::ui::paint_topbar_pill(
+                                ui,
+                                &self.llm_tracker.global_summary,
+                                true,
+                                true,
+                                p,
+                                dark,
+                            ) {
+                                self.show_global_tracker = !self.show_global_tracker;
+                                if self.show_global_tracker {
+                                    self.restore_desk = None;
+                                    self.open_path = false;
+                                    self.llm_tracker.force_refresh();
+                                }
+                                ctx.request_repaint();
+                            }
                         } else if show_obs_pill
                             && crate::desktop::llm_tracker::ui::paint_topbar_pill(
                                 ui,
@@ -337,8 +371,15 @@ impl App {
             self.create_launch_bar(ctx, wide);
         }
         let pad = if wide { 22 } else { 14 };
+        let central_frame = if self.create_mode {
+            egui::Frame::new()
+                .fill(theme::Palette::new(ctx.style().visuals.dark_mode).canvas)
+                .inner_margin(egui::Margin::symmetric(pad, 12))
+        } else {
+            design::page_frame(ctx, pad)
+        };
         egui::CentralPanel::default()
-            .frame(design::page_frame(ctx, pad))
+            .frame(central_frame)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt(("library-content", self.create_mode))
@@ -374,6 +415,7 @@ impl App {
             self.open_path = false;
             let mut open = true;
             let mut open_ws: Option<PathBuf> = None;
+            let popup_open_before = egui::Popup::is_any_open(ctx);
             let scrim_id = egui::Id::new("global-llm-tracker-scrim");
             let win_id = egui::Id::new("global-llm-tracker-win");
             let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
@@ -394,7 +436,12 @@ impl App {
                     p.border.lerp_to_gamma(p.muted, 0.25_f32),
                 ))
                 .corner_radius(egui::CornerRadius::same(12))
-                .inner_margin(egui::Margin::symmetric(16, 12))
+                .inner_margin(egui::Margin {
+                    left: 16,
+                    right: 16,
+                    top: 12,
+                    bottom: 18,
+                })
                 .shadow(p.elevated_shadow());
             let frame_chrome = modal_frame.total_margin().sum();
             let max_inner = (screen.size()
@@ -433,7 +480,7 @@ impl App {
                     if design::sheet_header_bar(
                         ui,
                         "LLM Telemetry & Economics",
-                        Some("Across all local studios"),
+                        Some("Global · Across all local studios"),
                         true,
                     ) {
                         open = false;
@@ -454,12 +501,13 @@ impl App {
                         }
                     }
                 });
+            let win_rect = win_resp.as_ref().map(|r| r.response.rect);
             if let Some(resp) = win_resp {
-                let win_rect = resp.response.rect;
-                if !viewport.contains_rect(win_rect) && prev_rect != Some(win_rect) {
+                let rect = resp.response.rect;
+                if !viewport.contains_rect(rect) && prev_rect != Some(rect) {
                     ctx.request_repaint();
                 }
-                let chrome_rect = win_rect.intersect(viewport);
+                let chrome_rect = rect.intersect(viewport);
                 let layer_painter = ctx.layer_painter(resp.response.layer_id);
                 design::specimen_card_chrome(
                     &layer_painter,
@@ -470,11 +518,19 @@ impl App {
                     dark,
                 );
             }
-            if scrim_resp.clicked()
-                || (!egui::Popup::is_any_open(ctx)
-                    && ctx.memory(|m| m.top_modal_layer().is_none())
-                    && !ctx.wants_keyboard_input()
-                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+            let scrim_dismiss = scrim_resp.clicked()
+                && win_rect.is_none_or(|rect| {
+                    ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+                        .is_none_or(|pos| !rect.contains(pos))
+                });
+            if !popup_open_before
+                && !egui::Popup::is_any_open(ctx)
+                && ctx.memory(|m| m.top_modal_layer().is_none())
+                && (scrim_dismiss
+                    || (!ctx.wants_keyboard_input()
+                        && ctx.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                        })))
             {
                 open = false;
             }
@@ -486,6 +542,7 @@ impl App {
         } else if self.open_path {
             let mut open = true;
             let mut submit_path = false;
+            let popup_open_before = egui::Popup::is_any_open(ctx);
             let scrim_id = egui::Id::new("open-path-scrim");
             let win_id = egui::Id::new("open-workspace-by-path");
             let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
@@ -569,6 +626,7 @@ impl App {
                         });
                     });
                 });
+            let win_rect = win_resp.as_ref().map(|r| r.response.rect);
             if let Some(resp) = win_resp {
                 let layer_painter = ctx.layer_painter(resp.response.layer_id);
                 design::specimen_card_chrome(
@@ -587,10 +645,18 @@ impl App {
                 );
                 self.open_path = false;
             } else {
-                if scrim_resp.clicked()
-                    || (!egui::Popup::is_any_open(ctx)
-                        && ctx.memory(|m| m.top_modal_layer().is_none())
-                        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+                let scrim_dismiss = scrim_resp.clicked()
+                    && win_rect.is_none_or(|rect| {
+                        ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+                            .is_none_or(|pos| !rect.contains(pos))
+                    });
+                if !popup_open_before
+                    && !egui::Popup::is_any_open(ctx)
+                    && ctx.memory(|m| m.top_modal_layer().is_none())
+                    && (scrim_dismiss
+                        || ctx.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                        }))
                 {
                     open = false;
                 }
@@ -599,6 +665,7 @@ impl App {
         }
         if toggle_theme_bar {
             self.library_dark = !self.library_dark;
+            save_theme_preference(self.library_dark);
             theme::apply(ctx, self.library_dark, ctx.zoom_factor());
             ctx.request_repaint();
         }
@@ -764,20 +831,29 @@ impl App {
             let latest_title = latest.display_title.as_str();
             let latest_path = &latest.path;
 
+            let hero_fill = if dark {
+                p.panel.lerp_to_gamma(Color32::from_rgb(34, 30, 27), 0.42_f32)
+            } else {
+                p.panel
+            };
             egui::Frame::new()
-                .fill(p.panel)
+                .fill(hero_fill)
                 .stroke(Stroke::new(1.0_f32, p.border))
                 .corner_radius(11)
                 .inner_margin(egui::Margin::symmetric(20, 14))
+                .shadow(p.shadow())
                 .show(ui, |ui| {
                     let avail_w = ui.available_width();
                     ui.set_min_width(avail_w);
                     let mut draw_folio_copy = |ui: &mut Ui, open_hero: &mut Option<PathBuf>| {
-                        ui.label(design::caption("Studio folio", p.ink_on(p.accent, p.panel)));
+                        ui.label(design::caption(
+                            "Nocturnal Atelier · Studio Folio",
+                            p.ink_on(p.amber, hero_fill),
+                        ));
                         ui.add_space(1.0_f32);
                         ui.label(design::safe_display(
                             "Your studios",
-                            if wide_hero { 32.0_f32 } else { 28.0_f32 },
+                            if wide_hero { 36.0_f32 } else { 30.0_f32 },
                             p.text,
                         ));
                         ui.add_space(2.0_f32);
@@ -802,7 +878,7 @@ impl App {
                                         "STUDIOS"
                                     }
                                 ),
-                                p.ink_on(p.accent, p.panel),
+                                p.ink_on(p.accent, hero_fill),
                             ),
                             (
                                 format!(
@@ -813,14 +889,14 @@ impl App {
                                         "PERSONAS"
                                     }
                                 ),
-                                p.ink_on(p.teal, p.panel),
+                                p.ink_on(p.teal, hero_fill),
                             ),
                             (
                                 format!(
                                     "{total_works} {}",
                                     if total_works == 1 { "WORK" } else { "WORKS" }
                                 ),
-                                p.ink_on(p.blue, p.panel),
+                                p.ink_on(p.blue, hero_fill),
                             ),
                             (
                                 format!(
@@ -831,7 +907,7 @@ impl App {
                                         "DELIVERIES"
                                     }
                                 ),
-                                p.ink_on(p.green, p.panel),
+                                p.ink_on(p.green, hero_fill),
                             ),
                         ];
                         ui.horizontal_wrapped(|ui| {
@@ -982,7 +1058,7 @@ impl App {
                         let gap = 18.0_f32;
                         let art_w = (avail_w * 0.45_f32).clamp(310.0_f32, 540.0_f32);
                         let left_w = (avail_w - art_w - gap).max(260.0_f32);
-                        let art_h = 138.0_f32;
+                        let art_h = 152.0_f32;
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(left_w);
@@ -1230,7 +1306,9 @@ impl App {
 
         if filter_changed {
             self.refresh_library_filter_cache();
-            self.library_cursor = (!self.library_filter_cache.indices.is_empty()).then_some(0);
+            self.library_cursor = (!self.library_filter.trim().is_empty()
+                && !self.library_filter_cache.indices.is_empty())
+            .then_some(0);
         }
 
         let mut selected: Option<PathBuf> = open_hero;
@@ -1341,7 +1419,6 @@ impl App {
             let saved = &self.saved;
             let cursor = self.library_cursor;
             let is_busy = self.busy;
-            let library_gen = self.library_gen;
 
             // Clip-rect virtualized grid: offscreen rows allocate ZERO `ui.columns` and ZERO widgets.
             ui.scope(|ui| {
@@ -1375,7 +1452,6 @@ impl App {
                                             saved_idx,
                                             TILE_H,
                                             is_cursor,
-                                            library_gen,
                                         );
                                         if action.hovered {
                                             hovered_card = Some(saved_idx);
@@ -1956,7 +2032,7 @@ fn paint_spectrum_bar(
 
 /// Live Interactive Studio Spotlight inside the framed Hero Optical Plinth.
 /// Renders ONLY the spotlighted studio's real personas at uniform visual scale in stable
-/// alphabetical roster order, real persona names + epoch (`e2` when > 1), subtle connecting arcs
+/// alphabetical roster order, real persona names + epoch (`E2` when > 1), subtle connecting arcs
 /// ONLY when real inter-persona interaction edges exist, hoverable crystals, and click-to-open plinth.
 fn paint_studio_spotlight(
     ui: &mut Ui,
@@ -1979,9 +2055,10 @@ fn paint_studio_spotlight(
     let extra_people = studio.people.len().saturating_sub(shown);
     let total_turns: u64 = studio.people.iter().map(|person| person.accepted_turns).sum();
 
-    // Compute clean orbital node positions & uniform peer crystal diameters.
+    // Compute clean orbital node positions & Portrait-tier crystal diameters (`>= 46px`).
     let top_bar_h = 24.0_f32;
     let label_band_h = 22.0_f32;
+    let single_two_col = shown == 1 && rect.width() >= 270.0_f32;
     let extra_reserve = if extra_people > 0 { 32.0_f32 } else { 0.0_f32 };
     let usable_w = (rect.width() - 20.0_f32 - extra_reserve).max(40.0_f32);
     let slot_w = if shown > 0 {
@@ -1989,9 +2066,10 @@ fn paint_studio_spotlight(
     } else {
         usable_w
     };
-    let h_scale = ((rect.height() - top_bar_h - label_band_h) / 86.0_f32).clamp(0.74_f32, 1.05_f32);
-    let crystal_mid_y =
-        rect.top() + top_bar_h + (rect.height() - top_bar_h - label_band_h) * 0.48_f32;
+    let body_h = (rect.height() - top_bar_h - if single_two_col { 8.0_f32 } else { label_band_h })
+        .max(36.0_f32);
+    let h_scale = (body_h / 86.0_f32).clamp(0.76_f32, 1.15_f32);
+    let crystal_mid_y = rect.top() + top_bar_h + body_h * 0.50_f32;
 
     struct SpotlightNode<'a> {
         pos: Pos2,
@@ -2002,27 +2080,14 @@ fn paint_studio_spotlight(
     }
 
     let mut nodes: Vec<SpotlightNode<'_>> = Vec::with_capacity(shown);
-    for (i, person) in studio.people.iter().take(shown).enumerate() {
-        let cx = rect.left() + 10.0_f32 + slot_w * (i as f32 + 0.5_f32);
-        let lift = if shown >= 3 {
-            let u = (i as f32 / (shown - 1) as f32) * 2.0_f32 - 1.0_f32;
-            -4.0_f32 * (1.0_f32 - u * u)
-        } else {
-            0.0_f32
-        };
-        let cy = crystal_mid_y + lift;
-        let raw_d = if shown <= 2 { 38.0_f32 } else { 34.0_f32 };
-        let max_slot_d = (slot_w - 10.0_f32).clamp(22.0_f32, 40.0_f32);
-        let diameter = (raw_d * h_scale).clamp(22.0_f32, max_slot_d);
+    if single_two_col {
+        let person = &studio.people[0];
+        let diameter = (body_h - 14.0_f32).clamp(62.0_f32, 74.0_f32);
+        let cx = rect.left() + 18.0_f32 + diameter * 0.5_f32;
+        let cy = crystal_mid_y;
         let slot_rect = Rect::from_min_max(
-            Pos2::new(
-                (cx - slot_w * 0.48_f32).max(rect.left() + 4.0_f32),
-                rect.top() + top_bar_h,
-            ),
-            Pos2::new(
-                (cx + slot_w * 0.48_f32).min(rect.right() - 4.0_f32),
-                rect.bottom() - 4.0_f32,
-            ),
+            Pos2::new(rect.left() + 6.0_f32, rect.top() + top_bar_h),
+            Pos2::new(cx + diameter * 0.58_f32, rect.bottom() - 4.0_f32),
         );
         nodes.push(SpotlightNode {
             pos: Pos2::new(cx, cy),
@@ -2031,6 +2096,43 @@ fn paint_studio_spotlight(
             person,
             color: neural::persona_color(&person.id),
         });
+    } else {
+        for (i, person) in studio.people.iter().take(shown).enumerate() {
+            let cx = rect.left() + 10.0_f32 + slot_w * (i as f32 + 0.5_f32);
+            let lift = if shown >= 3 {
+                let u = (i as f32 / (shown - 1) as f32) * 2.0_f32 - 1.0_f32;
+                -3.5_f32 * (1.0_f32 - u * u)
+            } else {
+                0.0_f32
+            };
+            let cy = crystal_mid_y + lift;
+            let raw_d = if shown == 1 {
+                64.0_f32
+            } else if shown <= 3 {
+                50.0_f32
+            } else {
+                46.0_f32
+            };
+            let max_slot_d = (slot_w - 8.0_f32).min(body_h - 6.0_f32).clamp(24.0_f32, 68.0_f32);
+            let diameter = (raw_d * h_scale.min(1.0_f32)).clamp(24.0_f32, max_slot_d);
+            let slot_rect = Rect::from_min_max(
+                Pos2::new(
+                    (cx - slot_w * 0.48_f32).max(rect.left() + 4.0_f32),
+                    rect.top() + top_bar_h,
+                ),
+                Pos2::new(
+                    (cx + slot_w * 0.48_f32).min(rect.right() - 4.0_f32),
+                    rect.bottom() - 4.0_f32,
+                ),
+            );
+            nodes.push(SpotlightNode {
+                pos: Pos2::new(cx, cy),
+                diameter,
+                slot_rect,
+                person,
+                color: neural::persona_color(&person.id),
+            });
+        }
     }
 
     // Register interactive crystal hit-targets so each crystal has its own tooltip & click opens the studio.
@@ -2086,7 +2188,7 @@ fn paint_studio_spotlight(
                 ui.label(design::semibold(&p_name, 13.0_f32).color(tp.ink(p_col)));
                 if p_epoch > 1 {
                     ui.label(
-                        design::mono_bold(format!("e{p_epoch}"), 11.0_f32).color(tp.muted),
+                        design::mono_bold(format!("E{p_epoch}"), 11.0_f32).color(tp.muted),
                     );
                 }
             });
@@ -2140,42 +2242,27 @@ fn paint_studio_spotlight(
     let painter = ui.painter().with_clip_rect(clip);
     let corner = egui::CornerRadius::same(8);
 
-    // 1. Recessed optical plinth + soft ambient glow from the studio's personas.
+    // 1. Warm espresso-obsidian optical plinth + soft concentric halos centered strictly on each crystal.
     let well_bg = if dark {
-        p.plinth.lerp_to_gamma(Color32::from_rgb(18, 22, 27), 0.50_f32)
+        p.plinth
+            .lerp_to_gamma(Color32::from_rgb(20, 18, 16), 0.52_f32)
     } else {
-        p.canvas.lerp_to_gamma(p.plinth, 0.45_f32)
+        p.canvas
+            .lerp_to_gamma(Color32::from_rgb(232, 226, 213), 0.72_f32)
     };
     painter.rect_filled(rect, corner, well_bg);
 
     let glow_tint = |hue: Color32| if dark { hue } else { p.ink(hue) };
-    let base_r = rect.height().min(rect.width() * 0.48_f32);
-    if let Some(first) = nodes.first() {
-        let lead = glow_tint(first.color);
-        let glow_c = Pos2::new(
-            rect.left() + rect.width() * 0.28_f32,
-            rect.top() + rect.height() * 0.52_f32,
-        );
+    for node in &nodes {
+        let tint = glow_tint(node.color);
         for (factor, alpha_dark, alpha_light) in [
-            (1.15_f32, 0.036_f32, 0.026_f32),
-            (0.68_f32, 0.062_f32, 0.044_f32),
+            (1.38_f32, 0.016_f32, 0.012_f32),
+            (1.12_f32, 0.024_f32, 0.018_f32),
+            (0.90_f32, 0.036_f32, 0.026_f32),
+            (0.72_f32, 0.048_f32, 0.034_f32),
         ] {
             let a = if dark { alpha_dark } else { alpha_light };
-            painter.circle_filled(glow_c, base_r * factor, lead.gamma_multiply(a));
-        }
-        if let Some(second) = nodes.get(1) {
-            let glow_c2 = Pos2::new(
-                rect.left() + rect.width() * 0.74_f32,
-                rect.top() + rect.height() * 0.56_f32,
-            );
-            let second_tint = glow_tint(second.color);
-            for (factor, alpha_dark, alpha_light) in [
-                (1.05_f32, 0.032_f32, 0.022_f32),
-                (0.62_f32, 0.054_f32, 0.038_f32),
-            ] {
-                let a = if dark { alpha_dark } else { alpha_light };
-                painter.circle_filled(glow_c2, base_r * factor, second_tint.gamma_multiply(a));
-            }
+            painter.circle_filled(node.pos, node.diameter * factor, tint.gamma_multiply(a));
         }
     }
 
@@ -2305,71 +2392,212 @@ fn paint_studio_spotlight(
             }
         }
 
-        // Render each real persona crystal + cleanly legible name + epoch (`e2` when > 1) beneath.
+        // Render each real persona crystal inside a crisp circular aperture housing.
         for (i, node) in nodes.iter().enumerate() {
             let is_hov = hovered_node == Some(i);
-            let glow_r = node.diameter * if is_hov { 0.80_f32 } else { 0.66_f32 };
-            let glow_a = if is_hov {
-                if dark { 0.24_f32 } else { 0.16_f32 }
-            } else if dark {
-                0.13_f32
+            let aperture_r = node.diameter * 0.56_f32;
+            painter.circle_filled(
+                node.pos,
+                aperture_r,
+                well_bg.lerp_to_gamma(p.panel, if dark { 0.30_f32 } else { 0.58_f32 }),
+            );
+            let ring_col = if dark {
+                node.color
             } else {
-                0.085_f32
+                p.ink_on(node.color, well_bg)
             };
-            painter.circle_filled(node.pos, glow_r, glow_tint(node.color).gamma_multiply(glow_a));
+            painter.circle_stroke(
+                node.pos,
+                aperture_r,
+                Stroke::new(
+                    if is_hov { 1.15_f32 } else { 0.85_f32 },
+                    ring_col.gamma_multiply(match (is_hov, dark) {
+                        (true, true) => 0.62_f32,
+                        (true, false) => 0.86_f32,
+                        (false, true) => 0.24_f32,
+                        (false, false) => 0.72_f32,
+                    }),
+                ),
+            );
             let sigil_rect = Rect::from_center_size(node.pos, Vec2::splat(node.diameter));
             let mut spec = design::PersonaSigilSpec::seeded(&node.person.id);
             spec.epoch = node.person.epoch;
+            spec.inclinations = node.person.inclinations;
+            spec.vad = node.person.vad;
+            spec.contextual = node.person.vad.is_some();
             design::persona_sigil(ui, sigil_rect, &node.person.label, node.color, &spec);
 
-            let label_max_w = (slot_w - 6.0_f32).max(28.0_f32);
-            let mut label_job = egui::text::LayoutJob::default();
-            label_job.wrap = egui::text::TextWrapping::truncate_at_width(label_max_w);
-            let name_col = if is_hov {
-                p.ink_on(node.color, well_bg)
-            } else {
-                well_text
-            };
-            label_job.append(
-                node.person.label.as_str(),
-                0.0_f32,
-                egui::TextFormat {
-                    font_id: FontId::new(
-                        11.5_f32,
-                        if is_hov {
-                            theme::font_semibold()
-                        } else {
-                            theme::font_medium()
-                        },
-                    ),
-                    color: name_col,
-                    ..Default::default()
-                },
-            );
-            if node.person.epoch > 1 {
-                label_job.append(
-                    &format!(" e{}", node.person.epoch),
+            if single_two_col {
+                // Two-column Portrait Spotlight readout: persona name, epoch/turns, brief, and top compass axes.
+                let info_x = node.pos.x + aperture_r + 16.0_f32;
+                let info_w = (rect.right() - 12.0_f32 - info_x).max(60.0_f32);
+                let mut cur_y = rect.top() + top_bar_h + 10.0_f32;
+
+                let mut head_job = egui::text::LayoutJob::default();
+                head_job.wrap = egui::text::TextWrapping::truncate_at_width(info_w);
+                let name_col = if is_hov {
+                    p.ink_on(node.color, well_bg)
+                } else {
+                    well_text
+                };
+                head_job.append(
+                    node.person.label.as_str(),
                     0.0_f32,
                     egui::TextFormat {
-                        font_id: FontId::monospace(10.0_f32),
-                        color: if is_hov {
-                            p.ink_on(node.color, well_bg)
-                        } else {
-                            well_muted
-                        },
+                        font_id: FontId::new(14.5_f32, theme::font_semibold()),
+                        color: name_col,
                         ..Default::default()
                     },
                 );
+                let epoch_tag = if node.person.epoch > 0 {
+                    format!("   Epoch {}", node.person.epoch)
+                } else {
+                    "   Epoch 0 · seed".to_owned()
+                };
+                head_job.append(
+                    &epoch_tag,
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::monospace(11.0_f32),
+                        color: p.ink_on(p.amber, well_bg),
+                        ..Default::default()
+                    },
+                );
+                if node.person.accepted_turns > 0 {
+                    head_job.append(
+                        &format!(
+                            " · {} {}",
+                            node.person.accepted_turns,
+                            if node.person.accepted_turns == 1 {
+                                "turn"
+                            } else {
+                                "turns"
+                            }
+                        ),
+                        0.0_f32,
+                        egui::TextFormat {
+                            font_id: FontId::monospace(11.0_f32),
+                            color: well_muted,
+                            ..Default::default()
+                        },
+                    );
+                }
+                let hg = painter.layout_job(head_job);
+                let hh = hg.size().y;
+                painter.galley(Pos2::new(info_x, cur_y), hg, name_col);
+                cur_y += hh + 5.0_f32;
+
+                let brief_line = if let Some(brief) = studio.active_brief.as_deref() {
+                    if studio.active_brief_is_social {
+                        format!("Evening Tea · {brief}")
+                    } else {
+                        brief.to_owned()
+                    }
+                } else if studio.active_brief_is_social {
+                    "Evening Tea · open fellowship".to_owned()
+                } else {
+                    format!(
+                        "{} {} · {} {}",
+                        studio.open_works.max(studio.tasks),
+                        if studio.open_works > 0 { "open" } else { "works" },
+                        studio.deliveries,
+                        if studio.deliveries == 1 {
+                            "delivery"
+                        } else {
+                            "deliveries"
+                        }
+                    )
+                };
+                let mut brief_job = egui::text::LayoutJob::default();
+                brief_job.wrap = egui::text::TextWrapping {
+                    max_width: info_w,
+                    max_rows: 2,
+                    break_anywhere: false,
+                    overflow_character: Some('…'),
+                };
+                brief_job.append(
+                    &brief_line,
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(12.0_f32),
+                        color: well_muted,
+                        ..Default::default()
+                    },
+                );
+                let bg = painter.layout_job(brief_job);
+                let bh = bg.size().y;
+                painter.galley(Pos2::new(info_x, cur_y), bg, well_muted);
+                cur_y += bh + 6.0_f32;
+
+                if let Some(axes) = node.person.inclinations.as_ref() {
+                    let top_axes = top_inclination_readout(axes);
+                    if !top_axes.is_empty() && cur_y + 13.0_f32 <= rect.bottom() - 6.0_f32 {
+                        let mut ax_job = egui::text::LayoutJob::default();
+                        ax_job.wrap = egui::text::TextWrapping::truncate_at_width(info_w);
+                        let ax_col = p.ink_on(node.color, well_bg);
+                        ax_job.append(
+                            &top_axes,
+                            0.0_f32,
+                            egui::TextFormat {
+                                font_id: FontId::monospace(10.5_f32),
+                                color: ax_col,
+                                ..Default::default()
+                            },
+                        );
+                        let ag = painter.layout_job(ax_job);
+                        painter.galley(Pos2::new(info_x, cur_y), ag, ax_col);
+                    }
+                }
+            } else {
+                let label_max_w = (slot_w - 6.0_f32).max(28.0_f32);
+                let mut label_job = egui::text::LayoutJob::default();
+                label_job.wrap = egui::text::TextWrapping::truncate_at_width(label_max_w);
+                let name_col = if is_hov {
+                    p.ink_on(node.color, well_bg)
+                } else {
+                    well_text
+                };
+                label_job.append(
+                    node.person.label.as_str(),
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::new(
+                            11.5_f32,
+                            if is_hov {
+                                theme::font_semibold()
+                            } else {
+                                theme::font_medium()
+                            },
+                        ),
+                        color: name_col,
+                        ..Default::default()
+                    },
+                );
+                if node.person.epoch > 1 {
+                    label_job.append(
+                        &format!(" E{}", node.person.epoch),
+                        0.0_f32,
+                        egui::TextFormat {
+                            font_id: FontId::monospace(10.0_f32),
+                            color: if is_hov {
+                                p.ink_on(node.color, well_bg)
+                            } else {
+                                p.ink_on(p.amber, well_bg)
+                            },
+                            ..Default::default()
+                        },
+                    );
+                }
+                let lg = painter.layout_job(label_job);
+                let lw = lg.size().x;
+                let lh = lg.size().y;
+                let label_y = (node.pos.y + node.diameter * 0.5_f32 + 4.0_f32)
+                    .min(rect.bottom() - lh - 4.0_f32);
+                let min_lx = rect.left() + 6.0_f32;
+                let max_lx = (rect.right() - extra_reserve - lw - 6.0_f32).max(min_lx);
+                let label_x = (node.pos.x - lw * 0.5_f32).clamp(min_lx, max_lx);
+                painter.galley(Pos2::new(label_x, label_y), lg, name_col);
             }
-            let lg = painter.layout_job(label_job);
-            let lw = lg.size().x;
-            let lh = lg.size().y;
-            let label_y = (node.pos.y + node.diameter * 0.5_f32 + 4.0_f32)
-                .min(rect.bottom() - lh - 4.0_f32);
-            let min_lx = rect.left() + 6.0_f32;
-            let max_lx = (rect.right() - extra_reserve - lw - 6.0_f32).max(min_lx);
-            let label_x = (node.pos.x - lw * 0.5_f32).clamp(min_lx, max_lx);
-            painter.galley(Pos2::new(label_x, label_y), lg, name_col);
         }
 
         if extra_people > 0 {
@@ -2404,11 +2632,20 @@ fn paint_studio_spotlight(
         }
     }
 
-    // 5. Clean plinth frame (accented gently when hovered so click-to-open is clear).
+    // 5. Crisp 1px top inner specular glass catchlight + clean plinth frame.
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 8.0_f32, rect.top() + 1.0_f32),
+            Pos2::new(rect.right() - 8.0_f32, rect.top() + 1.0_f32),
+        ],
+        Stroke::new(1.0_f32, p.specular),
+    );
     let frame_col = if plinth_hovered {
         p.border.lerp_to_gamma(p.ink(lead_col), 0.52_f32)
-    } else {
+    } else if dark {
         p.border.lerp_to_gamma(p.hairline, 0.5_f32)
+    } else {
+        p.border.lerp_to_gamma(p.muted, 0.55_f32)
     };
     painter.rect_stroke(
         rect,
@@ -2420,38 +2657,30 @@ fn paint_studio_spotlight(
     clicked_any
 }
 
-#[derive(Clone, Default)]
-struct WorkspacePauseDetail {
-    active_personas: usize,
-    paused_personas: usize,
-    canceled_personas: usize,
-    paused_works: usize,
-    canceled_works: usize,
-    paused_controls: usize,
-    canceled_controls: usize,
-    global_state: Option<String>,
-    admission_state: Option<String>,
-    workspace_paused: bool,
-    workspace_canceled: bool,
-    paused_names: Vec<String>,
-    canceled_names: Vec<String>,
-    primary_paused_reason: Option<String>,
-    primary_canceled_reason: Option<String>,
-    resolved_from_db: bool,
+fn top_inclination_readout(inclinations: &[f32; 12]) -> String {
+    let mut pairs: Vec<(&'static str, f32)> = design::CANONICAL_AXES
+        .iter()
+        .zip(inclinations.iter())
+        .map(|(&axis, &val)| (axis, val))
+        .filter(|(_, v)| v.is_finite() && v.abs() >= 0.12_f32)
+        .collect();
+    pairs.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+    pairs
+        .into_iter()
+        .take(3)
+        .map(|(axis, val)| {
+            let mut chars = axis.chars();
+            let title = match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            };
+            format!("{title} {:+.2}", val)
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 impl WorkspacePauseDetail {
-    fn fallback(paused_controls: usize, canceled_controls: usize) -> Self {
-        Self {
-            paused_controls,
-            canceled_controls,
-            workspace_paused: paused_controls > 0 && canceled_controls == 0,
-            workspace_canceled: canceled_controls > 0,
-            resolved_from_db: false,
-            ..Self::default()
-        }
-    }
-
     fn canceled_pill_text(&self) -> Option<String> {
         if self.resolved_from_db {
             if self.canceled_personas > 0 {
@@ -2642,363 +2871,6 @@ fn clip_reason(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn query_workspace_pause_detail(root: &Path) -> rusqlite::Result<WorkspacePauseDetail> {
-    let db_path = root.join("neural.sqlite");
-    let database = rusqlite::Connection::open_with_flags(
-        &db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    database.busy_timeout(std::time::Duration::from_millis(40))?;
-    database.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")?;
-
-    let mut paused_controls = 0usize;
-    let mut canceled_controls = 0usize;
-    let mut global_control: Option<(String, String)> = None;
-    let mut admission_control: Option<(String, String)> = None;
-    let mut work_controls: std::collections::HashMap<String, (String, String)> =
-        std::collections::HashMap::new();
-    let mut persona_controls: std::collections::HashMap<String, (String, String)> =
-        std::collections::HashMap::new();
-    {
-        let mut stmt = database.prepare(
-            "SELECT scope, state, COALESCE(reason, '')
-             FROM controls
-             WHERE state IN ('paused', 'canceled') AND scope NOT LIKE 'job:%'
-             ORDER BY scope",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (scope, state, reason_raw) = row?;
-            let reason = reason_raw.trim().to_owned();
-            if state == "canceled" {
-                canceled_controls += 1;
-            } else {
-                paused_controls += 1;
-            }
-            if scope == "global" {
-                global_control = Some((state, reason));
-            } else if scope == "admission" {
-                admission_control = Some((state, reason));
-            } else if let Some(wid) = scope.strip_prefix("work:") {
-                if !wid.is_empty() {
-                    work_controls.insert(wid.to_owned(), (state, reason));
-                }
-            } else if let Some(pid) = scope.strip_prefix("persona:") {
-                if !pid.is_empty() {
-                    persona_controls.insert(pid.to_owned(), (state, reason));
-                }
-            }
-        }
-    }
-
-    let mut personas: Vec<(String, String, bool)> = Vec::new();
-    {
-        let mut stmt = database.prepare(
-            "SELECT h.id,
-                    COALESCE(NULLIF(json_extract(CAST(o.bytes AS TEXT),'$.label'),''), h.id),
-                    CASE
-                        WHEN COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.lifecycle'),'') = 'retired'
-                          OR COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.retired'), 0) = 1
-                        THEN 1 ELSE 0
-                    END
-             FROM heads h JOIN objects o ON o.digest=h.digest
-             WHERE h.kind='persona'
-             ORDER BY 2 COLLATE NOCASE, h.id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)? != 0,
-            ))
-        })?;
-        for row in rows {
-            personas.push(row?);
-        }
-    }
-
-    let mut open_works: std::collections::HashSet<String> = std::collections::HashSet::new();
-    {
-        let mut stmt = database.prepare(
-            "SELECT h.id
-             FROM heads h JOIN objects o ON o.digest=h.digest
-             WHERE h.kind='work'
-               AND COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.phase'),'open') != 'dissolved'",
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            let wid = row?;
-            if !wid.is_empty() {
-                open_works.insert(wid);
-            }
-        }
-    }
-
-    let mut has_open_part: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut persona_active_works: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    let mut work_active_members: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    if !open_works.is_empty() {
-        let mut stmt = database.prepare(
-            "SELECT o.bytes
-             FROM heads h JOIN objects o ON o.digest=h.digest
-             WHERE h.kind='participation'",
-        )?;
-        let rows = stmt.query_map([], |row| match row.get_ref(0)? {
-            rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => {
-                Ok(b.to_vec())
-            }
-            _ => Ok(Vec::new()),
-        })?;
-        for row in rows {
-            let bytes = row?;
-            let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
-            let pid = body["persona"].as_str().unwrap_or("");
-            let wid = body["work"].as_str().unwrap_or("");
-            if pid.is_empty() || wid.is_empty() || !open_works.contains(wid) {
-                continue;
-            }
-            has_open_part.insert(pid.to_owned());
-            let closed = body["closed_by_activity"].is_string()
-                || body["closed_by_activity"].is_object();
-            let departed = body["departure"].is_string() || body["departure"].is_object();
-            let declined = body["declined"] == true;
-            if closed || departed || declined {
-                continue;
-            }
-            let stopped = matches!(
-                body["continuation"]["kind"].as_str(),
-                Some("stop" | "stopped")
-            ) && body["pending_resume"].is_null();
-            if stopped {
-                continue;
-            }
-            let p_works = persona_active_works.entry(pid.to_owned()).or_default();
-            if !p_works.iter().any(|w| w == wid) {
-                p_works.push(wid.to_owned());
-            }
-            let w_members = work_active_members.entry(wid.to_owned()).or_default();
-            if !w_members.iter().any(|p| p == pid) {
-                w_members.push(pid.to_owned());
-            }
-        }
-    }
-
-    fn pick_better_hold<'a>(
-        current: Option<(u8, u8, &'a str, &'a str)>,
-        scope_rank: u8,
-        state: &'a str,
-        reason: &'a str,
-    ) -> Option<(u8, u8, &'a str, &'a str)> {
-        let severity_rank = if state == "canceled" { 0 } else { 1 };
-        let candidate = (severity_rank, scope_rank, state, reason);
-        match current {
-            None => Some(candidate),
-            Some(prev) if (candidate.0, candidate.1) < (prev.0, prev.1) => Some(candidate),
-            Some(prev) => Some(prev),
-        }
-    }
-
-    let mut active_personas = 0usize;
-    let mut paused_personas = 0usize;
-    let mut canceled_personas = 0usize;
-    let mut paused_names: Vec<String> = Vec::new();
-    let mut canceled_names: Vec<String> = Vec::new();
-    let mut persona_state: std::collections::HashMap<String, &'static str> =
-        std::collections::HashMap::new();
-    let mut primary_paused_reason: Option<String> = global_control
-        .as_ref()
-        .filter(|(st, r)| st == "paused" && !r.is_empty())
-        .map(|(_, r)| r.clone())
-        .or_else(|| {
-            admission_control
-                .as_ref()
-                .filter(|(st, r)| st == "paused" && !r.is_empty())
-                .map(|(_, r)| r.clone())
-        });
-    let mut primary_canceled_reason: Option<String> = global_control
-        .as_ref()
-        .filter(|(st, r)| st == "canceled" && !r.is_empty())
-        .map(|(_, r)| r.clone())
-        .or_else(|| {
-            admission_control
-                .as_ref()
-                .filter(|(st, r)| st == "canceled" && !r.is_empty())
-                .map(|(_, r)| r.clone())
-        });
-
-    for (pid, label, retired) in &personas {
-        if *retired {
-            continue;
-        }
-        active_personas += 1;
-        let active_works = persona_active_works
-            .get(pid.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        if has_open_part.contains(pid.as_str()) && active_works.is_empty() {
-            continue;
-        }
-        let mut best: Option<(u8, u8, &str, &str)> = None;
-        if let Some((state, reason)) = persona_controls.get(pid.as_str()) {
-            best = pick_better_hold(best, 0, state.as_str(), reason.as_str());
-        }
-        for wid in active_works {
-            if let Some((state, reason)) = work_controls.get(wid.as_str()) {
-                best = pick_better_hold(best, 1, state.as_str(), reason.as_str());
-            }
-        }
-        if let Some((state, reason)) = global_control.as_ref() {
-            best = pick_better_hold(best, 2, state.as_str(), reason.as_str());
-        }
-        if let Some((state, reason)) = admission_control.as_ref() {
-            best = pick_better_hold(best, 3, state.as_str(), reason.as_str());
-        }
-        if let Some((_, _, state, reason)) = best {
-            if state == "canceled" {
-                canceled_personas += 1;
-                canceled_names.push(label.clone());
-                persona_state.insert(pid.clone(), "canceled");
-                if primary_canceled_reason.is_none() && !reason.is_empty() {
-                    primary_canceled_reason = Some(reason.to_owned());
-                }
-            } else {
-                paused_personas += 1;
-                paused_names.push(label.clone());
-                persona_state.insert(pid.clone(), "paused");
-                if primary_paused_reason.is_none() && !reason.is_empty() {
-                    primary_paused_reason = Some(reason.to_owned());
-                }
-            }
-        }
-    }
-
-    let mut paused_works = 0usize;
-    let mut canceled_works = 0usize;
-    for wid in &open_works {
-        let mut best: Option<(u8, u8, &str, &str)> = None;
-        if let Some((state, reason)) = work_controls.get(wid.as_str()) {
-            best = pick_better_hold(best, 1, state.as_str(), reason.as_str());
-        }
-        if let Some((state, reason)) = global_control.as_ref() {
-            best = pick_better_hold(best, 2, state.as_str(), reason.as_str());
-        }
-        if let Some((state, reason)) = admission_control.as_ref() {
-            best = pick_better_hold(best, 3, state.as_str(), reason.as_str());
-        }
-        let work_hold = if let Some((_, _, state, _)) = best {
-            Some(state)
-        } else if let Some(members) = work_active_members.get(wid.as_str()).filter(|m| !m.is_empty())
-        {
-            let mut all_held = true;
-            let mut any_paused = false;
-            let mut any_canceled = false;
-            for member in members {
-                match persona_state.get(member.as_str()).copied() {
-                    Some("paused") => any_paused = true,
-                    Some("canceled") => any_canceled = true,
-                    _ => {
-                        all_held = false;
-                        break;
-                    }
-                }
-            }
-            if all_held && any_paused {
-                Some("paused")
-            } else if all_held && any_canceled {
-                Some("canceled")
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(state) = work_hold {
-            if state == "canceled" {
-                canceled_works += 1;
-            } else {
-                paused_works += 1;
-            }
-        }
-    }
-
-    let global_state = global_control.map(|(st, _)| st);
-    let admission_state = admission_control.map(|(st, _)| st);
-    let workspace_canceled = global_state.as_deref() == Some("canceled")
-        || admission_state.as_deref() == Some("canceled")
-        || (active_personas > 0 && canceled_personas == active_personas);
-    let workspace_paused = !workspace_canceled
-        && (global_state.as_deref() == Some("paused")
-            || admission_state.as_deref() == Some("paused")
-            || (active_personas > 0
-                && paused_personas + canceled_personas == active_personas
-                && paused_personas > 0));
-
-    Ok(WorkspacePauseDetail {
-        active_personas,
-        paused_personas,
-        canceled_personas,
-        paused_works,
-        canceled_works,
-        paused_controls,
-        canceled_controls,
-        global_state,
-        admission_state,
-        workspace_paused,
-        workspace_canceled,
-        paused_names,
-        canceled_names,
-        primary_paused_reason,
-        primary_canceled_reason,
-        resolved_from_db: true,
-    })
-}
-
-fn resolve_workspace_pause_detail(
-    entry: &SavedWorkspace,
-    library_gen: u64,
-) -> WorkspacePauseDetail {
-    if entry.paused_controls == 0 && entry.canceled_controls == 0 {
-        return WorkspacePauseDetail::default();
-    }
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<(PathBuf, u64, usize, usize), WorkspacePauseDetail>,
-        >,
-    > = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let key = (
-        entry.path.clone(),
-        library_gen,
-        entry.paused_controls,
-        entry.canceled_controls,
-    );
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(&key) {
-            return hit.clone();
-        }
-    }
-    let resolved = query_workspace_pause_detail(&entry.path).unwrap_or_else(|_| {
-        WorkspacePauseDetail::fallback(entry.paused_controls, entry.canceled_controls)
-    });
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() > 256 {
-            guard.retain(|k, _| k.1 == library_gen);
-        }
-        guard.insert(key, resolved.clone());
-    }
-    resolved
-}
-
 #[derive(Default)]
 struct TileAction {
     open: bool,
@@ -3012,7 +2884,6 @@ fn workspace_tile(
     saved_idx: usize,
     tile_h: f32,
     is_cursor: bool,
-    library_gen: u64,
 ) -> TileAction {
     let root = &entry.path;
     let name = entry.display_title.as_str();
@@ -3065,14 +2936,14 @@ fn workspace_tile(
     let pressed = response.is_pointer_button_down_on();
     let painter = ui_ref.painter();
 
-    // Subtle elevation shadow in both Graphite Dark and Paper Light that deepens on hover/focus.
+    // Subtle warm espresso-obsidian elevation shadow in Graphite Dark & warm lift in Paper Light.
     let shadow = if active && !pressed {
         egui::Shadow {
             offset: [0, 4],
             blur: if dark { 16 } else { 14 },
             spread: 0,
             color: if dark {
-                Color32::from_rgba_unmultiplied(4, 5, 8, 92)
+                Color32::from_rgba_unmultiplied(12, 10, 8, 102)
             } else {
                 Color32::from_rgba_unmultiplied(28, 25, 22, 24)
             },
@@ -3082,7 +2953,7 @@ fn workspace_tile(
             offset: [0, 2],
             blur: 10,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(4, 5, 8, 56),
+            color: Color32::from_rgba_unmultiplied(12, 10, 8, 62),
         }
     } else {
         p.shadow()
@@ -3091,24 +2962,28 @@ fn workspace_tile(
         shadow.as_shape(r, egui::CornerRadius::same(10)),
     ));
 
-    let fill = if pressed {
-        p.panel
-            .lerp_to_gamma(surface_hue, if dark { 0.10_f32 } else { 0.06_f32 })
-    } else if active {
-        if dark {
-            p.panel
-                .lerp_to_gamma(p.hover, 0.55_f32)
-                .lerp_to_gamma(accent, 0.04_f32)
-        } else {
-            p.panel.lerp_to_gamma(accent_ink, 0.032_f32)
-        }
+    let base_glass = if dark {
+        p.panel.lerp_to_gamma(Color32::from_rgb(35, 31, 28), 0.38_f32)
     } else {
         p.panel
     };
-
-    let border_stroke = if response.has_focus() || is_cursor {
-        Stroke::new(1.5_f32, p.accent)
+    let fill = if pressed {
+        base_glass
+            .lerp_to_gamma(surface_hue, if dark { 0.11_f32 } else { 0.06_f32 })
     } else if active {
+        if dark {
+            base_glass
+                .lerp_to_gamma(p.hover, 0.45_f32)
+                .lerp_to_gamma(accent, 0.055_f32)
+        } else {
+            base_glass.lerp_to_gamma(accent_ink, 0.032_f32)
+        }
+    } else {
+        base_glass
+    };
+
+    let focus_border = response.has_focus() || is_cursor;
+    let border_stroke = if active {
         Stroke::new(
             1.35_f32,
             accent_ink.lerp_to_gamma(accent, if dark { 0.25_f32 } else { 0.15_f32 }),
@@ -3147,12 +3022,14 @@ fn workspace_tile(
         }
     }
 
-    // Data-proportional top spectrum bar (6% floor, calm hairline for 0-turn studios).
+    // Data-proportional top spectrum bar inset 2.5px from outer border so focus/hover strokes
+    // never collide visually with a persona's lavender/violet spectrum hairline.
     if r.width() > 28.0_f32 {
-        let hairline_h = if active { 3.0_f32 } else { 2.5_f32 };
+        let hairline_h = if active { 2.8_f32 } else { 2.4_f32 };
+        let hairline_y = r.top() + 2.5_f32;
         let hairline_rect = Rect::from_min_max(
-            Pos2::new(r.left() + 10.0_f32, r.top() + 1.0_f32),
-            Pos2::new(r.right() - 10.0_f32, r.top() + 1.0_f32 + hairline_h),
+            Pos2::new(r.left() + 12.0_f32, hairline_y),
+            Pos2::new(r.right() - 12.0_f32, hairline_y + hairline_h),
         );
         paint_spectrum_bar(
             painter,
@@ -3163,9 +3040,24 @@ fn workspace_tile(
             dark,
             active,
         );
+        painter.line_segment(
+            [
+                Pos2::new(r.left() + 10.0_f32, hairline_y + hairline_h + 1.2_f32),
+                Pos2::new(r.right() - 10.0_f32, hairline_y + hairline_h + 1.2_f32),
+            ],
+            Stroke::new(1.0_f32, p.specular),
+        );
     }
 
     painter.rect_stroke(r, 10, border_stroke, egui::StrokeKind::Inside);
+    if focus_border {
+        painter.rect_stroke(
+            r.expand(1.5_f32),
+            11.5_f32,
+            Stroke::new(1.25_f32, accent_ink.gamma_multiply(0.85_f32)),
+            egui::StrokeKind::Outside,
+        );
+    }
 
     let pad_x = 16.0_f32;
     let inner_left = r.left() + pad_x;
@@ -3181,29 +3073,35 @@ fn workspace_tile(
         )
     };
 
-    // Row 1: Quiet recency/route, split status pills,
-    // and hover-revealed `Open ↗` affordance.
-    let row1_cy = r.top() + 21.0_f32;
-    let mut right_edge = inner_right;
-
-    // Reveal `Open ↗` only on hover/focus/cursor.
+    // Row 1: Quiet recency/route, split status pills, and a FIXED-SLOT `Open ↗` affordance
+    // so hovering a card NEVER shifts or evicts status pills.
+    let row1_cy = r.top() + 22.0_f32;
+    let compact_open_slot = inner_w < 330.0_f32;
+    let open_fill = p
+        .panel
+        .lerp_to_gamma(surface_hue, if dark { 0.22_f32 } else { 0.11_f32 });
+    let open_ink = p.ink_on(accent, open_fill);
+    let open_label = if compact_open_slot { "↗" } else { "Open ↗" };
+    let open_g = egui::WidgetText::from(
+        design::semibold(open_label, if compact_open_slot { 11.5_f32 } else { 11.0_f32 })
+            .color(open_ink),
+    )
+    .into_galley(
+        ui_ref,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let open_slot_w = if compact_open_slot {
+        24.0_f32
+    } else {
+        (open_g.size().x + 14.0_f32).ceil()
+    };
+    let open_rect = Rect::from_center_size(
+        Pos2::new(inner_right - open_slot_w * 0.5_f32, row1_cy),
+        egui::vec2(open_slot_w, 20.0_f32),
+    );
     if active {
-        let open_fill = p
-            .panel
-            .lerp_to_gamma(surface_hue, if dark { 0.22_f32 } else { 0.11_f32 });
-        let open_ink = p.ink_on(accent, open_fill);
-        let open_g = egui::WidgetText::from(design::semibold("Open ↗", 11.0_f32).color(open_ink))
-            .into_galley(
-                ui_ref,
-                Some(egui::TextWrapMode::Extend),
-                f32::INFINITY,
-                egui::TextStyle::Body,
-            );
-        let pill_w = (open_g.size().x + 14.0_f32).ceil();
-        let open_rect = Rect::from_center_size(
-            Pos2::new(right_edge - pill_w * 0.5_f32, row1_cy),
-            egui::vec2(pill_w, 20.0_f32),
-        );
         let open_stroke = if dark {
             accent.gamma_multiply(0.45_f32)
         } else {
@@ -3219,16 +3117,39 @@ fn workspace_tile(
         let ow = open_g.size().x;
         let oh = open_g.size().y;
         painter.galley(
-            Pos2::new(open_rect.center().x - ow * 0.5_f32, open_rect.center().y - oh * 0.5_f32),
+            Pos2::new(
+                open_rect.center().x - ow * 0.5_f32,
+                open_rect.center().y - oh * 0.5_f32,
+            ),
             open_g,
             open_ink,
         );
-        right_edge = open_rect.left() - 6.0_f32;
+    } else {
+        let rest_col = p.muted.gamma_multiply(if dark { 0.48_f32 } else { 0.68_f32 });
+        let rest_g = egui::WidgetText::from(design::medium("↗", 11.5_f32).color(rest_col))
+            .into_galley(
+                ui_ref,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
+            );
+        let rw = rest_g.size().x;
+        let rh = rest_g.size().y;
+        let rest_x = if compact_open_slot {
+            open_rect.center().x - rw * 0.5_f32
+        } else {
+            open_rect.right() - rw - 4.0_f32
+        };
+        painter.galley(
+            Pos2::new(rest_x, open_rect.center().y - rh * 0.5_f32),
+            rest_g,
+            rest_col,
+        );
     }
+    let mut right_edge = open_rect.left() - 6.0_f32;
 
-    // Resolve per-persona & workspace-level pause/cancel counts (never show `1 paused` when
-    // global pause holds all personas).
-    let pause_detail = resolve_workspace_pause_detail(entry, library_gen);
+    // Pre-resolved on the background scanner thread (zero UI-thread SQLite).
+    let pause_detail = &entry.pause_detail;
     let canceled_text = pause_detail.canceled_pill_text();
     let paused_text = pause_detail.paused_pill_text();
 
@@ -3239,7 +3160,7 @@ fn workspace_tile(
 
     // Place highest-priority `• N awaiting you` first (right-to-left) so hover `Open ↗` or
     // paused badges never crowd out open human requests.
-    if entry.open_human_requests > 0 && right_edge > inner_left + 92.0_f32 {
+    if entry.open_human_requests > 0 && right_edge > inner_left + 64.0_f32 {
         let attn_text = format!("{} awaiting you", entry.open_human_requests);
         let attn_fill = p.wash(p.amber);
         let attn_ink = p.ink_on(p.amber, attn_fill);
@@ -3253,7 +3174,7 @@ fn workspace_tile(
             egui::TextStyle::Body,
         );
         let pill_w = (attn_g.size().x + 21.0_f32).ceil();
-        if right_edge - pill_w > inner_left + 68.0_f32 {
+        if right_edge - pill_w > inner_left + 50.0_f32 {
             let pill_rect = Rect::from_center_size(
                 Pos2::new(right_edge - pill_w * 0.5_f32, row1_cy),
                 egui::vec2(pill_w, 19.0_f32),
@@ -3281,7 +3202,7 @@ fn workspace_tile(
 
     // Distinct coral `• N canceled` / `• Canceled` pill matching affected personas.
     if let Some(ref label) = canceled_text {
-        if right_edge > inner_left + 104.0_f32 {
+        if right_edge > inner_left + 72.0_f32 {
             let canceled_fill = p.wash(p.coral);
             let canceled_ink = p.ink_on(p.coral, canceled_fill);
             let canceled_g = egui::WidgetText::from(
@@ -3297,7 +3218,7 @@ fn workspace_tile(
                 egui::TextStyle::Body,
             );
             let pill_w = (canceled_g.size().x + 21.0_f32).ceil();
-            if right_edge - pill_w > inner_left + 78.0_f32 {
+            if right_edge - pill_w > inner_left + 54.0_f32 {
                 let pill_rect = Rect::from_center_size(
                     Pos2::new(right_edge - pill_w * 0.5_f32, row1_cy),
                     egui::vec2(pill_w, 19.0_f32),
@@ -3325,7 +3246,7 @@ fn workspace_tile(
 
     // Muted `• N paused` / `• Paused` pill matching affected personas (consistent with Stage & Pulse).
     if let Some(ref label) = paused_text {
-        if right_edge > inner_left + 104.0_f32 {
+        if right_edge > inner_left + 72.0_f32 {
             let paused_fill = p.header;
             let paused_ink = p.ink_on(p.muted, paused_fill);
             let paused_border = p
@@ -3344,7 +3265,7 @@ fn workspace_tile(
                 egui::TextStyle::Body,
             );
             let pill_w = (paused_g.size().x + 21.0_f32).ceil();
-            if right_edge - pill_w > inner_left + 78.0_f32 {
+            if right_edge - pill_w > inner_left + 54.0_f32 {
                 let pill_rect = Rect::from_center_size(
                     Pos2::new(right_edge - pill_w * 0.5_f32, row1_cy),
                     egui::vec2(pill_w, 19.0_f32),
@@ -3393,11 +3314,11 @@ fn workspace_tile(
         p.muted,
     );
 
-    let divider_y = r.bottom() - 42.0_f32;
+    let divider_y = r.bottom() - 44.0_f32;
 
-    // Row 2: Workspace title with middle-elision for long folder slugs so duplicate prefixes stay distinct.
+    // Row 2: Workspace title with real `Instrument Serif` (23pt >= 22pt threshold) and middle-elision for long slugs.
     let title_y = r.top() + 38.0_f32;
-    let title_galley = fit_title_label(ui_ref, name, inner_w, 21.5_f32, p.text);
+    let title_galley = fit_title_label(ui_ref, name, inner_w, 23.0_f32, p.text);
     let title_h = title_galley.size().y;
     let body_clip = painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_min_max(
         Pos2::new(inner_left, r.top() + 34.0_f32),
@@ -3421,20 +3342,44 @@ fn workspace_tile(
         }
     }
 
-    // Optional Row 3b: Crisp upright 1-line active brief preview when a studio has issued work.
+    // Optional Row 3b: Crisp upright 1-line active brief preview (distinguishing Evening Tea).
     if let Some(brief) = entry.active_brief.as_deref() {
-        let brief_y = content_bottom + 5.0_f32;
+        let brief_y = content_bottom + 4.0_f32;
         if brief_y + 16.0_f32 < divider_y - 22.0_f32 {
-            let brief_galley = galley(
-                RichText::new(brief).size(12.5_f32).color(p.muted),
-                inner_w,
-            );
+            let brief_galley = if entry.active_brief_is_social {
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap = egui::text::TextWrapping::truncate_at_width(inner_w);
+                job.append(
+                    "Evening Tea · ",
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::new(11.5_f32, theme::font_semibold()),
+                        color: p.ink_on(p.teal, fill),
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    brief,
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(12.5_f32),
+                        color: p.muted,
+                        ..Default::default()
+                    },
+                );
+                painter.layout_job(job)
+            } else {
+                galley(
+                    RichText::new(brief).size(12.5_f32).color(p.muted),
+                    inner_w,
+                )
+            };
             content_bottom = brief_y + brief_galley.size().y;
             body_clip.galley(Pos2::new(inner_left, brief_y), brief_galley, p.muted);
         }
     }
 
-    // Row 4: Merged single-LayoutJob telemetry strip (1 galley instead of 5 per card).
+    // Row 4: Merged single-LayoutJob telemetry strip (clean spacing + colored dots, zero `· •` stutter).
     let telemetry_cy = ((content_bottom + divider_y) * 0.5_f32)
         .max(content_bottom + 10.0_f32)
         .min(divider_y - 11.0_f32);
@@ -3444,7 +3389,7 @@ fn workspace_tile(
         |job: &mut egui::text::LayoutJob, idx: usize, label: &str, hue: Color32, is_active: bool| {
             if idx > 0 {
                 job.append(
-                    "  ·  ",
+                    "   ",
                     0.0_f32,
                     egui::TextFormat {
                         font_id: FontId::proportional(11.0_f32),
@@ -3516,10 +3461,10 @@ fn workspace_tile(
         );
     }
 
-    // Row 5: Color-tinted bordered persona identity pills (20px crystal + 12pt calibrated chip_ink).
-    let chip_cy = r.bottom() - 21.0_f32;
-    let chip_h = 26.0_f32;
-    let crystal_d = 20.0_f32;
+    // Row 5: Color-tinted bordered persona medallion pills (23px Compact-LOD crystal + warm amber `E{epoch}`).
+    let chip_cy = r.bottom() - 22.0_f32;
+    let chip_h = 28.0_f32;
+    let crystal_d = 23.0_f32;
     if entry.people.is_empty() {
         let empty_galley = galley(
             RichText::new("Ready for personas").size(12.0_f32).color(p.muted),
@@ -3543,7 +3488,7 @@ fn workspace_tile(
                 0.0_f32
             };
             let avail_for_chip = max_right - x - overflow_reserve;
-            if shown > 0 && avail_for_chip < 68.0_f32 {
+            if shown > 0 && avail_for_chip < 72.0_f32 {
                 break;
             }
             let color = neural::persona_color(&person.id);
@@ -3553,19 +3498,38 @@ fn workspace_tile(
                 .lerp_to_gamma(chip_tint, if dark { 0.17_f32 } else { 0.085_f32 });
             let chip_ink = p.ink_on(color, chip_fill);
             let max_text_w = if remaining_after == 0 {
-                (avail_for_chip - 36.0_f32).max(1.0_f32)
+                (avail_for_chip - 40.0_f32).max(1.0_f32)
             } else if shown == 0 {
-                let fair_cap = ((inner_w - 48.0_f32) * 0.50_f32).clamp(90.0_f32, 160.0_f32);
-                (avail_for_chip - 36.0_f32).clamp(1.0_f32, fair_cap)
+                let fair_cap = ((inner_w - 48.0_f32) * 0.52_f32).clamp(92.0_f32, 168.0_f32);
+                (avail_for_chip - 40.0_f32).clamp(1.0_f32, fair_cap)
             } else {
-                let fair_cap = ((inner_w - 48.0_f32) * 0.42_f32).clamp(80.0_f32, 134.0_f32);
-                (avail_for_chip - 36.0_f32).clamp(1.0_f32, fair_cap)
+                let fair_cap = ((inner_w - 48.0_f32) * 0.44_f32).clamp(82.0_f32, 140.0_f32);
+                (avail_for_chip - 40.0_f32).clamp(1.0_f32, fair_cap)
             };
-            let label_galley = galley(
-                design::medium(person.label.as_str(), 12.0_f32).color(chip_ink),
-                max_text_w,
+            let mut label_job = egui::text::LayoutJob::default();
+            label_job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+            label_job.append(
+                person.label.as_str(),
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: FontId::new(12.0_f32, theme::font_medium()),
+                    color: chip_ink,
+                    ..Default::default()
+                },
             );
-            let chip_w = (36.0_f32 + label_galley.size().x).min((max_right - x).max(1.0_f32));
+            if person.epoch > 1 {
+                label_job.append(
+                    &format!(" E{}", person.epoch),
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::monospace(10.0_f32),
+                        color: p.ink_on(p.amber, chip_fill),
+                        ..Default::default()
+                    },
+                );
+            }
+            let label_galley = painter.layout_job(label_job);
+            let chip_w = (40.0_f32 + label_galley.size().x).min((max_right - x).max(1.0_f32));
             if shown > 0 && x + chip_w + overflow_reserve > max_right {
                 break;
             }
@@ -3576,21 +3540,43 @@ fn workspace_tile(
             let chip_border = if dark {
                 color.gamma_multiply(0.38_f32)
             } else {
-                chip_ink.gamma_multiply(0.42_f32)
+                chip_ink.gamma_multiply(0.74_f32)
             };
             painter.rect(
                 chip_rect,
-                7,
+                8,
                 chip_fill,
                 Stroke::new(1.0_f32, chip_border),
                 egui::StrokeKind::Inside,
             );
             let mark = Rect::from_center_size(
-                Pos2::new(chip_rect.left() + 13.0_f32, chip_cy),
+                Pos2::new(chip_rect.left() + 14.5_f32, chip_cy),
                 Vec2::splat(crystal_d),
+            );
+            let medallion_bg = if dark {
+                p.plinth
+                    .lerp_to_gamma(Color32::from_rgb(20, 18, 16), 0.45_f32)
+            } else {
+                p.panel
+            };
+            painter.circle_filled(mark.center(), crystal_d * 0.50_f32, medallion_bg);
+            painter.circle_stroke(
+                mark.center(),
+                crystal_d * 0.50_f32,
+                Stroke::new(
+                    0.85_f32,
+                    if dark {
+                        color.gamma_multiply(0.38_f32)
+                    } else {
+                        chip_ink.gamma_multiply(0.74_f32)
+                    },
+                ),
             );
             let mut spec = design::PersonaSigilSpec::seeded(&person.id);
             spec.epoch = person.epoch;
+            spec.inclinations = person.inclinations;
+            spec.vad = person.vad;
+            spec.contextual = person.vad.is_some();
             design::persona_sigil(ui_ref, mark, &person.label, color, &spec);
             let label_h = label_galley.size().y;
             let chip_clip = painter.with_clip_rect(
@@ -3599,7 +3585,7 @@ fn workspace_tile(
                     .intersect(chip_rect.shrink2(egui::vec2(2.0_f32, 0.0_f32))),
             );
             chip_clip.galley(
-                Pos2::new(chip_rect.left() + 27.0_f32, chip_cy - label_h * 0.5_f32),
+                Pos2::new(chip_rect.left() + 30.0_f32, chip_cy - label_h * 0.5_f32),
                 label_galley,
                 chip_ink,
             );
@@ -3821,9 +3807,9 @@ fn workspace_tile(
                     .map(|person| {
                         let mut s = person.label.clone();
                         if person.epoch > 1 && person.accepted_turns > 0 {
-                            s.push_str(&format!(" (e{}, {}t)", person.epoch, person.accepted_turns));
+                            s.push_str(&format!(" (E{}, {}t)", person.epoch, person.accepted_turns));
                         } else if person.epoch > 1 {
-                            s.push_str(&format!(" (e{})", person.epoch));
+                            s.push_str(&format!(" (E{})", person.epoch));
                         } else if person.accepted_turns > 0 {
                             s.push_str(&format!(" ({}t)", person.accepted_turns));
                         }
@@ -3932,7 +3918,7 @@ fn top_bar_button_stroke(p: theme::Palette, dark: bool) -> Stroke {
     if dark {
         Stroke::new(0.8_f32, p.border)
     } else {
-        Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.muted, 0.25_f32))
+        Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.muted, 0.55_f32))
     }
 }
 
@@ -3941,6 +3927,6 @@ fn top_bar_action(label: &str, p: theme::Palette, dark: bool) -> egui::Button<'_
         .fill(p.field)
         .stroke(top_bar_button_stroke(p, dark))
         .corner_radius(7)
-        .min_size(egui::vec2(0.0_f32, 24.0_f32))
+        .min_size(egui::vec2(0.0_f32, 26.0_f32))
         .wrap_mode(egui::TextWrapMode::Extend)
 }

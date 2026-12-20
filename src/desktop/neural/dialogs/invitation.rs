@@ -21,22 +21,33 @@ pub(super) enum PersonaAvailability {
     Idle,
     OnWork,
     Busy,
+    Paused,
 }
 
 impl PersonaAvailability {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Idle => "Idle",
-            Self::OnWork => "On work",
-            Self::Busy => "Busy",
+            Self::Idle => "Quiet",
+            Self::OnWork => "Active",
+            Self::Busy => "Active turn",
+            Self::Paused => "Paused",
+        }
+    }
+
+    pub(super) fn prefix_glyph(self) -> &'static str {
+        match self {
+            Self::Idle => "☾",
+            Self::OnWork | Self::Busy => "●",
+            Self::Paused => "⏸",
         }
     }
 
     pub(super) fn detail(self) -> &'static str {
         match self {
-            Self::Idle => "Idle — available now",
-            Self::OnWork => "On open work",
-            Self::Busy => "Busy — active turn in progress",
+            Self::Idle => "Quiet — undisturbed and available now",
+            Self::OnWork => "Active on open work",
+            Self::Busy => "Active turn in progress",
+            Self::Paused => "Paused — scheduling is currently on hold",
         }
     }
 
@@ -45,8 +56,19 @@ impl PersonaAvailability {
             Self::Idle => theme::GREEN,
             Self::OnWork => p.amber,
             Self::Busy => TEAL,
+            Self::Paused => theme::CORAL,
         }
     }
+}
+
+fn is_persona_paused(app: &App, id: &str) -> bool {
+    let persona_scope = format!("persona:{id}");
+    app.records("controls").iter().any(|c| {
+        let scope = s(c, "scope");
+        let state = s(c, "state");
+        matches!(state, "paused" | "canceled")
+            && (matches!(scope, "global" | "admission") || scope == persona_scope)
+    })
 }
 
 fn is_work_open(app: &App, work: &str) -> bool {
@@ -87,6 +109,9 @@ pub(super) fn persona_availability(app: &App, id: &str) -> PersonaAvailability {
     });
     if has_worker || has_active_call || has_active_effect {
         return PersonaAvailability::Busy;
+    }
+    if is_persona_paused(app, id) {
+        return PersonaAvailability::Paused;
     }
 
     let parts = app.records("participation");
@@ -157,8 +182,6 @@ pub(super) fn persona_select_chip(
     let gap_sig = 8.0_f32;
     let gap_ind = 8.0_f32;
     let ind_size = 13.0_f32;
-    let dot_r = 2.6_f32;
-    let dot_slot = dot_r * 2.0_f32 + 5.0_f32;
     let line_gap = 1.0_f32;
 
     let epoch_galley = if epoch > 0 {
@@ -183,14 +206,15 @@ pub(super) fn persona_select_chip(
     let epoch_slot = epoch_galley
         .as_ref()
         .map_or(0.0_f32, |g| g.size().x + 6.0_f32);
-    let status_galley = egui::WidgetText::from(RichText::new(avail.label()).size(10.5_f32))
+    let status_text = format!("{} {}", avail.prefix_glyph(), avail.label());
+    let status_galley = egui::WidgetText::from(RichText::new(&status_text).size(10.5_f32))
         .into_galley(
             ui,
             Some(egui::TextWrapMode::Extend),
             f32::INFINITY,
             egui::FontSelection::Default,
         );
-    let status_row_w = dot_slot + status_galley.size().x;
+    let status_row_w = status_galley.size().x;
     let fixed_w = pad_l + sig_size + gap_sig + gap_ind + ind_size + pad_r;
     let max_text_w = (max_chip_w - fixed_w).max(44.0_f32);
     let max_name_w = (max_text_w - epoch_slot).max(36.0_f32);
@@ -295,17 +319,13 @@ pub(super) fn persona_select_chip(
             }
 
             let status_y = text_top + name_h + line_gap;
-            let status_h = status_galley.size().y;
-            ui.painter().circle_filled(
-                egui::pos2(text_x + dot_r, status_y + status_h * 0.5_f32),
-                dot_r,
-                dot_col,
-            );
-            ui.painter().galley(
-                egui::pos2(text_x + dot_slot, status_y),
-                status_galley,
-                status_col,
-            );
+            let status_fg = if avail == PersonaAvailability::Paused {
+                dot_col
+            } else {
+                status_col
+            };
+            ui.painter()
+                .galley(egui::pos2(text_x, status_y), status_galley, status_fg);
 
             let ind_rect = egui::Rect::from_center_size(
                 egui::pos2(rect.right() - pad_r - ind_size * 0.5_f32, rect.center().y),
@@ -602,6 +622,8 @@ impl Roster {
             .any(|&idx| !self.selected.contains(s(&all_personas[idx]["body"], "id")));
         let matched_count = self.matched.len();
 
+        let mode_tone = if social { TEAL } else { theme::ACCENT };
+        let dark = ui.visuals().dark_mode;
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0_f32;
@@ -626,31 +648,6 @@ impl Roster {
                         self.customized = true;
                     }
                 }
-                if matched_count >= 3
-                    && theme::ghost_btn(ui, "Trio")
-                        .on_hover_text("Select 3 personas, preferring idle colleagues")
-                        .clicked()
-                {
-                    self.pick_count(app, all_personas, 3);
-                }
-                if matched_count >= 2
-                    && theme::ghost_btn(ui, "Pair")
-                        .on_hover_text("Select 2 personas, preferring idle colleagues")
-                        .clicked()
-                {
-                    self.pick_count(app, all_personas, 2);
-                }
-                if matched_count >= 1
-                    && theme::ghost_btn(ui, "Solo")
-                        .on_hover_text("Select 1 persona, preferring an idle colleague")
-                        .clicked()
-                {
-                    self.pick_count(app, all_personas, 1);
-                }
-                if has_query && theme::ghost_btn(ui, "Show all").clicked() {
-                    self.query.clear();
-                    self.query_lower.clear();
-                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 7.0_f32;
                     form_label(ui, "Invite personas");
@@ -668,12 +665,95 @@ impl Roster {
                                     .color(p.muted_subtle()),
                             );
                         } else {
-                            modal_pill(ui, &self.count_pill, TEAL);
+                            modal_pill(ui, &self.count_pill, mode_tone);
                         }
                     }
                 });
             });
         });
+        if matched_count >= 2 || has_query {
+            ui.add_space(4.0_f32);
+            let pick_preset = |ui: &mut Ui, label: &str, count: usize, tip: &str| -> bool {
+                let active = !has_query && self.selected.len() == count;
+                let fill = if active {
+                    p.panel
+                        .lerp_to_gamma(mode_tone, if dark { 0.22_f32 } else { 0.13_f32 })
+                } else {
+                    p.field
+                };
+                let fg = if active {
+                    p.ink_on(mode_tone, fill)
+                } else {
+                    p.muted
+                };
+                let stroke = if active {
+                    Stroke::new(1.0_f32, p.border_for(mode_tone))
+                } else {
+                    Stroke::new(0.85_f32, p.hairline)
+                };
+                let text = if active {
+                    design::semibold(label, 11.5_f32).color(fg)
+                } else {
+                    design::medium(label, 11.5_f32).color(fg)
+                };
+                ui.add(
+                    egui::Button::new(text)
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(10)
+                        .min_size(egui::vec2(0.0_f32, 22.0_f32)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip)
+                .clicked()
+            };
+            let mut chosen_count: Option<usize> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                ui.label(
+                    RichText::new("Quick pick:")
+                        .size(11.5_f32)
+                        .color(p.muted_subtle()),
+                );
+                if matched_count >= 1
+                    && pick_preset(
+                        ui,
+                        "Solo",
+                        1,
+                        "Select 1 colleague, preferring an available peer",
+                    )
+                {
+                    chosen_count = Some(1);
+                }
+                if matched_count >= 2
+                    && pick_preset(
+                        ui,
+                        "Pair",
+                        2,
+                        "Select 2 colleagues, preferring available peers",
+                    )
+                {
+                    chosen_count = Some(2);
+                }
+                if matched_count >= 3
+                    && pick_preset(
+                        ui,
+                        "Trio",
+                        3,
+                        "Select 3 colleagues, preferring available peers",
+                    )
+                {
+                    chosen_count = Some(3);
+                }
+                if has_query && theme::ghost_btn(ui, "Show all").clicked() {
+                    self.query.clear();
+                    self.query_lower.clear();
+                }
+            });
+            if let Some(n) = chosen_count {
+                self.pick_count(app, all_personas, n);
+            }
+        }
         ui.add_space(6.0_f32);
 
         if self.matched.is_empty() {
@@ -712,6 +792,22 @@ impl Roster {
                 }
             }
         });
+
+        let uninvited = active_total.saturating_sub(self.selected.len());
+        if uninvited > 0 && !self.selected.is_empty() {
+            ui.add_space(5.0_f32);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{uninvited} undisturbed {} stay quiet in the studio until invited (0 compulsory calls).",
+                        if uninvited == 1 { "neighbor" } else { "neighbors" }
+                    ))
+                    .size(12.0_f32)
+                    .color(p.muted_subtle()),
+                )
+                .wrap(),
+            );
+        }
 
         if social && self.selected.len() == 1 {
             ui.add_space(6.0_f32);
@@ -799,6 +895,8 @@ impl Roster {
 pub(super) struct FooterState {
     pub action: &'static str,
     pub detail: &'static str,
+    pub primary_tone: Option<Color32>,
+    pub detail_is_held: bool,
     pub can_start: bool,
     pub eligible: bool,
     pub disabled_hover: Option<&'static str>,
@@ -906,9 +1004,9 @@ pub(super) fn show_body(
         ui.add(
             egui::Label::new(
                 RichText::new(if is_social {
-                    "An opening topic is optional. Each persona decides whether and how to join."
+                    "An opening topic is optional. Each invited colleague decides freely whether and how to join."
                 } else {
-                    "Describe the task or open question. Each persona chooses its approach, tools, and collaborators."
+                    "Describe the task or open question. Each invited colleague inspects the brief and chooses freely whether to join, along with their approach, tools, and collaborators."
                 })
                 .size(theme::SMALL_TEXT)
                 .color(p.muted),
@@ -939,7 +1037,25 @@ pub(super) fn show_body(
     if fresh {
         brief_resp.request_focus();
     }
-    sources.picker.show(ui, &mut sources.files);
+    if is_social {
+        let reveal_id = ui.id().with("evening-tea-attach-open");
+        let revealed = ui.ctx().data(|d| d.get_temp::<bool>(reveal_id).unwrap_or(false))
+            || !sources.files.is_empty()
+            || sources.picker.busy();
+        if revealed {
+            sources.picker.show(ui, &mut sources.files);
+        } else {
+            ui.add_space(3.0_f32);
+            if theme::ghost_btn(ui, "+ Attach a sketch or note…")
+                .on_hover_text("Optional: share a file or sketch at the tea table")
+                .clicked()
+            {
+                ui.ctx().data_mut(|d| d.insert_temp(reveal_id, true));
+            }
+        }
+    } else {
+        sources.picker.show(ui, &mut sources.files);
+    }
     ui.add_space(10.0_f32);
     design::divider_h(ui);
     ui.add_space(8.0_f32);
@@ -956,25 +1072,42 @@ pub(super) fn show_body(
         && matches!(app.runner_observation, RunnerObservation::Unobserved);
     let (action, detail) = if held {
         (
-            "Queue invitations",
-            "Scheduling is on hold. Saving the invitations keeps that control in effect.",
+            if is_social {
+                "Queue tea invitations"
+            } else {
+                "Queue brief invitations"
+            },
+            "Studio scheduling is paused — invitations will queue without waking anyone until you resume.",
         )
     } else if listening {
         (
-            "Send invitations",
+            if is_social {
+                "Pour tea"
+            } else {
+                "Send invitations"
+            },
             "The workspace is listening. Eligible invitees can respond as soon as they are free.",
         )
     } else if can_start {
         (
-            "Invite & run workspace",
+            if is_social {
+                "Pour tea & run"
+            } else {
+                "Invite & run workspace"
+            },
             "The workspace will follow eligible activity and incoming replies while Studio is open.",
         )
     } else {
         (
-            "Save invitations",
+            if is_social {
+                "Save tea invitations"
+            } else {
+                "Save invitations"
+            },
             "Invitations are saved to the activity. Run the workspace to follow all eligible work.",
         )
     };
+    let primary_tone = is_social.then_some(Color32::from_rgb(66, 154, 124));
     let eligible = !sources.picker.busy()
         && !roster.selected.is_empty()
         && (is_social || !brief.trim().is_empty());
@@ -991,6 +1124,8 @@ pub(super) fn show_body(
     FooterState {
         action,
         detail,
+        primary_tone,
+        detail_is_held: held,
         can_start,
         eligible,
         disabled_hover,

@@ -984,6 +984,17 @@ pub(super) fn show(
     let screen = ctx.content_rect();
     let tight = screen.width() < 420.0_f32 || screen.height() < 340.0_f32;
     let margin: i8 = if tight { 8 } else { 14 };
+    let elevated_scrim = if dark {
+        Color32::from_rgba_unmultiplied(7, 8, 11, 188)
+    } else {
+        Color32::from_rgba_unmultiplied(24, 21, 18, 86)
+    };
+    let modal_shadow = egui::Shadow {
+        offset: [0, 18],
+        blur: 44,
+        spread: 4,
+        color: Color32::from_black_alpha(if dark { 180 } else { 54 }),
+    };
     let modal = egui::Modal::new(egui::Id::new("stage-palette"))
         .area(
             egui::Modal::default_area(egui::Id::new("stage-palette-area")).anchor(
@@ -993,7 +1004,7 @@ pub(super) fn show(
                     if tight {
                         6.0_f32
                     } else {
-                        (screen.height() * 0.09_f32).clamp(10.0_f32, 84.0_f32)
+                        (screen.height() * 0.145_f32).clamp(116.0_f32, 164.0_f32)
                     },
                 ),
             ),
@@ -1001,25 +1012,50 @@ pub(super) fn show(
         .frame(
             egui::Frame::popup(&ctx.style())
                 .fill(p.panel)
-                .stroke(Stroke::new(1.0_f32, p.border))
-                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(1.0_f32, p.border_for(p.accent)))
+                .corner_radius(CornerRadius::same(11))
                 .inner_margin(egui::Margin::same(margin))
-                .shadow(p.elevated_shadow()),
+                .shadow(modal_shadow),
         )
-        .backdrop_color(p.backdrop_scrim())
+        .backdrop_color(elevated_scrim)
         .show(ctx, |ui| {
             let modal_w = (screen.width() - 2.0_f32 * f32::from(margin) - 16.0_f32)
-                .clamp(240.0_f32, 650.0_f32);
+                .clamp(240.0_f32, 616.0_f32);
             ui.set_width(modal_w);
             ui.spacing_mut().item_spacing.y = if tight { 5.0_f32 } else { 7.0_f32 };
 
-            // Precision Studio Palette Header
+            // Unified Studio Modal Header (display sans-serif matching Workspace Find 1:1)
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0_f32;
-                if tight {
-                    ui.label(design::semibold("Commands", 15.0_f32).color(p.text));
-                } else {
-                    ui.label(design::safe_display("Command & Jump", 22.0_f32, p.text));
+                ui.label(
+                    design::semibold(
+                        if tight { "Commands" } else { "Command & Jump" },
+                        if tight { 14.5_f32 } else { 16.0_f32 },
+                    )
+                    .color(p.text),
+                );
+                if !tight {
+                    if let Some(ws_leaf) = view
+                        .root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let slug_bg = p.field;
+                        egui::Frame::new()
+                            .fill(slug_bg)
+                            .stroke(Stroke::new(0.75_f32, p.hairline))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(clip(ws_leaf, 22))
+                                        .monospace()
+                                        .size(10.0_f32)
+                                        .color(p.muted),
+                                );
+                            });
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1032,7 +1068,7 @@ pub(super) fn show(
                     )
                     .fill(p.field)
                     .stroke(Stroke::new(0.75_f32, p.border))
-                    .corner_radius(CornerRadius::same(4))
+                    .corner_radius(CornerRadius::same(5))
                     .small();
                     if ui
                         .add(esc_btn)
@@ -1048,17 +1084,29 @@ pub(super) fn show(
                         } else {
                             "Ctrl+F"
                         };
-                        let find_btn = egui::Button::new(
-                            design::medium(format!("{find_key} Find"), 11.0_f32).color(p.muted),
-                        )
-                        .fill(p.field)
-                        .stroke(Stroke::new(0.75_f32, p.hairline))
-                        .corner_radius(CornerRadius::same(4))
-                        .small();
+                        let mut switch_job = egui::text::LayoutJob::default();
+                        switch_job.append(
+                            find_key,
+                            0.0_f32,
+                            egui::TextFormat::simple(FontId::monospace(10.0_f32), p.ink(p.accent)),
+                        );
+                        switch_job.append(
+                            " Find",
+                            0.0_f32,
+                            egui::TextFormat::simple(
+                                FontId::new(11.0_f32, theme::font_medium()),
+                                p.muted,
+                            ),
+                        );
+                        let find_btn = egui::Button::new(switch_job)
+                            .fill(p.field)
+                            .stroke(Stroke::new(0.75_f32, p.border))
+                            .corner_radius(CornerRadius::same(5))
+                            .small();
                         if ui
                             .add(find_btn)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!("Switch to Find in workspace ({find_key})"))
+                            .on_hover_text(format!("Switch to Workspace Find ({find_key})"))
                             .clicked()
                         {
                             switch_to_find = true;
@@ -1067,18 +1115,18 @@ pub(super) fn show(
                 });
             });
 
-            // Framed Precision Search Plate
+            // Framed Precision Search Plate (input-only interior, matching Workspace Find 1:1)
             let mut query_changed = false;
             let input_has_focus = ctx.memory(|m| m.has_focus(input_id));
             let has_query = !state.query.is_empty();
-            egui::Frame::new()
+            let search_plate_resp = egui::Frame::new()
                 .fill(p.field)
                 .stroke(Stroke::new(
                     if input_has_focus { 1.25_f32 } else { 0.85_f32 },
                     if input_has_focus { p.accent } else { p.border },
                 ))
                 .corner_radius(CornerRadius::same(7))
-                .inner_margin(egui::Margin::symmetric(9, 5))
+                .inner_margin(egui::Margin::symmetric(9, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0_f32;
@@ -1092,7 +1140,7 @@ pub(super) fn show(
                             theme::Icon::Search,
                             if input_has_focus { p.accent } else { p.muted },
                         );
-                        let clear_reserve = if has_query { 24.0_f32 } else { 0.0_f32 };
+                        let clear_reserve = if has_query { 26.0_f32 } else { 0.0_f32 };
                         let input_w = (ui.available_width() - clear_reserve).max(80.0_f32);
                         let input = ui.add(
                             egui::TextEdit::singleline(&mut state.query)
@@ -1100,7 +1148,7 @@ pub(super) fn show(
                                 .frame(false)
                                 .font(FontId::proportional(14.0_f32))
                                 .hint_text(
-                                    "Jump to persona, work, outcome, delivery — or run a command…",
+                                    "Jump to persona, work, outcome, deliverable — or run a command…",
                                 )
                                 .desired_width(input_w),
                         );
@@ -1110,26 +1158,46 @@ pub(super) fn show(
                         if chosen.is_none() && !close_clicked && !switch_to_find {
                             input.request_focus();
                         }
-                        if has_query
-                            && ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("×")
-                                            .monospace()
-                                            .size(13.0_f32)
-                                            .color(p.muted),
-                                    )
-                                    .frame(false),
-                                )
+                        if has_query {
+                            let (cr, cresp) = ui.allocate_exact_size(
+                                egui::vec2(22.0_f32, 22.0_f32),
+                                egui::Sense::click(),
+                            );
+                            let cresp = cresp
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Clear search")
-                                .clicked()
-                        {
-                            state.query.clear();
-                            query_changed = true;
+                                .on_hover_text("Clear search");
+                            if cresp.hovered() || cresp.has_focus() {
+                                ui.painter().circle_filled(
+                                    cr.center(),
+                                    10.0_f32,
+                                    p.hover,
+                                );
+                            }
+                            theme::paint_icon(
+                                ui.painter(),
+                                cr.shrink(5.5_f32),
+                                theme::Icon::Close,
+                                if cresp.hovered() { p.text } else { p.muted },
+                            );
+                            if cresp.clicked() {
+                                state.query.clear();
+                                query_changed = true;
+                            }
                         }
                     });
-                });
+                })
+                .response;
+            if input_has_focus {
+                ui.painter().rect_stroke(
+                    search_plate_resp.rect.expand(1.5_f32),
+                    CornerRadius::same(8),
+                    Stroke::new(
+                        2.0_f32,
+                        p.accent.gamma_multiply(if dark { 0.18_f32 } else { 0.13_f32 }),
+                    ),
+                    StrokeKind::Outside,
+                );
+            }
             if query_changed {
                 state.cursor = 0;
                 state.ensure_cache(view);
@@ -1275,39 +1343,61 @@ pub(super) fn show(
                     Pos2::new(foot_line.left(), foot_line.center().y),
                     Pos2::new(foot_line.right(), foot_line.center().y),
                 ],
-                Stroke::new(0.75_f32, p.hairline),
+                Stroke::new(0.85_f32, p.hairline),
             );
+            // Unified Modal Footer: `X of Y results` left, `[↑ ↓] Move · [↵] Run · [Esc] Close` right
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0_f32;
                 let foot_col = p.muted;
-                design::paint_keycap(ui, "↑↓", p);
-                ui.label(design::medium("navigate", 10.5_f32).color(foot_col));
-                ui.add_space(4.0_f32);
-                design::paint_keycap(ui, "↵", p);
-                ui.label(design::medium("select", 10.5_f32).color(foot_col));
-                if modal_w >= 360.0_f32 {
-                    ui.add_space(4.0_f32);
-                    design::paint_keycap(ui, "Esc", p);
-                    ui.label(design::medium("close", 10.5_f32).color(foot_col));
-                }
+                let dot_col = p.muted_subtle();
+                let count_str = if rows_len == 0 {
+                    "0 results".to_owned()
+                } else if total_matches == 1 {
+                    "1 of 1 result".to_owned()
+                } else {
+                    format!("{} of {total_matches} results", cursor + 1)
+                };
+                ui.label(design::mono_bold(count_str, 10.5_f32).color(foot_col));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let count_str = if total_matches > rows_len {
-                        format!("showing {rows_len} of {total_matches}")
-                    } else if total_matches == 1 {
-                        "1 result".to_owned()
-                    } else {
-                        format!("{total_matches} results")
-                    };
-                    ui.label(design::mono_bold(count_str, 10.0_f32).color(foot_col));
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    if modal_w >= 340.0_f32 {
+                        ui.label(design::medium("Close", 10.5_f32).color(foot_col));
+                        design::paint_keycap(ui, "Esc", p);
+                        ui.label(RichText::new("·").size(11.0_f32).color(dot_col));
+                    }
+                    ui.label(design::medium("Run", 10.5_f32).color(foot_col));
+                    design::paint_keycap(ui, "↵", p);
+                    ui.label(RichText::new("·").size(11.0_f32).color(dot_col));
+                    ui.label(design::medium("Move", 10.5_f32).color(foot_col));
+                    design::paint_keycap(ui, "↑ ↓", p);
                 });
             });
         });
 
+    let modal_rect = modal.response.rect;
     let modal_painter = ctx.layer_painter(modal.response.layer_id);
+    modal_painter.rect_stroke(
+        modal_rect.expand(2.5_f32),
+        CornerRadius::same(13),
+        Stroke::new(
+            2.0_f32,
+            p.accent.gamma_multiply(if dark { 0.14_f32 } else { 0.09_f32 }),
+        ),
+        StrokeKind::Outside,
+    );
+    modal_painter.rect_stroke(
+        modal_rect.expand(0.5_f32),
+        CornerRadius::same(11),
+        Stroke::new(
+            1.0_f32,
+            p.ink(p.accent).gamma_multiply(if dark { 0.34_f32 } else { 0.24_f32 }),
+        ),
+        StrokeKind::Outside,
+    );
     design::specimen_card_chrome(
         &modal_painter,
-        modal.response.rect,
-        10.0_f32,
+        modal_rect,
+        11.0_f32,
         Some(p.accent),
         p,
         dark,
@@ -1320,8 +1410,13 @@ pub(super) fn show(
         }
     }
 
-    let mut should_close =
-        close_clicked || modal.backdrop_response.clicked() || modal.should_close();
+    let dismissed_cleanly = close_clicked
+        || (modal.should_close()
+            && (!modal.backdrop_response.clicked()
+                || ctx
+                    .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+                    .is_none_or(|pos| !modal_rect.contains(pos))));
+    let mut should_close = dismissed_cleanly;
     let mut picked_focus = false;
     if switch_to_find {
         actions.push(Action::Find);
@@ -1489,6 +1584,7 @@ fn layout_highlighted_single_line(
     match_font: FontId,
     base_color: Color32,
     match_color: Color32,
+    match_bg: Color32,
 ) -> Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::default();
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.0_f32));
@@ -1497,7 +1593,8 @@ fn layout_highlighted_single_line(
     if ranges.is_empty() {
         job.append(text, 0.0_f32, base_fmt);
     } else {
-        let match_fmt = egui::TextFormat::simple(match_font, match_color);
+        let mut match_fmt = egui::TextFormat::simple(match_font, match_color);
+        match_fmt.background = match_bg;
         let mut cursor = 0usize;
         for (s, e) in ranges {
             if s > cursor {
@@ -1664,8 +1761,26 @@ fn paint_row(
                     .as_ref()
                     .map_or(0.0_f32, |(_, _, _, kw, _)| *kw + 14.0_f32);
 
-                // Shape primary title ONCE with single-pass truncation and bold match highlighting.
-                let remaining = (ui.available_width() - shortcut_reserve).max(80.0_f32);
+                // Unified warm-amber match highlight (identical across Ctrl+K and Ctrl+F titles & subtitles)
+                let match_bg = if dark {
+                    Color32::from_rgba_unmultiplied(243, 187, 136, 22)
+                } else {
+                    Color32::from_rgba_unmultiplied(238, 178, 88, 64)
+                };
+                let match_fg = if dark {
+                    Color32::from_rgb(243, 187, 136)
+                } else {
+                    p.ink_on(p.amber, base_bg)
+                };
+                let enter_cue_reserve = if selected && shortcut_cap.is_none() {
+                    24.0_f32
+                } else {
+                    0.0_f32
+                };
+
+                // Shape primary title ONCE with single-pass truncation and warm-amber match highlight.
+                let remaining =
+                    (ui.available_width() - shortcut_reserve - enter_cue_reserve).max(80.0_f32);
                 let detail_reserve = if row.detail.is_empty() {
                     0.0_f32
                 } else {
@@ -1679,7 +1794,6 @@ fn paint_row(
                     FontId::new(13.0_f32, theme::font_medium())
                 };
                 let title_match_font = FontId::new(13.0_f32, theme::font_semibold());
-                let title_match_col = p.ink_on(p.accent, base_bg);
                 let title_galley = layout_highlighted_single_line(
                     ui,
                     &row.title,
@@ -1688,7 +1802,8 @@ fn paint_row(
                     title_base_font,
                     title_match_font,
                     p.text,
-                    title_match_col,
+                    match_fg,
+                    match_bg,
                 );
                 let title_sz = title_galley.size();
                 let title_w = (title_sz.x + 2.0_f32).ceil().min(title_max_w);
@@ -1725,8 +1840,10 @@ fn paint_row(
                     );
                 }
 
-                // Shape secondary detail ONCE with single-pass truncation and bold match highlight.
-                let detail_avail = (ui.available_width() - shortcut_reserve - 4.0_f32).max(0.0_f32);
+                // Shape secondary detail ONCE with single-pass truncation and warm-amber match highlight.
+                let detail_avail =
+                    (ui.available_width() - shortcut_reserve - enter_cue_reserve - 4.0_f32)
+                        .max(0.0_f32);
                 if !row.detail.is_empty() && detail_avail >= 24.0_f32 {
                     let detail_ink = if selected {
                         p.ink_on(p.muted, p.selection)
@@ -1741,7 +1858,8 @@ fn paint_row(
                         FontId::proportional(11.5_f32),
                         FontId::new(11.5_f32, theme::font_semibold()),
                         detail_ink,
-                        p.text,
+                        match_fg,
+                        match_bg,
                     );
                     let dsz = detail_galley.size();
                     let dw = dsz.x.ceil().min(detail_avail);
@@ -1754,7 +1872,7 @@ fn paint_row(
                     );
                 }
 
-                // Right-aligned bound shortcut keycap (for commands with real app shortcuts).
+                // Right-aligned bound shortcut keycap or quiet `↵` active-row cue.
                 if let Some((sc_g, sc_fill, sc_ink, kw, kh)) = shortcut_cap {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(6.0_f32);
@@ -1778,6 +1896,16 @@ fn paint_row(
                             sc_ink,
                         );
                     });
+                } else if selected {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(6.0_f32);
+                        ui.label(
+                            RichText::new("↵")
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(p.ink_on(p.accent, base_bg).gamma_multiply(0.82_f32)),
+                        );
+                    });
                 }
             },
         )
@@ -1785,28 +1913,31 @@ fn paint_row(
         .interact(egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
 
+    // Unified selection wash + inset 2.5px warm-copper pill bar (never slicing rounded corner)
     let bg_rect = resp.rect.shrink2(egui::vec2(0.0_f32, 1.0_f32));
     if selected {
+        let sel_fill = p
+            .panel
+            .lerp_to_gamma(p.accent, if dark { 0.14_f32 } else { 0.10_f32 });
         let bar = Rect::from_min_max(
-            Pos2::new(bg_rect.left(), bg_rect.top() + 3.0_f32),
-            Pos2::new(bg_rect.left() + 2.5_f32, bg_rect.bottom() - 3.0_f32),
+            Pos2::new(bg_rect.left() + 3.0_f32, bg_rect.top() + 5.0_f32),
+            Pos2::new(bg_rect.left() + 5.5_f32, bg_rect.bottom() - 5.0_f32),
         );
         ui.painter().set(
             bg_slot,
             Shape::Vec(vec![
-                egui::epaint::RectShape::filled(bg_rect, CornerRadius::same(5), p.selection)
-                    .into(),
+                egui::epaint::RectShape::filled(bg_rect, CornerRadius::same(6), sel_fill).into(),
                 egui::epaint::RectShape::stroke(
                     bg_rect,
-                    CornerRadius::same(5),
-                    Stroke::new(0.75_f32, p.accent.gamma_multiply(0.55_f32)),
+                    CornerRadius::same(6),
+                    Stroke::new(0.9_f32, p.accent.gamma_multiply(0.55_f32)),
                     StrokeKind::Inside,
                 )
                 .into(),
                 egui::epaint::RectShape::filled(
                     bar,
-                    CornerRadius::same(1),
-                    p.ink_on(p.accent, p.selection),
+                    CornerRadius::same(2),
+                    p.ink_on(p.accent, sel_fill),
                 )
                 .into(),
             ]),
@@ -1814,7 +1945,7 @@ fn paint_row(
     } else if resp.hovered() {
         ui.painter().set(
             bg_slot,
-            egui::epaint::RectShape::filled(bg_rect, CornerRadius::same(5), p.hover),
+            egui::epaint::RectShape::filled(bg_rect, CornerRadius::same(6), p.hover),
         );
     }
 

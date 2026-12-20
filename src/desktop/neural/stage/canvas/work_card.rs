@@ -1,15 +1,18 @@
-//! Stage Canvas Column 2: Shared Work & Outcomes cards, agreements pills,
-//! outcome rows, and readiness telemetry.
+//! Stage Canvas Column 2: Shared Work & Outcomes cards, Atelier Evening Tea
+//! Hearth with Living Octagonal Table, agreements pills, outcome rows, and
+//! readiness telemetry.
 use super::super::super::{widgets, TEAL};
 use super::super::{
-    model::{clip, outcome_is_withdrawn, Node, OutcomeNode, StageModel, WorkNode},
+    model::{clip, outcome_is_withdrawn, Node, NowState, OutcomeNode, PersonaNow, WorkNode},
     stream, Action, Actions, Focus, Tool, View,
 };
-use super::{lit_opacity, tooltips_allowed, LitSet, COL_INSET_X, CORAL_ISSUE};
-use crate::desktop::{design, theme};
+use super::{
+    append_radial_pool, edges, lit_opacity, tooltips_allowed, LitSet, COL_INSET_X, CORAL_ISSUE,
+};
+use crate::desktop::{design, neural::geom::cubic_bezier_point, theme};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect,
-    RichText, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
+    RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, Vec2, WidgetText,
 };
 use std::{borrow::Cow, collections::BTreeMap};
 
@@ -70,14 +73,15 @@ pub(super) fn paint_works_column<'a>(
         return;
     }
 
-    // Center 1-2 work cards vertically so the Work prism sits gracefully across from Personas.
+    // Center a lone Work/Tea Hearth vertically; top-align when 2+ works are present
+    // so Columns 1, 2, and 3 share one crisp top baseline.
     let height_key = ui.id().with((
         "col2-works-content-h",
         works.first().map(|w| w.id.as_str()),
         works.len(),
         card_w as i32,
     ));
-    let can_center = works.len() <= 2 && col_rect.height() > 260.0_f32;
+    let can_center = works.len() == 1 && col_rect.height() > 260.0_f32;
     let prev_measured = if can_center {
         ui.ctx().data(|d| d.get_temp::<f32>(height_key))
     } else {
@@ -86,21 +90,17 @@ pub(super) fn paint_works_column<'a>(
     let top_pad = if can_center {
         match prev_measured {
             Some(content_h) if content_h > 20.0_f32 && content_h < col_rect.height() - 24.0_f32 => {
-                ((col_rect.height() - content_h) * 0.42_f32).clamp(0.0_f32, col_rect.height() * 0.30_f32)
+                ((col_rect.height() - content_h) * 0.36_f32)
+                    .clamp(0.0_f32, col_rect.height() * 0.24_f32)
             }
             Some(_) => 0.0_f32,
-            None => {
-                if works.len() == 1 {
-                    (col_rect.height() * 0.16_f32).clamp(12.0_f32, 92.0_f32)
-                } else {
-                    12.0_f32
-                }
-            }
+            None => (col_rect.height() * 0.12_f32).clamp(10.0_f32, 72.0_f32),
         }
     } else {
         0.0_f32
     };
 
+    let stacked_works = works.len() >= 2;
     egui::ScrollArea::vertical()
         .id_salt("stage-works")
         .auto_shrink([false, false])
@@ -121,6 +121,7 @@ pub(super) fn paint_works_column<'a>(
                             work,
                             card_w,
                             col_rect,
+                            stacked_works,
                             active_lit,
                             has_focus,
                             hovered_node,
@@ -136,16 +137,15 @@ pub(super) fn paint_works_column<'a>(
                             let vis_top = card_rect.top().max(col_rect.top());
                             let vis_bottom = card_rect.bottom().min(col_rect.bottom());
                             if vis_bottom > vis_top + 4.0_f32 {
-                                let inset = 12.0_f32.min((vis_bottom - vis_top) * 0.5_f32);
-                                let anchor_y = card_rect
-                                    .center()
-                                    .y
-                                    .clamp(vis_top + inset, vis_bottom - inset);
-                                let anchor_rect = Rect::from_min_max(
-                                    pos2(card_rect.left(), anchor_y),
-                                    pos2(card_rect.right(), anchor_y),
+                                // Store the actual full visible clipped Rect so Persona→Work and
+                                // Work→Delivery/Exchange strands fan across vertical terminal sockets!
+                                work_rects.insert(
+                                    work.id.as_str(),
+                                    Rect::from_min_max(
+                                        pos2(card_rect.left(), vis_top),
+                                        pos2(card_rect.right(), vis_bottom),
+                                    ),
                                 );
-                                work_rects.insert(work.id.as_str(), anchor_rect);
                             }
                         }
                     }
@@ -165,6 +165,7 @@ fn paint_work_card<'a>(
     work: &'a WorkNode,
     card_w: f32,
     col_rect: Rect,
+    stacked_works: bool,
     active_lit: &LitSet,
     has_focus: bool,
     hovered_node: Option<&Node>,
@@ -177,10 +178,17 @@ fn paint_work_card<'a>(
     dark: bool,
 ) -> Rect {
     let model = view.model;
+    let is_social = work.is_social();
     let selected = matches!(focus, Focus::Work(id) if id == &work.id);
     let hovered = matches!(hovered_node, Some(Node::Work(id)) if id == &work.id);
     let is_lit = active_lit.has_work(&work.id);
-    let alpha = lit_opacity(dark, is_lit, active_lit.is_empty(), has_focus);
+    let raw_alpha = lit_opacity(dark, is_lit, active_lit.is_empty(), has_focus);
+    // Keep Evening Tea Hearth legible (>= 0.68) even when dimmed under Task/Delivery focus
+    let alpha = if is_social {
+        raw_alpha.max(0.68_f32)
+    } else {
+        raw_alpha
+    };
     let work_live = work.is_open()
         && work.members.iter().any(|m| {
             model
@@ -194,42 +202,77 @@ fn paint_work_card<'a>(
         && work.members.is_empty()
         && work.invited_members.is_empty()
         && work.deliveries.is_empty();
-    let base_fill = if work_pending_invites {
+
+    let hearth_brass = if dark {
+        Color32::from_rgb(226, 174, 88)
+    } else {
+        p.amber
+    };
+    let task_sapphire = if dark {
+        Color32::from_rgb(106, 156, 228)
+    } else {
+        p.blue
+    };
+
+    let base_fill = if is_social {
+        // Warm candlelit amber-walnut Hearth fill
+        p.panel
+            .lerp_to_gamma(p.amber, if dark { 0.085_f32 } else { 0.048_f32 })
+    } else if work_pending_invites {
         p.panel
             .lerp_to_gamma(p.amber, if dark { 0.035_f32 } else { 0.025_f32 })
     } else if work.is_open() && !work_unassigned {
-        p.panel.lerp_to_gamma(p.accent, if dark { 0.04_f32 } else { 0.03_f32 })
+        p.panel
+            .lerp_to_gamma(p.accent, if dark { 0.038_f32 } else { 0.028_f32 })
     } else {
         p.panel
     };
     let fill = if selected {
-        p.panel.lerp_to_gamma(p.accent, if dark { 0.13_f32 } else { 0.08_f32 })
+        let sel_tone = if is_social { p.amber } else { p.accent };
+        p.panel
+            .lerp_to_gamma(sel_tone, if dark { 0.15_f32 } else { 0.09_f32 })
     } else if hovered {
-        base_fill.lerp_to_gamma(p.hover, if dark { 0.55_f32 } else { 0.45_f32 })
+        base_fill.lerp_to_gamma(p.hover, if dark { 0.48_f32 } else { 0.42_f32 })
     } else {
         base_fill
     };
 
     let live_breath = if work_live {
-        0.55_f32 + 0.45_f32 * (((time * 2.5_f64).sin() as f32) * 0.5_f32 + 0.5_f32)
+        design::organic_breath(time, 3.8_f64, edges::phase_for(&work.id))
     } else {
         0.0_f32
     };
     let card_stroke = if selected {
-        let col = p.ink_on(p.accent, fill);
+        let col = p.ink_on(if is_social { p.amber } else { p.accent }, fill);
         Stroke::new(1.5_f32, col)
     } else if hovered {
-        let col = p.ink_on(p.accent, fill);
-        Stroke::new(1.35_f32, col.gamma_multiply(0.82_f32))
+        let col = p.ink_on(if is_social { p.amber } else { p.accent }, fill);
+        Stroke::new(1.3_f32, col.gamma_multiply(0.82_f32))
     } else if work_live {
+        let live_tone = if is_social { p.ink(hearth_brass) } else { p.ink(TEAL) };
         let col = p
             .border
-            .lerp_to_gamma(p.ink(TEAL), if dark { 0.62_f32 } else { 0.50_f32 });
-        Stroke::new(1.3_f32, col.gamma_multiply(0.68_f32 + 0.32_f32 * live_breath))
+            .lerp_to_gamma(live_tone, if dark { 0.62_f32 } else { 0.50_f32 });
+        Stroke::new(
+            1.3_f32,
+            col.gamma_multiply(0.68_f32 + 0.32_f32 * live_breath),
+        )
     } else if is_lit && !active_lit.is_empty() {
-        Stroke::new(1.2_f32, widgets::dual_border(p, dark, p.accent))
+        Stroke::new(
+            1.2_f32,
+            widgets::dual_border(p, dark, if is_social { p.amber } else { p.accent }),
+        )
+    } else if is_social {
+        Stroke::new(
+            0.95_f32,
+            p.border
+                .lerp_to_gamma(p.ink(p.amber), if dark { 0.36_f32 } else { 0.28_f32 }),
+        )
     } else {
-        Stroke::new(1.0_f32, p.border)
+        Stroke::new(
+            0.9_f32,
+            p.hairline.lerp_to_gamma(p.border, 0.55_f32),
+        )
     };
 
     let mut card_rect = Rect::NOTHING;
@@ -261,14 +304,27 @@ fn paint_work_card<'a>(
                 ui.set_max_width(inner_w);
                 ui.spacing_mut().item_spacing.y = 6.0_f32;
 
-                // Clickable top zone: status pill + optional consensus pill + counts + editorial Work title
+                // Clickable top zone: single warm EVENING TEA emblem or Task status pill + counts + editorial Serif title
                 let mut agree_pill_rect: Option<Rect> = None;
+                let mut table_persona_interacted = false;
                 let header_resp = ui
                     .vertical(|ui| {
                         ui.set_width(inner_w);
                         ui.spacing_mut().item_spacing.y = 5.0_f32;
 
-                        let (phase_label, phase_tone): (Cow<'static, str>, Color32) = if work_live {
+                        // Single warm EVENING TEA emblem pill for social Hearths (never `OPEN` + `TEA` double pill!)
+                        let (phase_label, phase_tone): (Cow<'static, str>, Color32) = if is_social {
+                            if work_pending_invites {
+                                (
+                                    Cow::Owned(format!("TEA · {} INVITED", work.invited_members.len())),
+                                    p.amber,
+                                )
+                            } else if work.is_open() {
+                                (Cow::Borrowed("EVENING TEA"), p.amber)
+                            } else {
+                                (Cow::Borrowed("TEA · CLOSED"), p.muted)
+                            }
+                        } else if work_live {
                             (Cow::Borrowed("LIVE"), TEAL)
                         } else if work_pending_invites {
                             (
@@ -282,51 +338,56 @@ fn paint_work_card<'a>(
                         } else {
                             (Cow::Borrowed("DISSOLVED"), p.muted)
                         };
+
                         let members_n = work.members.len();
                         let deliveries_n = work.deliveries.len();
-                        let social_counts = work.is_social().then(|| {
-                            let exchanges = if work.social_exchange_count == 1 {
-                                "1 exchange".to_owned()
-                            } else if work.social_exchange_count > 1 {
-                                format!("{} exchanges", work.social_exchange_count)
-                            } else {
-                                "Quiet room".to_owned()
-                            };
-                            format!("{members_n} in room · {exchanges}")
-                        });
-                        let wide_threshold = if work.agreements.is_empty() {
-                            if work.is_social() {
-                                304.0_f32
-                            } else {
-                                265.0_f32
-                            }
+                        let exchange_phrase = if work.social_exchange_count == 1 {
+                            "1 exchange".to_owned()
+                        } else if work.social_exchange_count > 1 {
+                            format!("{} exchanges", work.social_exchange_count)
                         } else {
-                            360.0_f32
+                            "Quiet table".to_owned()
                         };
-                        let counts_text = if work.is_social() {
+                        let social_counts_full = format!("{members_n} in room · {exchange_phrase}");
+
+                        // Lower wide_threshold to 185.0 so `46 exchanges` / `3 peers · 2 deliv` sits cleanly on Row 1!
+                        let wide_threshold = 185.0_f32;
+                        let counts_text = if is_social {
                             (inner_w >= wide_threshold
                                 && (members_n > 0
                                     || work.social_exchange_count > 0
                                     || !work.invited_members.is_empty()))
-                            .then(|| social_counts.clone())
-                            .flatten()
+                            .then(|| {
+                                if inner_w >= 268.0_f32 && work.agreements.is_empty() {
+                                    social_counts_full.clone()
+                                } else {
+                                    exchange_phrase.clone()
+                                }
+                            })
                         } else {
                             (inner_w >= wide_threshold && (members_n > 0 || deliveries_n > 0)).then(
                                 || {
-                                    let p_word =
-                                        if members_n == 1 { "persona" } else { "personas" };
-                                    let d_word = if deliveries_n == 1 {
-                                        "delivery"
+                                    if inner_w >= 278.0_f32 && work.agreements.is_empty() {
+                                        let p_word =
+                                            if members_n == 1 { "persona" } else { "personas" };
+                                        let d_word = if deliveries_n == 1 {
+                                            "delivery"
+                                        } else {
+                                            "deliveries"
+                                        };
+                                        format!("{members_n} {p_word} · {deliveries_n} {d_word}")
                                     } else {
-                                        "deliveries"
-                                    };
-                                    format!("{members_n} {p_word} · {deliveries_n} {d_word}")
+                                        let p_word = if members_n == 1 { "peer" } else { "peers" };
+                                        format!("{members_n} {p_word} · {deliveries_n} deliv")
+                                    }
                                 },
                             )
                         };
 
-                        // Row 1: LIVE / INVITED / OPEN / UNASSIGNED / DISSOLVED mono pill + optional TEA pill + agreements + counts
-                        let wrap_agreements = !work.agreements.is_empty() && card_w < 210.0_f32;
+                        // Row 1: Single emblem/status pill + optional agreements + right-aligned compact counts
+                        let wrap_agreements = !work.agreements.is_empty() && inner_w < 252.0_f32;
+                        let counts_inline = counts_text.is_some()
+                            && (work.agreements.is_empty() || wrap_agreements || inner_w >= 305.0_f32);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0_f32;
                             paint_work_phase_pill(
@@ -338,27 +399,26 @@ fn paint_work_card<'a>(
                                 p,
                                 dark,
                             );
-                            if work.is_social() {
-                                paint_work_tag_pill(ui, "TEA", p.amber, p, dark);
-                            }
 
                             if !work.agreements.is_empty() && !wrap_agreements {
                                 agree_pill_rect = Some(paint_work_agreements_pill(ui, work, p, dark));
                             }
 
-                            if let Some(ref counts) = counts_text {
-                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(counts)
-                                                .monospace()
-                                                .size(10.5_f32)
-                                                .color(p.muted),
-                                        )
-                                        .truncate()
-                                        .selectable(false),
-                                    );
-                                });
+                            if counts_inline {
+                                if let Some(ref counts) = counts_text {
+                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(counts)
+                                                    .monospace()
+                                                    .size(10.0_f32)
+                                                    .color(p.muted),
+                                            )
+                                            .truncate()
+                                            .selectable(false),
+                                        );
+                                    });
+                                }
                             }
                         });
                         if wrap_agreements {
@@ -367,9 +427,9 @@ fn paint_work_card<'a>(
                             });
                         }
 
-                        // Row 2: Crisp wrapped Work Title in Inter SemiBold (`14.5pt`)
+                        // Row 2: Editorial Instrument Serif / Instrument Serif Italic Hearth title
                         let title_text = if work.title.trim().is_empty() {
-                            if work.is_social() {
+                            if is_social {
                                 "Evening Tea"
                             } else {
                                 "Untitled work"
@@ -377,59 +437,77 @@ fn paint_work_card<'a>(
                         } else {
                             work.title.as_str()
                         };
+                        let title_sz = if card_w < 210.0_f32 {
+                            19.5_f32
+                        } else {
+                            21.5_f32
+                        };
+                        let title_rt = if is_social {
+                            RichText::new(title_text)
+                                .font(design::display_italic_font_for(title_text, title_sz))
+                                .color(p.text)
+                        } else {
+                            design::safe_display_serif(title_text, title_sz, p.text)
+                        };
                         ui.add(
-                            egui::Label::new(design::semibold(title_text, 14.5_f32).color(p.text))
+                            egui::Label::new(title_rt)
                                 .wrap_mode(TextWrapMode::Wrap)
                                 .selectable(false),
                         );
 
-                        if work.is_social() && counts_text.is_none() {
-                            if let Some(ref social_summary) = social_counts {
-                                if members_n > 0
-                                    || work.social_exchange_count > 0
-                                    || !work.invited_members.is_empty()
-                                {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(social_summary)
-                                                .monospace()
-                                                .size(10.2_f32)
-                                                .color(p.muted),
-                                        )
-                                        .truncate()
-                                        .selectable(false),
-                                    );
-                                }
+                        if is_social && !counts_inline {
+                            if members_n > 0
+                                || work.social_exchange_count > 0
+                                || !work.invited_members.is_empty()
+                            {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&social_counts_full)
+                                            .monospace()
+                                            .size(10.0_f32)
+                                            .color(p.muted),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
                             }
                         }
 
-                        if !work.members.is_empty() || !work.invited_members.is_empty() {
+                        if !is_social && (!work.members.is_empty() || !work.invited_members.is_empty())
+                        {
                             paint_work_member_chips(ui, view, work, p, dark);
-                        }
-
-                        if work.is_social() {
-                            if let Some((from, to, preview)) = &work.latest_social_exchange {
-                                let preview_trimmed = preview.trim();
-                                if !preview_trimmed.is_empty() {
-                                    paint_social_exchange_preview(
-                                        ui,
-                                        model,
-                                        view.root,
-                                        from,
-                                        to,
-                                        preview_trimmed,
-                                        inner_w,
-                                        view.scope_work == Some(work.id.as_str()),
-                                        p,
-                                        dark,
-                                    );
-                                }
-                            }
                         }
                     })
                     .response
                     .interact(Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
+
+                // Living Octagonal Atelier Table for Evening Tea Hearth cards (replaces the
+                // duplicated bottom quote box and fills Column 2 with live spatial choreography!)
+                if is_social {
+                    ui.add_space(2.0_f32);
+                    let (seat_hovered, seat_clicked) = paint_octagonal_atelier_table(
+                        ui,
+                        view,
+                        work,
+                        inner_w,
+                        stacked_works,
+                        work_live,
+                        active_lit,
+                        time,
+                        focus,
+                        next_hovered,
+                        p,
+                        dark,
+                    );
+                    if seat_hovered {
+                        any_outcome_hovered = true;
+                        table_persona_interacted = true;
+                    }
+                    if seat_clicked {
+                        table_persona_interacted = true;
+                    }
+                }
 
                 let allow_tooltips = tooltips_allowed(ui, view);
                 let pointer_on_agree = agree_pill_rect.is_some_and(|r| ui.rect_contains_pointer(r));
@@ -471,7 +549,7 @@ fn paint_work_card<'a>(
                 if header_resp.hovered() || agree_hovered {
                     work_hovered = true;
                 }
-                if !agree_acted && header_resp.clicked() {
+                if !agree_acted && !table_persona_interacted && header_resp.clicked() {
                     work_clicked = true;
                 }
 
@@ -598,10 +676,21 @@ fn paint_work_card<'a>(
             }
         }
 
+        // Burnished brass top hairline for Evening Tea Hearth vs sapphire craft hairline for Task Work
+        let hearth_accent = if is_social { hearth_brass } else { task_sapphire };
         let top_accent = if work_live {
-            Some(p.border.lerp_to_gamma(TEAL, 0.55_f32 + 0.45_f32 * live_breath))
+            let live_lift = if is_social {
+                Color32::from_rgb(245, 206, 128)
+            } else {
+                TEAL
+            };
+            Some(hearth_accent.lerp_to_gamma(live_lift, 0.42_f32 + 0.35_f32 * live_breath))
         } else {
-            selected.then_some(p.accent)
+            Some(if selected {
+                if is_social { hearth_brass } else { p.accent }
+            } else {
+                hearth_accent
+            })
         };
         design::specimen_card_chrome(ui.painter(), card_rect, 12.0_f32, top_accent, p, dark);
 
@@ -656,19 +745,22 @@ fn paint_member_status_chip(
         TextStyle::Small,
     );
     let sz = galley.size();
+    // Generous +14.5px left text offset so hollow `○ Lyra` circle never collides with `L`
     let (rect, _) = ui.allocate_exact_size(
-        vec2(sz.x + 17.0_f32, (sz.y + 3.0_f32).max(15.0_f32)),
+        vec2(sz.x + 20.0_f32, (sz.y + 3.0_f32).max(15.5_f32)),
         Sense::hover(),
     );
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(8), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(0.75_f32, border_col),
-        StrokeKind::Inside,
-    );
-    let dot_c = pos2(rect.left() + 6.5_f32, rect.center().y);
+    if invited {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(0.75_f32, border_col),
+            StrokeKind::Inside,
+        );
+    }
+    let dot_c = pos2(rect.left() + 7.0_f32, rect.center().y);
     if invited {
         painter.circle_stroke(dot_c, 2.5_f32, Stroke::new(1.15_f32, text_col));
     } else {
@@ -676,7 +768,7 @@ fn paint_member_status_chip(
         painter.circle_filled(dot_c, 2.6_f32, dot_ink);
     }
     painter.galley(
-        pos2(rect.left() + 12.0_f32, rect.center().y - sz.y * 0.5_f32),
+        pos2(rect.left() + 14.5_f32, rect.center().y - sz.y * 0.5_f32),
         galley,
         text_col,
     );
@@ -725,100 +817,795 @@ fn paint_work_member_chips(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_social_exchange_preview(
-    ui: &mut Ui,
-    model: &StageModel,
-    root: &std::path::Path,
+/// Format an Evening Tea latest-exchange attribution cleanly — NEVER displays `→ You:` for a
+/// room-wide tea reply, displaying `· Tea Table:` instead.
+fn format_tea_exchange_tooltip(
+    view: &View,
     from: &str,
     to: &str,
     preview: &str,
-    width: f32,
-    scoped: bool,
-    p: theme::Palette,
-    dark: bool,
-) {
+) -> String {
     let cleaned = stream::sanitize_single_line_preview(&stream::strip_workspace_prefixes(
-        preview, root,
+        preview, view.root,
     ));
     let cleaned = cleaned.trim();
+    let from_label = clip(view.model.label(from), 18);
+    let to_trimmed = to.trim();
+    let is_room_wide = to_trimmed.is_empty()
+        || to_trimmed == "*"
+        || to_trimmed.eq_ignore_ascii_case("everyone")
+        || to_trimmed.eq_ignore_ascii_case("you")
+        || to_trimmed.eq_ignore_ascii_case("user")
+        || to_trimmed.eq_ignore_ascii_case(from);
+    let header = if is_room_wide {
+        format!("{from_label} · Tea Table:")
+    } else {
+        format!("{from_label} → {}:", clip(view.model.label(to_trimmed), 18))
+    };
     if cleaned.is_empty() {
-        return;
+        header
+    } else {
+        format!("{header}\n“{}”", clip(cleaned, 180))
+    }
+}
+
+/// Living Octagonal Atelier Table painted inside Evening Tea Hearth cards:
+/// warm radial lamplight halo, machined 8-sided walnut-brass table, 22px luminous
+/// compass seat medallions around the octagon rim, invited peers outside the rim
+/// with dashed golden doorway arcs, glowing directional bezier dialogue chords
+/// across the table, and center-bound beams when a peer is composing for the room.
+#[allow(clippy::too_many_arguments)]
+fn paint_octagonal_atelier_table<'a>(
+    ui: &mut Ui,
+    view: &View<'a>,
+    work: &'a WorkNode,
+    width: f32,
+    stacked: bool,
+    work_live: bool,
+    active_lit: &LitSet,
+    time: f64,
+    focus: &mut Focus,
+    next_hovered: &mut Option<Node>,
+    p: theme::Palette,
+    dark: bool,
+) -> (bool, bool) {
+    let model = view.model;
+    let table_h = if stacked { 146.0_f32 } else { 172.0_f32 };
+    let (rect, _) = ui.allocate_exact_size(vec2(width, table_h), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return (false, false);
     }
 
-    let bg = p
-        .field
-        .lerp_to_gamma(p.amber, if dark { 0.065_f32 } else { 0.04_f32 });
-    let border = p.hairline.lerp_to_gamma(p.ink(p.amber), 0.35_f32);
-    let accent = p.ink_on(p.amber, bg);
-    let body_col = p.text.lerp_to_gamma(p.muted, 0.22_f32);
-    let from_label = clip(model.label(from), 16);
-    let prefix = if !to.trim().is_empty() && to != from {
-        format!("{from_label} → {}: ", clip(model.label(to), 16))
+    let soft_gl = design::is_software_gl();
+    let clip_rect = ui.clip_rect().intersect(rect);
+    let painter = ui.painter().with_clip_rect(clip_rect);
+    let center = rect.center();
+    let brass = if dark {
+        Color32::from_rgb(220, 172, 92)
     } else {
-        format!("{from_label}: ")
+        p.ink(p.amber)
+    };
+    let hearth_breath = if work_live && time > 0.0_f64 {
+        design::organic_breath(time, 4.2_f64, edges::phase_for(&work.id))
+    } else {
+        0.42_f32
     };
 
-    let pad_left = 11.0_f32;
-    let pad_right = 8.0_f32;
-    let pad_y = 6.0_f32;
-    let text_avail = (width - pad_left - pad_right).max(40.0_f32);
-    let (max_rows, char_cap) = if scoped { (3, 240) } else { (2, 180) };
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = text_avail;
-    job.wrap.max_rows = max_rows;
-    job.wrap.overflow_character = Some('…');
-    job.append(
-        &prefix,
-        0.0_f32,
-        egui::TextFormat {
-            font_id: FontId::proportional(11.0_f32),
-            color: accent,
-            ..Default::default()
-        },
-    );
-    job.append(
-        &clip(cleaned, char_cap),
-        0.0_f32,
-        egui::TextFormat {
-            font_id: FontId::proportional(11.0_f32),
-            color: body_col,
-            ..Default::default()
-        },
-    );
-    let galley = ui.painter().layout_job(job);
-    let h = (galley.size().y + pad_y * 2.0_f32).max(26.0_f32);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
+    // 1. Warm amber radial lamplight halo behind the octagon (single Mesh, skipped on software GL)
+    if !soft_gl {
+        let mut halo = egui::Mesh::default();
+        let rx = (rect.width() * 0.46_f32).max(52.0_f32);
+        let ry = (rect.height() * 0.48_f32).max(52.0_f32);
+        let peak = if dark {
+            0.13_f32 + 0.05_f32 * hearth_breath
+        } else {
+            0.075_f32 + 0.025_f32 * hearth_breath
+        };
+        append_radial_pool(&mut halo, center, rx, ry, p.amber.gamma_multiply(peak), 24);
+        painter.add(Shape::mesh(halo));
     }
-    let box_clip = ui.clip_rect().intersect(rect);
-    let painter = ui.painter().with_clip_rect(box_clip);
-    painter.rect_filled(rect, CornerRadius::same(6), bg);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(6),
-        Stroke::new(0.75_f32, border),
-        StrokeKind::Inside,
-    );
-    let bar = Rect::from_min_max(
-        pos2(rect.left() + 3.5_f32, rect.top() + 4.5_f32),
-        pos2(rect.left() + 5.5_f32, rect.bottom() - 4.5_f32),
-    );
-    painter.rect_filled(bar, CornerRadius::same(1), accent.gamma_multiply(0.72_f32));
-    // Strictly clip inner text well inside the frame border so long exchange tokens never overflow.
-    let text_clip = box_clip.intersect(Rect::from_min_max(
-        pos2(rect.left() + pad_left - 1.0_f32, rect.top() + 3.0_f32),
-        pos2(
-            (rect.right() - pad_right + 1.0_f32).max(rect.left() + pad_left + 1.0_f32),
-            rect.bottom() - 3.0_f32,
-        ),
+
+    // 2. Machined 8-sided Octagonal Atelier Table
+    let min_dim = rect.width().min(rect.height());
+    let has_invited = !work.invited_members.is_empty();
+    let table_r = if stacked {
+        if has_invited {
+            (min_dim * 0.21_f32).clamp(24.0_f32, 31.5_f32)
+        } else {
+            (min_dim * 0.225_f32).clamp(25.0_f32, 33.0_f32)
+        }
+    } else if has_invited {
+        (min_dim * 0.24_f32).clamp(28.0_f32, 43.0_f32)
+    } else {
+        (min_dim * 0.27_f32).clamp(30.0_f32, 46.0_f32)
+    };
+    let oct_points = |r: f32| -> Vec<Pos2> {
+        (0..8usize)
+            .map(|k| {
+                let a = (k as f32) * std::f32::consts::FRAC_PI_4 + std::f32::consts::FRAC_PI_8;
+                let (sa, ca) = a.sin_cos();
+                pos2(center.x + ca * r, center.y + sa * r)
+            })
+            .collect()
+    };
+    let table_fill = p
+        .plinth
+        .lerp_to_gamma(p.amber, if dark { 0.14_f32 } else { 0.075_f32 });
+    let outer_pts = oct_points(table_r);
+    painter.add(Shape::convex_polygon(
+        outer_pts,
+        table_fill,
+        Stroke::new(1.15_f32, brass.gamma_multiply(if dark { 0.68_f32 } else { 0.58_f32 })),
     ));
-    ui.painter().with_clip_rect(text_clip).galley(
-        pos2(rect.left() + pad_left, rect.top() + pad_y),
-        galley,
-        body_col,
+    let inner_pts = oct_points(table_r * 0.78_f32);
+    painter.add(Shape::closed_line(
+        inner_pts,
+        Stroke::new(0.65_f32, brass.gamma_multiply(if dark { 0.26_f32 } else { 0.24_f32 })),
+    ));
+
+    // Subtle compass crosshair ticks on the table wood
+    let cross_r = table_r * 0.52_f32;
+    let cross_stroke = Stroke::new(0.55_f32, brass.gamma_multiply(0.18_f32));
+    painter.line_segment(
+        [pos2(center.x - cross_r, center.y), pos2(center.x + cross_r, center.y)],
+        cross_stroke,
     );
+    painter.line_segment(
+        [pos2(center.x, center.y - cross_r), pos2(center.x, center.y + cross_r)],
+        cross_stroke,
+    );
+
+    // 3. Seat layout: up to 8 seated members around the octagon rim + invited peers just outside
+    const MAX_TABLE_SEATS: usize = 8;
+    let seated: Vec<&str> = work
+        .members
+        .iter()
+        .take(MAX_TABLE_SEATS)
+        .map(String::as_str)
+        .collect();
+    let seat_r = table_r + 11.5_f32;
+    let seat_count = seated.len();
+    let mut seat_pos: BTreeMap<&str, (Pos2, f32)> = BTreeMap::new();
+    for (idx, &mid) in seated.iter().enumerate() {
+        let angle = if seat_count == 1 {
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            -std::f32::consts::FRAC_PI_2
+                + std::f32::consts::TAU * (idx as f32) / (seat_count as f32)
+        };
+        let (sa, ca) = angle.sin_cos();
+        let pt = pos2(center.x + ca * seat_r, center.y + sa * seat_r);
+        seat_pos.insert(mid, (pt, angle));
+    }
+
+    // 4. Glowing directional Bézier chords across the table for peer dialogue between seated members
+    let is_speaking_or_composing = |pr: &PersonaNow| -> bool {
+        pr.live_reply
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || matches!(
+                pr.active_phase_detail.as_deref(),
+                Some("Composing" | "Streaming response")
+            )
+    };
+    let resolve_seated_peer_target = |sender_id: &str, person: &PersonaNow| -> Option<&'a str> {
+        if is_speaking_or_composing(person) {
+            return None;
+        }
+        let target = person
+            .live_peer_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("user") && *s != "*")?;
+        seated.iter().copied().find(|&other_id| {
+            other_id != sender_id
+                && (other_id.eq_ignore_ascii_case(target)
+                    || model.label(other_id).eq_ignore_ascii_case(target))
+        })
+    };
+    let resolve_any_peer_label = |person: &PersonaNow| -> Option<String> {
+        if is_speaking_or_composing(person) {
+            return None;
+        }
+        let target = person
+            .live_peer_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("user") && *s != "*")?;
+        if model.persona(target).is_some() {
+            return Some(model.label(target).to_owned());
+        }
+        model
+            .personas
+            .iter()
+            .find(|other| other.id != person.id && other.label.eq_ignore_ascii_case(target))
+            .map(|other| other.label.clone())
+            .or_else(|| Some(model.label(target).to_owned()))
+    };
+
+    let mut live_peer_chords: Vec<(&str, &str)> = Vec::new();
+    for &src_id in &seated {
+        let Some(person) = model.persona_in_work(src_id, &work.id).or_else(|| model.persona(src_id))
+        else {
+            continue;
+        };
+        if !person.state.is_live() || is_speaking_or_composing(person) {
+            continue;
+        }
+        if let Some(dst_id) = resolve_seated_peer_target(src_id, person) {
+            if !live_peer_chords.contains(&(src_id, dst_id)) {
+                live_peer_chords.push((src_id, dst_id));
+            }
+        }
+    }
+
+    let hottest = view.flow.hottest_peer_handoff_for(Some(&work.id));
+    let mut drawn_pairs: Vec<(&str, &str)> = Vec::new();
+    for (i, &id_a) in seated.iter().enumerate() {
+        let Some(person_a) = model.persona_in_work(id_a, &work.id).or_else(|| model.persona(id_a))
+        else {
+            continue;
+        };
+        for link in &person_a.peers {
+            if link.count == 0 {
+                continue;
+            }
+            let Some(&id_b) = seated.iter().skip(i + 1).find(|&&m| m == link.peer.as_str()) else {
+                continue;
+            };
+            if drawn_pairs.iter().any(|&(x, y)| (x == id_a && y == id_b) || (x == id_b && y == id_a))
+            {
+                continue;
+            }
+            drawn_pairs.push((id_a, id_b));
+            let Some(&(pt_a, _)) = seat_pos.get(id_a) else {
+                continue;
+            };
+            let Some(&(pt_b, _)) = seat_pos.get(id_b) else {
+                continue;
+            };
+            let live_ab = live_peer_chords.contains(&(id_a, id_b));
+            let live_ba = live_peer_chords.contains(&(id_b, id_a));
+            let is_live_chord = live_ab || live_ba;
+            let is_hot = hottest.is_some_and(|h| {
+                (h.from == id_a && h.to == id_b) || (h.from == id_b && h.to == id_a)
+            });
+            let active_chord = is_hot || is_live_chord;
+            let forward = if live_ab && !live_ba {
+                true
+            } else if live_ba && !live_ab {
+                false
+            } else if let Some(h) = hottest.filter(|_| is_hot) {
+                h.from == id_a
+            } else {
+                match model.entry(link.last_seq) {
+                    Some(e) if e.actor == id_b && e.target == id_a => false,
+                    Some(e) if e.actor == id_a && e.target == id_b => true,
+                    _ => link.sent_count >= link.recv_count,
+                }
+            };
+            let (src, dst, src_id, dst_id) = if forward {
+                (pt_a, pt_b, id_a, id_b)
+            } else {
+                (pt_b, pt_a, id_b, id_a)
+            };
+            let c1 = src.lerp(center, 0.58_f32);
+            let c2 = dst.lerp(center, 0.58_f32);
+            let ctrl = [src, c1, c2, dst];
+            let src_col = p.ink(view.color(src_id));
+            let dst_col = p.ink(view.color(dst_id));
+            let chord_col = src_col.lerp_to_gamma(dst_col, 0.5_f32);
+            let lit = active_lit.is_empty()
+                || (active_lit.has_persona(id_a) && active_lit.has_persona(id_b));
+            let alpha = if active_chord && lit {
+                0.86_f32
+            } else if !lit {
+                0.10_f32
+            } else if dark {
+                0.30_f32
+            } else {
+                0.38_f32
+            };
+            if active_chord && lit && !soft_gl {
+                painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    ctrl,
+                    false,
+                    Color32::TRANSPARENT,
+                    Stroke::new(4.2_f32, chord_col.gamma_multiply(0.18_f32)),
+                ));
+            }
+            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                ctrl,
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(
+                    if active_chord { 1.6_f32 } else { 1.0_f32 },
+                    chord_col.gamma_multiply(alpha),
+                ),
+            ));
+            // Single directional ember traveling across the hottest historical chord when live
+            if !is_live_chord && is_hot && work_live && time > 0.0_f64 && lit {
+                let t = ((time * 0.45_f64 + edges::phase_for(src_id)) % 1.0_f64) as f32;
+                let pt = cubic_bezier_point(ctrl, t);
+                let bead_col = src_col.lerp_to_gamma(dst_col, t);
+                if !soft_gl {
+                    painter.circle_filled(pt, 4.2_f32, bead_col.gamma_multiply(0.24_f32));
+                }
+                painter.circle_filled(pt, 2.0_f32, bead_col.gamma_multiply(0.95_f32));
+            }
+        }
+    }
+
+    // Also paint live peer chords where `live_peer_target` matches another seated member
+    // (even when historical `count == 0`) and animate directional traveling embers!
+    for &(src_id, dst_id) in &live_peer_chords {
+        let Some(&(src, _)) = seat_pos.get(src_id) else {
+            continue;
+        };
+        let Some(&(dst, _)) = seat_pos.get(dst_id) else {
+            continue;
+        };
+        let c1 = src.lerp(center, 0.58_f32);
+        let c2 = dst.lerp(center, 0.58_f32);
+        let ctrl = [src, c1, c2, dst];
+        let src_col = p.ink(view.color(src_id));
+        let dst_col = p.ink(view.color(dst_id));
+        let chord_col = src_col.lerp_to_gamma(dst_col, 0.5_f32);
+        let lit = active_lit.is_empty()
+            || (active_lit.has_persona(src_id) && active_lit.has_persona(dst_id));
+
+        if !drawn_pairs
+            .iter()
+            .any(|&(x, y)| (x == src_id && y == dst_id) || (x == dst_id && y == src_id))
+        {
+            drawn_pairs.push((src_id, dst_id));
+            if lit && !soft_gl {
+                painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    ctrl,
+                    false,
+                    Color32::TRANSPARENT,
+                    Stroke::new(4.2_f32, chord_col.gamma_multiply(0.20_f32)),
+                ));
+            }
+            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                ctrl,
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(1.65_f32, chord_col.gamma_multiply(if lit { 0.88_f32 } else { 0.16_f32 })),
+            ));
+        }
+
+        if time > 0.0_f64 && lit {
+            let t = ((time * 0.52_f64 + edges::phase_for(src_id)) % 1.0_f64) as f32;
+            let pt = cubic_bezier_point(ctrl, t);
+            let bead_col = src_col.lerp_to_gamma(dst_col, t);
+            if !soft_gl {
+                painter.circle_filled(pt, 4.6_f32, bead_col.gamma_multiply(0.28_f32));
+            }
+            painter.circle_filled(pt, 2.2_f32, bead_col.gamma_multiply(0.96_f32));
+        }
+    }
+
+    // 5. Posture-specific live glows for seated personas:
+    //    - Speaking / Composing (`live_reply` or `"Composing"`): center-bound composing beam to table lantern
+    //      (checked BEFORE `AddressingPeer` because provider preserves `live_peer_target` when `reply` streams)
+    //    - AddressingPeer (`live_peer_target` matches a seated peer): peer chord above carries the ember (NO center beam)
+    //    - ThinkingSelf: inward amethyst breathing halo ring around the persona's own seat (NO center beam)
+    for &mid in &seated {
+        let Some(pr) = model.persona_in_work(mid, &work.id).or_else(|| model.persona(mid)) else {
+            continue;
+        };
+        if !pr.state.is_live() {
+            continue;
+        }
+        let Some(&(seat_c, _)) = seat_pos.get(mid) else {
+            continue;
+        };
+        if is_speaking_or_composing(pr) {
+            let pcol = p.ink(view.color(mid));
+            let beam_col = pcol.lerp_to_gamma(brass, 0.35_f32);
+            if !soft_gl {
+                painter.line_segment(
+                    [seat_c, center],
+                    Stroke::new(4.2_f32, beam_col.gamma_multiply(0.18_f32)),
+                );
+            }
+            painter.line_segment(
+                [seat_c, center],
+                Stroke::new(1.6_f32, beam_col.gamma_multiply(0.84_f32)),
+            );
+            if time > 0.0_f64 {
+                let t = ((time * 0.58_f64 + edges::phase_for(mid)) % 1.0_f64) as f32;
+                let pt = seat_c.lerp(center, t);
+                painter.circle_filled(pt, 2.2_f32, beam_col.gamma_multiply(0.95_f32));
+            }
+        } else if resolve_seated_peer_target(mid, pr).is_some() {
+            continue;
+        } else {
+            let b = if time > 0.0_f64 {
+                design::organic_breath(time, 3.2_f64, edges::phase_for(mid))
+            } else {
+                0.5_f32
+            };
+            let amethyst = p.purple.lerp_to_gamma(view.color(mid), 0.25_f32);
+            let ring_col = p.ink(amethyst);
+            if !soft_gl {
+                painter.circle_filled(
+                    seat_c,
+                    15.5_f32 + 2.2_f32 * b,
+                    ring_col.gamma_multiply(if dark {
+                        0.16_f32 + 0.08_f32 * b
+                    } else {
+                        0.14_f32 + 0.06_f32 * b
+                    }),
+                );
+            }
+            let ring_r = 14.8_f32 - 1.4_f32 * b;
+            painter.circle_stroke(
+                seat_c,
+                ring_r,
+                Stroke::new(1.35_f32, ring_col.gamma_multiply(0.44_f32 + 0.42_f32 * b)),
+            );
+        }
+    }
+
+    // 6. Central warm lantern pearl at table center (hoverable for latest tea exchange summary)
+    if !soft_gl {
+        painter.circle_filled(
+            center,
+            8.5_f32 + 2.5_f32 * hearth_breath,
+            p.amber.gamma_multiply(if work_live { 0.24_f32 } else { 0.14_f32 }),
+        );
+    }
+    painter.circle_filled(center, 4.2_f32, p.plinth);
+    painter.circle_stroke(center, 4.0_f32, Stroke::new(1.1_f32, brass));
+    painter.circle_filled(
+        center,
+        2.1_f32,
+        brass.gamma_multiply(0.75_f32 + 0.25_f32 * hearth_breath),
+    );
+
+    let mut any_seat_hovered = false;
+    let mut any_seat_clicked = false;
+    let allow_tooltips = tooltips_allowed(ui, view);
+
+    // 7. Invited peers positioned just outside the octagon rim with dashed golden doorway arcs
+    //    (pulsing doorway arc + seat halo + tooltip + click-to-focus when SteppingIn live!)
+    let invited_cap = work.invited_members.len().min(4);
+    let invite_r = (seat_r + 19.0_f32).min(min_dim * 0.44_f32);
+    let mut dash_pts: Vec<Pos2> = Vec::with_capacity(14);
+    let inv_min_x = rect.left() + 14.0_f32;
+    let inv_max_x = (rect.right() - 14.0_f32).max(inv_min_x);
+    let inv_min_y = rect.top() + 14.0_f32;
+    let inv_max_y = (rect.bottom() - 14.0_f32).max(inv_min_y);
+    for (idx, inv_id) in work.invited_members.iter().take(invited_cap).enumerate() {
+        let inv_id = inv_id.as_str();
+        let base_ang = if seat_count == 0 {
+            -std::f32::consts::FRAC_PI_2
+                + std::f32::consts::TAU * (idx as f32) / (invited_cap.max(1) as f32)
+        } else {
+            let denom = seat_count.max(invited_cap) as f32;
+            -std::f32::consts::FRAC_PI_2
+                + std::f32::consts::TAU * ((idx as f32) + 0.5_f32) / denom
+        };
+        let (sa, ca) = base_ang.sin_cos();
+        let inv_pt = pos2(
+            (center.x + ca * invite_r).clamp(inv_min_x, inv_max_x),
+            (center.y + sa * invite_r).clamp(inv_min_y, inv_max_y),
+        );
+        let rim_pt = pos2(center.x + ca * table_r, center.y + sa * table_r);
+        let mid_ctrl = inv_pt.lerp(rim_pt, 0.5_f32) + vec2(-sa * 6.0_f32, ca * 6.0_f32);
+        dash_pts.clear();
+        for s in 0..=10usize {
+            let t = s as f32 / 10.0_f32;
+            let u = 1.0_f32 - t;
+            let pt = pos2(
+                u * u * inv_pt.x + 2.0_f32 * u * t * mid_ctrl.x + t * t * rim_pt.x,
+                u * u * inv_pt.y + 2.0_f32 * u * t * mid_ctrl.y + t * t * rim_pt.y,
+            );
+            dash_pts.push(pt);
+        }
+
+        let inv_person = model
+            .persona_in_work(inv_id, &work.id)
+            .or_else(|| model.persona(inv_id));
+        let inv_live = inv_person.is_some_and(|pr| pr.state.is_live());
+        let inv_selected = matches!(focus, Focus::Persona(fp) if fp == inv_id);
+        let inv_breath = if inv_live && time > 0.0_f64 {
+            design::organic_breath(time, 2.8_f64, edges::phase_for(inv_id))
+        } else {
+            0.45_f32
+        };
+
+        if inv_live && !soft_gl {
+            painter.add(Shape::line(
+                dash_pts.clone(),
+                Stroke::new(3.4_f32, brass.gamma_multiply(0.16_f32 + 0.14_f32 * inv_breath)),
+            ));
+        }
+        painter.extend(Shape::dashed_line(
+            &dash_pts,
+            Stroke::new(
+                if inv_live {
+                    1.35_f32 + 0.30_f32 * inv_breath
+                } else {
+                    1.1_f32
+                },
+                brass.gamma_multiply(if inv_live {
+                    0.72_f32 + 0.28_f32 * inv_breath
+                } else {
+                    0.75_f32
+                }),
+            ),
+            3.5_f32,
+            2.8_f32,
+        ));
+        if inv_live && time > 0.0_f64 {
+            let t = ((time * 0.55_f64 + edges::phase_for(inv_id)) % 1.0_f64) as f32;
+            let u = 1.0_f32 - t;
+            let bead_pt = pos2(
+                u * u * inv_pt.x + 2.0_f32 * u * t * mid_ctrl.x + t * t * rim_pt.x,
+                u * u * inv_pt.y + 2.0_f32 * u * t * mid_ctrl.y + t * t * rim_pt.y,
+            );
+            painter.circle_filled(bead_pt, 2.0_f32, brass.gamma_multiply(0.95_f32));
+        }
+
+        if inv_live {
+            if !soft_gl {
+                painter.circle_filled(
+                    inv_pt,
+                    11.5_f32 + 2.6_f32 * inv_breath,
+                    brass.gamma_multiply(if dark {
+                        0.18_f32 + 0.14_f32 * inv_breath
+                    } else {
+                        0.15_f32 + 0.11_f32 * inv_breath
+                    }),
+                );
+            }
+            painter.circle_stroke(
+                inv_pt,
+                10.2_f32 + 1.4_f32 * inv_breath,
+                Stroke::new(1.1_f32, brass.gamma_multiply(0.45_f32 + 0.45_f32 * inv_breath)),
+            );
+        }
+
+        let inv_fill = widgets::dual_wash(p, dark, p.amber);
+        painter.circle_filled(inv_pt, 8.5_f32, inv_fill);
+        painter.circle_stroke(
+            inv_pt,
+            8.5_f32,
+            Stroke::new(
+                if inv_live || inv_selected { 1.4_f32 } else { 1.0_f32 },
+                brass.gamma_multiply(if inv_live || inv_selected { 0.96_f32 } else { 0.82_f32 }),
+            ),
+        );
+        let init = model
+            .label(inv_id)
+            .trim()
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .and_then(|c| c.to_uppercase().next())
+            .unwrap_or('?');
+        painter.text(
+            inv_pt,
+            Align2::CENTER_CENTER,
+            init.to_string(),
+            FontId::monospace(9.0_f32),
+            p.ink_on(p.amber, inv_fill),
+        );
+
+        let inv_hit = Rect::from_center_size(inv_pt, Vec2::splat(20.0_f32));
+        let iresp = ui
+            .interact(
+                inv_hit,
+                ui.id().with(("tea-table-invited", &work.id, inv_id)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let iresp = if iresp.hovered() {
+            any_seat_hovered = true;
+            *next_hovered = Some(Node::Persona(inv_id.to_owned()));
+            if allow_tooltips {
+                let st_lbl = if inv_live {
+                    inv_person
+                        .and_then(|pr| pr.active_phase_detail.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Stepping into the room…")
+                } else {
+                    "Invited · considering invitation"
+                };
+                iresp.on_hover_text(format!(
+                    "{} · {st_lbl}\nClick to focus persona",
+                    model.label(inv_id)
+                ))
+            } else {
+                iresp
+            }
+        } else {
+            iresp
+        };
+        if iresp.clicked() {
+            any_seat_clicked = true;
+            if inv_selected {
+                *focus = Focus::None;
+            } else {
+                *focus = Focus::Persona(inv_id.to_owned());
+            }
+        }
+    }
+
+    // 8. 22px Luminous Compass Seat Nodes around the octagon rim (clickable & hoverable!)
+    for &mid in &seated {
+        let Some(&(seat_c, angle)) = seat_pos.get(mid) else {
+            continue;
+        };
+        let person = model.persona_in_work(mid, &work.id).or_else(|| model.persona(mid));
+        let is_live = person.is_some_and(|pr| pr.state.is_live());
+        let is_thinking_self = person.is_some_and(|pr| {
+            pr.state.is_live()
+                && resolve_seated_peer_target(mid, pr).is_none()
+                && !is_speaking_or_composing(pr)
+        });
+        let is_selected = matches!(focus, Focus::Persona(fp) if fp == mid);
+        let pcol = view.color(mid);
+        let pink = p.ink(pcol);
+
+        if is_live && !is_thinking_self && !soft_gl {
+            let b = if time > 0.0_f64 {
+                design::organic_breath(time, 3.4_f64, edges::phase_for(mid))
+            } else {
+                0.5_f32
+            };
+            painter.circle_filled(
+                seat_c,
+                14.5_f32 + 2.5_f32 * b,
+                pink.gamma_multiply(if dark { 0.22_f32 } else { 0.18_f32 }),
+            );
+        }
+
+        // Seat bezel plate + 22px Optical Astrolabe sigil
+        let seat_rect = Rect::from_center_size(seat_c, Vec2::splat(22.0_f32));
+        painter.circle_filled(seat_c, 12.0_f32, p.panel);
+        painter.circle_stroke(
+            seat_c,
+            12.0_f32,
+            Stroke::new(
+                if is_selected || is_live { 1.4_f32 } else { 0.95_f32 },
+                if is_selected || is_live {
+                    pink
+                } else {
+                    brass.lerp_to_gamma(pink, 0.55_f32).gamma_multiply(0.75_f32)
+                },
+            ),
+        );
+        view.paint_sigil(ui, seat_rect, mid);
+
+        // Concise 1-word label cleanly placed outward from the 22px compass bezel edge
+        let (sa, ca) = angle.sin_cos();
+        let name = short_member_name(model.label(mid));
+        let lbl_g = WidgetText::from(design::semibold(&name, 9.4_f32).color(p.text)).into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Small,
+        );
+        let lsz = lbl_g.size();
+        let raw_lx = if ca > 0.25_f32 {
+            seat_c.x + 15.0_f32
+        } else if ca < -0.25_f32 {
+            seat_c.x - 15.0_f32 - lsz.x
+        } else {
+            seat_c.x - lsz.x * 0.5_f32
+        };
+        let raw_ly = if sa < -0.5_f32 {
+            seat_c.y - 14.0_f32 - lsz.y
+        } else if sa > 0.5_f32 {
+            seat_c.y + 14.0_f32
+        } else {
+            seat_c.y - lsz.y * 0.5_f32
+        };
+        let lx_min = rect.left() + 2.0_f32;
+        let lx_max = (rect.right() - lsz.x - 2.0_f32).max(lx_min);
+        let ly_min = rect.top() + 1.0_f32;
+        let ly_max = (rect.bottom() - lsz.y - 1.0_f32).max(ly_min);
+        let lx = raw_lx.clamp(lx_min, lx_max);
+        let ly = raw_ly.clamp(ly_min, ly_max);
+        let lbl_col = if is_live || is_selected {
+            pink
+        } else {
+            p.text.lerp_to_gamma(p.muted, 0.18_f32)
+        };
+        painter.galley(pos2(lx, ly), lbl_g, lbl_col);
+
+        let hit = seat_rect.expand(2.0_f32);
+        let sresp = ui
+            .interact(hit, ui.id().with(("tea-table-seat", &work.id, mid)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let sresp = if sresp.hovered() {
+            any_seat_hovered = true;
+            *next_hovered = Some(Node::Persona(mid.to_owned()));
+            if allow_tooltips {
+                let st_lbl: Cow<'_, str> = match person {
+                    Some(pr) if pr.state.is_live() => {
+                        if is_speaking_or_composing(pr) {
+                            Cow::Borrowed("Speaking…")
+                        } else if let Some(peer_lbl) = resolve_any_peer_label(pr) {
+                            Cow::Owned(format!("Addressing {peer_lbl}"))
+                        } else if let Some(detail) = pr
+                            .active_phase_detail
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Cow::Borrowed(detail)
+                        } else {
+                            Cow::Borrowed(pr.state.label())
+                        }
+                    }
+                    Some(pr) if pr.state == NowState::Waiting => Cow::Borrowed("Listening"),
+                    Some(pr) => Cow::Borrowed(
+                        pr.active_phase_detail
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| pr.state.label()),
+                    ),
+                    None => Cow::Borrowed("Seated"),
+                };
+                let tip = format!("{} · {st_lbl}\nClick to focus persona", model.label(mid));
+                sresp.on_hover_text(tip)
+            } else {
+                sresp
+            }
+        } else {
+            sresp
+        };
+        if sresp.clicked() {
+            any_seat_clicked = true;
+            if is_selected {
+                *focus = Focus::None;
+            } else {
+                *focus = Focus::Persona(mid.to_owned());
+            }
+        }
+    }
+
+    // Center lantern tooltip (shows latest tea exchange cleanly with `· Tea Table:` if hovered)
+    if !any_seat_hovered {
+        if let Some((from, to, preview)) = &work.latest_social_exchange {
+            let lantern_hit = Rect::from_center_size(center, Vec2::splat(20.0_f32));
+            let lresp = ui.interact(
+                lantern_hit,
+                ui.id().with(("tea-table-lantern", &work.id)),
+                Sense::hover(),
+            );
+            if lresp.hovered() && allow_tooltips {
+                let _ = lresp.on_hover_text(format_tea_exchange_tooltip(view, from, to, preview));
+            }
+        }
+    }
+
+    if seated.is_empty() && work.invited_members.is_empty() {
+        painter.text(
+            pos2(center.x, rect.bottom() - 12.0_f32),
+            Align2::CENTER_CENTER,
+            "Quiet table · awaiting guests",
+            FontId::new(10.5_f32, theme::font_italic()),
+            p.muted,
+        );
+    } else if work.members.len() > MAX_TABLE_SEATS {
+        let extra = work.members.len() - MAX_TABLE_SEATS;
+        painter.text(
+            pos2(rect.right() - 4.0_f32, rect.bottom() - 8.0_f32),
+            Align2::RIGHT_CENTER,
+            format!("+{extra} seated"),
+            FontId::monospace(9.0_f32),
+            p.muted,
+        );
+    }
+
+    (any_seat_hovered, any_seat_clicked)
 }
 
 fn paint_work_phase_pill(
@@ -1150,7 +1937,11 @@ fn paint_outcome_row(
         ind_col,
     );
 
-    // Optional right-aligned state label (e.g. "withdrawn", "⚠ unowned", "Claimed complete")
+    // Optional right-aligned state label (shortened cleanly on narrow Work cards)
+    let display_tag = match state_tag {
+        Some("Claimed complete") if width < 215.0_f32 => Some("Self-claimed"),
+        other => other,
+    };
     let tag_color = if is_unowned_gap {
         p.ink_on(CORAL_ISSUE, bg_for_contrast)
     } else if state_tag == Some("Claimed complete") {
@@ -1158,7 +1949,7 @@ fn paint_outcome_row(
     } else {
         p.muted
     };
-    let tag_galley = state_tag.map(|tag| {
+    let tag_galley = display_tag.map(|tag| {
         WidgetText::from(RichText::new(tag).monospace().size(9.5_f32).color(tag_color))
             .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
     });
@@ -1275,16 +2066,25 @@ fn paint_readiness_bar(ui: &mut Ui, work: &WorkNode, width: f32, p: theme::Palet
     painter.rect_stroke(
         rect,
         CornerRadius::same(2),
-        Stroke::new(0.5_f32, p.hairline),
+        Stroke::new(0.5_f32, if dark { p.hairline } else { p.border }),
         StrokeKind::Inside,
     );
 
-    // Separate State 7 Human Acceptance (green) from automated checks (teal) and issues (coral).
+    // Separate State 7 Human Acceptance (green), automated checks (teal), issues (coral),
+    // and unreviewed deliveries awaiting operator review (warm amber — zero empty 0% black bar!).
     let accepted_f = (work.deliveries_accepted as f32 / total).clamp(0.0_f32, 1.0_f32);
     let checked_only = work.deliveries_verified.saturating_sub(work.deliveries_accepted);
     let checked_f = (checked_only as f32 / total).clamp(0.0_f32, 1.0_f32 - accepted_f);
     let issues_f =
         (work.deliveries_issues as f32 / total).clamp(0.0_f32, 1.0_f32 - accepted_f - checked_f);
+    let accounted = work
+        .deliveries_accepted
+        .saturating_add(checked_only)
+        .saturating_add(work.deliveries_issues);
+    let awaiting_review = work.deliveries.len().saturating_sub(accounted);
+    let awaiting_f = (awaiting_review as f32 / total)
+        .clamp(0.0_f32, (1.0_f32 - accepted_f - checked_f - issues_f).max(0.0_f32));
+
     let mut x = rect.left();
     if accepted_f > 0.0_f32 {
         let w = (rect.width() * accepted_f).max(3.0_f32).min(rect.right() - x);
@@ -1292,7 +2092,8 @@ fn paint_readiness_bar(ui: &mut Ui, work: &WorkNode, width: f32, p: theme::Palet
         painter.rect_filled(
             seg,
             CornerRadius::same(2),
-            p.ink(theme::GREEN).gamma_multiply(if dark { 0.92_f32 } else { 0.88_f32 }),
+            p.ink(theme::GREEN)
+                .gamma_multiply(if dark { 0.92_f32 } else { 0.88_f32 }),
         );
         x += w + 1.0_f32;
     }
@@ -1302,7 +2103,8 @@ fn paint_readiness_bar(ui: &mut Ui, work: &WorkNode, width: f32, p: theme::Palet
         painter.rect_filled(
             seg,
             CornerRadius::same(2),
-            p.ink(TEAL).gamma_multiply(if dark { 0.90_f32 } else { 0.84_f32 }),
+            p.ink(TEAL)
+                .gamma_multiply(if dark { 0.90_f32 } else { 0.84_f32 }),
         );
         x += w + 1.0_f32;
     }
@@ -1312,7 +2114,19 @@ fn paint_readiness_bar(ui: &mut Ui, work: &WorkNode, width: f32, p: theme::Palet
         painter.rect_filled(
             seg,
             CornerRadius::same(2),
-            p.ink(CORAL_ISSUE).gamma_multiply(if dark { 0.92_f32 } else { 0.88_f32 }),
+            p.ink(CORAL_ISSUE)
+                .gamma_multiply(if dark { 0.92_f32 } else { 0.88_f32 }),
+        );
+        x += w + 1.0_f32;
+    }
+    if awaiting_f > 0.0_f32 && x < rect.right() {
+        let w = (rect.width() * awaiting_f).max(3.0_f32).min(rect.right() - x);
+        let seg = Rect::from_min_max(pos2(x, rect.top()), pos2(x + w, rect.bottom()));
+        painter.rect_filled(
+            seg,
+            CornerRadius::same(2),
+            p.ink(p.amber)
+                .gamma_multiply(if dark { 0.78_f32 } else { 0.72_f32 }),
         );
     }
 }

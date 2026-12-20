@@ -3,7 +3,7 @@ use super::{artifacts::Viewer, design, file_picker::AsyncMultiFilePicker, fmt, r
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Ui};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 const DEFAULT_TITLE: &str = "File viewer · Persona Studio";
@@ -453,6 +453,11 @@ impl Desk {
         let active_format = active_leaf_name
             .as_deref()
             .map(|name| renderers::probe_path(name, None));
+        let active_parent_dir: Option<(String, String)> = self.selected.as_ref().and_then(|path| {
+            let parent = path.parent()?;
+            let leaf = parent.file_name()?.to_string_lossy().into_owned();
+            (!leaf.is_empty()).then(|| (leaf, parent.display().to_string()))
+        });
         let active_kind_tip = self.viewer.preview_kind_label().to_owned();
         let shelf_open_now = self.shelf_open;
         let open_file_count = self.files.len();
@@ -503,6 +508,38 @@ impl Desk {
                                     )
                                 };
                                 format_micro_pill(ui, &p, pres, &hover);
+                            }
+
+                            if !shelf_open_now {
+                                if let Some((parent_dir, parent_full)) = &active_parent_dir {
+                                    if ui.available_width() >= 180.0_f32 {
+                                        let max_parent_w = (ui.available_width() * 0.28_f32)
+                                            .clamp(48.0_f32, 160.0_f32);
+                                        let shown_parent = theme::elide_filename_to_width(
+                                            ui,
+                                            parent_dir,
+                                            max_parent_w,
+                                            |s| RichText::new(s).size(12.5_f32).color(p.muted),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(shown_parent.as_ref())
+                                                    .size(12.5_f32)
+                                                    .color(p.muted),
+                                            )
+                                            .selectable(false),
+                                        )
+                                        .on_hover_text(parent_full);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("/")
+                                                    .size(12.0_f32)
+                                                    .color(p.muted.gamma_multiply(0.65_f32)),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    }
+                                }
                             }
 
                             if trail.is_empty() {
@@ -603,7 +640,12 @@ impl Desk {
                                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                     .width(210.0_f32)
                                     .show(|ui| {
-                                        if ui.button("Reload preview (Ctrl+R)").clicked() {
+                                        let reload_label = if cfg!(target_os = "macos") {
+                                            "Reload preview (⌘R)"
+                                        } else {
+                                            "Reload preview (Ctrl+R)"
+                                        };
+                                        if ui.button(reload_label).clicked() {
                                             do_reload = true;
                                             ui.close();
                                         }
@@ -634,7 +676,12 @@ impl Desk {
                                             ui.close();
                                         }
                                         ui.separator();
-                                        if ui.button("Close file (Ctrl+W)").clicked() {
+                                        let close_label = if cfg!(target_os = "macos") {
+                                            "Close file (⌘W)"
+                                        } else {
+                                            "Close file (Ctrl+W)"
+                                        };
+                                        if ui.button(close_label).clicked() {
                                             do_close_active = true;
                                             ui.close();
                                         }
@@ -687,6 +734,13 @@ impl Desk {
                                     p.ink_on(p.muted, fill),
                                     Stroke::new(0.85_f32, p.hairline),
                                 )
+                            } else if has_selected {
+                                let fill = p.header;
+                                (
+                                    fill,
+                                    p.ink_on(p.text, fill),
+                                    Stroke::new(0.85_f32, p.border),
+                                )
                             } else if dark {
                                 let fill = p.accent;
                                 (
@@ -702,18 +756,21 @@ impl Desk {
                                     Stroke::new(0.85_f32, fill),
                                 )
                             };
+                            let open_label = if has_selected {
+                                design::medium("Open…", 12.0_f32).color(open_ink)
+                            } else {
+                                design::semibold("Open…", 12.5_f32).color(open_ink)
+                            };
                             if ui
                                 .add_enabled(
                                     picker_free,
-                                    egui::Button::new(
-                                        design::semibold("Open…", 12.5_f32).color(open_ink),
-                                    )
-                                    .small()
-                                    .fill(open_fill)
-                                    .stroke(open_stroke)
-                                    .corner_radius(CornerRadius::same(5))
-                                    .min_size(egui::vec2(0.0_f32, 22.0_f32))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                    egui::Button::new(open_label)
+                                        .small()
+                                        .fill(open_fill)
+                                        .stroke(open_stroke)
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                        .wrap_mode(egui::TextWrapMode::Extend),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(open_tip)
@@ -946,12 +1003,40 @@ impl Desk {
                             .wrap(),
                         );
                     }
+                    let shelf_hint_h = 26.0_f32;
+                    let list_max_h = (ui.available_height() - shelf_hint_h).max(44.0_f32);
                     egui::ScrollArea::vertical()
                         .id_salt("file-shelf-list")
+                        .max_height(list_max_h)
                         .auto_shrink([false, false])
                         .show_rows(ui, 44.0_f32, self.files.len(), |ui, row_range| {
                             self.file_list(ui, row_range);
                         });
+                    if ui.available_height() >= 20.0_f32 {
+                        let sep_rect = ui.available_rect_before_wrap();
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(sep_rect.left(), sep_rect.top() + 1.0_f32),
+                                egui::pos2(sep_rect.right(), sep_rect.top() + 1.0_f32),
+                            ],
+                            Stroke::new(0.75_f32, p.hairline),
+                        );
+                        ui.add_space(5.0_f32);
+                        let shelf_hint = if cfg!(target_os = "macos") {
+                            "Drop files or ⌘O to add"
+                        } else {
+                            "Drop files or Ctrl+O to add"
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(shelf_hint)
+                                    .size(11.0_f32)
+                                    .color(p.muted.gamma_multiply(0.80_f32)),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                    }
                 });
         }
         egui::CentralPanel::default()
@@ -984,30 +1069,36 @@ impl Desk {
                                                 ui.set_max_width(inner_w);
                                                 ui.set_min_width(inner_w);
                                                 ui.vertical_centered(|ui| {
-                                                    let capability_tags: Vec<(&str, Color32)> = [
-                                                        ("MD", "doc.md"),
-                                                        ("PDF", "doc.pdf"),
-                                                        ("DIFF", "changes.diff"),
-                                                        ("IPYNB", "notebook.ipynb"),
-                                                        ("CSV", "table.csv"),
-                                                        ("SQLITE", "data.sqlite"),
-                                                        ("SVG", "diagram.svg"),
-                                                        ("KICAD", "board.kicad_pcb"),
-                                                        ("WAV", "audio.wav"),
-                                                    ]
-                                                    .into_iter()
-                                                    .map(|(label, sample)| {
-                                                        (
-                                                            label,
-                                                            renderers::probe_path(sample, None)
-                                                                .color,
-                                                        )
-                                                    })
-                                                    .collect();
+                                                    static CAPABILITY_TAGS: OnceLock<
+                                                        [(&'static str, Color32); 9],
+                                                    > = OnceLock::new();
+                                                    let capability_tags =
+                                                        CAPABILITY_TAGS.get_or_init(|| {
+                                                            [
+                                                                ("MD", "doc.md"),
+                                                                ("PDF", "doc.pdf"),
+                                                                ("DIFF", "changes.diff"),
+                                                                ("IPYNB", "notebook.ipynb"),
+                                                                ("CSV", "table.csv"),
+                                                                ("SQLITE", "data.sqlite"),
+                                                                ("SVG", "diagram.svg"),
+                                                                ("KICAD", "board.kicad_pcb"),
+                                                                ("WAV", "audio.wav"),
+                                                            ]
+                                                            .map(|(label, sample)| {
+                                                                (
+                                                                    label,
+                                                                    renderers::probe_path(
+                                                                        sample, None,
+                                                                    )
+                                                                    .color,
+                                                                )
+                                                            })
+                                                        });
                                                     paint_centered_format_strip(
                                                         ui,
                                                         &p,
-                                                        &capability_tags,
+                                                        capability_tags.as_slice(),
                                                         inner_w,
                                                     );
                                                     ui.add_space(12.0_f32);
@@ -1226,13 +1317,18 @@ impl Desk {
                 egui::Vec2::splat(20.0_f32),
             );
             let close_resp = if show_close {
+                let close_tip = if cfg!(target_os = "macos") {
+                    "Close file (⌘W)"
+                } else {
+                    "Close file (Ctrl+W)"
+                };
                 let resp = ui
                     .interact(
                         close_rect,
                         ui.id().with(("open-file-close", path)),
                         egui::Sense::click(),
                     )
-                    .on_hover_text("Close file (Ctrl+W)")
+                    .on_hover_text(close_tip)
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 resp.widget_info(|| {
                     egui::WidgetInfo::labeled(
@@ -1481,19 +1577,30 @@ fn format_micro_pill(
         .gamma_multiply(if p.dark { 0.16_f32 } else { 0.12_f32 });
     let ink = p.ink_on(pres.color, fill);
     let border = pres.color.gamma_multiply(0.40_f32);
-    let resp = egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(0.85_f32, border))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(design::mono_bold(pres.tag, 11.0_f32).color(ink))
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .selectable(false),
-            )
-        })
-        .response;
+    let galley = egui::WidgetText::from(design::mono_bold(pres.tag, 11.0_f32).color(ink))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Monospace,
+        );
+    let width = (galley.size().x + 12.0_f32).ceil().max(26.0_f32);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 22.0_f32), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(5),
+            fill,
+            Stroke::new(0.85_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5_f32,
+            rect.center().y - galley.size().y * 0.5_f32,
+        );
+        painter.galley(text_pos, galley, ink);
+    }
     resp.on_hover_text(hover);
 }
 

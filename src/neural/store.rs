@@ -41,7 +41,10 @@ fn verified_schema_key(db_path: &Path) -> Option<VerifiedSchemaKey> {
         meta.ino()
     };
     #[cfg(not(unix))]
-    let ino = 0u64;
+    let ino = {
+        let _ = meta;
+        0u64
+    };
     Some(VerifiedSchemaKey { path, ino })
 }
 
@@ -100,28 +103,35 @@ impl Store {
             CREATE TABLE objects(digest TEXT PRIMARY KEY, media TEXT NOT NULL, bytes BLOB NOT NULL);
             CREATE TABLE heads(kind TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,digest TEXT NOT NULL REFERENCES objects(digest),PRIMARY KEY(kind,id));
             CREATE TABLE versions(kind TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,digest TEXT NOT NULL REFERENCES objects(digest),invocation TEXT,created INTEGER NOT NULL,PRIMARY KEY(kind,id,revision));
-            CREATE INDEX version_kind_invocation ON versions(kind,invocation);
             CREATE INDEX versions_kind_created ON versions(kind,created DESC);
             CREATE INDEX versions_invocation_kind ON versions(invocation,kind);
             CREATE INDEX versions_digest ON versions(digest);
-            CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT,work TEXT NOT NULL,actor TEXT NOT NULL,target TEXT NOT NULL,kind TEXT NOT NULL,digest TEXT NOT NULL REFERENCES objects(digest),invocation TEXT,created INTEGER NOT NULL,source_event_id TEXT);
+            CREATE INDEX versions_kind_rowid ON versions(kind);
+            CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT,work TEXT NOT NULL,actor TEXT NOT NULL,target TEXT NOT NULL,kind TEXT NOT NULL,digest TEXT NOT NULL REFERENCES objects(digest),invocation TEXT,created INTEGER NOT NULL);
             CREATE INDEX event_delivery ON events(work,target,seq);
             CREATE INDEX event_invocation_kind ON events(invocation,kind);
             CREATE INDEX events_kind_seq ON events(kind,seq);
             CREATE INDEX events_work_actor_kind_seq ON events(work,actor,kind,seq);
             CREATE INDEX events_work_kind_seq ON events(work,kind,seq);
+            CREATE INDEX events_work_target_kind_seq ON events(work,target,kind,seq);
+            CREATE INDEX events_work_actor_seq ON events(work,actor,seq);
+            CREATE INDEX events_work_seq ON events(work,seq);
+            CREATE INDEX events_invocation_work_seq ON events(invocation,work,seq);
+            CREATE INDEX events_actor_seq ON events(actor,seq);
+            CREATE INDEX events_target_seq ON events(target,seq);
             CREATE INDEX events_digest ON events(digest);
-            CREATE UNIQUE INDEX events_source_dedup ON events(work,kind,source_event_id) WHERE source_event_id IS NOT NULL;
             CREATE TABLE invocations(id TEXT PRIMARY KEY,work TEXT NOT NULL,actor TEXT NOT NULL,state TEXT NOT NULL,snapshot TEXT NOT NULL REFERENCES objects(digest),response TEXT REFERENCES objects(digest),receipt TEXT REFERENCES objects(digest),created INTEGER NOT NULL,updated INTEGER NOT NULL);
             CREATE UNIQUE INDEX one_decision_authority ON invocations(actor) WHERE state IN ('prepared','dispatched','responded');
             CREATE INDEX invocation_work ON invocations(work,created);
             CREATE INDEX invocation_actor_state ON invocations(actor,state,updated);
             CREATE INDEX invocation_state_updated ON invocations(state,updated);
+            CREATE INDEX invocations_work_actor_state ON invocations(work,actor,state);
+            CREATE INDEX invocations_work_state ON invocations(work,state);
             CREATE INDEX invocations_updated ON invocations(updated);
             CREATE INDEX invocations_actor_updated ON invocations(actor,updated DESC);
             CREATE INDEX invocations_snapshot ON invocations(snapshot);
-            CREATE INDEX invocations_response ON invocations(response);
-            CREATE INDEX invocations_receipt ON invocations(receipt);
+            CREATE INDEX invocations_response ON invocations(response) WHERE response IS NOT NULL;
+            CREATE INDEX invocations_receipt ON invocations(receipt) WHERE receipt IS NOT NULL;
             CREATE TABLE outbox(id TEXT PRIMARY KEY,invocation TEXT NOT NULL REFERENCES invocations(id),ordinal INTEGER NOT NULL,work TEXT NOT NULL,actor TEXT NOT NULL,operation TEXT NOT NULL REFERENCES objects(digest),state TEXT NOT NULL,result TEXT REFERENCES objects(digest),UNIQUE(invocation,ordinal));
             CREATE INDEX pending_outbox ON outbox(state,invocation,ordinal);
             CREATE INDEX outbox_actor_state_work ON outbox(actor,state,work);
@@ -133,9 +143,10 @@ impl Store {
             CREATE TABLE workspace_files(path TEXT PRIMARY KEY,sha256 TEXT NOT NULL,bytes INTEGER NOT NULL,author TEXT NOT NULL,work TEXT NOT NULL,invocation TEXT NOT NULL,operation TEXT NOT NULL,outbox_id TEXT,updated INTEGER NOT NULL,pending_author TEXT,pending_work TEXT,pending_invocation TEXT,pending_operation TEXT);
             CREATE INDEX idx_workspace_files_work ON workspace_files(work,updated DESC);
             CREATE INDEX idx_workspace_files_outbox ON workspace_files(outbox_id) WHERE outbox_id IS NOT NULL;
+            CREATE INDEX idx_workspace_files_work_idle ON workspace_files(work) WHERE outbox_id IS NULL;
             CREATE TABLE web_cache(work TEXT NOT NULL,kind TEXT NOT NULL,cache_key TEXT NOT NULL,receipt_digest TEXT NOT NULL,actor TEXT NOT NULL,stored_at INTEGER NOT NULL,PRIMARY KEY(work,kind,cache_key));
-            CREATE INDEX idx_web_cache_stored_at ON web_cache(work,kind,stored_at DESC);
             CREATE TABLE object_provenance(digest TEXT NOT NULL,work TEXT NOT NULL,actor TEXT NOT NULL,kind TEXT NOT NULL,tool TEXT,visibility TEXT NOT NULL,source_event_seq INTEGER NOT NULL,PRIMARY KEY(digest,source_event_seq));
+            CREATE INDEX idx_object_provenance_work_kind_seq ON object_provenance(work,kind,source_event_seq DESC,tool,actor,digest);
             CREATE TABLE deletion_tombstone(digest TEXT PRIMARY KEY,reason TEXT NOT NULL,actor TEXT NOT NULL,deleted_at INTEGER NOT NULL);
             COMMIT;")?;
         let transaction=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -160,7 +171,7 @@ impl Store {
         )?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.execute_batch(
-            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456;",
+            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456; PRAGMA analysis_limit = 400;",
         )?;
         let initial_key = verified_schema_key(&db_path);
         let schema_verified = initial_key.as_ref().is_some_and(|key| {
@@ -188,6 +199,8 @@ impl Store {
                     "SQLite WAL journal mode is required, but database reported '{journal_mode}'"
                 )));
             }
+            ensure_store_indexes(&db)?;
+            let _ = db.execute_batch("PRAGMA optimize;");
             if let Some(final_key) = verified_schema_key(&db_path) {
                 let cache = VERIFIED_STORE_SCHEMAS
                     .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
@@ -234,10 +247,156 @@ impl Store {
     }
 
     pub fn checkpoint_truncate(&self) -> Result<()> {
+        let _ = self
+            .db
+            .execute_batch("PRAGMA analysis_limit = 400; PRAGMA optimize;");
         self.db
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(())
     }
+}
+
+fn ensure_store_indexes(db: &Connection) -> Result<()> {
+    let mut tables = std::collections::HashSet::<String>::new();
+    let mut indexes = std::collections::HashMap::<String, String>::new();
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT type, name, COALESCE(sql, '') FROM sqlite_master WHERE type IN ('table', 'index')",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let kind: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let sql: String = row.get(2)?;
+            if kind == "table" {
+                tables.insert(name);
+            } else {
+                indexes.insert(name, sql);
+            }
+        }
+    }
+    let mut ddl: Vec<&'static str> = Vec::new();
+    for dead_index in [
+        ("events_source_dedup", "DROP INDEX IF EXISTS events_source_dedup;"),
+        (
+            "version_kind_invocation",
+            "DROP INDEX IF EXISTS version_kind_invocation;",
+        ),
+        (
+            "idx_web_cache_stored_at",
+            "DROP INDEX IF EXISTS idx_web_cache_stored_at;",
+        ),
+    ] {
+        if indexes.contains_key(dead_index.0) {
+            ddl.push(dead_index.1);
+        }
+    }
+    if tables.contains("invocations") {
+        if indexes
+            .get("invocations_response")
+            .is_none_or(|sql| !sql.to_ascii_uppercase().contains("WHERE"))
+        {
+            if indexes.contains_key("invocations_response") {
+                ddl.push("DROP INDEX IF EXISTS invocations_response;");
+            }
+            ddl.push(
+                "CREATE INDEX IF NOT EXISTS invocations_response ON invocations(response) WHERE response IS NOT NULL;",
+            );
+        }
+        if indexes
+            .get("invocations_receipt")
+            .is_none_or(|sql| !sql.to_ascii_uppercase().contains("WHERE"))
+        {
+            if indexes.contains_key("invocations_receipt") {
+                ddl.push("DROP INDEX IF EXISTS invocations_receipt;");
+            }
+            ddl.push(
+                "CREATE INDEX IF NOT EXISTS invocations_receipt ON invocations(receipt) WHERE receipt IS NOT NULL;",
+            );
+        }
+    }
+    const COMPOSITE_INDEXES: &[(&str, &str, &str)] = &[
+        (
+            "events",
+            "event_invocation_kind",
+            "CREATE INDEX IF NOT EXISTS event_invocation_kind ON events(invocation, kind);",
+        ),
+        (
+            "events",
+            "events_work_kind_seq",
+            "CREATE INDEX IF NOT EXISTS events_work_kind_seq ON events(work, kind, seq);",
+        ),
+        (
+            "events",
+            "events_work_target_kind_seq",
+            "CREATE INDEX IF NOT EXISTS events_work_target_kind_seq ON events(work, target, kind, seq);",
+        ),
+        (
+            "events",
+            "events_work_actor_seq",
+            "CREATE INDEX IF NOT EXISTS events_work_actor_seq ON events(work, actor, seq);",
+        ),
+        (
+            "events",
+            "events_work_seq",
+            "CREATE INDEX IF NOT EXISTS events_work_seq ON events(work, seq);",
+        ),
+        (
+            "events",
+            "events_invocation_work_seq",
+            "CREATE INDEX IF NOT EXISTS events_invocation_work_seq ON events(invocation, work, seq);",
+        ),
+        (
+            "events",
+            "events_actor_seq",
+            "CREATE INDEX IF NOT EXISTS events_actor_seq ON events(actor, seq);",
+        ),
+        (
+            "events",
+            "events_target_seq",
+            "CREATE INDEX IF NOT EXISTS events_target_seq ON events(target, seq);",
+        ),
+        (
+            "invocations",
+            "invocations_work_actor_state",
+            "CREATE INDEX IF NOT EXISTS invocations_work_actor_state ON invocations(work, actor, state);",
+        ),
+        (
+            "invocations",
+            "invocations_work_state",
+            "CREATE INDEX IF NOT EXISTS invocations_work_state ON invocations(work, state);",
+        ),
+        (
+            "object_provenance",
+            "idx_object_provenance_work_kind_seq",
+            "CREATE INDEX IF NOT EXISTS idx_object_provenance_work_kind_seq ON object_provenance(work, kind, source_event_seq DESC, tool, actor, digest);",
+        ),
+        (
+            "workspace_files",
+            "idx_workspace_files_work_idle",
+            "CREATE INDEX IF NOT EXISTS idx_workspace_files_work_idle ON workspace_files(work) WHERE outbox_id IS NULL;",
+        ),
+        (
+            "versions",
+            "versions_kind_rowid",
+            "CREATE INDEX IF NOT EXISTS versions_kind_rowid ON versions(kind);",
+        ),
+    ];
+    for &(table, name, create_sql) in COMPOSITE_INDEXES {
+        if tables.contains(table) && !indexes.contains_key(name) {
+            ddl.push(create_sql);
+        }
+    }
+    if !ddl.is_empty() {
+        let mut batch = String::from("BEGIN IMMEDIATE;\n");
+        for stmt in ddl {
+            batch.push_str(stmt);
+            batch.push('\n');
+        }
+        batch.push_str("COMMIT;");
+        db.execute_batch(&batch)?;
+    }
+    Ok(())
 }
 
 /// An operator inspection needs neither a writable database nor a runner lock.
@@ -256,14 +415,23 @@ pub fn open_inspection(root: &Path) -> Result<Connection> {
 /// Desktop inspection can therefore combine status, messages and artifact
 /// metadata at one SQLite snapshot without acquiring the execution writer.
 pub fn status(db: &Connection) -> Result<Value> {
-    let mut invocations = db.prepare("SELECT state,COUNT(*) FROM invocations GROUP BY state")?;
-    let counts = invocations.query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, i64>(1)?)))?
-        .collect::<std::result::Result<std::collections::BTreeMap<_,_>,_>>()?;
-    let mut effects = db.prepare("SELECT state,COUNT(*) FROM outbox GROUP BY state")?;
-    let effect_counts = effects.query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, i64>(1)?)))?
-        .collect::<std::result::Result<std::collections::BTreeMap<_,_>,_>>()?;
-    let mut scopes=db.prepare("SELECT scope FROM controls ORDER BY scope")?;
-    let scopes=scopes.query_map([],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;
+    let counts = {
+        let mut invocations = db.prepare_cached("SELECT state,COUNT(*) FROM invocations GROUP BY state")?;
+        let mapped = invocations.query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, i64>(1)?)))?
+            .collect::<std::result::Result<std::collections::BTreeMap<_,_>,_>>()?;
+        mapped
+    };
+    let effect_counts = {
+        let mut effects = db.prepare_cached("SELECT state,COUNT(*) FROM outbox GROUP BY state")?;
+        let mapped = effects.query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, i64>(1)?)))?
+            .collect::<std::result::Result<std::collections::BTreeMap<_,_>,_>>()?;
+        mapped
+    };
+    let scopes = {
+        let mut scopes=db.prepare_cached("SELECT scope FROM controls ORDER BY scope")?;
+        let collected = scopes.query_map([],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        collected
+    };
     let controls=scopes.iter().map(|scope|super::controls::current(db,scope)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
     let outcomes=list(db,"outcome")?;
     let ownership=super::handoff::ownership(db,&outcomes)?;
@@ -293,7 +461,7 @@ pub fn status(db: &Connection) -> Result<Value> {
 /// Recover the brief that actually reached the accepted authoring call, including
 /// for earlier deliveries whose immutable body stored only the activity ID.
 pub fn delivery_mandates(db: &Connection, work: Option<&str>) -> Result<std::collections::BTreeMap<String, Value>> {
-    let mut query = db.prepare("SELECT h.id,h.revision,i.work,w.revision,i.snapshot,
+    let mut query = db.prepare_cached("SELECT h.id,h.revision,i.work,w.revision,i.snapshot,
         CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN json_extract(CAST(s.bytes AS TEXT),'$.data.work.reference') END
         FROM heads h JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision
         JOIN objects b ON b.digest=h.digest JOIN invocations i ON i.id=v.invocation AND i.state='accepted'
@@ -314,34 +482,101 @@ pub fn delivery_mandates(db: &Connection, work: Option<&str>) -> Result<std::col
 
 // Keep the latest disposition used in the activity view and the complete
 // history used by the package inspector on the same immutable review records.
-fn visit_delivery_reviews(db:&Connection,mut visit:impl FnMut(&str,Value))->Result<()> {
-    let mut query=db.prepare("SELECT id,revision,digest,created FROM versions WHERE kind='acceptance' ORDER BY rowid")?;
-    let mut rows=query.query([])?;
-    while let Some(row)=rows.next()? {
-        let id:String=row.get(0)?;
-        let revision:i64=row.get(1)?;
-        let review:Value=object(db,&row.get::<_,String>(2)?)?;
-        let delivery=review["delivery"].as_str().ok_or_else(||failure("Review is missing its exact delivery"))?;
-        visit(delivery,json!({"reference":format!("acceptance:{id}@{revision}"),"reviewer":review["user"],
-            "accepted":review["accepted"],"reason":review["reason"],"created":row.get::<_,i64>(3)?,
-            "reviewed_brief":review["reviewed_brief"],"brief_at_review":review["brief_at_review"]}));
+fn visit_delivery_reviews(
+    db: &Connection,
+    work: Option<&str>,
+    mut visit: impl FnMut(&str, Value),
+) -> Result<()> {
+    let rows: Vec<(String, i64, String, i64)> = if let Some(work_id) = work {
+        let mut query = db.prepare_cached(
+            "SELECT a.id, a.revision, a.digest, a.created
+             FROM versions a
+             JOIN objects ao ON ao.digest = a.digest
+             WHERE a.kind = 'acceptance'
+               AND json_valid(CAST(ao.bytes AS TEXT))
+               AND CASE WHEN json_valid(CAST(ao.bytes AS TEXT)) THEN json_extract(CAST(ao.bytes AS TEXT), '$.delivery') END IN (
+                 SELECT 'delivery:' || d.id || '@' || d.revision
+                 FROM versions d
+                 JOIN objects dobj ON dobj.digest = d.digest
+                 WHERE d.kind = 'delivery'
+                   AND json_valid(CAST(dobj.bytes AS TEXT))
+                   AND CASE WHEN json_valid(CAST(dobj.bytes AS TEXT)) THEN json_extract(CAST(dobj.bytes AS TEXT), '$.work') END = ?1
+               )
+             ORDER BY a.rowid",
+        )?;
+        let collected = query
+            .query_map([work_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    } else {
+        let mut query = db.prepare_cached(
+            "SELECT id,revision,digest,created FROM versions WHERE kind='acceptance' ORDER BY rowid",
+        )?;
+        let collected = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    };
+    for (id, revision, digest, created) in rows {
+        let review: Value = object(db, &digest)?;
+        let delivery = review["delivery"]
+            .as_str()
+            .ok_or_else(|| failure("Review is missing its exact delivery"))?;
+        visit(
+            delivery,
+            json!({"reference":format!("acceptance:{id}@{revision}"),"reviewer":review["user"],
+                "accepted":review["accepted"],"reason":review["reason"],"created":created,
+                "reviewed_brief":review["reviewed_brief"],"brief_at_review":review["brief_at_review"]}),
+        );
     }
     Ok(())
 }
 
-pub fn delivery_reviews(db:&Connection)->Result<std::collections::BTreeMap<String,Value>> {
-    let mut latest=std::collections::BTreeMap::<String,Value>::new();
-    visit_delivery_reviews(db,|delivery,mut review|{
-        let count=latest.get(delivery).and_then(|v|v["decision_count"].as_u64()).unwrap_or(0);
-        review["decision_count"]=json!(count+1);
-        latest.insert(delivery.to_owned(),review);
+fn delivery_reviews_inner(
+    db: &Connection,
+    work: Option<&str>,
+) -> Result<std::collections::BTreeMap<String, Value>> {
+    let mut latest = std::collections::BTreeMap::<String, Value>::new();
+    visit_delivery_reviews(db, work, |delivery, mut review| {
+        let count = latest
+            .get(delivery)
+            .and_then(|v| v["decision_count"].as_u64())
+            .unwrap_or(0);
+        review["decision_count"] = json!(count + 1);
+        latest.insert(delivery.to_owned(), review);
     })?;
     Ok(latest)
 }
 
+pub fn delivery_reviews(db: &Connection) -> Result<std::collections::BTreeMap<String, Value>> {
+    delivery_reviews_inner(db, None)
+}
+
+#[allow(dead_code)]
+pub(super) fn delivery_reviews_for_work(
+    db: &Connection,
+    work: &str,
+) -> Result<std::collections::BTreeMap<String, Value>> {
+    delivery_reviews_inner(db, Some(work))
+}
+
 pub(super) fn operator_review_history(db:&Connection,deliveries:&std::collections::BTreeSet<String>)->Result<std::collections::BTreeMap<String,Vec<Value>>>{
     let mut history=std::collections::BTreeMap::new();
-    visit_delivery_reviews(db,|delivery,review|{
+    visit_delivery_reviews(db,None,|delivery,review|{
         if deliveries.contains(delivery){history.entry(delivery.to_owned()).or_insert_with(Vec::new).push(review);}
     })?;
     Ok(history)
@@ -356,6 +591,21 @@ pub(super) fn operator_review_history(db:&Connection,deliveries:&std::collection
 /// are separated into `self_reviews` rather than counted toward `peer_reviews`.
 pub fn delivery_package_reviews(
     db: &Connection,
+) -> Result<std::collections::BTreeMap<String, Value>> {
+    delivery_package_reviews_inner(db, None)
+}
+
+#[allow(dead_code)]
+pub(super) fn delivery_package_reviews_for_work(
+    db: &Connection,
+    work: &str,
+) -> Result<std::collections::BTreeMap<String, Value>> {
+    delivery_package_reviews_inner(db, Some(work))
+}
+
+fn delivery_package_reviews_inner(
+    db: &Connection,
+    work: Option<&str>,
 ) -> Result<std::collections::BTreeMap<String, Value>> {
     #[derive(Default)]
     struct VerdictCounts {
@@ -461,18 +711,34 @@ pub fn delivery_package_reviews(
     let mut delivery_owners = std::collections::BTreeMap::<String, String>::new();
     let mut head_deliveries = Vec::<(String, Value)>::new();
     {
-        let mut delivery_query = db.prepare(
-            "SELECT h.id, h.revision, o.bytes
-             FROM heads h
-             JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision AND v.digest=h.digest
-             JOIN objects o ON o.digest=h.digest
-             WHERE h.kind='delivery'",
-        )?;
-        let mut delivery_rows = delivery_query.query([])?;
-        while let Some(row) = delivery_rows.next()? {
-            let delivery_id: String = row.get(0)?;
-            let delivery_rev: i64 = row.get(1)?;
-            let bytes: Vec<u8> = row.get(2)?;
+        let raw_deliveries: Vec<(String, i64, Vec<u8>)> = if let Some(work_id) = work {
+            let mut delivery_query = db.prepare_cached(
+                "SELECT h.id, h.revision, o.bytes
+                 FROM heads h
+                 JOIN objects o ON o.digest=h.digest
+                 WHERE h.kind='delivery'
+                   AND json_valid(CAST(o.bytes AS TEXT))
+                   AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.work') END=?1",
+            )?;
+            let collected = delivery_query
+                .query_map([work_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collected
+        } else {
+            let mut delivery_query = db.prepare_cached(
+                "SELECT h.id, h.revision, o.bytes
+                 FROM heads h
+                 JOIN objects o ON o.digest=h.digest
+                 WHERE h.kind='delivery'",
+            )?;
+            let collected = delivery_query
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collected
+        };
+        for (delivery_id, delivery_rev, bytes) in raw_deliveries {
             let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
                 continue;
             };
@@ -483,21 +749,45 @@ pub fn delivery_package_reviews(
             head_deliveries.push((delivery_ref, body));
         }
     }
+    if work.is_some() && head_deliveries.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
 
     // Post-issue `package_review` heads whose `$.subject.delivery` targets an exact delivery.
     {
-        let mut query = db.prepare(
-            "SELECT h.id, h.revision, o.bytes
-             FROM heads h
-             JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision AND v.digest=h.digest
-             JOIN objects o ON o.digest=h.digest
-             WHERE h.kind='package_review'",
-        )?;
-        let mut rows = query.query([])?;
-        while let Some(row) = rows.next()? {
-            let review_id: String = row.get(0)?;
-            let review_rev: i64 = row.get(1)?;
-            let bytes: Vec<u8> = row.get(2)?;
+        let raw_reviews: Vec<(String, i64, Vec<u8>)> = if let Some(work_id) = work {
+            let mut query = db.prepare_cached(
+                "SELECT h.id, h.revision, o.bytes
+                 FROM heads h
+                 JOIN objects o ON o.digest=h.digest
+                 WHERE h.kind='package_review'
+                   AND json_valid(CAST(o.bytes AS TEXT))
+                   AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.subject.delivery') END IN (
+                     SELECT 'delivery:' || d.id || '@' || d.revision
+                     FROM versions d
+                     JOIN objects dobj ON dobj.digest = d.digest
+                     WHERE d.kind = 'delivery'
+                       AND json_valid(CAST(dobj.bytes AS TEXT))
+                       AND CASE WHEN json_valid(CAST(dobj.bytes AS TEXT)) THEN json_extract(CAST(dobj.bytes AS TEXT), '$.work') END = ?1
+                   )",
+            )?;
+            let collected = query
+                .query_map([work_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collected
+        } else {
+            let mut query = db.prepare_cached(
+                "SELECT h.id, h.revision, o.bytes
+                 FROM heads h
+                 JOIN objects o ON o.digest=h.digest
+                 WHERE h.kind='package_review'",
+            )?;
+            let collected = query
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collected
+        };
+        for (review_id, review_rev, bytes) in raw_reviews {
             let Ok(review_body) = serde_json::from_slice::<Value>(&bytes) else {
                 continue;
             };
@@ -523,12 +813,6 @@ pub fn delivery_package_reviews(
 
     // Pre-issue `package_review:*` handles explicitly cited ONLY in `body["reviews"]`
     // (never `body["evidence"]`, which retains voided older-edition reviews).
-    let mut cited_review_query = db.prepare(
-        "SELECT o.bytes
-         FROM versions v
-         JOIN objects o ON o.digest=v.digest
-         WHERE v.kind='package_review' AND v.id=?1 AND v.revision=?2",
-    )?;
     for (delivery_ref, body) in head_deliveries {
         let delivery_owner = body["owner"].as_str();
         let mut expected_members: Option<Option<std::collections::BTreeSet<(String, String)>>> =
@@ -568,10 +852,18 @@ pub fn delivery_package_reviews(
             if seen.contains(&key) {
                 continue;
             }
-            let Some(review_bytes) = cited_review_query
-                .query_row(params![rev_id, rev_num], |r| r.get::<_, Vec<u8>>(0))
-                .optional()?
-            else {
+            let review_bytes: Option<Vec<u8>> = {
+                let mut cited_review_query = db.prepare_cached(
+                    "SELECT o.bytes
+                     FROM versions v
+                     JOIN objects o ON o.digest=v.digest
+                     WHERE v.kind='package_review' AND v.id=?1 AND v.revision=?2",
+                )?;
+                cited_review_query
+                    .query_row(params![rev_id, rev_num], |r| r.get::<_, Vec<u8>>(0))
+                    .optional()?
+            };
+            let Some(review_bytes) = review_bytes else {
                 continue;
             };
             let Ok(review_body) = serde_json::from_slice::<Value>(&review_bytes) else {
@@ -794,124 +1086,178 @@ fn is_snapshot_json(root: &Value) -> bool {
     is_snapshot_envelope(root) && root.get("data_refs").is_none()
 }
 
-pub fn put<T: Serialize>(db: &Connection, value: &T) -> Result<String> {
-    let raw = serde_json::to_vec(value)?;
-    if raw.len() >= 1024 && raw.windows(18).any(|w| w == br#""contract_object":"#) {
-        if let Ok(mut root) = serde_json::from_slice::<Value>(&raw) {
-            if is_snapshot_json(&root) {
-                let mut data_refs = serde_json::Map::new();
-                let mut stubs: Vec<(String, Value)> = Vec::new();
-                let mut nested_removals: Vec<(String, String)> = Vec::new();
-                if let Some(data_map) = root.get("data").and_then(Value::as_object) {
-                    for (k, v) in data_map {
-                        // Allowlist only large, repeated snapshot.data fields (and nested 4-tray
-                        // sub-objects) that are never scanned by SQL `json_extract`/`json_each`
-                        // queries, keeping inline stubs for every queried SQL path.
-                        match k.as_str() {
-                            "tray_3_chosen_pages" => {
-                                if let Some(tray_map) = v.as_object() {
-                                    for sub_key in ["available_tools", "available_tool_names"] {
-                                        if let Some(sub_val) = tray_map.get(sub_key) {
-                                            let field_bytes = serde_json::to_vec(sub_val)?;
-                                            if field_bytes.len() < 256 {
-                                                continue;
-                                            }
-                                            let ref_digest = put_bytes(
-                                                db,
-                                                "application/vnd.ap.snap-field+json",
-                                                &field_bytes,
-                                            )?;
-                                            data_refs.insert(
-                                                format!("{k}.{sub_key}"),
-                                                Value::String(ref_digest),
-                                            );
-                                            nested_removals.push((k.clone(), sub_key.to_owned()));
-                                        }
-                                    }
+pub(super) struct PreparedPut {
+    pub digest: String,
+    pub objects: Vec<(&'static str, String, Vec<u8>)>,
+}
+
+fn split_snapshot_value(mut root: Value) -> Result<Option<PreparedPut>> {
+    if !is_snapshot_json(&root) {
+        return Ok(None);
+    }
+    let mut objects: Vec<(&'static str, String, Vec<u8>)> = Vec::with_capacity(20);
+    let mut data_refs = serde_json::Map::new();
+    let mut stubs: Vec<(String, Value)> = Vec::new();
+    let mut nested_removals: Vec<(String, String)> = Vec::new();
+    if let Some(data_map) = root.get("data").and_then(Value::as_object) {
+        for (k, v) in data_map {
+            // Allowlist only large, repeated snapshot.data fields (and nested 4-tray
+            // sub-objects) that are never scanned by SQL `json_extract`/`json_each`
+            // queries, keeping inline stubs for every queried SQL path.
+            match k.as_str() {
+                "tray_3_chosen_pages" => {
+                    if let Some(tray_map) = v.as_object() {
+                        for sub_key in ["available_tools", "available_tool_names"] {
+                            if let Some(sub_val) = tray_map.get(sub_key) {
+                                let field_bytes = serde_json::to_vec(sub_val)?;
+                                if field_bytes.len() < 256 {
+                                    continue;
                                 }
-                                continue;
+                                let ref_digest = crate::store::sha256_bytes(&field_bytes);
+                                objects.push((
+                                    "application/vnd.ap.snap-field+json",
+                                    ref_digest.clone(),
+                                    field_bytes,
+                                ));
+                                data_refs.insert(
+                                    format!("{k}.{sub_key}"),
+                                    Value::String(ref_digest),
+                                );
+                                nested_removals.push((k.clone(), sub_key.to_owned()));
                             }
-                            "tray_2_commission" => {
-                                if let Some(tray_map) = v.as_object() {
-                                    for sub_key in [
-                                        "peers",
-                                        "outcomes",
-                                        "deliveries",
-                                        "agreements",
-                                        "pre_delivery_package_reviews",
-                                        "development",
-                                        "your_relationship_notes",
-                                        "user_messages",
-                                        "open_human_requests",
-                                        "outside_steps",
-                                    ] {
-                                        if let Some(sub_val) = tray_map.get(sub_key) {
-                                            let field_bytes = serde_json::to_vec(sub_val)?;
-                                            if field_bytes.len() < 256 {
-                                                continue;
-                                            }
-                                            let ref_digest = put_bytes(
-                                                db,
-                                                "application/vnd.ap.snap-field+json",
-                                                &field_bytes,
-                                            )?;
-                                            data_refs.insert(
-                                                format!("{k}.{sub_key}"),
-                                                Value::String(ref_digest),
-                                            );
-                                            nested_removals.push((k.clone(), sub_key.to_owned()));
-                                        }
-                                    }
+                        }
+                    }
+                    continue;
+                }
+                "tray_2_commission" => {
+                    if let Some(tray_map) = v.as_object() {
+                        for sub_key in [
+                            "peers",
+                            "peers_manifest",
+                            "outcomes",
+                            "deliveries",
+                            "agreements",
+                            "pre_delivery_package_reviews",
+                            "development",
+                            "your_relationship_notes",
+                            "user_messages",
+                            "open_user_communications",
+                            "claimed_work_summary",
+                            "open_human_requests",
+                            "peer_open_human_requests",
+                            "outside_steps",
+                        ] {
+                            if let Some(sub_val) = tray_map.get(sub_key) {
+                                let field_bytes = serde_json::to_vec(sub_val)?;
+                                if field_bytes.len() < 256 {
+                                    continue;
                                 }
-                                continue;
-                            }
-                            _ => {}
-                        }
-                        let stub = match k.as_str() {
-                            "work" => json!({
-                                "reference": v.get("reference").cloned().unwrap_or(Value::Null)
-                            }),
-                            "identity" => json!({
-                                "id": v.get("id").cloned().unwrap_or(Value::Null),
-                                "active_model": v.get("active_model").cloned().unwrap_or(Value::Null)
-                            }),
-                            _ => continue,
-                        };
-                        let field_bytes = serde_json::to_vec(v)?;
-                        if field_bytes.len() < 256 {
-                            continue;
-                        }
-                        let ref_digest = put_bytes(
-                            db,
-                            "application/vnd.ap.snap-field+json",
-                            &field_bytes,
-                        )?;
-                        data_refs.insert(k.clone(), Value::String(ref_digest));
-                        stubs.push((k.clone(), stub));
-                    }
-                }
-                if !data_refs.is_empty() {
-                    if let Some(data_map) = root.get_mut("data").and_then(Value::as_object_mut) {
-                        for (k, stub) in stubs {
-                            data_map.insert(k, stub);
-                        }
-                        for (parent, child) in nested_removals {
-                            if let Some(tray_map) =
-                                data_map.get_mut(&parent).and_then(Value::as_object_mut)
-                            {
-                                tray_map.remove(&child);
+                                let ref_digest = crate::store::sha256_bytes(&field_bytes);
+                                objects.push((
+                                    "application/vnd.ap.snap-field+json",
+                                    ref_digest.clone(),
+                                    field_bytes,
+                                ));
+                                data_refs.insert(
+                                    format!("{k}.{sub_key}"),
+                                    Value::String(ref_digest),
+                                );
+                                nested_removals.push((k.clone(), sub_key.to_owned()));
                             }
                         }
                     }
-                    if let Some(obj) = root.as_object_mut() {
-                        obj.insert("data_refs".into(), Value::Object(data_refs));
-                    }
-                    return put_bytes(db, "application/json", &serde_json::to_vec(&root)?);
+                    continue;
                 }
+                _ => {}
+            }
+            let stub = match k.as_str() {
+                "work" => json!({
+                    "reference": v.get("reference").cloned().unwrap_or(Value::Null)
+                }),
+                "identity" => json!({
+                    "id": v.get("id").cloned().unwrap_or(Value::Null),
+                    "active_model": v.get("active_model").cloned().unwrap_or(Value::Null)
+                }),
+                _ => continue,
+            };
+            let field_bytes = serde_json::to_vec(v)?;
+            if field_bytes.len() < 256 {
+                continue;
+            }
+            let ref_digest = crate::store::sha256_bytes(&field_bytes);
+            objects.push((
+                "application/vnd.ap.snap-field+json",
+                ref_digest.clone(),
+                field_bytes,
+            ));
+            data_refs.insert(k.clone(), Value::String(ref_digest));
+            stubs.push((k.clone(), stub));
+        }
+    }
+    if data_refs.is_empty() {
+        return Ok(None);
+    }
+    if let Some(data_map) = root.get_mut("data").and_then(Value::as_object_mut) {
+        for (k, stub) in stubs {
+            data_map.insert(k, stub);
+        }
+        for (parent, child) in nested_removals {
+            if let Some(tray_map) = data_map.get_mut(&parent).and_then(Value::as_object_mut) {
+                tray_map.remove(&child);
             }
         }
     }
-    put_bytes(db, "application/json", &raw)
+    if let Some(obj) = root.as_object_mut() {
+        obj.insert("data_refs".into(), Value::Object(data_refs));
+    }
+    let root_bytes = serde_json::to_vec(&root)?;
+    let digest = crate::store::sha256_bytes(&root_bytes);
+    objects.push(("application/json", digest.clone(), root_bytes));
+    Ok(Some(PreparedPut { digest, objects }))
+}
+
+pub(super) fn prepare_put<T: Serialize>(value: &T) -> Result<PreparedPut> {
+    let tname = std::any::type_name::<T>();
+    if tname == std::any::type_name::<super::context::Snapshot>()
+        || tname == std::any::type_name::<&super::context::Snapshot>()
+    {
+        let root = serde_json::to_value(value)?;
+        if let Some(prepared) = split_snapshot_value(root)? {
+            return Ok(prepared);
+        }
+        let raw = serde_json::to_vec(value)?;
+        let digest = crate::store::sha256_bytes(&raw);
+        return Ok(PreparedPut {
+            digest: digest.clone(),
+            objects: vec![("application/json", digest, raw)],
+        });
+    }
+    let raw = serde_json::to_vec(value)?;
+    if raw.len() >= 1024 && raw.windows(18).any(|w| w == br#""contract_object":"#) {
+        if let Ok(root) = serde_json::from_slice::<Value>(&raw) {
+            if let Some(prepared) = split_snapshot_value(root)? {
+                return Ok(prepared);
+            }
+        }
+    }
+    let digest = crate::store::sha256_bytes(&raw);
+    Ok(PreparedPut {
+        digest: digest.clone(),
+        objects: vec![("application/json", digest, raw)],
+    })
+}
+
+pub(super) fn write_prepared_put(db: &Connection, prepared: &PreparedPut) -> Result<()> {
+    for (media, digest, bytes) in &prepared.objects {
+        put_prehashed_bytes(db, digest, media, bytes)?;
+    }
+    Ok(())
+}
+
+pub fn put<T: Serialize>(db: &Connection, value: &T) -> Result<String> {
+    let prepared = prepare_put(value)?;
+    write_prepared_put(db, &prepared)?;
+    Ok(prepared.digest)
 }
 
 /// Check the length of the retained file without loading it into a preview.
@@ -994,6 +1340,60 @@ pub fn object<T: serde::de::DeserializeOwned>(db: &Connection, digest: &str) -> 
         }
     }
     Ok(serde_json::from_slice(&raw)?)
+}
+
+/// Extract only `(persona -> participation_revision)` from a stored snapshot
+/// without rehydrating its 140-510 KB `data_refs` or deserializing `Snapshot`.
+pub(super) fn snapshot_peer_revisions(
+    db: &Connection,
+    digest: &str,
+) -> Result<std::collections::BTreeMap<String, i64>> {
+    #[derive(Deserialize)]
+    struct PeerBasisRow {
+        #[serde(default)]
+        persona: Option<String>,
+        #[serde(default)]
+        participation: Option<String>,
+    }
+
+    let mut stmt = db.prepare_cached(
+        "SELECT
+             CASE
+                 WHEN NOT json_valid(CAST(bytes AS TEXT)) THEN NULL
+                 ELSE COALESCE(
+                     json_extract(CAST(bytes AS TEXT), '$.data_refs.\"tray_2_commission.peers\"'),
+                     json_extract(CAST(bytes AS TEXT), '$.data.tray_2_commission.peers')
+                 )
+             END
+         FROM objects
+         WHERE digest = ?1",
+    )?;
+    let extracted: Option<String> = stmt
+        .query_row([digest], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(raw_or_ref) = extracted else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    let peers: Vec<PeerBasisRow> = if raw_or_ref.trim_start().starts_with('[') {
+        serde_json::from_str(&raw_or_ref)?
+    } else if super::is_sha256_hex(&raw_or_ref) {
+        let bytes = bytes_arc(db, &raw_or_ref)?;
+        serde_json::from_slice(&bytes)?
+    } else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for entry in peers {
+        if let (Some(persona), Some(part_ref)) = (entry.persona, entry.participation) {
+            if let Some((_, rev_str)) = part_ref.rsplit_once('@') {
+                if let Ok(rev) = rev_str.parse::<i64>() {
+                    out.insert(persona, rev);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Compare an invocation's retained objects to the record written when the
@@ -1079,22 +1479,27 @@ pub fn exact(db: &Connection, handle: &str) -> Result<Record> {
 }
 pub(super) fn written_by(db: &Connection, record: &Record, call: &str) -> Result<bool> {
     let r = &record.reference;
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM versions WHERE kind=?1 AND id=?2 AND revision=?3 AND digest=?4 AND invocation=?5)",
-        params![r.kind,r.id,r.revision,r.digest,call],|row| row.get(0))?)
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM versions WHERE kind=?1 AND id=?2 AND revision=?3 AND digest=?4 AND invocation=?5)",
+    )?;
+    Ok(stmt.query_row(params![r.kind, r.id, r.revision, r.digest, call], |row| row.get(0))?)
 }
 
 pub fn list(db: &Connection, kind: &str) -> Result<Vec<Record>> {
-    let mut statement =
-        db.prepare("SELECT id,revision,digest FROM heads WHERE kind=?1 ORDER BY id")?;
-    let rows = statement
-        .query_map([kind], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let rows = {
+        let mut statement =
+            db.prepare_cached("SELECT id,revision,digest FROM heads WHERE kind=?1 ORDER BY id")?;
+        let collected = statement
+            .query_map([kind], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    };
     rows.into_iter()
         .map(|(id, revision, digest)| {
             Ok(Record {
@@ -1112,10 +1517,59 @@ pub fn list(db: &Connection, kind: &str) -> Result<Vec<Record>> {
 
 /// Select current records by their recorded activity, keeping the immutable body verification.
 pub fn in_work(db: &Connection, kind: &str, work: &str) -> Result<Vec<Record>> {
-    let mut query=db.prepare("SELECT h.id,h.revision,h.digest FROM heads h JOIN objects o ON h.digest=o.digest
-        WHERE h.kind=?1 AND json_valid(CAST(o.bytes AS TEXT)) AND json_extract(CAST(o.bytes AS TEXT),'$.work')=?2 ORDER BY h.id")?;
-    let rows=query.query_map(params![kind,work],|row|Ok(Reference{kind:kind.into(),id:row.get(0)?,revision:row.get(1)?,digest:row.get(2)?}))?;
-    rows.map(|row|{let reference=row?;Ok(Record{body:object(db,&reference.digest)?,reference})}).collect()
+    if kind == "participation" {
+        let lower = format!("{work}/");
+        let upper = format!("{work}0");
+        let refs: Vec<Reference> = {
+            let mut query = db.prepare_cached(
+                "SELECT id,revision,digest FROM heads WHERE kind='participation' AND id>=?1 AND id<?2 ORDER BY id",
+            )?;
+            let collected = query
+                .query_map(params![&lower, &upper], |row| {
+                    Ok(Reference {
+                        kind: "participation".into(),
+                        id: row.get(0)?,
+                        revision: row.get(1)?,
+                        digest: row.get(2)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collected
+        };
+        let mut records = Vec::with_capacity(refs.len());
+        for reference in refs {
+            let body: Value = object(db, &reference.digest)?;
+            if body["work"] == work {
+                records.push(Record { body, reference });
+            }
+        }
+        return Ok(records);
+    }
+    let refs: Vec<Reference> = {
+        let mut query = db.prepare_cached(
+            "SELECT h.id,h.revision,h.digest FROM heads h JOIN objects o ON h.digest=o.digest
+             WHERE h.kind=?1 AND json_valid(CAST(o.bytes AS TEXT)) AND json_extract(CAST(o.bytes AS TEXT),'$.work')=?2 ORDER BY h.id",
+        )?;
+        let collected = query
+            .query_map(params![kind, work], |row| {
+                Ok(Reference {
+                    kind: kind.into(),
+                    id: row.get(0)?,
+                    revision: row.get(1)?,
+                    digest: row.get(2)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    };
+    refs.into_iter()
+        .map(|reference| {
+            Ok(Record {
+                body: object(db, &reference.digest)?,
+                reference,
+            })
+        })
+        .collect()
 }
 
 /// Call only inside the decision transaction. Expected zero means creation.
@@ -1142,11 +1596,16 @@ pub fn write<T: Serialize>(
         .checked_add(1)
         .ok_or_else(|| failure("revision overflow"))?;
     let digest = put(db, value)?;
-    db.execute("INSERT INTO heads VALUES(?1,?2,?3,?4) ON CONFLICT(kind,id) DO UPDATE SET revision=excluded.revision,digest=excluded.digest",params![kind,id,revision,digest])?;
-    db.execute(
-        "INSERT INTO versions VALUES(?1,?2,?3,?4,?5,?6)",
-        params![kind, id, revision, digest, invocation, now()],
-    )?;
+    {
+        let mut stmt = db.prepare_cached(
+            "INSERT INTO heads VALUES(?1,?2,?3,?4) ON CONFLICT(kind,id) DO UPDATE SET revision=excluded.revision,digest=excluded.digest",
+        )?;
+        stmt.execute(params![kind, id, revision, digest])?;
+    }
+    {
+        let mut stmt = db.prepare_cached("INSERT INTO versions VALUES(?1,?2,?3,?4,?5,?6)")?;
+        stmt.execute(params![kind, id, revision, digest, invocation, now()])?;
+    }
     Ok(Reference {
         kind: kind.into(),
         id: id.into(),
@@ -1165,7 +1624,10 @@ pub fn event<T: Serialize>(
     invocation: Option<&str>,
 ) -> Result<i64> {
     let digest = put(db, value)?;
-    db.execute("INSERT INTO events(work,actor,target,kind,digest,invocation,created) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![work,actor,target,kind,digest,invocation,now()])?;
+    let mut stmt = db.prepare_cached(
+        "INSERT INTO events(work,actor,target,kind,digest,invocation,created) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+    )?;
+    stmt.execute(params![work, actor, target, kind, digest, invocation, now()])?;
     Ok(db.last_insert_rowid())
 }
 
@@ -1180,6 +1642,13 @@ pub fn is_explicitly_deleted(db: &Connection, digest: &str) -> Result<bool> {
     )?;
     Ok(stmt.query_row([digest], |r| r.get::<_, bool>(0))?)
 }
+fn first_invitation_seq(db: &Connection, work: &str, actor: &str) -> Result<Option<i64>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT MIN(seq) FROM events WHERE work = ?1 AND target = ?2 AND kind = 'invitation'",
+    )?;
+    Ok(stmt.query_row(params![work, actor], |r| r.get(0))?)
+}
+
 /// Return the sequence number of `actor`'s active acceptance in `work`, if and
 /// only if `actor` has accepted an invitation in the current participation cycle
 /// without subsequently declining, leaving, or having the activity dissolved / re-invited.
@@ -1191,13 +1660,10 @@ pub fn latest_acceptance_seq(db: &Connection, work: &str, actor: &str) -> Result
              WHERE e.work = ?1
                AND e.actor = ?2
                AND e.kind IN ('invitation_response', 'participation_left')
-               AND e.seq > (
-                 SELECT COALESCE(MAX(r.seq), 0)
-                 FROM events r
-                 WHERE r.work = ?1
-                   AND ((r.target = ?2 AND r.kind = 'invitation')
-                        OR (r.target = ?2 AND r.kind = 'persona_retired')
-                        OR r.kind = 'activity_dissolved')
+               AND e.seq > MAX(
+                 COALESCE((SELECT MAX(r.seq) FROM events r WHERE r.work = ?1 AND r.target = ?2 AND r.kind = 'invitation'), 0),
+                 COALESCE((SELECT MAX(r.seq) FROM events r WHERE r.work = ?1 AND r.target = ?2 AND r.kind = 'persona_retired'), 0),
+                 COALESCE((SELECT MAX(r.seq) FROM events r WHERE r.work = ?1 AND r.kind = 'activity_dissolved'), 0)
                )
              ORDER BY e.seq DESC
              LIMIT 1",
@@ -1225,31 +1691,40 @@ pub fn is_accepted_participant(db: &Connection, work: &str, actor: &str) -> Resu
 }
 
 pub fn events(db: &Connection, work: &str, actor: &str, after: i64) -> Result<Vec<Value>> {
-    let acceptance_seq = latest_acceptance_seq(db, work, actor)?;
-    let mut statement = db.prepare(
-        "SELECT e.seq,e.actor,e.target,e.kind,e.digest,e.invocation,e.created
-         FROM events e
-         WHERE e.work=?1 AND e.seq>?2 AND
-           (e.target=?3 OR
-             (e.target='*'
-              AND EXISTS(SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq)
-              AND (e.kind IN ('requirements_amended','activity_dissolved','activity_reopened','invitation_response')
-                   OR (?4 IS NOT NULL AND e.seq>=?4))))
-         ORDER BY e.seq",
-    )?;
-    let rows = statement
-        .query_map(params![work, after, actor, acceptance_seq], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, i64>(6)?,
-            ))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let first_inv = first_invitation_seq(db, work, actor)?;
+    let acceptance_seq = if first_inv.is_some() {
+        latest_acceptance_seq(db, work, actor)?
+    } else {
+        None
+    };
+    let rows = {
+        let mut statement = db.prepare_cached(
+            "SELECT e.seq,e.actor,e.target,e.kind,e.digest,e.invocation,e.created
+             FROM events e
+             WHERE e.work=?1 AND e.target=?3 AND e.seq>?2
+             UNION ALL
+             SELECT e.seq,e.actor,e.target,e.kind,e.digest,e.invocation,e.created
+             FROM events e
+             WHERE ?4 IS NOT NULL AND ?3<>'*' AND e.work=?1 AND e.target='*' AND e.seq>?2 AND e.seq>=?4
+               AND (e.kind IN ('requirements_amended','activity_dissolved','activity_reopened','invitation_response')
+                    OR (?5 IS NOT NULL AND e.seq>=?5))
+             ORDER BY 1",
+        )?;
+        let collected = statement
+            .query_map(params![work, after, actor, first_inv, acceptance_seq], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    };
     rows.into_iter().map(|(seq,actor,target,kind,digest,invocation,created)| Ok(json!({"event":seq,"experience":format!("experience:event-{seq}@1"),"actor":actor,"target":target,"kind":kind,"body":object::<Value>(db,&digest)?,"digest":digest,"invocation":invocation,"created":created}))).collect()
 }
 
@@ -1263,12 +1738,97 @@ pub enum WaitSignal {
     PeerChoice { reference: String },
 }
 
-const HIGH_PRIORITY_WAIT_EVENTS: &[&str] = &[
-    "explicit_resume",
-    "requirements_amended",
-    "uncertain_effect",
-    "recovered_invocation",
-];
+pub(super) fn is_runtime_bookkeeping_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "appraisal_selected"
+            | "decision_rejected"
+            | "control_changed"
+            | "configuration_changed"
+            | "persona_retired"
+            | "operator_render"
+            | "inference_recovery_scheduled"
+            | "provider_failure"
+            | "context_recovery_scheduled"
+            | "output_recovery_scheduled"
+            | "character_input_unverified"
+            | "runner_failure"
+            | "activity_execution_ended"
+            | "model_changed"
+            | "workspace_connection_changed"
+            | "initialization_note"
+    )
+}
+
+/// High-priority inbox events that always wake a `Continuation::Wait` regardless of
+/// narrowed `on_events` / `on_peer_publication` / `on_peer_settled` filters.
+/// External operator `user_message` events (`!has_invocation`) wake whether addressed
+/// directly (`target == actor`) or broadcast (`target == '*'`), because
+/// `matching_event_inner` and `peer_wait.rs` already pre-filter `target == '*'` to
+/// accepted participants (`seq >= acceptance_seq`) and `Continuation::Stop` never
+/// enters `wait_signal`.
+pub(super) fn is_high_priority_wait_event(
+    kind: &str,
+    direct_to_actor: bool,
+    has_invocation: bool,
+) -> bool {
+    match kind {
+        "explicit_resume" | "uncertain_effect" | "recovered_invocation" => direct_to_actor,
+        "requirements_amended" | "user_acceptance" => true,
+        "user_message" => !has_invocation,
+        _ => false,
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn is_known_wait_event_filter(kind: &str) -> bool {
+    matches!(
+        kind,
+        "user_message"
+            | "peer_message"
+            | "message"
+            | "reply"
+            | "room_update"
+            | "coordination"
+            | "delivery"
+            | "result_delivery"
+            | "package_review"
+            | "result_review"
+            | "outcome_changed"
+            | "agreement_proposed"
+            | "agreement_response"
+            | "agreement"
+            | "handoff_offered"
+            | "handoff_resolved"
+            | "responsibility_accepted"
+            | "participation_left"
+            | "tool_result"
+            | "user_acceptance"
+            | "requirements_amended"
+            | "human_request_progress"
+            | "asset_feedback"
+            | "contribution_proposal"
+            | "delivery_check"
+            | "request_reply"
+            | "request_delivery"
+            | "request_joined"
+            | "request_declined"
+            | "request_left"
+            | "request_status"
+            | "request_return"
+            | "requester_message"
+            | "requester_review"
+            | "explicit_resume"
+            | "activity_reopened"
+            | "activity_dissolved"
+            | "human_role_changed"
+            | "commitment_changed"
+            | "invitation"
+            | "invitation_response"
+            | "uncertain_effect"
+            | "recovered_invocation"
+    )
+}
 
 /// Both the scheduler and the local inspector use this read. Do not consume an
 /// event, lift a hold, or include a deadline in the arrival check.
@@ -1278,20 +1838,23 @@ pub fn wait_signal(db: &Connection, part: &super::protocol::Participation) -> Re
     }
     let super::protocol::Continuation::Wait { on_events, on_peer_settled, on_peer_publication, .. } = &part.continuation else { return Ok(None) };
     // Only a completely unfiltered wait defaults to any inbox arrival.
+    // High-priority overrides (explicit operator overrides, human messages (direct
+    // or broadcast), operator delivery acceptances, Lane C crash recovery notices)
+    // and completed async outbox tool results are checked in the same single scan
+    // so narrowed on_events / on_peer_publication / on_peer_settled waits never
+    // strand a persona. Continuation::Stop never reaches wait_signal and remains
+    // asleep.
     let check_inbox = !on_events.is_empty() || (on_peer_settled.is_empty() && on_peer_publication.is_empty());
-    if check_inbox {
-        if let Some(event) = matching_event_inner(db, &part.work, &part.persona, part.cursor, on_events, false)? {
-            return Ok(Some(WaitSignal::Inbox { event }));
-        }
-    }
-    // Always honor explicit operator overrides (mandate amendments, explicit resume)
-    // and Lane C crash recovery notices (uncertain_effect, recovered_invocation)
-    // even when waiting on narrow event filters, peer settlement, or peer publication.
-    // Continuation::Stop never reaches wait_signal and remains asleep.
-    if !check_inbox || !on_events.is_empty() {
-        if let Some(event) = matching_event_inner(db, &part.work, &part.persona, part.cursor, HIGH_PRIORITY_WAIT_EVENTS, true)? {
-            return Ok(Some(WaitSignal::Inbox { event }));
-        }
+    if let Some(event) = matching_event_inner(
+        db,
+        &part.work,
+        &part.persona,
+        part.cursor,
+        check_inbox,
+        on_events,
+        true,
+    )? {
+        return Ok(Some(WaitSignal::Inbox { event }));
     }
     if let Some(reference) = super::human_requests::following::new_edition(db, part)? {
         return Ok(Some(WaitSignal::OutsideStep { reference }));
@@ -1315,8 +1878,8 @@ pub fn waiting_arrival(db: &Connection, part: &super::protocol::Participation) -
     Ok(wait_signal(db, part)?.is_some())
 }
 
-pub fn has_arrival(db:&Connection, work:&str, actor:&str, after:i64, kinds:&[String])->Result<bool> {
-    Ok(matching_event_inner(db, work, actor, after, kinds, false)?.is_some())
+pub fn has_arrival(db: &Connection, work: &str, actor: &str, after: i64, kinds: &[String]) -> Result<bool> {
+    Ok(matching_event_inner(db, work, actor, after, true, kinds, false)?.is_some())
 }
 
 pub(super) fn has_high_priority_arrival(
@@ -1325,7 +1888,7 @@ pub(super) fn has_high_priority_arrival(
     actor: &str,
     after: i64,
 ) -> Result<bool> {
-    Ok(matching_event_inner(db, work, actor, after, HIGH_PRIORITY_WAIT_EVENTS, true)?.is_some())
+    Ok(matching_event_inner(db, work, actor, after, false, &[] as &[&str], true)?.is_some())
 }
 
 fn matching_event_inner<S: AsRef<str>>(
@@ -1333,45 +1896,62 @@ fn matching_event_inner<S: AsRef<str>>(
     work: &str,
     actor: &str,
     after: i64,
+    check_inbox: bool,
     kinds: &[S],
-    high_priority_override: bool,
+    include_high_priority: bool,
 ) -> Result<Option<i64>> {
-    let specific = kinds.iter().any(|k| k.as_ref().starts_with("human_request:"));
-    let acceptance_seq = latest_acceptance_seq(db, work, actor)?;
+    if !check_inbox && !include_high_priority {
+        return Ok(None);
+    }
+    let specific = check_inbox && kinds.iter().any(|k| k.as_ref().starts_with("human_request:"));
+    let first_inv = first_invitation_seq(db, work, actor)?;
+    let acceptance_seq = if first_inv.is_some() {
+        latest_acceptance_seq(db, work, actor)?
+    } else {
+        None
+    };
     let part_id = format!("{work}/{actor}");
-    let current_part_invocation: Option<String> = db
-        .query_row(
+    let current_part_invocation: Option<String> = {
+        let mut stmt = db.prepare_cached(
             "SELECT v.invocation FROM versions v JOIN invocations i ON i.id = v.invocation
              WHERE v.kind = 'participation' AND v.id = ?1 AND i.work = ?2 AND i.actor = ?3 AND i.state = 'accepted'
              ORDER BY v.revision DESC LIMIT 1",
-            params![part_id, work, actor],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten();
-    let mut query = db.prepare(
+        )?;
+        stmt.query_row(params![part_id, work, actor], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten()
+    };
+    let mut query = db.prepare_cached(
         "SELECT e.kind, e.actor, e.target, e.invocation,
         CASE WHEN e.kind='tool_result' AND e.invocation IS NOT NULL AND e.actor=?3
         THEN EXISTS(SELECT 1 FROM outbox o WHERE o.invocation=e.invocation AND o.state IN ('completed','superseded')
             AND o.id=(SELECT CASE WHEN json_valid(CAST(bytes AS TEXT)) THEN json_extract(CAST(bytes AS TEXT),'$.effect') END FROM objects WHERE digest=e.digest))
         ELSE 0 END,
         CASE WHEN ?4 AND e.invocation IS NULL AND e.target=?3 AND e.kind IN ('user_message','human_request_progress')
-        THEN (SELECT CASE WHEN json_valid(CAST(bytes AS TEXT)) THEN json_extract(CAST(bytes AS TEXT),'$.human_request') END FROM objects WHERE digest=e.digest) END, e.seq
-        FROM events e WHERE e.work=?1 AND e.seq>?2 AND
-        (e.target=?3 OR
-          (e.target='*'
-           AND EXISTS(SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq)
-           AND (e.kind IN ('requirements_amended','activity_dissolved','activity_reopened','invitation_response')
-                OR (?5 IS NOT NULL AND e.seq>=?5))))
+        THEN (SELECT CASE WHEN json_valid(CAST(bytes AS TEXT)) THEN json_extract(CAST(bytes AS TEXT),'$.human_request') END FROM objects WHERE digest=e.digest) END,
+        e.seq
+        FROM (
+            SELECT seq, actor, target, kind, digest, invocation
+            FROM events
+            WHERE work=?1 AND target=?3 AND seq>?2
+            UNION ALL
+            SELECT seq, actor, target, kind, digest, invocation
+            FROM events
+            WHERE ?5 IS NOT NULL AND ?3<>'*' AND work=?1 AND target='*' AND seq>?2 AND seq>=?5
+              AND (kind IN ('requirements_amended','activity_dissolved','activity_reopened','invitation_response')
+                   OR (?6 IS NOT NULL AND seq>=?6))
+        ) e
         ORDER BY e.seq ASC",
     )?;
-    let mut rows=query.query(params![work,after,actor,specific,acceptance_seq])?;
-    while let Some(row)=rows.next()? {
+    let mut rows = query.query(params![work, after, actor, specific, first_inv, acceptance_seq])?;
+    while let Some(row) = rows.next()? {
         let kind: String = row.get(0)?;
         let event_actor: String = row.get(1)?;
         let target: String = row.get(2)?;
         let event_invocation: Option<String> = row.get(3)?;
         let async_outbox_result: bool = row.get(4)?;
+        let report: Option<String> = row.get(5)?;
+        let seq: i64 = row.get(6)?;
         // Prevent internal ops from the decision that chose Wait from immediately
         // self-waking, while still waking on asynchronous outbox completions and external events.
         if current_part_invocation.is_some()
@@ -1381,83 +1961,96 @@ fn matching_event_inner<S: AsRef<str>>(
         {
             continue;
         }
-        // High-priority overrides require direct actor targeting for explicit_resume
-        // and Lane C recovery notices, while allowing target == '*' requirements_amended.
-        if high_priority_override
-            && matches!(
+        if include_high_priority
+            && (is_high_priority_wait_event(
                 kind.as_str(),
-                "explicit_resume" | "uncertain_effect" | "recovered_invocation"
-            )
-            && target != actor
+                target == actor,
+                event_invocation.is_some(),
+            ) || (async_outbox_result && target == actor))
         {
+            return Ok(Some(seq));
+        }
+        if !check_inbox {
             continue;
         }
-        let report: Option<String> = row.get(5)?;
-        if report.is_some_and(|handle| kinds.iter().any(|k| super::human_requests::newer_report(k.as_ref(), &handle))) {
-            return Ok(Some(row.get(6)?));
+        if report.is_some_and(|handle| {
+            kinds
+                .iter()
+                .any(|k| super::human_requests::newer_report(k.as_ref(), &handle))
+        }) {
+            return Ok(Some(seq));
         }
         // Restrict `"peer_message"` matching strictly to direct `target == actor` events.
-        let incoming_peer_message = event_actor != actor
-            && target == actor
-            && matches!(
-                kind.as_str(),
-                "message"
-                    | "reply"
-                    | "handoff_offered"
-                    | "handoff_resolved"
-                    | "contribution_proposal"
-                    | "agreement_proposed"
-                    | "agreement_response"
-                    | "asset_feedback"
-                    | "participation_left"
-                    | "invitation_response"
-                    | "commitment_changed"
-                    | "outcome_changed"
-                    | "responsibility_accepted"
-                    | "request_reply"
-                    | "request_delivery"
-                    | "requester_message"
-                    | "requester_review"
-                    | "request_declined"
-                    | "request_left"
-            );
-        let runtime_bookkeeping = matches!(
-            kind.as_str(),
-            "appraisal_selected"
-                | "decision_rejected"
-                | "control_changed"
-                | "configuration_changed"
-                | "persona_retired"
-                | "operator_render"
-                | "inference_recovery_scheduled"
-                | "provider_failure"
-                | "context_recovery_scheduled"
-                | "output_recovery_scheduled"
-                | "character_input_unverified"
-                | "runner_failure"
-                | "activity_execution_ended"
-        );
-        if (kinds.is_empty() && !runtime_bookkeeping)
-            || kinds
-                .iter()
-                .any(|requested| wait_event_matches(requested.as_ref(), kind.as_str(), incoming_peer_message))
+        let incoming_peer_message =
+            event_actor != actor && target == actor && is_direct_peer_message_kind(kind.as_str());
+        // Opt-in `"room_update"` / `"coordination"` category for substantive peer
+        // milestones/coordination without waking on join/commitment chatter or
+        // requiring unfiltered `on_events: []`.
+        let incoming_room_update = (event_actor != actor || event_invocation.is_none())
+            && (target == actor || target == "*")
+            && is_room_coordination_kind(kind.as_str());
+        if (kinds.is_empty() && !is_runtime_bookkeeping_kind(kind.as_str()))
+            || kinds.iter().any(|requested| {
+                wait_event_matches(
+                    requested.as_ref(),
+                    kind.as_str(),
+                    incoming_peer_message,
+                    incoming_room_update,
+                )
+            })
         {
-            return Ok(Some(row.get(6)?));
+            return Ok(Some(seq));
         }
     }
     Ok(None)
+}
+
+pub(super) fn is_direct_peer_message_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "message"
+            | "reply"
+            | "handoff_offered"
+            | "contribution_proposal"
+            | "asset_feedback"
+            | "request_reply"
+            | "request_delivery"
+            | "requester_message"
+            | "requester_review"
+            | "request_declined"
+            | "request_left"
+    )
+}
+
+pub(super) fn is_room_coordination_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "delivery"
+            | "package_review"
+            | "delivery_check"
+            | "user_acceptance"
+            | "outcome_changed"
+            | "agreement_proposed"
+            | "agreement_response"
+            | "handoff_offered"
+            | "handoff_resolved"
+            | "responsibility_accepted"
+            | "participation_left"
+    )
 }
 
 pub(super) fn wait_event_matches(
     requested: &str,
     kind: &str,
     incoming_peer_message: bool,
+    incoming_room_update: bool,
 ) -> bool {
     if requested == kind {
         return true;
     }
     match requested {
         "peer_message" => incoming_peer_message,
+        "room_update" | "coordination" => incoming_room_update,
         "agreement" => matches!(kind, "agreement_proposed" | "agreement_response"),
         "result_review" => kind == "package_review",
         "delivery" | "result_delivery" => matches!(kind, "delivery" | "request_delivery"),
@@ -1470,54 +2063,65 @@ pub(super) fn wait_event_matches(
     }
 }
 pub fn stopped(db: &Connection, work: &str, actor: &str) -> Result<Option<Value>> {
-    let ended: Option<(i64, String)> = db.query_row(
-        "SELECT h.revision, CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.last_dissolution') END
-         FROM heads h JOIN objects o ON o.digest=h.digest WHERE h.kind='work' AND h.id=?1
-         AND json_valid(CAST(o.bytes AS TEXT))
-         AND json_extract(CAST(o.bytes AS TEXT),'$.phase')='dissolved'",
-        [work], |r| Ok((r.get(0)?, r.get(1)?)),
-    ).optional()?;
+    let ended: Option<(i64, String)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT h.revision, CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.last_dissolution') END
+             FROM heads h JOIN objects o ON o.digest=h.digest WHERE h.kind='work' AND h.id=?1
+             AND json_valid(CAST(o.bytes AS TEXT))
+             AND json_extract(CAST(o.bytes AS TEXT),'$.phase')='dissolved'",
+        )?;
+        stmt.query_row([work], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+    };
     if let Some((revision, dissolution)) = ended {
         return Ok(Some(json!({"scope":format!("work:{work}"),"state":"dissolved","revision":revision,"dissolution":dissolution})));
     }
-    for scope in [
-        "global".to_string(),
-        format!("work:{work}"),
-        format!("persona:{actor}"),
-    ] {
-        let row: Option<(String, i64, String)> = db
-            .query_row(
-                "SELECT state,revision,reason FROM controls WHERE scope=?1",
-                [&scope],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        if let Some((state, revision, reason)) = row {
-            if state != "running" {
-                return Ok(Some(
-                    json!({"scope":scope,"state":state,"revision":revision,"reason":reason}),
-                ));
-            }
+    let work_scope = format!("work:{work}");
+    let actor_scope = format!("persona:{actor}");
+    let mut stmt = db.prepare_cached(
+        "SELECT scope, state, revision, reason FROM controls
+         WHERE scope IN ('global', ?1, ?2) AND state != 'running'",
+    )?;
+    let rows = stmt
+        .query_map(params![&work_scope, &actor_scope], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for preferred in ["global", work_scope.as_str(), actor_scope.as_str()] {
+        if let Some((scope, state, revision, reason)) =
+            rows.iter().find(|(s, _, _, _)| s == preferred)
+        {
+            return Ok(Some(json!({
+                "scope": scope,
+                "state": state,
+                "revision": revision,
+                "reason": reason
+            })));
         }
     }
     Ok(None)
 }
 
 pub fn control_versions(db: &Connection, work: &str, actor: &str) -> Result<Value> {
+    let work_scope = format!("work:{work}");
+    let actor_scope = format!("persona:{actor}");
     let mut revisions = serde_json::Map::new();
-    for scope in [
-        "global".to_string(),
-        format!("work:{work}"),
-        format!("persona:{actor}"),
-    ] {
-        let revision: Option<i64> = db
-            .query_row(
-                "SELECT revision FROM controls WHERE scope=?1",
-                [&scope],
-                |r| r.get(0),
-            )
-            .optional()?;
-        revisions.insert(scope, json!(revision.unwrap_or(0)));
+    revisions.insert("global".into(), json!(0i64));
+    revisions.insert(work_scope.clone(), json!(0i64));
+    revisions.insert(actor_scope.clone(), json!(0i64));
+    let mut stmt = db.prepare_cached(
+        "SELECT scope, revision FROM controls WHERE scope IN ('global', ?1, ?2)",
+    )?;
+    let mut rows = stmt.query(params![&work_scope, &actor_scope])?;
+    while let Some(row) = rows.next()? {
+        let scope: String = row.get(0)?;
+        let revision: i64 = row.get(1)?;
+        revisions.insert(scope, json!(revision));
     }
     Ok(Value::Object(revisions))
 }
@@ -1536,45 +2140,36 @@ pub struct WorkspaceFileHead {
     pub operation: String,
     pub outbox_id: Option<String>,
     pub updated: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_author: Option<String>,
+}
+
+fn workspace_file_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceFileHead> {
+    let bytes = r.get::<_, i64>(2)?;
+    let bytes = usize::try_from(bytes).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Integer, Box::new(e))
+    })?;
+    Ok(WorkspaceFileHead {
+        path: r.get(0)?,
+        sha256: r.get(1)?,
+        bytes,
+        author: r.get(3)?,
+        work: r.get(4)?,
+        invocation: r.get(5)?,
+        operation: r.get(6)?,
+        outbox_id: r.get(7)?,
+        updated: r.get(8)?,
+        pending_author: r.get(9)?,
+    })
 }
 
 pub fn get_workspace_file(db: &Connection, path: &str) -> Result<Option<WorkspaceFileHead>> {
     let mut stmt = db.prepare_cached(
-        "SELECT path, sha256, bytes, author, work, invocation, operation, outbox_id, updated
+        "SELECT path, sha256, bytes, author, work, invocation, operation, outbox_id, updated, pending_author
          FROM workspace_files
          WHERE path = ?1",
     )?;
-    let row = stmt
-        .query_row([path], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, i64>(8)?,
-            ))
-        })
-        .optional()?;
-    row.map(
-        |(path, sha256, bytes, author, work, invocation, operation, outbox_id, updated)| {
-            Ok(WorkspaceFileHead {
-                path,
-                sha256,
-                bytes: usize::try_from(bytes)?,
-                author,
-                work,
-                invocation,
-                operation,
-                outbox_id,
-                updated,
-            })
-        },
-    )
-    .transpose()
+    Ok(stmt.query_row([path], workspace_file_from_row).optional()?)
 }
 
 pub fn upsert_workspace_file(db: &Connection, head: &WorkspaceFileHead) -> Result<()> {
@@ -1582,7 +2177,7 @@ pub fn upsert_workspace_file(db: &Connection, head: &WorkspaceFileHead) -> Resul
     let (pending_author, pending_work, pending_invocation, pending_operation) =
         if head.outbox_id.is_some() {
             (
-                Some(head.author.as_str()),
+                Some(head.pending_author.as_deref().unwrap_or(head.author.as_str())),
                 Some(head.work.as_str()),
                 Some(head.invocation.as_str()),
                 Some(head.operation.as_str()),
@@ -1696,62 +2291,46 @@ pub fn clear_outbox_claims_for(db: &Connection, outbox_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn collect_workspace_file_heads(
-    rows: Vec<(
-        String,
-        String,
-        i64,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        i64,
-    )>,
+/// List tracked workspace files belonging to `work` plus any file with an active
+/// in-flight outbox claim (ordered newest-first for deterministic capping).
+pub fn list_workspace_files_for_work(
+    db: &Connection,
+    work: &str,
 ) -> Result<Vec<WorkspaceFileHead>> {
-    rows.into_iter()
-        .map(
-            |(path, sha256, bytes, author, work, invocation, operation, outbox_id, updated)| {
-                Ok(WorkspaceFileHead {
-                    path,
-                    sha256,
-                    bytes: usize::try_from(bytes)?,
-                    author,
-                    work,
-                    invocation,
-                    operation,
-                    outbox_id,
-                    updated,
-                })
-            },
-        )
-        .collect()
-}
-
-/// List all tracked workspace files across all works sharing this workspace store,
-/// so `workspace_file_heads` never hides an existing file written by an earlier work.
-pub fn list_all_workspace_files(db: &Connection) -> Result<Vec<WorkspaceFileHead>> {
     let mut stmt = db.prepare_cached(
-        "SELECT path, sha256, bytes, author, work, invocation, operation, outbox_id, updated
+        "SELECT path, sha256, bytes, author, work, invocation, operation, outbox_id, updated, pending_author
          FROM workspace_files
+         WHERE work = ?1
+         UNION
+         SELECT path, sha256, bytes, author, work, invocation, operation, outbox_id, updated, pending_author
+         FROM workspace_files
+         WHERE outbox_id IS NOT NULL
          ORDER BY updated DESC, path ASC",
     )?;
     let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, i64>(8)?,
-            ))
-        })?
+        .query_map([work], workspace_file_from_row)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    collect_workspace_file_heads(rows)
+    Ok(rows)
+}
+
+/// Count tracked workspace files belonging solely to other works (without
+/// active outbox claims) so snapshots can emit a compact manifest pointer
+/// instead of hashing and listing historical works' files on every turn.
+pub fn other_works_workspace_file_summary(
+    db: &Connection,
+    work: &str,
+) -> Result<(usize, usize)> {
+    let mut stmt = db.prepare_cached(
+        "SELECT COUNT(*), COUNT(DISTINCT work)
+         FROM workspace_files
+         WHERE work != ?1 AND outbox_id IS NULL",
+    )?;
+    let (files, works): (i64, i64) =
+        stmt.query_row([work], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok((
+        usize::try_from(files).unwrap_or(0),
+        usize::try_from(works).unwrap_or(0),
+    ))
 }
 
 /// Work-scoped web cache entry pointing to an immutable retained receipt object.

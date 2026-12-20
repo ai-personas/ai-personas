@@ -196,14 +196,56 @@ fn what_if_bipolar_fader(
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0_f32;
-                let readout_rich = match current {
-                    Some(v) => design::mono_bold(format!("{v:+.2}"), 11.5_f32).color(ink),
-                    None => RichText::new("—")
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(p.muted),
+                let (readout_rich, readout_fill, readout_border, readout_tip) = match current {
+                    Some(v) if v.abs() < 1e-4_f32 => {
+                        let fill = p.wash(TEAL);
+                        (
+                            design::mono_bold("0.00 · k=1", 10.2_f32).color(p.ink_on(TEAL, fill)),
+                            fill,
+                            p.border_for(TEAL),
+                            "Checked Neutral (0.00 · k=1) — click to clear back to Untested (k=0)",
+                        )
+                    }
+                    Some(v) => {
+                        let fill = p.field;
+                        (
+                            design::mono_bold(format!("{v:+.2}"), 11.0_f32).color(ink),
+                            fill,
+                            p.border,
+                            "Known weather value (k=1) — click to snap to Checked Neutral (0.00 · k=1)",
+                        )
+                    }
+                    None => (
+                        RichText::new("k=0")
+                            .monospace()
+                            .size(10.2_f32)
+                            .color(p.muted),
+                        p.field,
+                        p.border,
+                        "Untested Ignorance (k=0) — click to toggle Checked Neutral (0.00 · k=1)",
+                    ),
                 };
-                ui.label(readout_rich);
+                let toggle_btn = egui::Button::new(readout_rich)
+                    .fill(readout_fill)
+                    .stroke(Stroke::new(0.8_f32, readout_border))
+                    .corner_radius(4)
+                    .small();
+                if ui
+                    .add(toggle_btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(readout_tip)
+                    .clicked()
+                {
+                    match current {
+                        Some(v) if v.abs() < 1e-4_f32 => {
+                            *value = None;
+                        }
+                        _ => {
+                            *value = Some(0.0_f32);
+                        }
+                    }
+                    changed = true;
+                }
 
                 // Live model wiring micro-tag (`→ N` teal when wired vs muted `unwired`)
                 let (badge_text, badge_hue, strong) = if is_wired {
@@ -399,34 +441,25 @@ fn what_if_bipolar_fader(
             };
             painter.circle_filled(thumb_c, 2.0_f32, pip_col);
         } else {
-            let trough_fill = if p.dark {
-                p.plinth.gamma_multiply(0.75_f32)
-            } else {
-                p.field.gamma_multiply(0.85_f32)
-            };
+            // Untested Ignorance (0.00, k=0): high-contrast dashed centerline + hollow dashed origin ring
             let trough_col = if resp.has_focus() {
-                ink.gamma_multiply(0.85_f32)
+                ink.gamma_multiply(0.88_f32)
             } else if hovered {
-                p.muted.gamma_multiply(0.85_f32)
+                p.muted.gamma_multiply(0.92_f32)
             } else {
-                p.hairline
+                p.border
             };
             let tick_col = if hovered {
-                p.muted.gamma_multiply(0.85_f32)
+                p.muted.gamma_multiply(0.90_f32)
             } else {
-                p.muted.gamma_multiply(0.55_f32)
+                p.muted.gamma_multiply(0.68_f32)
             };
-            let trough = egui::Rect::from_min_max(
-                egui::pos2(x_min, cy - 1.5_f32),
-                egui::pos2(x_max, cy + 1.5_f32),
-            );
-            painter.rect(
-                trough,
-                1.5_f32,
-                trough_fill,
-                Stroke::new(1.0_f32, trough_col),
-                egui::StrokeKind::Inside,
-            );
+            painter.extend(egui::Shape::dashed_line(
+                &[egui::pos2(x_min, cy), egui::pos2(x_max, cy)],
+                Stroke::new(1.25_f32, trough_col),
+                4.0_f32,
+                3.0_f32,
+            ));
             painter.line_segment(
                 [
                     egui::pos2(x_mid, slot.top() - 2.5_f32),
@@ -434,21 +467,26 @@ fn what_if_bipolar_fader(
                 ],
                 Stroke::new(1.0_f32, tick_col),
             );
-            painter.circle_filled(egui::pos2(x_mid, cy), 4.5_f32, p.panel);
-            painter.circle_stroke(
+            painter.circle_filled(egui::pos2(x_mid, cy), 4.6_f32, p.panel);
+            widgets::paint_dashed_circle(
+                painter,
                 egui::pos2(x_mid, cy),
-                4.5_f32,
+                4.6_f32,
                 Stroke::new(1.2_f32, if hovered { ink } else { tick_col }),
+                8,
             );
         }
 
         if resp.hovered() {
             let tip = match live_val {
+                Some(v) if v.abs() < 1e-4_f32 => format!(
+                    "{label}: 0.00 (Checked Neutral · k=1)\nExplicitly evaluated at zero — distinct from Untested (k=0)\n{meaning}\n{wiring_tip}\nDrag to adjust · double-click or click badge to clear to k=0"
+                ),
                 Some(v) => format!(
-                    "{label}: {v:+.2}\n{meaning}\n{wiring_tip}\nDrag to adjust · double-click to clear"
+                    "{label}: {v:+.2} (known · k=1)\n{meaning}\n{wiring_tip}\nDrag to adjust · double-click to clear to k=0"
                 ),
                 None => format!(
-                    "{label}: unset\n{meaning}\n{wiring_tip}\nClick or drag to set"
+                    "{label}: Untested (0.00 · k=0)\nOmitted from Passing Weather — distinct from Checked Neutral (0.00, k=1)\n{meaning}\n{wiring_tip}\nClick or drag to set · click k=0 badge for Checked Neutral"
                 ),
             };
             resp.on_hover_text(tip);
@@ -498,7 +536,16 @@ impl App {
                 synth.single_axis_mode = true;
                 dirty = true;
             }
-            design::pill_tag(ui, "Local preview · not recorded", PURPLE, false, true);
+            design::pill_tag(
+                ui,
+                "Passing Weather Sandbox · Climate Weights Locked",
+                PURPLE,
+                false,
+                true,
+            )
+            .on_hover_text(
+                "Local preview — varies Passing Weather [value, known] channels without modifying Enduring Climate weights or writing workspace records",
+            );
             if !synth.single_axis_mode {
                 ui.separator();
                 if ui

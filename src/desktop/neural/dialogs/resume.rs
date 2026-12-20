@@ -367,9 +367,10 @@ impl Form {
                     &current.choice.person,
                     Some(current.choice.work.as_str()),
                 );
-                let combo_w = (ui.available_width() - 96.0_f32).clamp(140.0_f32, 260.0_f32);
+                let combo_w = (ui.available_width() - 106.0_f32).clamp(100.0_f32, 260.0_f32);
                 egui::ComboBox::from_id_salt("resume-target")
                     .width(combo_w)
+                    .truncate()
                     .selected_text(&current.label)
                     .show_ui(ui, |ui| {
                         let pal = theme::palette(ui);
@@ -420,7 +421,13 @@ impl Form {
                     if current_stop { theme::ACCENT } else { TEAL },
                 );
             });
-            self.selected = next_selected;
+            if next_selected != self.selected {
+                self.selected = next_selected;
+                let next_t = &self.targets[self.selected];
+                self.start_runner_now = app
+                    .paused_controls_for_target(&next_t.choice.work, Some(&next_t.choice.person))
+                    .is_empty();
+            }
         } else {
             let person = &self.targets[0].choice.person;
             let work = &self.targets[0].choice.work;
@@ -491,12 +498,16 @@ impl Form {
                 }
             }
             ui.add_space(4.0_f32);
-            ui.label(
-                RichText::new(&target.participation)
-                    .monospace()
-                    .size(11.0_f32)
-                    .color(pal.muted_subtle()),
-            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&target.participation)
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(pal.muted_subtle()),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&target.participation);
         });
 
         let current = choice.current(app).is_some();
@@ -537,7 +548,7 @@ impl Form {
         let draft_resp = multiline(
             ui,
             &mut target.draft,
-            "Your reason for requesting another decision...",
+            "Your reason for requesting another decision…",
         )
         .labelled_by(request_label.id);
         if fresh {

@@ -7,7 +7,10 @@
 //! (`active ± 1`) GPU sliding window inside `PdfDocView::ui`.
 
 use super::{
-    canvas_kit::{glass_hud_btn, glass_hud_btn_sized, glass_hud_divider},
+    canvas_kit::{
+        apply_glass_hud_widget_visuals, floating_glass_hud_frame, floating_glass_hud_palette,
+        glass_hud_btn, glass_hud_btn_sized, glass_hud_divider,
+    },
     FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
     RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
 };
@@ -62,7 +65,7 @@ impl PdfDocRenderer {
         DESC.get_or_init(|| {
             RendererDescriptor::builtin(
                 "builtin.pdf",
-                "PDF Document",
+                "Document",
                 RendererGroup::Primary,
                 95,
                 Some(MAX_PDF_BYTES),
@@ -1130,7 +1133,7 @@ impl RenderedView for PdfDocView {
     }
 
     fn label(&self) -> &str {
-        "PDF Document"
+        "Document"
     }
 
     fn capabilities(&self) -> ViewCapabilities {
@@ -1189,9 +1192,10 @@ impl RenderedView for PdfDocView {
         );
 
         let hud_visible = rect.width() >= 140.0_f32 && rect.height() >= 56.0_f32;
-        let pad = (rect.width().min(rect.height()) * 0.035_f32).clamp(10.0_f32, 22.0_f32);
+        let pad = (rect.width().min(rect.height()) * 0.035_f32).clamp(12.0_f32, 20.0_f32);
+        // 10px bottom inset + 26px HUD capsule + symmetric `pad` clearance (~48–56px).
         let bottom_hud_pad = if hud_visible && rect.height() >= 160.0_f32 {
-            38.0_f32
+            36.0_f32 + pad
         } else {
             pad
         };
@@ -1634,7 +1638,7 @@ impl RenderedView for PdfDocView {
         );
 
         // Floating translucent glass HUD capsule anchored at bottom-center.
-        // Page controls (`‹ 1 / N ›`) are hidden for single-page documents.
+        // Single-page documents show a quiet `1 / 1` readout; multi-page documents show `‹ 1 / N ›`.
         let zoom_pct = (scale * 100.0_f32).round().max(1.0_f32) as u32;
         if self.cached_zoom_pct != Some(zoom_pct) {
             self.cached_zoom_pct = Some(zoom_pct);
@@ -1650,7 +1654,7 @@ impl RenderedView for PdfDocView {
             } else {
                 rect.width() >= 250.0_f32
             };
-            let est_w = (if multi_page { 120.0_f32 } else { 0.0_f32 })
+            let est_w = (if multi_page { 120.0_f32 } else { 44.0_f32 })
                 + (if show_zoom { 108.0_f32 } else { 0.0_f32 })
                 + (if show_extended { 138.0_f32 } else { 0.0_f32 })
                 + (if show_extended && self.orientation.degrees() != 0 {
@@ -1702,38 +1706,9 @@ impl RenderedView for PdfDocView {
                 egui::pos2(hud_right, hud_bottom),
             );
 
-            let (hud_bg, hud_border, hud_text, hud_muted, hud_accent, hud_active_bg, hud_hover_bg) =
-                if dark {
-                    (
-                        Color32::from_rgba_unmultiplied(22, 24, 28, 224),
-                        Color32::from_rgba_unmultiplied(92, 96, 106, 180),
-                        Color32::from_rgb(238, 236, 230),
-                        Color32::from_rgb(164, 166, 172),
-                        p.accent,
-                        Color32::from_rgba_unmultiplied(
-                            p.accent.r(),
-                            p.accent.g(),
-                            p.accent.b(),
-                            36,
-                        ),
-                        Color32::from_rgba_unmultiplied(255, 252, 246, 24),
-                    )
-                } else {
-                    (
-                        Color32::from_rgba_unmultiplied(250, 248, 242, 236),
-                        Color32::from_rgba_unmultiplied(166, 162, 152, 195),
-                        Color32::from_rgb(34, 35, 32),
-                        Color32::from_rgb(96, 97, 90),
-                        p.accent,
-                        Color32::from_rgba_unmultiplied(
-                            p.accent.r(),
-                            p.accent.g(),
-                            p.accent.b(),
-                            28,
-                        ),
-                        Color32::from_rgba_unmultiplied(34, 32, 28, 18),
-                    )
-                };
+            let g = floating_glass_hud_palette(dark, p);
+            let (hud_border, hud_text, hud_muted, hud_accent, hud_active_bg) =
+                (g.border, g.text, g.muted, g.accent, g.active_bg);
 
             let mut hud_changed = false;
             let mut next_page_req: Option<usize> = None;
@@ -1745,27 +1720,15 @@ impl RenderedView for PdfDocView {
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 |ui| {
                     ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-                    {
-                        let w = &mut ui.visuals_mut().widgets;
-                        w.hovered.weak_bg_fill = hud_hover_bg;
-                        w.hovered.bg_fill = hud_hover_bg;
-                        w.hovered.bg_stroke = Stroke::NONE;
-                        w.active.weak_bg_fill = hud_active_bg;
-                        w.active.bg_fill = hud_active_bg;
-                        w.active.bg_stroke = Stroke::NONE;
-                    }
-                    egui::Frame::new()
-                        .fill(hud_bg)
-                        .stroke(Stroke::new(1.0_f32, hud_border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(8, 3))
+                    apply_glass_hud_widget_visuals(ui, &g);
+                    floating_glass_hud_frame(dark, p)
                         .show(ui, |ui| {
                             ui.set_height(20.0_f32);
                             ui.spacing_mut().item_spacing = egui::vec2(2.0_f32, 0.0_f32);
                             ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.0_f32);
                             ui.spacing_mut().interact_size = egui::vec2(18.0_f32, 20.0_f32);
 
-                            // Compact `‹ 1 / N ›` page controls (hidden for single-page PDFs)
+                            // Compact `‹ 1 / N ›` page controls (quiet `1 / 1` readout for single-page PDFs)
                             if multi_page {
                                 let can_prev = self.current_page > 0;
                                 let can_next = self.current_page + 1 < page_count;
@@ -1932,13 +1895,22 @@ impl RenderedView for PdfDocView {
                                     next_page_req = Some((self.current_page + 1).min(page_count - 1));
                                     hud_changed = true;
                                 }
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("1 / 1")
+                                            .monospace()
+                                            .size(11.0_f32)
+                                            .color(hud_muted),
+                                    )
+                                    .selectable(false),
+                                )
+                                .on_hover_text("Page 1 of 1 · Single-page PDF document");
                             }
 
                             // Zoom controls (`− | 100% | +`)
                             if show_zoom {
-                                if multi_page {
-                                    glass_hud_divider(ui, hud_border);
-                                }
+                                glass_hud_divider(ui, hud_border);
                                 if glass_hud_btn(ui, "−", hud_text, false, hud_active_bg, true)
                                     .on_hover_text("Zoom out (-)")
                                     .clicked()

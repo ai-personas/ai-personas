@@ -85,8 +85,22 @@ pub(super) fn inspect(
     if refs.is_empty() {
         return Ok(found);
     }
-    let mut query = db.prepare_cached(
-        "SELECT e.seq, e.invocation, o.ordinal, o.operation, o.result, o.id
+    let is_broadcast = message.target == "*";
+    let mut query = db.prepare_cached(if is_broadcast {
+        "SELECT e.seq, e.invocation, o.ordinal, o.operation, o.result, o.id, e.actor
+         FROM events e JOIN objects n ON n.digest=e.digest
+         JOIN outbox o ON o.id=json_extract(CAST(n.bytes AS TEXT),'$.effect')
+         JOIN invocations i ON i.id=o.invocation AND i.work=o.work AND i.actor=o.actor
+         JOIN objects r ON r.digest=o.result
+         WHERE e.work=?1 AND e.target=e.actor AND e.kind='tool_result' AND e.seq>?2
+           AND e.invocation=o.invocation AND e.work=o.work AND e.actor=o.actor
+           AND i.rowid>=?3 AND i.state='accepted' AND o.state='completed'
+           AND json_extract(CAST(n.bytes AS TEXT),'$.tool')='command.local'
+           AND EXISTS (SELECT 1 FROM json_each(CAST(r.bytes AS TEXT),'$.result.files_supplied') f
+                       WHERE json_extract(f.value,'$.object') IN (SELECT value FROM json_each(?4)))
+         ORDER BY e.seq"
+    } else {
+        "SELECT e.seq, e.invocation, o.ordinal, o.operation, o.result, o.id, e.actor
          FROM events e JOIN objects n ON n.digest=e.digest
          JOIN outbox o ON o.id=json_extract(CAST(n.bytes AS TEXT),'$.effect')
          JOIN invocations i ON i.id=o.invocation AND i.work=o.work AND i.actor=o.actor
@@ -97,21 +111,27 @@ pub(super) fn inspect(
            AND json_extract(CAST(n.bytes AS TEXT),'$.tool')='command.local'
            AND EXISTS (SELECT 1 FROM json_each(CAST(r.bytes AS TEXT),'$.result.files_supplied') f
                        WHERE json_extract(f.value,'$.object') IN (SELECT value FROM json_each(?5)))
-         ORDER BY e.seq",
-    )?;
-    let mut rows = query.query(params![
-        message.work,
-        message.target,
-        message.seq,
-        received,
-        serde_json::to_string(refs)?
-    ])?;
+         ORDER BY e.seq"
+    })?;
+    let refs_json = serde_json::to_string(refs)?;
+    let mut rows = if is_broadcast {
+        query.query(params![message.work, message.seq, received, refs_json])?
+    } else {
+        query.query(params![
+            message.work,
+            message.target,
+            message.seq,
+            received,
+            refs_json
+        ])?
+    };
     while let Some(row) = rows.next()? {
         let verified = (|| -> Result<()> {
-            let (seq, call, ordinal, operation, result, effect): (
+            let (seq, call, ordinal, operation, result, effect, row_actor): (
                 i64,
                 String,
                 usize,
+                String,
                 String,
                 String,
                 String,
@@ -122,6 +142,7 @@ pub(super) fn inspect(
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             );
             let queued: Value = store::object(db, &operation)?;
             let op: Operation = serde_json::from_value(queued.clone())?;
@@ -136,7 +157,7 @@ pub(super) fn inspect(
             {
                 return Ok(());
             }
-            let choice = Choice::load(db, &message.target, &message.work, &call)?;
+            let choice = Choice::load(db, &row_actor, &message.work, &call)?;
             let snap = &choice.accepted.snapshot;
             let event = Event::get(db, seq)?.ok_or_else(|| failure("Missing command event"))?;
             let observed: Value = store::object(db, &result)?;

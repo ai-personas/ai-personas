@@ -22,7 +22,7 @@ use observatory::{
 };
 use tension_matrix::{
     paint_bipolar_tension_track, paint_gauge_endpoint, paint_tension_matrix_panel,
-    CachedPairMatrix, PairTension, TrackBead,
+    CachedPairMatrix, PairFlowStats, PairTension, TrackBead,
 };
 
 #[derive(Clone, PartialEq)]
@@ -109,6 +109,7 @@ enum Action {
     Profile(String),
     Generation(String, String),
     Inspect(String),
+    Retry,
 }
 
 impl App {
@@ -131,7 +132,7 @@ impl App {
                 self.open_generation(ui.ctx(), owner, change, None)
             }
             Some(Action::Inspect(reference)) => self.open_resource(ui.ctx(), reference),
-            None => {}
+            Some(Action::Retry) | None => {}
         }
     }
 }
@@ -584,6 +585,16 @@ impl Panel {
             });
             return action;
         }
+        // Compute cohort-stable jewel colors across ALL report.people so filtering never shifts hues.
+        let cohort_colors =
+            theme::cohort_persona_colors(report.people.iter().map(|e| e.owner.as_str()));
+        let color_for = |owner: &str| -> Color32 {
+            cohort_colors
+                .get(owner.trim())
+                .copied()
+                .unwrap_or_else(|| persona_color(owner))
+        };
+
         // Ensemble Constellation Observatory + Bipolar Divergence Tension Gauges
         let constellation: Vec<ConstellationSeries<'_>> = visible
             .iter()
@@ -635,7 +646,7 @@ impl Panel {
                 Some(ConstellationSeries {
                     owner: entry.owner.as_str(),
                     name: profile.label.as_str(),
-                    hue: persona_color(&entry.owner),
+                    hue: color_for(&entry.owner),
                     epoch: chosen.epoch,
                     first_epoch: first.epoch,
                     evolved,
@@ -679,19 +690,26 @@ impl Panel {
             let mut focus = self
                 .focus
                 .min(contract.outputs.len().saturating_sub(1));
-            let evolved = collect_evolved(&visible, &self.epochs, contract);
+            let evolved = collect_evolved(&visible, &self.epochs, &cohort_colors, contract);
             let baseline_probe = report.inputs.is_empty() && report.source.is_none();
 
-            // Memoized pairwise L1 divergence matrix keyed by report generation + visible member epochs.
+            // Memoized pairwise L1 divergence + FlowLedger stats keyed by report generation,
+            // flow ledger generation, and visible member epochs.
             let total_axes = contract.outputs.len();
-            let member_sig: Vec<(String, u64)> = constellation
-                .iter()
-                .map(|s| (s.owner.to_owned(), s.epoch))
-                .collect();
-            let cache_hit = self.pair_matrix_cache.as_ref().is_some_and(|c| {
-                c.report_generation == self.report_generation && c.member_sig == member_sig
+            let flow_gen = flow.generation;
+            let matrix_hit = self.pair_matrix_cache.as_ref().is_some_and(|c| {
+                c.report_generation == self.report_generation
+                    && c.member_sig.len() == constellation.len()
+                    && c.member_sig
+                        .iter()
+                        .zip(constellation.iter())
+                        .all(|((owner, ep), s)| owner.as_str() == s.owner && *ep == s.epoch)
             });
-            if !cache_hit {
+            if !matrix_hit {
+                let member_sig: Vec<(String, u64)> = constellation
+                    .iter()
+                    .map(|s| (s.owner.to_owned(), s.epoch))
+                    .collect();
                 let mut computed: Vec<PairTension> = Vec::with_capacity(
                     (constellation.len() * constellation.len().saturating_sub(1)) / 2,
                 );
@@ -723,6 +741,8 @@ impl Panel {
                         let mean_l1 = (common_axes > 0).then(|| l1_sum / common_axes as f64);
                         axis_deltas.sort_by(|a, b| b.4.total_cmp(&a.4));
                         axis_deltas.truncate(3);
+                        let (ab, ba) =
+                            flow.pair_summary(constellation[i].owner, constellation[j].owner);
                         computed.push(PairTension {
                             a: i,
                             b: j,
@@ -731,14 +751,30 @@ impl Panel {
                             total_axes,
                             opposing_count,
                             top_axes: axis_deltas,
+                            flow: PairFlowStats::from_edges(ab, ba),
                         });
                     }
                 }
                 self.pair_matrix_cache = Some(CachedPairMatrix {
                     report_generation: self.report_generation,
+                    flow_generation: flow_gen,
                     member_sig,
                     pairs: computed,
                 });
+            } else if let Some(cached) = self
+                .pair_matrix_cache
+                .as_mut()
+                .filter(|c| c.flow_generation != flow_gen)
+            {
+                for pt in &mut cached.pairs {
+                    if let (Some(sa), Some(sb)) =
+                        (constellation.get(pt.a), constellation.get(pt.b))
+                    {
+                        let (ab, ba) = flow.pair_summary(sa.owner, sb.owner);
+                        pt.flow = PairFlowStats::from_edges(ab, ba);
+                    }
+                }
+                cached.flow_generation = flow_gen;
             }
             let pairs: &[PairTension] = self
                 .pair_matrix_cache
@@ -754,6 +790,30 @@ impl Panel {
                 }
             });
             let ensemble_mean_l1 = (valid_pairs > 0).then(|| l1_total / valid_pairs as f64);
+            // Cohort Diversity audit metrics (purely arithmetic over real finite outputs)
+            let opposing_axes_count = contract
+                .outputs
+                .iter()
+                .filter(|ax| {
+                    let mut min_v = f64::INFINITY;
+                    let mut max_v = f64::NEG_INFINITY;
+                    for s in &constellation {
+                        if let Some(&v) = s.values.get(&ax.id).filter(|v| v.is_finite()) {
+                            min_v = min_v.min(v);
+                            max_v = max_v.max(v);
+                        }
+                    }
+                    min_v < 0.0_f64 && max_v > 0.0_f64 && (max_v - min_v) >= 0.25_f64
+                })
+                .count();
+            let restraint_peers = constellation
+                .iter()
+                .filter(|s| {
+                    s.values
+                        .values()
+                        .any(|&v| v.is_finite() && v < 0.0_f64)
+                })
+                .count();
             let peak_pair_idx = pairs
                 .iter()
                 .enumerate()
@@ -771,23 +831,18 @@ impl Panel {
             let active_pair_indices = hovered_pair_indices.or(locked_pair_indices);
             let is_transient_hover_spotlight =
                 hovered_pair_indices.is_some() && hovered_pair_indices != locked_pair_indices;
-            let pair_filter_active = active_pair_indices.is_some() && constellation.len() > 2;
-            let radar_pair = if pair_filter_active || hovered_pair_indices.is_some() {
-                active_pair_indices
-            } else {
-                None
-            };
+            // Always honor locked or hovered pair spotlights, including 2-persona ensembles,
+            // so locking a pair keeps its opposition chord & pair separation header intact.
+            let radar_pair = active_pair_indices;
             let opposition_axis_idx: Option<usize> = radar_pair.and_then(|(ia, ib)| {
                 pairs
-                    .iter()
-                    .find(|pt| pt.a == ia && pt.b == ib)
-                    .and_then(|pt| pt.top_axes.first().map(|t| t.0))
+                    .binary_search_by_key(&(ia, ib), |pt| (pt.a, pt.b))
+                    .ok()
+                    .and_then(|idx| pairs[idx].top_axes.first().map(|t| t.0))
             });
             let spread_member_indices: Vec<usize> = match active_pair_indices {
-                Some((ia, ib)) if constellation.len() > 2 || hovered_pair_indices.is_some() => {
-                    vec![ia, ib]
-                }
-                _ => (0..constellation.len()).collect(),
+                Some((ia, ib)) => vec![ia, ib],
+                None => (0..constellation.len()).collect(),
             };
 
             let mut reversed_axes = vec![false; contract.outputs.len()];
@@ -928,6 +983,29 @@ impl Panel {
                                 .on_hover_text(
                                     "All situational inputs are unknown; every portrait reflects its baseline model.",
                                 );
+                        }
+                        // Compact Cohort Diversity strip (Mean L1 · Opposing axes · Restraint (<0))
+                        if let Some(mean_l1) = ensemble_mean_l1 {
+                            design::divider_v(ui, 13.0_f32);
+                            let div_text = format!(
+                                "Mean L1 {mean_l1:.2} · Opposing {opposing_axes_count}/{total_axes} · Restraint (<0) {restraint_peers}/{}",
+                                constellation.len()
+                            );
+                            design::pill_tag(ui, &div_text, p.muted, true, false).on_hover_text(
+                                "Cohort diversity audit across visible models:\n• Mean L1: mean pairwise axis divergence\n• Opposing: axes where peers lean in opposite signs (Δ ≥ 0.25)\n• Restraint (<0): peers expressing at least one negative inclination",
+                            );
+                            if constellation.len() >= 3 && mean_l1 < 0.18_f64 && !baseline_probe {
+                                design::pill_tag(
+                                    ui,
+                                    "Low spread · check homogeneity",
+                                    p.amber,
+                                    false,
+                                    true,
+                                )
+                                .on_hover_text(
+                                    "Visible models show narrow L1 spread (< 0.18) on this contextual probe — inspect whether distinct temperaments are converging.",
+                                );
+                            }
                         }
                     });
                     ui.add_space(3.0_f32);
@@ -1739,7 +1817,6 @@ impl Panel {
                                     ui,
                                     &constellation,
                                     pairs,
-                                    flow,
                                     peak_pair_idx,
                                     locked_pair_indices,
                                     &matrix_caption,
@@ -1773,7 +1850,6 @@ impl Panel {
                             ui,
                             &constellation,
                             pairs,
-                            flow,
                             peak_pair_idx,
                             locked_pair_indices,
                             &matrix_caption,
@@ -1791,7 +1867,6 @@ impl Panel {
                             ui,
                             &constellation,
                             pairs,
-                            flow,
                             peak_pair_idx,
                             locked_pair_indices,
                             &matrix_caption,
@@ -1820,96 +1895,128 @@ impl Panel {
             }
             ui.add_space(3.0_f32);
         }
-        ui.horizontal_wrapped(|ui| {
-            eyebrow(ui, "Model signatures");
-            ui.small(
-                "Dashed contour: E1 baseline   ·   Solid polygon: chosen epoch   ·   Scale: −1 to +1",
-            );
-            design::pill_tag(ui, "Axis codes · V/A/D ?", p.muted, true, false).on_hover_ui(
-                |ui| {
-                    ui.label(design::semibold("Radar & ribbon axis codes · V/A/D", 12.5_f32));
-                    ui.add_space(4.0_f32);
-                    let half = contract.outputs.len().div_ceil(2);
-                    egui::Grid::new("atlas-axis-code-legend")
-                        .spacing([14.0_f32, 2.0_f32])
-                        .show(ui, |ui| {
-                            for row in 0..half {
-                                if let Some(a) = contract.outputs.get(row) {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                        ui.label(design::mono_bold(
-                                            format!(
-                                                "{} / {}",
-                                                super::radar::radar_axis_code(&a.id),
-                                                portrait::ribbon_axis_abbr(&a.id)
-                                            ),
-                                            11.0_f32,
-                                        ));
-                                        ui.small(title(&a.id));
-                                    });
+        let any_available = !constellation.is_empty();
+        let any_evolved = constellation.iter().any(|s| s.e1_ghost.is_some());
+        let mut trigger_retry = false;
+        if !any_available {
+            ui.horizontal_wrapped(|ui| {
+                eyebrow(ui, &format!("Personas · 0/{} readable", visible.len()));
+                if ui
+                    .small_button("Retry Atlas")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    trigger_retry = true;
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                eyebrow(ui, "Model signatures");
+                ui.small(if any_evolved {
+                    "Dashed contour: E1 baseline   ·   Solid polygon: chosen epoch   ·   Scale: −1 to +1"
+                } else {
+                    "Solid polygon: active epoch   ·   Scale: −1 to +1"
+                });
+                let codes_fill = p.wash(p.muted);
+                let codes_ink = p.ink_on(p.muted, codes_fill);
+                let codes_btn = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Axis codes · V/A/D ?")
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(codes_ink),
+                        )
+                        .fill(codes_fill)
+                        .stroke(Stroke::new(0.85_f32, p.border_for(p.muted)))
+                        .corner_radius(5)
+                        .small(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click to inspect radar & ribbon axis codes and V/A/D definitions");
+                egui::Popup::from_toggle_button_response(&codes_btn)
+                    .id(egui::Id::new("atlas-axis-codes-popup"))
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.label(design::semibold("Radar & ribbon axis codes · V/A/D", 12.5_f32));
+                        ui.add_space(4.0_f32);
+                        let half = contract.outputs.len().div_ceil(2);
+                        egui::Grid::new("atlas-axis-code-legend")
+                            .spacing([14.0_f32, 2.0_f32])
+                            .show(ui, |ui| {
+                                for row in 0..half {
+                                    if let Some(a) = contract.outputs.get(row) {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                            ui.label(design::mono_bold(
+                                                format!(
+                                                    "{} / {}",
+                                                    super::radar::radar_axis_code(&a.id),
+                                                    portrait::ribbon_axis_abbr(&a.id)
+                                                ),
+                                                11.0_f32,
+                                            ));
+                                            ui.small(title(&a.id));
+                                        });
+                                    }
+                                    if let Some(b) = contract.outputs.get(row + half) {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                            ui.label(design::mono_bold(
+                                                format!(
+                                                    "{} / {}",
+                                                    super::radar::radar_axis_code(&b.id),
+                                                    portrait::ribbon_axis_abbr(&b.id)
+                                                ),
+                                                11.0_f32,
+                                            ));
+                                            ui.small(title(&b.id));
+                                        });
+                                    }
+                                    ui.end_row();
                                 }
-                                if let Some(b) = contract.outputs.get(row + half) {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                        ui.label(design::mono_bold(
-                                            format!(
-                                                "{} / {}",
-                                                super::radar::radar_axis_code(&b.id),
-                                                portrait::ribbon_axis_abbr(&b.id)
-                                            ),
-                                            11.0_f32,
-                                        ));
-                                        ui.small(title(&b.id));
-                                    });
-                                }
-                                ui.end_row();
-                            }
-                        });
-                    ui.add_space(5.0_f32);
-                    ui.separator();
-                    ui.add_space(3.0_f32);
-                    ui.small(
-                        "V = Valence (pleasantness) · A = Arousal (activation) · D = Dominance (control)\n● VAD — Affective inputs have nonzero outgoing weights affecting inclination outputs.",
-                    );
-                },
-            );
-            if constellation.len() < 2 {
-                if !report.inputs.is_empty() {
+                            });
+                        ui.add_space(5.0_f32);
+                        ui.separator();
+                        ui.add_space(3.0_f32);
+                        ui.small(
+                            "V = Valence (pleasantness) · A = Arousal (activation) · D = Dominance (control)\n● VAD — Affective inputs have nonzero outgoing weights affecting inclination outputs.",
+                        );
+                    });
+                if constellation.len() < 2 && !report.inputs.is_empty() {
                     if let Some(auto_label) =
                         self.auto_preset_label.filter(|_| report.source.is_none())
                     {
                         paint_auto_probe_badge(ui, auto_label);
                     }
-                } else if report.source.is_none() {
-                    design::pill_tag(ui, "Baseline · all unknown", p.accent, false, true);
                 }
-            }
-            if let Some((ref a, ref b)) = self.spotlight_pair {
-                let name_a = visible
-                    .iter()
-                    .find(|e| e.owner == *a)
-                    .and_then(|e| match &e.reading {
-                        model::Reading::Available { profile, .. }
-                        | model::Reading::Pending { profile } => Some(profile.label.as_str()),
-                        model::Reading::Unavailable { .. } => None,
-                    })
-                    .unwrap_or(a.as_str());
-                let name_b = visible
-                    .iter()
-                    .find(|e| e.owner == *b)
-                    .and_then(|e| match &e.reading {
-                        model::Reading::Available { profile, .. }
-                        | model::Reading::Pending { profile } => Some(profile.label.as_str()),
-                        model::Reading::Unavailable { .. } => None,
-                    })
-                    .unwrap_or(b.as_str());
-                theme::badge(
-                    ui,
-                    &format!("Pair spotlight · {name_a} ↔ {name_b}"),
-                    p.amber,
-                );
-            }
-        });
+                if let Some((ref a, ref b)) = self.spotlight_pair {
+                    let name_a = visible
+                        .iter()
+                        .find(|e| e.owner == *a)
+                        .and_then(|e| match &e.reading {
+                            model::Reading::Available { profile, .. }
+                            | model::Reading::Pending { profile } => Some(profile.label.as_str()),
+                            model::Reading::Unavailable { .. } => None,
+                        })
+                        .unwrap_or(a.as_str());
+                    let name_b = visible
+                        .iter()
+                        .find(|e| e.owner == *b)
+                        .and_then(|e| match &e.reading {
+                            model::Reading::Available { profile, .. }
+                            | model::Reading::Pending { profile } => Some(profile.label.as_str()),
+                            model::Reading::Unavailable { .. } => None,
+                        })
+                        .unwrap_or(b.as_str());
+                    theme::badge(
+                        ui,
+                        &format!("Pair spotlight · {name_a} ↔ {name_b}"),
+                        p.amber,
+                    );
+                }
+            });
+        }
         ui.add_space(2.0_f32);
         let arch_by_package = self
             .models_cache
@@ -1972,10 +2079,16 @@ impl Panel {
                                             .find(|pr| s(&pr["body"], "id") == entry.owner)
                                             .map(|pr| character::parse_persona_origin(&pr["body"]))
                                     });
+                                let fallback_label = people
+                                    .iter()
+                                    .find(|pr| s(&pr["body"], "id") == entry.owner)
+                                    .map(|pr| s(&pr["body"], "label").trim())
+                                    .filter(|lbl| !lbl.is_empty());
                                 let (choice, result, card_hovered) = portrait::show(
                                     ui,
                                     entry,
-                                    persona_color(&entry.owner),
+                                    fallback_label,
+                                    color_for(&entry.owner),
                                     contract,
                                     arch_by_package,
                                     &report.inputs,
@@ -2000,8 +2113,10 @@ impl Panel {
                                     }
                                     ui.ctx().request_repaint();
                                 }
-                                if result.is_some() {
-                                    action = result;
+                                match result {
+                                    Some(Action::Retry) => trigger_retry = true,
+                                    Some(other) => action = Some(other),
+                                    None => {}
                                 }
                             });
                         }
@@ -2015,7 +2130,15 @@ impl Panel {
             self.hovered_persona = next_hovered_persona;
             ui.ctx().request_repaint();
         }
-        ui.small("These are inclinations, not measures of skill or improvement. To compare a situation someone actually encountered, choose Inspect decisions → Use situation in Atlas.");
+        if trigger_retry {
+            self.loaded = None;
+            self.models_cache = None;
+            self.extra_arch.clear();
+            ui.ctx().request_repaint();
+        }
+        if any_available {
+            ui.small("These are inclinations, not measures of skill or improvement. To compare a situation someone actually encountered, choose Inspect decisions → Use situation in Atlas.");
+        }
         action
     }
 }

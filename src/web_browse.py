@@ -1,8 +1,10 @@
 """General-purpose headless browser worker for AI Personas (stdin JSON -> stdout JSON)."""
 
+import asyncio
 import base64
 import codecs
 from collections import OrderedDict
+from concurrent.futures import Future as _ConcurrentFuture
 import http.client
 from html.parser import HTMLParser
 import ipaddress
@@ -59,6 +61,15 @@ ACCEPT_HEADER = (
 )
 ACCEPT_ENCODING = "gzip, deflate"
 
+_TITLE_BOT_CHALLENGE_PATTERNS = (
+    "just a moment...",
+    "attention required! | cloudflare",
+    "access denied | cloudflare",
+    "checking your browser before accessing",
+    "verify you are human",
+    "please complete the security check",
+)
+
 BOT_CHALLENGE_PATTERNS = (
     "verify you are human",
     "just a moment...",
@@ -100,23 +111,22 @@ LOGIN_URL_SEGMENTS = frozenset({
     "checkpoint",
 })
 
-LOGIN_GATE_PATTERNS = (
-    "sign in",
-    "log in",
-    "login",
-    "signin",
+_STRONG_LOGIN_GATE_PATTERNS = (
     "enter your password",
-    "enter your email",
-    "email or phone",
     "forgot password",
     "forgot your password",
-    "create an account",
     "members only",
     "authentication required",
     "please sign in",
     "please log in",
     "sign in to continue",
     "log in to continue",
+    "sign in to your account",
+    "log in to your account",
+    "sign in to view",
+    "log in to view",
+    "sign in to apply",
+    "log in to apply",
     "sign in with",
     "log in with",
     "continue with google",
@@ -125,7 +135,22 @@ LOGIN_GATE_PATTERNS = (
     "continue with microsoft",
     "use your google account",
     "use your microsoft account",
+    "send magic link",
+    "send login link",
+    "send sign-in link",
 )
+
+_WEAK_LOGIN_GATE_PATTERNS = (
+    "sign in",
+    "log in",
+    "login",
+    "signin",
+    "enter your email",
+    "email or phone",
+    "create an account",
+)
+
+LOGIN_GATE_PATTERNS = _WEAK_LOGIN_GATE_PATTERNS + _STRONG_LOGIN_GATE_PATTERNS
 
 _AUTH_403_PATTERNS = (
     "unauthorized",
@@ -227,6 +252,46 @@ _DNS_CACHE_OK_TTL_SECS = 60.0
 _DNS_CACHE_ERR_TTL_SECS = 5.0
 _DNS_CACHE = OrderedDict()
 _DNS_CACHE_LOCK = threading.Lock()
+_DNS_INFLIGHT = {}
+_DNS_POOL_MAX_WORKERS = 8
+
+
+class _DaemonDnsPool:
+    """Bounded daemon-thread pool for non-blocking getaddrinfo() that never hangs process exit."""
+
+    def __init__(self, max_workers=_DNS_POOL_MAX_WORKERS):
+        self._max_workers = max_workers
+        self._queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._workers = 0
+
+    def _worker_loop(self):
+        while True:
+            fut, fn, args = self._queue.get()
+            if fut.set_running_or_notify_cancel():
+                try:
+                    res = fn(*args)
+                except BaseException as exc:
+                    fut.set_exception(exc)
+                else:
+                    fut.set_result(res)
+
+    def submit(self, fn, *args):
+        fut = _ConcurrentFuture()
+        self._queue.put((fut, fn, args))
+        with self._lock:
+            if self._workers < self._max_workers:
+                self._workers += 1
+                t = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"web-browse-dns-{self._workers}",
+                    daemon=True,
+                )
+                t.start()
+        return fut
+
+
+_DNS_POOL = _DaemonDnsPool()
 
 # Precompiled module-level regex patterns.
 _HORIZONTAL_SPACE_RE = re.compile(r"[ \t]+")
@@ -238,7 +303,8 @@ _META_CHARSET_RE = re.compile(
 )
 _URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@'\"<>]+@)")
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)\b(Bearer|Basic|Bot|Token)\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"(?i)(?:(authorization\s*[:=]\s*(?:Bearer|Basic|Bot|Token))\s+\S+|"
+    r"(?<![A-Za-z0-9_-])(Bearer|Basic|Bot|Token)\s+(?=[A-Za-z0-9._~+/=-]*[0-9_+/=-])[A-Za-z0-9._~+/=-]{16,})"
 )
 _SECRET_TOKEN_RE = re.compile(
     r"\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|"
@@ -250,6 +316,45 @@ _SECRET_QUERY_RE = re.compile(
 )
 _SECRET_ENV_KEY_RE = re.compile(
     r"(?i)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|PRIVATE|COOKIE|SESSION)"
+)
+_LOGIN_GATE_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(p) for p in LOGIN_GATE_PATTERNS) + r")\b",
+    re.IGNORECASE,
+)
+_STRONG_LOGIN_GATE_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(p) for p in _STRONG_LOGIN_GATE_PATTERNS) + r")\b",
+    re.IGNORECASE,
+)
+_AUTH_403_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(p) for p in _AUTH_403_PATTERNS) + r")\b",
+    re.IGNORECASE,
+)
+_STYLE_HIDDEN_RE = re.compile(
+    r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b",
+    re.IGNORECASE,
+)
+_HTML_LOGIN_INPUT_HINT_RE = re.compile(
+    r"(?:email|e-mail|username|user_?name|user_?id|login|identifier|account)",
+    re.IGNORECASE,
+)
+_HTML_STRONG_AUTH_AC_RE = re.compile(
+    r"\b(?:username|current-password)\b",
+    re.IGNORECASE,
+)
+_HTML_LOGIN_ACTION_RE = re.compile(
+    r"(?:^|[^a-z])(log[-_]?in|sign[-_]?in|auth(?:enticate)?|oauth2?|sso|session|accounts?/login)(?:$|[^a-z])",
+    re.IGNORECASE,
+)
+_HTML_LOGIN_CTA_RE = re.compile(
+    r"\b(?:sign\s*in|log\s*in|login|signin|authenticate|continue\s+with\s+(?:google|apple|microsoft|email|sso)|"
+    r"send\s+(?:magic|login|sign-?in)\s+link|welcome\s+back|verify\s+your\s+(?:email|account))\b",
+    re.IGNORECASE,
+)
+_HTML_NON_LOGIN_FORM_RE = re.compile(
+    r"\b(?:newsletter|subscribe|subscription|unsubscribe|job[-_\s]?alerts?|alerts?|mailing[-_\s]?list|"
+    r"digest|updates?|waitlist|apply|application|candidate|resume|cover[-_\s]?letter|contact|"
+    r"feedback|comment|search|notify\s+me|stay\s+informed|get\s+(?:daily|weekly)\s+jobs)\b",
+    re.IGNORECASE,
 )
 
 
@@ -279,7 +384,7 @@ def _redact_error_text(value):
     if not text:
         return ""
     text = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
-    text = _AUTH_HEADER_RE.sub(r"\1 [REDACTED]", text)
+    text = _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1) or m.group(2)} [REDACTED]", text)
     text = _SECRET_TOKEN_RE.sub("[REDACTED]", text)
     text = _SECRET_QUERY_RE.sub(r"\1[REDACTED]", text)
     for k, v in os.environ.items():
@@ -288,6 +393,57 @@ def _redact_error_text(value):
                 text = text.replace(v, "[REDACTED]")
     return text
 
+
+def _error_result(
+    error,
+    *,
+    engine=None,
+    final_url=None,
+    http_status=None,
+    content_type=None,
+    title="",
+    bot_challenge_detected=False,
+    login_wall_detected=False,
+    empty_shell_detected=False,
+    sandbox_fallback=False,
+    warning=None,
+):
+    """Build a uniform failure response payload for all browse error paths."""
+    res = {
+        "success": False,
+        "http_status": http_status,
+        "content_type": content_type,
+        "title": title,
+        "text": "",
+        "links": [],
+        "iframe_urls": [],
+        "worker_text_truncated": False,
+        "raw_text_chars": 0,
+        "chrome_excluded": False,
+        "body_total_chars": 0,
+        "worker_links_truncated": False,
+        "raw_link_count": 0,
+        "link_labels_truncated": False,
+        "links_dropped_over_limit": 0,
+        "iframes_omitted": 0,
+        "actions_executed": 0,
+        "action_error": None,
+        "bot_challenge_detected": bot_challenge_detected,
+        "login_wall_detected": login_wall_detected,
+        "empty_shell_detected": empty_shell_detected,
+        "screenshot_base64": None,
+        "error": error,
+    }
+    if engine is not None:
+        res["engine"] = engine
+    if final_url is not None:
+        res["final_url"] = final_url
+    if sandbox_fallback:
+        res["sandbox_fallback"] = True
+    if warning:
+        res["warning"] = warning
+    return res
+
 _GENERIC_LINK_LABEL_RE = re.compile(
     r"^(?:apply(?:\s+now)?|view(?:\s+(?:job|role|details|more))?|details|"
     r"learn\s+more|read\s+more|see\s+more|more|open|visit|click\s+here|link|→|->|»)$",
@@ -295,11 +451,14 @@ _GENERIC_LINK_LABEL_RE = re.compile(
 )
 _SKIP_LINK_TEXT_RE = re.compile(r"^skip\s+to\s+(?:main\s+)?content$", re.IGNORECASE)
 
-TEXT_EXTRACTOR_JS = r"""(explicitRoot) => {
+PAGE_EXTRACT_JS = r"""(explicitRoot, opts) => {
+    const cfg = opts || {};
+    const extractLinks = Boolean(cfg.extractLinks);
+    const includeSignals = Boolean(cfg.includeSignals);
+    const title = document.title || '';
     const body = document.body;
-    if (!body) return { text: '', chrome_excluded: false, body_total_chars: 0 };
-    const bodyLen = (body.innerText || '').trim().length;
-    if (!bodyLen) return { text: '', chrome_excluded: false, body_total_chars: 0 };
+    const rawBodyText = body ? (body.innerText || '') : '';
+    const bodyLen = rawBodyText.trim().length;
 
     const isVisuallyHidden = (cs) => {
         if (!cs) return false;
@@ -309,316 +468,417 @@ TEXT_EXTRACTOR_JS = r"""(explicitRoot) => {
         return false;
     };
 
-    const pickPrimaryRoot = () => {
-        if (explicitRoot) return { root: explicitRoot, isMain: true, narrowed: false };
+    const COOKIE_RE = /(?:^|[\s_-])(cookie|cookies|onetrust|cookiebot|cc-window|cc-banner|gdpr|consent-banner|cookie-notice|cookie-consent)(?:$|[\s_-])/i;
+    const SKIP_LINK_RE = /^skip to (main )?content$/i;
+
+    let bestMain = null;
+    let bestMainLen = 0;
+    if (!explicitRoot && body && bodyLen > 0) {
         const mains = Array.from(document.querySelectorAll('main, [role="main"]'));
-        let bestMain = null;
-        let bestLen = 0;
         for (const el of mains) {
             if (el.hidden) continue;
             const cs = window.getComputedStyle(el);
             if (isVisuallyHidden(cs)) continue;
             const len = (el.innerText || '').trim().length;
-            if (len > bestLen) {
-                bestLen = len;
+            if (len > bestMainLen) {
+                bestMainLen = len;
                 bestMain = el;
             }
         }
-        if (bestMain && bestLen >= 160 && (bestLen >= bodyLen * 0.20 || bodyLen <= 2000)) {
-            return { root: bestMain, isMain: true, narrowed: bestLen < bodyLen };
+        if (!bestMain || bestMainLen < 160 || (bestMainLen < bodyLen * 0.20 && bodyLen > 2000)) {
+            bestMain = null;
+            bestMainLen = 0;
         }
-        const articles = Array.from(document.querySelectorAll('article'));
-        if (articles.length === 1) {
-            const art = articles[0];
-            const cs = window.getComputedStyle(art);
-            if (!art.hidden && !isVisuallyHidden(cs)) {
-                const artLen = (art.innerText || '').trim().length;
-                if (artLen >= 200 && artLen >= bodyLen * 0.35) {
-                    return { root: art, isMain: true, narrowed: artLen < bodyLen };
+    }
+
+    let textOut = '';
+    let chromeExcluded = false;
+    if (body && bodyLen > 0) {
+        const pickPrimaryRoot = () => {
+            if (explicitRoot) return { root: explicitRoot, isMain: true, narrowed: false };
+            if (bestMain) return { root: bestMain, isMain: true, narrowed: bestMainLen < bodyLen };
+            const articles = Array.from(document.querySelectorAll('article'));
+            if (articles.length === 1) {
+                const art = articles[0];
+                const cs = window.getComputedStyle(art);
+                if (!art.hidden && !isVisuallyHidden(cs)) {
+                    const artLen = (art.innerText || '').trim().length;
+                    if (artLen >= 200 && artLen >= bodyLen * 0.35) {
+                        return { root: art, isMain: true, narrowed: artLen < bodyLen };
+                    }
                 }
             }
-        }
-        return { root: body, isMain: false, narrowed: false };
-    };
+            return { root: body, isMain: false, narrowed: false };
+        };
 
-    const { root, isMain, narrowed } = pickPrimaryRoot();
-    let chromeExcluded = Boolean(narrowed);
-    const SKIP_TAGS = new Set([
-        'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'HEAD',
-        'IFRAME', 'OBJECT', 'EMBED', 'OPTION', 'OPTGROUP', 'DATALIST',
-        'AUDIO', 'VIDEO', 'CANVAS',
-    ]);
-    const PARA_TAGS = new Set([
-        'P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE',
-        'BLOCKQUOTE', 'PRE', 'HR',
-    ]);
-    const BLOCK_TAGS = new Set([
-        'DIV', 'LI', 'TR', 'HEADER', 'FOOTER', 'NAV', 'ASIDE',
-        'DT', 'DD', 'FIGCAPTION', 'TABLE', 'UL', 'OL', 'MAIN', 'FORM',
-    ]);
-    const BLOCK_DISPLAYS = new Set([
-        'block', 'flex', 'grid', 'table', 'table-row', 'table-row-group',
-        'list-item', 'flow-root',
-    ]);
-    const INLINE_SEP_DISPLAYS = new Set(['inline-block', 'inline-flex', 'inline-grid', 'table-cell']);
-    const CHROME_TAGS = new Set(['HEADER', 'NAV', 'FOOTER']);
-    const CHROME_ROLES = new Set(['banner', 'navigation', 'contentinfo']);
-    const COOKIE_RE = /(?:^|[\s_-])(cookie|cookies|onetrust|cookiebot|cc-window|cc-banner|gdpr|consent-banner|cookie-notice|cookie-consent)(?:$|[\s_-])/i;
-    const SKIP_LINK_RE = /^skip to (main )?content$/i;
+        const { root, isMain, narrowed } = pickPrimaryRoot();
+        chromeExcluded = Boolean(narrowed);
+        const SKIP_TAGS = new Set([
+            'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'HEAD',
+            'IFRAME', 'OBJECT', 'EMBED', 'OPTION', 'OPTGROUP', 'DATALIST',
+            'AUDIO', 'VIDEO', 'CANVAS',
+        ]);
+        const PARA_TAGS = new Set([
+            'P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE',
+            'BLOCKQUOTE', 'PRE', 'HR',
+        ]);
+        const BLOCK_TAGS = new Set([
+            'DIV', 'LI', 'TR', 'HEADER', 'FOOTER', 'NAV', 'ASIDE',
+            'DT', 'DD', 'FIGCAPTION', 'TABLE', 'UL', 'OL', 'MAIN', 'FORM',
+        ]);
+        const BLOCK_DISPLAYS = new Set([
+            'block', 'flex', 'grid', 'table', 'table-row', 'table-row-group',
+            'list-item', 'flow-root',
+        ]);
+        const INLINE_SEP_DISPLAYS = new Set(['inline-block', 'inline-flex', 'inline-grid', 'table-cell']);
+        const CHROME_TAGS = new Set(['HEADER', 'NAV', 'FOOTER']);
+        const CHROME_ROLES = new Set(['banner', 'navigation', 'contentinfo']);
 
-    const isCookieBanner = (el) => {
-        const idCls = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''} ${el.getAttribute('aria-label') || ''}`;
-        if (COOKIE_RE.test(idCls)) {
-            const len = (el.innerText || '').trim().length;
-            if (len > 0 && len < 1200 && len < bodyLen * 0.25) return true;
-        }
-        return false;
-    };
+        const isCookieBanner = (el) => {
+            const idCls = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''} ${el.getAttribute('aria-label') || ''}`;
+            if (COOKIE_RE.test(idCls)) {
+                const len = (el.innerText || '').trim().length;
+                if (len > 0 && len < 1200 && len < bodyLen * 0.25) return true;
+            }
+            return false;
+        };
 
-    const parts = [];
-    let trailingNL = 2;
-    let lastWasSpace = true;
+        const parts = [];
+        let trailingNL = 2;
+        let lastWasSpace = true;
 
-    const emitNewline = (count) => {
-        if (parts.length === 0) return;
-        while (trailingNL < count) {
-            parts.push('\n');
-            trailingNL += 1;
+        const emitNewline = (count) => {
+            if (parts.length === 0) return;
+            while (trailingNL < count) {
+                parts.push('\n');
+                trailingNL += 1;
+                lastWasSpace = true;
+            }
+        };
+
+        const emitSpace = () => {
+            if (parts.length === 0 || lastWasSpace) return;
+            parts.push(' ');
             lastWasSpace = true;
-        }
-    };
+        };
 
-    const emitSpace = () => {
-        if (parts.length === 0 || lastWasSpace) return;
-        parts.push(' ');
-        lastWasSpace = true;
-    };
-
-    const emitText = (txt) => {
-        if (!txt) return;
-        const collapsed = txt.replace(/[ \t\r\n]+/g, ' ');
-        if (!collapsed.trim()) {
-            emitSpace();
-            return;
-        }
-        let s = collapsed;
-        if (lastWasSpace && s.startsWith(' ')) s = s.trimStart();
-        if (!s) return;
-        parts.push(s);
-        trailingNL = 0;
-        lastWasSpace = s.endsWith(' ');
-    };
-
-    const walk = (node) => {
-        if (!node) return;
-        const ntype = node.nodeType;
-        if (ntype === 3) {
-            emitText(node.nodeValue);
-            return;
-        }
-        if (ntype !== 1 && ntype !== 11) return;
-        if (ntype === 11) {
-            for (let c = node.firstChild; c; c = c.nextSibling) walk(c);
-            return;
-        }
-        const tag = node.tagName;
-        if (SKIP_TAGS.has(tag) || node.hidden) return;
-        if (tag === 'DIALOG' && !node.open) return;
-        if (tag === 'BR') {
-            emitNewline(1);
-            return;
-        }
-        const cs = window.getComputedStyle(node);
-        if (isVisuallyHidden(cs)) return;
-
-        if (node !== root) {
-            if (!isMain && (CHROME_TAGS.has(tag) || CHROME_ROLES.has((node.getAttribute('role') || '').toLowerCase()))) {
-                const len = (node.innerText || '').trim().length;
-                if (len < bodyLen * 0.35) {
-                    if (len > 0) chromeExcluded = true;
-                    return;
-                }
-            }
-            if (isCookieBanner(node)) {
-                chromeExcluded = true;
+        const emitText = (txt) => {
+            if (!txt) return;
+            const collapsed = txt.replace(/[ \t\r\n]+/g, ' ');
+            if (!collapsed.trim()) {
+                emitSpace();
                 return;
             }
-            if (tag === 'A' && SKIP_LINK_RE.test((node.textContent || '').trim())) return;
-        }
-
-        if (tag === 'SELECT') {
-            const sel = node.selectedOptions && node.selectedOptions[0];
-            if (sel) {
-                const label = (sel.textContent || '').replace(/\s+/g, ' ').trim();
-                if (label) {
-                    emitSpace();
-                    emitText(label);
-                    emitNewline(1);
-                }
-            }
-            return;
-        }
-
-        const disp = cs.display;
-        const isPara = PARA_TAGS.has(tag);
-        const isBlock = isPara || BLOCK_TAGS.has(tag) || BLOCK_DISPLAYS.has(disp);
-        const isInlineSep = !isBlock && (tag === 'TD' || tag === 'TH' || INLINE_SEP_DISPLAYS.has(disp));
-        if (isPara) emitNewline(2);
-        else if (isBlock) emitNewline(1);
-        else if (isInlineSep) emitSpace();
-
-        if (node.shadowRoot) walk(node.shadowRoot);
-        for (let c = node.firstChild; c; c = c.nextSibling) walk(c);
-
-        if (isPara) emitNewline(2);
-        else if (isBlock) emitNewline(1);
-        else if (isInlineSep) emitSpace();
-    };
-
-    walk(root);
-    const out = parts.join('');
-    if (out.trim().length < 80 && bodyLen >= 200) {
-        const fallbackText = explicitRoot ? (explicitRoot.innerText || '') : (body.innerText || '');
-        return { text: fallbackText, chrome_excluded: false, body_total_chars: bodyLen };
-    }
-    return { text: out, chrome_excluded: chromeExcluded, body_total_chars: bodyLen };
-}"""
-
-LINK_EXTRACTOR_JS = r"""(explicitRoot) => {
-    const root = explicitRoot || document.body;
-    if (!root) {
-        return {
-            links: [],
-            total_links: 0,
-            links_truncated: false,
-            labels_truncated: false,
-            links_dropped_over_limit: 0,
+            let s = collapsed;
+            if (lastWasSpace && s.startsWith(' ')) s = s.trimStart();
+            if (!s) return;
+            parts.push(s);
+            trailingNL = 0;
+            lastWasSpace = s.endsWith(' ');
         };
-    }
-    const bodyLen = document.body ? (document.body.innerText || '').trim().length : 0;
 
-    let primaryRoot = null;
-    if (!explicitRoot) {
-        const mains = Array.from(document.querySelectorAll('main, [role="main"]'));
-        let bestLen = 0;
-        for (const el of mains) {
-            if (el.hidden) continue;
+        const walk = (node) => {
+            if (!node) return;
+            const ntype = node.nodeType;
+            if (ntype === 3) {
+                emitText(node.nodeValue);
+                return;
+            }
+            if (ntype !== 1 && ntype !== 11) return;
+            if (ntype === 11) {
+                for (let c = node.firstChild; c; c = c.nextSibling) walk(c);
+                return;
+            }
+            const tag = node.tagName;
+            if (SKIP_TAGS.has(tag) || node.hidden) return;
+            if (tag === 'DIALOG' && !node.open) return;
+            if (tag === 'BR') {
+                emitNewline(1);
+                return;
+            }
+            const cs = window.getComputedStyle(node);
+            if (isVisuallyHidden(cs)) return;
+
+            if (node !== root) {
+                if (!isMain && (CHROME_TAGS.has(tag) || CHROME_ROLES.has((node.getAttribute('role') || '').toLowerCase()))) {
+                    const len = (node.innerText || '').trim().length;
+                    if (len < bodyLen * 0.35) {
+                        if (len > 0) chromeExcluded = true;
+                        return;
+                    }
+                }
+                if (isCookieBanner(node)) {
+                    chromeExcluded = true;
+                    return;
+                }
+                if (tag === 'A' && SKIP_LINK_RE.test((node.textContent || '').trim())) return;
+            }
+
+            if (tag === 'SELECT') {
+                const sel = node.selectedOptions && node.selectedOptions[0];
+                if (sel) {
+                    const label = (sel.textContent || '').replace(/\s+/g, ' ').trim();
+                    if (label) {
+                        emitSpace();
+                        emitText(label);
+                        emitNewline(1);
+                    }
+                }
+                return;
+            }
+
+            const disp = cs.display;
+            const isPara = PARA_TAGS.has(tag);
+            const isBlock = isPara || BLOCK_TAGS.has(tag) || BLOCK_DISPLAYS.has(disp);
+            const isInlineSep = !isBlock && (tag === 'TD' || tag === 'TH' || INLINE_SEP_DISPLAYS.has(disp));
+            if (isPara) emitNewline(2);
+            else if (isBlock) emitNewline(1);
+            else if (isInlineSep) emitSpace();
+
+            if (node.shadowRoot) walk(node.shadowRoot);
+            for (let c = node.firstChild; c; c = c.nextSibling) walk(c);
+
+            if (isPara) emitNewline(2);
+            else if (isBlock) emitNewline(1);
+            else if (isInlineSep) emitSpace();
+        };
+
+        walk(root);
+        textOut = parts.join('');
+        if (textOut.trim().length < 80 && bodyLen >= 200) {
+            textOut = explicitRoot ? (explicitRoot.innerText || '') : rawBodyText;
+            chromeExcluded = false;
+        }
+    }
+
+    let linksPayload = null;
+    if (extractLinks) {
+        const linkRoot = explicitRoot || body;
+        if (!linkRoot) {
+            linksPayload = {
+                links: [],
+                total_links: 0,
+                links_truncated: false,
+                labels_truncated: false,
+                links_dropped_over_limit: 0,
+            };
+        } else {
+            const CHROME_SEL = 'header, nav, footer, [role="banner"], [role="navigation"], [role="contentinfo"]';
+            const GENERIC_LABEL_RE = /^(apply(\s+now)?|view(\s+(job|role|details|more))?|details|learn\s+more|read\s+more|see\s+more|more|open|visit|click\s+here|link|→|->|»)$/i;
+            const chromeCache = new WeakMap();
+            const isChromeAncestor = (el) => {
+                const anc = el.closest(CHROME_SEL);
+                if (!anc) return false;
+                if (chromeCache.has(anc)) return chromeCache.get(anc);
+                const res = (anc.innerText || '').trim().length < bodyLen * 0.35;
+                chromeCache.set(anc, res);
+                return res;
+            };
+            const isCookieLink = (el) => {
+                let cur = el;
+                for (let i = 0; i < 6 && cur && cur !== document.body; i++, cur = cur.parentElement) {
+                    const idCls = `${cur.id || ''} ${typeof cur.className === 'string' ? cur.className : ''} ${cur.getAttribute('aria-label') || ''}`;
+                    if (COOKIE_RE.test(idCls)) return true;
+                }
+                return false;
+            };
+            const shouldUpgradeLabel = (oldLabel, newLabel) => {
+                if (!newLabel || newLabel === oldLabel) return false;
+                const oldGeneric = GENERIC_LABEL_RE.test(oldLabel);
+                const newGeneric = GENERIC_LABEL_RE.test(newLabel);
+                if (oldGeneric && !newGeneric) return true;
+                if (!oldGeneric && newGeneric) return false;
+                return oldLabel.length <= 24 && newLabel.length > oldLabel.length + 4;
+            };
+
+            const byHref = new Map();
+            const primaryList = [];
+            const secondaryList = [];
+            let linksDroppedOverLimit = 0;
+
+            const collectFrom = (container, forcePrimary) => {
+                const candidates = container.matches && container.matches('a[href]')
+                    ? [container, ...container.querySelectorAll('a[href]')]
+                    : container.querySelectorAll('a[href]');
+                for (const el of candidates) {
+                    const rawHref = (el.getAttribute('href') || '').trim();
+                    if (!rawHref || rawHref.startsWith('#') || rawHref.toLowerCase().startsWith('javascript:')) continue;
+                    const href = (el.href || '').trim();
+                    if (!href.startsWith('http://') && !href.startsWith('https://')) continue;
+                    if (el.getClientRects().length === 0) continue;
+                    const label = (el.innerText || el.getAttribute('aria-label') || el.title || '').replace(/\s+/g, ' ').trim();
+                    if (!label || SKIP_LINK_RE.test(label)) continue;
+                    let normHref = href;
+                    try {
+                        const u = new URL(href);
+                        u.username = '';
+                        u.password = '';
+                        normHref = u.href;
+                    } catch (_) {}
+                    if (!normHref) continue;
+                    if (normHref.length > 2048) {
+                        linksDroppedOverLimit += 1;
+                        continue;
+                    }
+                    const labelTruncated = label.length > 140;
+                    const cappedLabel = label.slice(0, 140);
+                    const existing = byHref.get(normHref);
+                    if (existing) {
+                        if (shouldUpgradeLabel(existing.text, cappedLabel)) {
+                            existing.text = cappedLabel;
+                            existing.label_truncated = labelTruncated;
+                        }
+                        continue;
+                    }
+                    const isPrimary = forcePrimary !== null
+                        ? (forcePrimary && !isCookieLink(el))
+                        : (!isCookieLink(el) && !isChromeAncestor(el));
+                    const entry = { text: cappedLabel, href: normHref, label_truncated: labelTruncated };
+                    byHref.set(normHref, entry);
+                    if (isPrimary) primaryList.push(entry);
+                    else secondaryList.push(entry);
+                }
+            };
+
+            if (explicitRoot) {
+                collectFrom(explicitRoot, true);
+            } else if (bestMain) {
+                collectFrom(bestMain, true);
+                collectFrom(linkRoot, false);
+            } else {
+                collectFrom(linkRoot, null);
+            }
+
+            const allLinks = [...primaryList, ...secondaryList];
+            const kept = allLinks.slice(0, 400);
+            linksPayload = {
+                links: kept,
+                total_links: allLinks.length,
+                links_truncated: allLinks.length > 400,
+                labels_truncated: kept.some((e) => Boolean(e.label_truncated)),
+                links_dropped_over_limit: linksDroppedOverLimit,
+            };
+        }
+    }
+
+    let signals = null;
+    let domLinkCount = null;
+    let bodySample = '';
+    if (includeSignals) {
+        let hasPassword = false;
+        let hasLoginForm = false;
+        let hasLoginInput = false;
+        let loginModalText = '';
+        const LOGIN_HINT_RE = /(?:email|e-mail|username|user_?name|user_?id|login|identifier|account)/i;
+        const LOGIN_ACTION_RE = /(?:^|[^a-z])(log[-_]?in|sign[-_]?in|auth(?:enticate)?|oauth2?|sso|session|accounts?\/login)(?:$|[^a-z])/i;
+        const LOGIN_CTA_RE = /\b(sign\s*in|log\s*in|login|signin|authenticate|continue\s+with\s+(?:google|apple|microsoft|email|sso)|send\s+(?:magic|login|sign-?in)\s+link|welcome\s+back|verify\s+your\s+(?:email|account))\b/i;
+        const NON_LOGIN_RE = /\b(newsletter|subscribe|subscription|unsubscribe|job[-_\s]?alerts?|alerts?|mailing[-_\s]?list|digest|updates?|waitlist|apply|application|candidate|resume|cover[-_\s]?letter|contact|feedback|comment|search|notify\s+me|stay\s+informed|get\s+(?:daily|weekly)\s+jobs)\b/i;
+        const SIGNAL_CHROME_SEL = 'header, nav, footer, aside, [role="banner"], [role="navigation"], [role="contentinfo"], [role="complementary"]';
+        const MODAL_SEL = 'dialog[open], [role="dialog"], [aria-modal="true"]';
+        const MAIN_SEL = 'main, [role="main"]';
+
+        const isVisible = (el) => {
+            if (!el || el.hidden || el.disabled) return false;
+            if (el.closest('[hidden], [aria-hidden="true"], dialog:not([open])')) return false;
             const cs = window.getComputedStyle(el);
-            if (cs.display === 'none' || cs.visibility === 'hidden') continue;
-            const len = (el.innerText || '').trim().length;
-            if (len > bestLen) {
-                bestLen = len;
-                primaryRoot = el;
-            }
-        }
-        if (!primaryRoot || bestLen < 160 || (bestLen < bodyLen * 0.20 && bodyLen > 2000)) {
-            primaryRoot = null;
-        }
-    }
+            if (!cs) return false;
+            if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+            if (parseFloat(cs.opacity || '1') === 0) return false;
+            const rects = el.getClientRects();
+            if (!rects || rects.length === 0) return false;
+            const r = rects[0];
+            if (r.width <= 1 && r.height <= 1 && cs.overflow === 'hidden') return false;
+            return true;
+        };
 
-    const CHROME_SEL = 'header, nav, footer, [role="banner"], [role="navigation"], [role="contentinfo"]';
-    const COOKIE_RE = /(?:^|[\s_-])(cookie|cookies|onetrust|cookiebot|cc-window|cc-banner|gdpr|consent-banner|cookie-notice|cookie-consent)(?:$|[\s_-])/i;
-    const GENERIC_LABEL_RE = /^(apply(\s+now)?|view(\s+(job|role|details|more))?|details|learn\s+more|read\s+more|see\s+more|more|open|visit|click\s+here|link|→|->|»)$/i;
-    const SKIP_LINK_RE = /^skip to (main )?content$/i;
+        for (const el of document.querySelectorAll('input')) {
+            if (!isVisible(el)) continue;
+            const t = (el.type || 'text').toLowerCase();
+            if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'checkbox' || t === 'radio' || t === 'file') continue;
 
-    const chromeCache = new WeakMap();
-    const isChromeAncestor = (el) => {
-        const anc = el.closest(CHROME_SEL);
-        if (!anc) return false;
-        if (chromeCache.has(anc)) return chromeCache.get(anc);
-        const res = (anc.innerText || '').trim().length < bodyLen * 0.35;
-        chromeCache.set(anc, res);
-        return res;
-    };
+            const modalEl = el.closest(MODAL_SEL);
+            const inModal = Boolean(modalEl && isVisible(modalEl));
+            const inChrome = Boolean(el.closest(SIGNAL_CHROME_SEL)) && !inModal;
+            const inMain = Boolean(el.closest(MAIN_SEL));
 
-    const isCookieLink = (el) => {
-        let cur = el;
-        for (let i = 0; i < 6 && cur && cur !== document.body; i++, cur = cur.parentElement) {
-            const idCls = `${cur.id || ''} ${typeof cur.className === 'string' ? cur.className : ''} ${cur.getAttribute('aria-label') || ''}`;
-            if (COOKIE_RE.test(idCls)) return true;
-        }
-        return false;
-    };
-
-    const shouldUpgradeLabel = (oldLabel, newLabel) => {
-        if (!newLabel || newLabel === oldLabel) return false;
-        const oldGeneric = GENERIC_LABEL_RE.test(oldLabel);
-        const newGeneric = GENERIC_LABEL_RE.test(newLabel);
-        if (oldGeneric && !newGeneric) return true;
-        if (!oldGeneric && newGeneric) return false;
-        if (oldLabel.length <= 24 && newLabel.length > oldLabel.length + 4) return true;
-        return false;
-    };
-
-    const byHref = new Map();
-    const primaryList = [];
-    const secondaryList = [];
-    let linksDroppedOverLimit = 0;
-
-    const collectFrom = (container, forcePrimary) => {
-        const candidates = container.matches && container.matches('a[href]')
-            ? [container, ...container.querySelectorAll('a[href]')]
-            : container.querySelectorAll('a[href]');
-        for (const el of candidates) {
-            const rawHref = (el.getAttribute('href') || '').trim();
-            if (!rawHref || rawHref.startsWith('#') || rawHref.toLowerCase().startsWith('javascript:')) continue;
-            const href = (el.href || '').trim();
-            if (!href.startsWith('http://') && !href.startsWith('https://')) continue;
-            if (el.getClientRects().length === 0) continue;
-            const label = (el.innerText || el.getAttribute('aria-label') || el.title || '').replace(/\s+/g, ' ').trim();
-            if (!label || SKIP_LINK_RE.test(label)) continue;
-            let normHref = href;
-            try {
-                const u = new URL(href);
-                u.username = '';
-                u.password = '';
-                normHref = u.href;
-            } catch (_) {}
-            if (!normHref) continue;
-            if (normHref.length > 2048) {
-                linksDroppedOverLimit += 1;
-                continue;
-            }
-            const labelTruncated = label.length > 140;
-            const cappedLabel = label.slice(0, 140);
-
-            const existing = byHref.get(normHref);
-            if (existing) {
-                if (shouldUpgradeLabel(existing.text, cappedLabel)) {
-                    existing.text = cappedLabel;
-                    existing.label_truncated = labelTruncated;
+            if (t === 'password') {
+                if (!inChrome || bodyLen < 400) {
+                    hasPassword = true;
+                    hasLoginForm = true;
+                    if (inModal && modalEl && !loginModalText) {
+                        loginModalText = (modalEl.innerText || '').trim().slice(0, 1000);
+                    }
                 }
                 continue;
             }
-            const isPrimary = forcePrimary !== null
-                ? (forcePrimary && !isCookieLink(el))
-                : (!isCookieLink(el) && !isChromeAncestor(el));
-            const entry = { text: cappedLabel, href: normHref, label_truncated: labelTruncated };
-            byHref.set(normHref, entry);
-            if (isPrimary) primaryList.push(entry);
-            else secondaryList.push(entry);
-        }
-    };
 
-    if (explicitRoot) {
-        collectFrom(explicitRoot, true);
-    } else if (primaryRoot) {
-        collectFrom(primaryRoot, true);
-        collectFrom(root, false);
-    } else {
-        collectFrom(root, null);
+            const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+            const inputHint = `${el.name || ''} ${el.id || ''} ${ac} ${el.getAttribute('placeholder') || ''} ${el.getAttribute('aria-label') || ''}`;
+            const isEmailOrId = t === 'email' || ((t === 'text' || t === 'tel' || t === '') && LOGIN_HINT_RE.test(inputHint));
+            if (!isEmailOrId || inChrome) continue;
+
+            const form = el.closest('form');
+            const container = form || modalEl || el.closest('section, [role="main"], main') || el.parentElement;
+            if (container && container.querySelector('input[type="file"]')) continue;
+
+            const formMeta = form
+                ? `${form.getAttribute('action') || ''} ${form.id || ''} ${form.getAttribute('name') || ''} ${typeof form.className === 'string' ? form.className : ''} ${form.getAttribute('aria-label') || ''} ${form.getAttribute('data-testid') || ''}`
+                : '';
+            const containerHeadings = container
+                ? Array.from(container.querySelectorAll('h1, h2, h3, h4, legend, [role="heading"]'))
+                    .filter(isVisible)
+                    .map((n) => (n.innerText || '').trim())
+                    .join(' ')
+                : '';
+            const containerButtons = container
+                ? Array.from(container.querySelectorAll('button, input[type="submit"], [role="button"]'))
+                    .filter(isVisible)
+                    .map((n) => (n.innerText || n.value || n.getAttribute('aria-label') || '').trim())
+                    .join(' ')
+                : '';
+            const combinedContext = `${formMeta} ${inputHint} ${containerHeadings} ${containerButtons}`;
+
+            const hasStrongAuthAutocomplete = /\b(username|current-password)\b/.test(ac);
+            const hasLoginAction = LOGIN_ACTION_RE.test(formMeta);
+            const hasLoginCta = LOGIN_CTA_RE.test(`${containerHeadings} ${containerButtons}`);
+            const looksNonLogin = NON_LOGIN_RE.test(combinedContext);
+
+            if (looksNonLogin && !hasLoginAction && !hasStrongAuthAutocomplete) continue;
+
+            if (
+                (hasStrongAuthAutocomplete || hasLoginAction || hasLoginCta)
+                && (inModal || inMain || Boolean(form) || bodyLen < 1200)
+            ) {
+                hasLoginForm = true;
+                hasLoginInput = true;
+                if (inModal && modalEl && !loginModalText) {
+                    loginModalText = (modalEl.innerText || '').trim().slice(0, 1000);
+                }
+            } else if (!looksNonLogin && (inModal || inMain)) {
+                hasLoginInput = true;
+            }
+        }
+        signals = { hasPassword, hasLoginForm, hasLoginInput, loginModalText };
+        if (!extractLinks) {
+            domLinkCount = document.querySelectorAll('a[href]').length;
+        }
+        bodySample = rawBodyText.slice(0, 4000);
     }
 
-    const allLinks = [...primaryList, ...secondaryList];
-    const kept = allLinks.slice(0, 400);
     return {
-        links: kept,
-        total_links: allLinks.length,
-        links_truncated: allLinks.length > 400,
-        labels_truncated: kept.some((e) => Boolean(e.label_truncated)),
-        links_dropped_over_limit: linksDroppedOverLimit,
+        title,
+        text: textOut,
+        chrome_excluded: chromeExcluded,
+        body_total_chars: bodyLen,
+        links_payload: linksPayload,
+        signals,
+        dom_link_count: domLinkCount,
+        body_sample: bodySample,
     };
 }"""
+
+TEXT_EXTRACTOR_JS = f"(explicitRoot) => ({PAGE_EXTRACT_JS})(explicitRoot, {{ extractLinks: false, includeSignals: false }})"
+LINK_EXTRACTOR_JS = f"(explicitRoot) => ({PAGE_EXTRACT_JS})(explicitRoot, {{ extractLinks: true, includeSignals: false }}).links_payload"
 
 
 class BlockedUrlError(RuntimeError):
@@ -698,23 +958,23 @@ def _dns_cache_put(cache_key, allowed, reason, ips, ttl):
                 _DNS_CACHE.popitem(last=False)
 
 
-def resolve_and_check_url(raw_url, bypass_cache=False):
-    """Return (True, None, resolved_ips) only for public http(s) URLs without userinfo."""
+def _precheck_url_static(raw_url):
+    """Validate URL syntax, scheme, userinfo, local hostnames, and literal IPs without DNS."""
     try:
         parsed = urllib.parse.urlsplit(str(raw_url or "").strip())
     except Exception as exc:
-        return False, f"Invalid URL: {_redact_error_text(exc)}", ()
+        return "done", (False, f"Invalid URL: {_redact_error_text(exc)}", ())
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
-        return False, f"Blocked non-http(s) URL scheme: {scheme!r}", ()
+        return "done", (False, f"Blocked non-http(s) URL scheme: {scheme!r}", ())
     if parsed.username is not None or parsed.password is not None:
-        return False, "Blocked URL containing userinfo credentials", ()
+        return "done", (False, "Blocked URL containing userinfo credentials", ())
     host = (parsed.hostname or "").strip().rstrip(".")
     if not host:
-        return False, "URL missing hostname", ()
+        return "done", (False, "URL missing hostname", ())
     low_host = host.lower()
     if low_host in ("localhost", "metadata.google.internal", "metadata") or low_host.endswith(".localhost"):
-        return False, f"Blocked private/local hostname: {host}", ()
+        return "done", (False, f"Blocked private/local hostname: {host}", ())
     host_for_ip = host.split("%", 1)[0]
     try:
         ip_obj = ipaddress.ip_address(host_for_ip)
@@ -722,21 +982,26 @@ def resolve_and_check_url(raw_url, bypass_cache=False):
         ip_obj = None
     if ip_obj is not None:
         if is_blocked_ip(ip_obj):
-            return False, f"Blocked non-public IP address: {host}", ()
-        return True, None, (str(ip_obj),)
+            return "done", (False, f"Blocked non-public IP address: {host}", ())
+        return "done", (True, None, (str(ip_obj),))
     try:
         port = parsed.port or (443 if scheme == "https" else 80)
     except ValueError as exc:
-        return False, f"Invalid port in URL: {_redact_error_text(exc)}", ()
+        return "done", (False, f"Invalid port in URL: {_redact_error_text(exc)}", ())
+    return "resolve", (host, low_host, port)
+
+
+def _resolve_host_dns_blocking(host, low_host, port):
+    """Run blocking socket.getaddrinfo, validate all returned IPs, and populate _DNS_CACHE."""
     cache_key = (low_host, port)
-    if not bypass_cache:
-        cached = _dns_cache_get(cache_key)
-        if cached is not None:
-            return cached
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         reason = f"DNS resolution failed for {host}: {_redact_error_text(exc)}"
+        _dns_cache_put(cache_key, False, reason, (), _DNS_CACHE_ERR_TTL_SECS)
+        return False, reason, ()
+    except Exception as exc:
+        reason = f"DNS resolution error for {host}: {_redact_error_text(exc)}"
         _dns_cache_put(cache_key, False, reason, (), _DNS_CACHE_ERR_TTL_SECS)
         return False, reason, ()
     if not infos:
@@ -766,10 +1031,78 @@ def resolve_and_check_url(raw_url, bypass_cache=False):
     return True, None, ips_tuple
 
 
+def _submit_dns_check(host, low_host, port, bypass_cache=False):
+    """Submit a non-blocking DNS lookup with single-flight deduplication for cacheable requests."""
+    if bypass_cache:
+        # Navigation requests always bypass cache & in-flight reuse to defend against DNS rebinding.
+        return _DNS_POOL.submit(_resolve_host_dns_blocking, host, low_host, port)
+    cache_key = (low_host, port)
+    with _DNS_CACHE_LOCK:
+        existing = _DNS_INFLIGHT.get(cache_key)
+        if existing is not None and not existing.done():
+            return existing
+
+        def _run_and_clear():
+            try:
+                return _resolve_host_dns_blocking(host, low_host, port)
+            finally:
+                with _DNS_CACHE_LOCK:
+                    if _DNS_INFLIGHT.get(cache_key) is fut:
+                        _DNS_INFLIGHT.pop(cache_key, None)
+
+        fut = _DNS_POOL.submit(_run_and_clear)
+        _DNS_INFLIGHT[cache_key] = fut
+        return fut
+
+
+def resolve_and_check_url(raw_url, bypass_cache=False):
+    """Return (True, None, resolved_ips) only for public http(s) URLs without userinfo."""
+    state, payload = _precheck_url_static(raw_url)
+    if state == "done":
+        return payload
+    host, low_host, port = payload
+    if not bypass_cache:
+        cached = _dns_cache_get((low_host, port))
+        if cached is not None:
+            return cached
+    return _resolve_host_dns_blocking(host, low_host, port)
+
+
 def check_url_allowed(raw_url, bypass_cache=False):
     """Return (True, None) only for public http(s) URLs without userinfo."""
     ok, reason, _ips = resolve_and_check_url(raw_url, bypass_cache=bypass_cache)
     return ok, reason
+
+
+def check_url_allowed_in_route(route, raw_url, bypass_cache=False, dns_timeout_secs=4.0):
+    """Non-blocking SSRF check for Playwright sync route handlers (offloads DNS off event loop)."""
+    state, payload = _precheck_url_static(raw_url)
+    if state == "done":
+        ok, reason, _ips = payload
+        return ok, reason, False
+    host, low_host, port = payload
+    if not bypass_cache:
+        cached = _dns_cache_get((low_host, port))
+        if cached is not None:
+            ok, reason, _ips = cached
+            return ok, reason, False
+    sync_fn = getattr(route, "_sync", None)
+    loop = getattr(route, "_loop", None)
+    if callable(sync_fn) and loop is not None and not loop.is_closed():
+        fut = _submit_dns_check(host, low_host, port, bypass_cache=bypass_cache)
+
+        async def _await_dns():
+            afut = asyncio.wrap_future(fut, loop=loop)
+            waitable = asyncio.shield(afut) if not bypass_cache else afut
+            return await asyncio.wait_for(waitable, timeout=dns_timeout_secs)
+
+        try:
+            ok, reason, _ips = sync_fn(_await_dns())
+            return ok, reason, False
+        except asyncio.TimeoutError:
+            return False, f"DNS resolution timed out for {host}", True
+    ok, reason, _ips = _resolve_host_dns_blocking(host, low_host, port)
+    return ok, reason, False
 
 
 CHROME_SANDBOX_ERROR_MARKERS = (
@@ -872,10 +1205,15 @@ def clean_text(raw):
 
 
 def detect_bot_challenge(title, text, status):
-    sample = f"{title or ''}\n{(text or '')[:4000]}".lower()
-    if any(marker in sample for marker in BOT_CHALLENGE_PATTERNS):
+    title_low = (title or "").lower()
+    if any(marker in title_low for marker in _TITLE_BOT_CHALLENGE_PATTERNS):
         return True
-    if status in (403, 429) and len((text or "").strip()) < 1500 and (
+    stripped_len = len((text or "").strip())
+    sample = f"{title_low}\n{(text or '')[:4000].lower()}"
+    if stripped_len < 2500 or status in (202, 403, 429, 503):
+        if any(marker in sample for marker in BOT_CHALLENGE_PATTERNS):
+            return True
+    if status in (403, 429) and stripped_len < 1500 and (
         "cloudflare" in sample or "captcha" in sample or "robot" in sample or "blocked" in sample
     ):
         return True
@@ -965,22 +1303,32 @@ def detect_login_wall(
     has_password_input=False,
     http_status=None,
     has_login_input=False,
+    has_login_form=False,
+    modal_text="",
 ):
     if final_url and is_login_url(final_url) and not is_login_url(requested_url):
         return True
     stripped = (text or "").strip()
-    sample = f"{title or ''}\n{stripped}".lower()
-    if (has_password_input or has_login_input) and len(stripped) < 1500:
-        if any(marker in sample for marker in LOGIN_GATE_PATTERNS):
-            return True
+    modal_stripped = (modal_text or "").strip()
+    sample = f"{title or ''}\n{stripped}\n{modal_stripped}" if modal_stripped else f"{title or ''}\n{stripped}"
+    if len(stripped) < 1500:
+        if has_password_input or has_login_form:
+            if _LOGIN_GATE_RE.search(sample):
+                return True
+        elif has_login_input:
+            # Generic email/identifier input without a confirmed login form or password
+            # input must be paired with an explicit login-gate phrase (not bare nav "Sign in").
+            if _STRONG_LOGIN_GATE_RE.search(sample):
+                return True
     if http_status == 401 and len(stripped) < 1500:
         return True
     if http_status == 403 and len(stripped) < 1500:
         if (
             has_password_input
+            or has_login_form
             or has_login_input
-            or any(marker in sample for marker in LOGIN_GATE_PATTERNS)
-            or any(marker in sample for marker in _AUTH_403_PATTERNS)
+            or _LOGIN_GATE_RE.search(sample)
+            or _AUTH_403_RE.search(sample)
         ):
             return True
     return False
@@ -1356,34 +1704,78 @@ def _unpack_text_extractor_result(raw):
     return text, False, len(text.strip())
 
 
-def _extract_playwright_content(page, selector, extract_links, rem_ms):
-    title = ""
-    try:
-        title = page.title() or ""
-    except Exception:
-        pass
+def _scaled_step_budget_ms(rem_ms_fn, timeout_secs, fraction, min_cap_ms, max_cap_ms, reserve_ms):
+    """Compute a per-step timeout proportional to timeout_secs while keeping a reserve for subsequent steps."""
+    rem = rem_ms_fn()
+    if rem <= 0:
+        return 0
+    eff_reserve = min(reserve_ms, max(500, rem // 3))
+    avail = max(0, rem - eff_reserve)
+    if avail < 500 and rem >= 500:
+        avail = max(500, rem - 250)
+    scaled_cap = max(min_cap_ms, min(max_cap_ms, int(timeout_secs * 1000 * fraction)))
+    return min(avail, scaled_cap)
 
+
+def _extract_playwright_content(page, selector, extract_links, rem_ms, timeout_secs=45):
+    title = ""
     extraction_error = None
     selector_warning = None
     selector_matched = False
     raw_text = ""
     chrome_excluded = False
     body_total_chars = 0
+    raw_links = None
+    page_signals = {}
+    extract_opts = {"extractLinks": bool(extract_links), "includeSignals": True}
+
+    def _consume_bundle(bundle):
+        nonlocal title, raw_text, chrome_excluded, body_total_chars, raw_links, page_signals
+        if isinstance(bundle, dict):
+            title = str(bundle.get("title") or "")
+            raw_text, chrome_excluded, body_total_chars = _unpack_text_extractor_result(bundle)
+            if extract_links and bundle.get("links_payload") is not None:
+                raw_links = bundle.get("links_payload")
+            page_signals = {
+                "signals": bundle.get("signals") if isinstance(bundle.get("signals"), dict) else None,
+                "dom_link_count": bundle.get("dom_link_count"),
+                "body_sample": str(bundle.get("body_sample") or ""),
+            }
+        else:
+            raw_text, chrome_excluded, body_total_chars = _unpack_text_extractor_result(bundle)
+
     if selector:
-        sel_timeout = rem_ms(cap=6_000)
-        if sel_timeout > 0:
+        sel_timeout = _scaled_step_budget_ms(
+            rem_ms,
+            timeout_secs,
+            fraction=0.35,
+            min_cap_ms=10_000,
+            max_cap_ms=45_000,
+            reserve_ms=3_000,
+        )
+        if sel_timeout >= 500:
             try:
                 loc = page.locator(selector).first
+                # Wait ONCE for attachment so a missing selector never pays 2x timeout
+                # across loc.evaluate() + fallback loc.inner_text().
+                loc.wait_for(state="attached", timeout=sel_timeout)
+                eval_timeout = max(500, min(5_000, rem_ms()))
                 try:
-                    extracted = loc.evaluate(TEXT_EXTRACTOR_JS, timeout=max(500, sel_timeout))
-                    raw_text, chrome_excluded, body_total_chars = _unpack_text_extractor_result(extracted)
+                    extracted = loc.evaluate(PAGE_EXTRACT_JS, extract_opts, timeout=eval_timeout)
+                    _consume_bundle(extracted)
                 except Exception:
-                    raw_text = loc.inner_text(timeout=max(500, sel_timeout))
+                    fallback_timeout = max(500, min(3_000, rem_ms()))
+                    raw_text = loc.inner_text(timeout=fallback_timeout)
                     body_total_chars = len((raw_text or "").strip())
+                    try:
+                        title = page.title() or ""
+                    except Exception:
+                        pass
                 selector_matched = True
             except Exception:
                 selector_warning = (
-                    f"selector {selector!r} did not match; extracted full document body instead."
+                    f"selector {selector!r} did not match within {max(1, round(sel_timeout / 1000))}s; "
+                    f"extracted full document body instead."
                 )
         else:
             selector_warning = (
@@ -1391,9 +1783,13 @@ def _extract_playwright_content(page, selector, extract_links, rem_ms):
             )
     if not selector_matched:
         try:
-            extracted = page.evaluate(f"() => ({TEXT_EXTRACTOR_JS})(null)")
-            raw_text, chrome_excluded, body_total_chars = _unpack_text_extractor_result(extracted)
+            extracted = page.evaluate(f"(opts) => ({PAGE_EXTRACT_JS})(null, opts)", extract_opts)
+            _consume_bundle(extracted)
         except Exception:
+            try:
+                title = page.title() or ""
+            except Exception:
+                pass
             try:
                 raw_text = page.evaluate("() => document.body ? document.body.innerText : ''")
                 body_total_chars = len((raw_text or "").strip())
@@ -1458,23 +1854,25 @@ def _extract_playwright_content(page, selector, extract_links, rem_ms):
                 worker_links_truncated = True
 
     if extract_links:
-        if selector and selector_matched:
-            link_timeout = max(500, rem_ms(cap=10_000))
-            try:
-                raw_links = page.locator(selector).first.evaluate(
-                    LINK_EXTRACTOR_JS,
-                    timeout=link_timeout,
-                )
-            except Exception:
+        if raw_links is None:
+            if selector and selector_matched:
+                link_cap = max(10_000, min(30_000, int(timeout_secs * 1000 * 0.25)))
+                link_timeout = max(500, rem_ms(cap=link_cap))
+                try:
+                    raw_links = page.locator(selector).first.evaluate(
+                        LINK_EXTRACTOR_JS,
+                        timeout=link_timeout,
+                    )
+                except Exception:
+                    try:
+                        raw_links = page.evaluate(f"() => ({LINK_EXTRACTOR_JS})(null)")
+                    except Exception:
+                        raw_links = []
+            else:
                 try:
                     raw_links = page.evaluate(f"() => ({LINK_EXTRACTOR_JS})(null)")
                 except Exception:
                     raw_links = []
-        else:
-            try:
-                raw_links = page.evaluate(f"() => ({LINK_EXTRACTOR_JS})(null)")
-            except Exception:
-                raw_links = []
         _ingest_js_link_payload(raw_links)
 
     iframe_urls = []
@@ -1485,6 +1883,7 @@ def _extract_playwright_content(page, selector, extract_links, rem_ms):
         all_frames = list(page.frames)
     except Exception:
         all_frames = []
+    iframe_opts = {"extractLinks": bool(extract_links), "includeSignals": False}
     for frame in all_frames:
         if frame == page.main_frame:
             continue
@@ -1503,7 +1902,6 @@ def _extract_playwright_content(page, selector, extract_links, rem_ms):
             seen_iframe_urls.add(norm_frame_url)
             iframe_urls.append(norm_frame_url)
         if selector_matched:
-            iframes_omitted += 1
             continue
         if frames_processed >= MAX_IFRAMES:
             iframes_omitted += 1
@@ -1513,15 +1911,19 @@ def _extract_playwright_content(page, selector, extract_links, rem_ms):
             iframes_omitted += 1
             continue
         frames_processed += 1
+        f_links_payload = None
         try:
             body_loc = frame.locator("body").first
             f_extracted = body_loc.evaluate(
-                f"() => ({TEXT_EXTRACTOR_JS})(null)",
+                f"(_el, opts) => ({PAGE_EXTRACT_JS})(null, opts)",
+                iframe_opts,
                 timeout=frame_budget,
             )
             f_raw_text, f_chrome_excluded, _f_body_chars = _unpack_text_extractor_result(f_extracted)
             if f_chrome_excluded:
                 chrome_excluded = True
+            if extract_links and isinstance(f_extracted, dict):
+                f_links_payload = f_extracted.get("links_payload")
         except Exception:
             f_raw_text = ""
         f_text = _normalize_text_lines(f_raw_text)
@@ -1541,17 +1943,8 @@ def _extract_playwright_content(page, selector, extract_links, rem_ms):
                 worker_text_truncated = True
             if raw_text_chars > MAX_TEXT_CHARS:
                 worker_text_truncated = True
-        if extract_links:
-            link_budget = rem_ms(cap=IFRAME_EXTRACT_TIMEOUT_MS)
-            if link_budget >= 250:
-                try:
-                    f_raw_links = frame.locator("body").first.evaluate(
-                        f"() => ({LINK_EXTRACTOR_JS})(null)",
-                        timeout=link_budget,
-                    )
-                except Exception:
-                    f_raw_links = []
-                _ingest_js_link_payload(f_raw_links)
+        if extract_links and f_links_payload is not None:
+            _ingest_js_link_payload(f_links_payload)
 
     raw_link_count = len(seen_all_hrefs) + js_overflow_links
     truncation_meta = {
@@ -1574,13 +1967,15 @@ def _extract_playwright_content(page, selector, extract_links, rem_ms):
         selector_warning,
         extraction_error,
         truncation_meta,
+        page_signals,
     )
 
 
 def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, deadline):
     url = req["url"]
     wait_selector = req.get("wait_selector")
-    wait_ms = max(0, min(30_000, int(req.get("wait_ms") if req.get("wait_ms") is not None else 1500)))
+    explicit_wait_ms = req.get("wait_ms") is not None
+    wait_ms = max(0, min(30_000, int(req.get("wait_ms") if explicit_wait_ms else 1500)))
     actions = req.get("actions") or []
     extract_links = bool(req.get("extract_links", True))
     selector = req.get("selector")
@@ -1595,11 +1990,18 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
         return rem
 
     dynamic_ua = build_user_agent(getattr(browser, "version", None))
-    context = browser.new_context(
-        viewport={"width": 1440, "height": 900},
-        user_agent=dynamic_ua,
-        locale="en-US",
-    )
+    context_kwargs = {
+        "viewport": {"width": 1440, "height": 900},
+        "user_agent": dynamic_ua,
+        "locale": "en-US",
+        "service_workers": "block",  # Per Playwright docs: prevents SW bypassing context.route() SSRF guard
+    }
+    try:
+        context = browser.new_context(**context_kwargs)
+    except TypeError:
+        context_kwargs.pop("service_workers", None)
+        context = browser.new_context(**context_kwargs)
+    context_closing = False
     try:
         blocked_reason = []
         page = context.new_page()
@@ -1612,29 +2014,54 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
                 return default
 
         def _guard_route(route):
+            if context_closing:
+                return
             req_url = (route.request.url or "").strip()
             low_url = req_url.lower()
             is_nav = route.request.is_navigation_request()
             if low_url.startswith(("data:", "blob:", "about:")):
                 if not (is_nav and _is_main_frame_request(route.request, default=False)) or low_url == "about:blank":
-                    route.continue_()
+                    try:
+                        route.continue_()
+                    except Exception:
+                        pass
                     return
-            if not want_screenshot and not is_nav and route.request.resource_type in ("media", "font"):
-                route.abort("blockedbyclient")
+            if not want_screenshot and not is_nav and route.request.resource_type in ("image", "media", "font"):
+                try:
+                    route.abort("blockedbyclient")
+                except Exception:
+                    pass
                 return
-            ok, reason = check_url_allowed(req_url, bypass_cache=is_nav)
+            rem_secs = max(0.5, rem_ms() / 1000.0)
+            dns_timeout = min(10.0, rem_secs) if is_nav else min(4.0, rem_secs)
+            try:
+                ok, reason, timed_out = check_url_allowed_in_route(
+                    route, req_url, bypass_cache=is_nav, dns_timeout_secs=dns_timeout
+                )
+            except Exception:
+                # Context/driver closed while DNS was in flight.
+                return
+            if context_closing:
+                return
             if not ok:
-                if is_nav and _is_main_frame_request(route.request, default=True) and not blocked_reason:
+                if is_nav and _is_main_frame_request(route.request, default=True) and not blocked_reason and not timed_out:
                     blocked_reason.append(reason)
-                route.abort("blockedbyclient")
+                try:
+                    route.abort("timedout" if timed_out else "blockedbyclient")
+                except Exception:
+                    pass
                 return
-            route.continue_()
+            try:
+                route.continue_()
+            except Exception:
+                pass
 
         context.route("**/*", _guard_route)
 
-        ok_url, reason = check_url_allowed(url, bypass_cache=True)
-        if not ok_url:
-            raise BlockedUrlError(reason)
+        # Static scheme/IP precheck (zero DNS); domain DNS is validated by _guard_route on navigation.
+        pre_state, pre_payload = _precheck_url_static(url)
+        if pre_state == "done" and not pre_payload[0]:
+            raise BlockedUrlError(pre_payload[1])
 
         goto_timeout = rem_ms()
         if goto_timeout <= 0:
@@ -1647,7 +2074,8 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
             raise
         if blocked_reason:
             raise BlockedUrlError(blocked_reason[0])
-        ok_final, final_reason = check_url_allowed(page.url, bypass_cache=True)
+        last_checked_url = page.url
+        ok_final, final_reason = check_url_allowed(last_checked_url, bypass_cache=True)
         if not ok_final:
             raise BlockedUrlError(final_reason)
         http_status = response.status if response is not None else None
@@ -1656,12 +2084,20 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
         wait_selector_warning = None
         wait_selector_elapsed_ms = 0
         if wait_selector:
-            ws_timeout = rem_ms(cap=6_000)
+            post_reserve = 3_000 + (3_000 if actions else 0) + (4_000 if want_screenshot else 0)
+            ws_timeout = _scaled_step_budget_ms(
+                rem_ms,
+                timeout_secs,
+                fraction=0.40,
+                min_cap_ms=10_000,
+                max_cap_ms=75_000,
+                reserve_ms=post_reserve,
+            )
             ws_started = time.monotonic()
             try:
-                if ws_timeout <= 0:
+                if ws_timeout < 500:
                     raise TimeoutError(f"overall timeout ({timeout_secs}s) exceeded")
-                page.wait_for_selector(wait_selector, timeout=max(500, ws_timeout))
+                page.wait_for_selector(wait_selector, timeout=ws_timeout)
             except Exception:
                 final_url = page.url
                 title = ""
@@ -1678,37 +2114,20 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
                     pass
                 bot_challenge = detect_bot_challenge(title, sample_text, http_status)
                 if bot_challenge:
-                    res = {
-                        "success": False,
-                        "engine": engine,
-                        "final_url": _strip_url_userinfo(final_url),
-                        "http_status": http_status,
-                        "content_type": content_type,
-                        "title": title,
-                        "text": "",
-                        "links": [],
-                        "iframe_urls": [],
-                        "worker_text_truncated": False,
-                        "raw_text_chars": 0,
-                        "worker_links_truncated": False,
-                        "raw_link_count": 0,
-                        "link_labels_truncated": False,
-                        "iframes_omitted": 0,
-                        "actions_executed": 0,
-                        "action_error": None,
-                        "bot_challenge_detected": True,
-                        "login_wall_detected": False,
-                        "empty_shell_detected": False,
-                        "screenshot_base64": None,
-                        "error": "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly.",
-                    }
-                    if sandbox_fallback:
-                        res["sandbox_fallback"] = True
-                    return res
+                    return _error_result(
+                        "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly.",
+                        engine=engine,
+                        final_url=_strip_url_userinfo(final_url),
+                        http_status=http_status,
+                        content_type=content_type,
+                        title=title,
+                        bot_challenge_detected=True,
+                        sandbox_fallback=sandbox_fallback,
+                    )
                 # Page loaded without a bot challenge; guessed CSS selectors should not
                 # discard an already-loaded page — fall through and extract body content.
                 wait_selector_warning = (
-                    f"wait_selector {wait_selector!r} was not found within {max(1, ws_timeout // 1000)}s; "
+                    f"wait_selector {wait_selector!r} was not found within {max(1, round(ws_timeout / 1000))}s; "
                     f"extracted loaded page content anyway (omit wait_selector unless you know the exact CSS selector)."
                 )
             finally:
@@ -1716,9 +2135,23 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
 
         remaining_wait_ms = max(0, wait_ms - wait_selector_elapsed_ms)
         if remaining_wait_ms > 0:
-            avail = rem_ms() - 1000
-            if avail > 0:
-                page.wait_for_timeout(min(remaining_wait_ms, avail))
+            skip_default_wait = False
+            if not explicit_wait_ms:
+                try:
+                    visible_chars = int(
+                        page.evaluate(
+                            "() => document.body ? (document.body.innerText || '').trim().length : 0"
+                        )
+                        or 0
+                    )
+                    if visible_chars >= 300:
+                        skip_default_wait = True
+                except Exception:
+                    pass
+            if not skip_default_wait:
+                avail = rem_ms() - 1000
+                if avail > 0:
+                    page.wait_for_timeout(min(remaining_wait_ms, avail))
 
         actions_executed = 0
         action_error = None
@@ -1752,16 +2185,13 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
                 elif kind == "select_option":
                     page.locator(act["selector"]).first.select_option(act["value"], timeout=step_timeout)
                 elif kind == "goto":
-                    ok_goto, goto_reason = check_url_allowed(act["url"], bypass_cache=True)
-                    if not ok_goto:
-                        raise BlockedUrlError(goto_reason)
+                    goto_state, goto_payload = _precheck_url_static(act["url"])
+                    if goto_state == "done" and not goto_payload[0]:
+                        raise BlockedUrlError(goto_payload[1])
                     last_requested_url = act["url"]
                     resp2 = page.goto(act["url"], wait_until="domcontentloaded", timeout=step_timeout)
                     if blocked_reason:
                         raise BlockedUrlError(blocked_reason[0])
-                    ok_after, after_reason = check_url_allowed(page.url, bypass_cache=True)
-                    if not ok_after:
-                        raise BlockedUrlError(after_reason)
                     if resp2 is not None:
                         http_status = resp2.status
                         content_type = resp2.headers.get("content-type")
@@ -1773,64 +2203,58 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
                     page.wait_for_timeout(settle_ms)
                 if blocked_reason:
                     raise BlockedUrlError(blocked_reason[0])
-                ok_after, after_reason = check_url_allowed(page.url, bypass_cache=True)
-                if not ok_after:
-                    raise BlockedUrlError(after_reason)
+                cur_url = page.url
+                if cur_url != last_checked_url:
+                    ok_after, after_reason = check_url_allowed(cur_url, bypass_cache=True)
+                    if not ok_after:
+                        raise BlockedUrlError(after_reason)
+                    last_checked_url = cur_url
             except BlockedUrlError:
                 raise
             except Exception as exc:
                 action_error = f"Action #{idx + 1} ({act.get('kind')}): {_redact_error_text(exc)}"
                 break
 
-        def _inspect_signals(cur_title, cur_text, cur_links):
+        def _inspect_signals(cur_title, cur_text, cur_links, page_signals=None):
             cur_final_url = page.url
-            try:
-                input_flags = page.evaluate(
-                    """() => {
-                        let hasPassword = false;
-                        let hasLoginInput = false;
-                        const LOGIN_HINT_RE = /(?:email|e-mail|username|user_?name|user_?id|login|identifier|account)/i;
-                        for (const el of document.querySelectorAll('input')) {
-                            if (el.hidden || el.disabled) continue;
-                            const t = (el.type || 'text').toLowerCase();
-                            if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'checkbox' || t === 'radio') continue;
-                            if (t === 'password') {
-                                hasPassword = true;
-                            } else if (t === 'email') {
-                                hasLoginInput = true;
-                            } else if (t === 'text' || t === 'tel' || t === '') {
-                                const hint = `${el.name || ''} ${el.id || ''} ${el.getAttribute('autocomplete') || ''} ${el.getAttribute('placeholder') || ''} ${el.getAttribute('aria-label') || ''}`;
-                                if (LOGIN_HINT_RE.test(hint)) {
-                                    hasLoginInput = true;
-                                }
-                            }
-                        }
-                        return { hasPassword, hasLoginInput };
-                    }"""
-                ) or {}
-                has_pw = bool(input_flags.get("hasPassword"))
-                has_login_input = bool(input_flags.get("hasLoginInput"))
-            except Exception:
+            sig_map = (page_signals or {}).get("signals")
+            if isinstance(sig_map, dict):
+                has_pw = bool(sig_map.get("hasPassword"))
+                has_login_form = bool(sig_map.get("hasLoginForm"))
+                has_login_input = bool(sig_map.get("hasLoginInput"))
+                login_modal_text = str(sig_map.get("loginModalText") or "")
+            else:
                 has_pw = False
+                has_login_form = False
                 has_login_input = False
+                login_modal_text = ""
             dom_link_count = None
             if not extract_links:
-                try:
-                    dom_link_count = int(
-                        page.evaluate("() => document.querySelectorAll('a[href]').length") or 0
-                    )
-                except Exception:
-                    dom_link_count = 0
+                raw_dlc = (page_signals or {}).get("dom_link_count")
+                if raw_dlc is not None:
+                    try:
+                        dom_link_count = int(raw_dlc)
+                    except Exception:
+                        dom_link_count = 0
+                else:
+                    try:
+                        dom_link_count = int(
+                            page.evaluate("() => document.querySelectorAll('a[href]').length") or 0
+                        )
+                    except Exception:
+                        dom_link_count = 0
             bot_hit = detect_bot_challenge(cur_title, cur_text, http_status)
             if not bot_hit and (
                 not cur_text or len(cur_text) < 2000 or (http_status in (403, 429))
             ):
-                try:
-                    body_sample = page.evaluate(
-                        "() => document.body ? document.body.innerText.slice(0, 4000) : ''"
-                    ) or ""
-                except Exception:
-                    body_sample = ""
+                body_sample = str((page_signals or {}).get("body_sample") or "")
+                if not body_sample:
+                    try:
+                        body_sample = page.evaluate(
+                            "() => document.body ? document.body.innerText.slice(0, 4000) : ''"
+                        ) or ""
+                    except Exception:
+                        body_sample = ""
                 if body_sample:
                     bot_hit = detect_bot_challenge(cur_title, body_sample, http_status)
             login_hit = detect_login_wall(
@@ -1841,6 +2265,8 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
                 has_password_input=has_pw,
                 http_status=http_status,
                 has_login_input=has_login_input,
+                has_login_form=has_login_form,
+                modal_text=login_modal_text,
             )
             empty_hit = detect_empty_shell(
                 cur_text,
@@ -1853,9 +2279,12 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
 
         if blocked_reason:
             raise BlockedUrlError(blocked_reason[0])
-        ok_before_extract, before_extract_reason = check_url_allowed(page.url, bypass_cache=True)
-        if not ok_before_extract:
-            raise BlockedUrlError(before_extract_reason)
+        cur_url = page.url
+        if cur_url != last_checked_url:
+            ok_before_extract, before_extract_reason = check_url_allowed(cur_url, bypass_cache=True)
+            if not ok_before_extract:
+                raise BlockedUrlError(before_extract_reason)
+            last_checked_url = cur_url
 
         (
             title,
@@ -1866,8 +2295,11 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
             selector_warning,
             extraction_error,
             truncation_meta,
-        ) = _extract_playwright_content(page, selector, extract_links, rem_ms)
-        final_url, bot_challenge, login_wall, empty_shell = _inspect_signals(title, text, links)
+            page_signals,
+        ) = _extract_playwright_content(page, selector, extract_links, rem_ms, timeout_secs=timeout_secs)
+        final_url, bot_challenge, login_wall, empty_shell = _inspect_signals(
+            title, text, links, page_signals=page_signals
+        )
 
         if (
             empty_shell
@@ -1888,9 +2320,12 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
                     pass
                 if blocked_reason:
                     raise BlockedUrlError(blocked_reason[0])
-                ok_post_growth, post_growth_reason = check_url_allowed(page.url, bypass_cache=True)
-                if not ok_post_growth:
-                    raise BlockedUrlError(post_growth_reason)
+                cur_url = page.url
+                if cur_url != last_checked_url:
+                    ok_post_growth, post_growth_reason = check_url_allowed(cur_url, bypass_cache=True)
+                    if not ok_post_growth:
+                        raise BlockedUrlError(post_growth_reason)
+                    last_checked_url = cur_url
                 (
                     title,
                     text,
@@ -1900,18 +2335,26 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
                     selector_warning,
                     extraction_error,
                     truncation_meta,
-                ) = _extract_playwright_content(page, selector, extract_links, rem_ms)
-                final_url, bot_challenge, login_wall, empty_shell = _inspect_signals(title, text, links)
+                    page_signals,
+                ) = _extract_playwright_content(page, selector, extract_links, rem_ms, timeout_secs=timeout_secs)
+                final_url, bot_challenge, login_wall, empty_shell = _inspect_signals(
+                    title, text, links, page_signals=page_signals
+                )
 
         screenshot_b64 = None
         if want_screenshot:
-            shot_timeout = max(2000, rem_ms(cap=15_000))
-            try:
-                png = page.screenshot(full_page=full_page, type="png", timeout=shot_timeout)
-                screenshot_b64 = base64.b64encode(png).decode("ascii")
-            except Exception as exc:
+            shot_cap = max(15_000, min(45_000, int(timeout_secs * 1000 * 0.35)))
+            shot_timeout = rem_ms(cap=shot_cap)
+            if shot_timeout < 500:
                 if extraction_error is None:
-                    extraction_error = f"Screenshot failed: {_redact_error_text(exc)}"
+                    extraction_error = f"Screenshot failed: overall timeout ({timeout_secs}s) exceeded"
+            else:
+                try:
+                    png = page.screenshot(full_page=full_page, type="png", timeout=shot_timeout)
+                    screenshot_b64 = base64.b64encode(png).decode("ascii")
+                except Exception as exc:
+                    if extraction_error is None:
+                        extraction_error = f"Screenshot failed: {_redact_error_text(exc)}"
 
         if bot_challenge:
             error = "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly."
@@ -1966,6 +2409,11 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
             res["sandbox_fallback"] = True
         return res
     finally:
+        context_closing = True
+        try:
+            context.unroute_all(behavior="ignoreErrors")
+        except Exception:
+            pass
         try:
             context.close()
         except Exception:
@@ -2019,8 +2467,9 @@ _HTML_BLOCK_TAGS = frozenset({
     "dt", "dd", "figcaption", "form",
 })
 _HTML_INLINE_SPACE_TAGS = frozenset({"a", "td", "th", "button", "label"})
-_HTML_CHROME_TAGS = frozenset({"header", "nav", "footer"})
-_HTML_CHROME_ROLES = frozenset({"banner", "navigation", "contentinfo"})
+_HTML_CHROME_TAGS = frozenset({"header", "nav", "footer", "aside"})
+_HTML_CHROME_ROLES = frozenset({"banner", "navigation", "contentinfo", "complementary"})
+_HTML_HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "legend"})
 _HTML_VOID_TAGS = frozenset({
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
     "param", "source", "track", "wbr",
@@ -2034,6 +2483,12 @@ class SimpleHtmlExtractor(HTMLParser):
         self.skip_stack = []
         self.main_stack = []
         self.chrome_stack = []
+        self.modal_stack = []
+        self.form_stack = []
+        self._heading_stack = []
+        self._button_stack = []
+        self._in_heading = False
+        self._in_button = False
         self.in_title = False
         self.title_parts = []
         self.text_parts = []
@@ -2050,6 +2505,7 @@ class SimpleHtmlExtractor(HTMLParser):
         self.total_iframe_count = 0
         self.has_password_input = False
         self.has_login_input = False
+        self.has_login_form = False
         self.raw_link_count = 0
         self.links_dropped_over_limit = 0
         self._link_records = []
@@ -2074,6 +2530,43 @@ class SimpleHtmlExtractor(HTMLParser):
             if stack[-1]["nested"] <= 0:
                 stack.pop()
 
+    def _finalize_form(self, form):
+        if form["has_file_input"]:
+            return
+        if form["in_chrome"] and not form["in_modal"]:
+            return
+        if form["has_password"]:
+            self.has_password_input = True
+            self.has_login_form = True
+            return
+        if not form["has_identifier"]:
+            return
+        form_meta = form["meta"]
+        hints_text = " ".join(form["hints"])
+        headings_text = " ".join(form["headings"])
+        buttons_text = " ".join(form["buttons"])
+        cta_text = f"{headings_text} {buttons_text}"
+        combined_context = f"{form_meta} {hints_text} {cta_text}"
+
+        has_strong_ac = bool(form["has_username_ac"])
+        has_login_action = bool(_HTML_LOGIN_ACTION_RE.search(form_meta))
+        has_login_cta = bool(_HTML_LOGIN_CTA_RE.search(cta_text))
+        looks_non_login = bool(_HTML_NON_LOGIN_FORM_RE.search(combined_context))
+
+        if looks_non_login and not has_login_action and not has_strong_ac:
+            return
+
+        if has_strong_ac or has_login_action or has_login_cta:
+            self.has_login_form = True
+            self.has_login_input = True
+        elif not looks_non_login:
+            self.has_login_input = True
+
+    def close(self):
+        super().close()
+        while self.form_stack:
+            self._finalize_form(self.form_stack.pop())
+
     def handle_starttag(self, tag, attrs):
         t = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
@@ -2084,28 +2577,120 @@ class SimpleHtmlExtractor(HTMLParser):
                 self._track_start(self.skip_stack, t)
             return
 
-        is_hidden = "hidden" in attr_map
-        if t in _HTML_SKIP_TAGS or (is_hidden and not is_void):
+        is_hidden = (
+            "hidden" in attr_map
+            or attr_map.get("aria-hidden", "").strip().lower() == "true"
+            or (t == "dialog" and "open" not in attr_map)
+            or bool(_STYLE_HIDDEN_RE.search(attr_map.get("style", "")))
+        )
+        if t in _HTML_SKIP_TAGS or is_hidden:
             if not is_void:
                 self.skip_stack.append({"tag": t, "nested": 1})
             return
 
-        if t == "input":
-            input_type = attr_map.get("type", "").strip().lower()
-            if input_type == "password":
-                self.has_password_input = True
-            elif input_type == "email":
-                self.has_login_input = True
-            elif input_type in ("", "text", "tel"):
-                hint = " ".join(
+        role = attr_map.get("role", "").strip().lower()
+        aria_modal = attr_map.get("aria-modal", "").strip().lower() == "true"
+        if not is_void:
+            if (t == "dialog" and "open" in attr_map) or role == "dialog" or aria_modal:
+                self.modal_stack.append({"tag": t, "nested": 1})
+            else:
+                self._track_start(self.modal_stack, t)
+
+            if t == "main" or role == "main":
+                self.main_stack.append({"tag": t, "nested": 1})
+            else:
+                self._track_start(self.main_stack, t)
+                if not self.main_stack:
+                    if t in _HTML_CHROME_TAGS or role in _HTML_CHROME_ROLES:
+                        self.chrome_stack.append({"tag": t, "nested": 1})
+                    else:
+                        self._track_start(self.chrome_stack, t)
+
+            if t == "form":
+                form_meta = " ".join(
                     attr_map.get(k, "")
-                    for k in ("name", "id", "autocomplete", "placeholder", "aria-label")
-                ).lower()
-                if any(
-                    tok in hint
-                    for tok in ("email", "e-mail", "username", "user_name", "userid", "user_id", "login", "identifier", "account")
-                ):
-                    self.has_login_input = True
+                    for k in ("action", "id", "name", "class", "aria-label", "data-testid")
+                )
+                self.form_stack.append({
+                    "meta": form_meta,
+                    "in_chrome": bool(self.chrome_stack),
+                    "in_main": bool(self.main_stack),
+                    "in_modal": bool(self.modal_stack),
+                    "has_password": False,
+                    "has_identifier": False,
+                    "has_username_ac": False,
+                    "has_file_input": False,
+                    "hints": [],
+                    "headings": [],
+                    "buttons": [],
+                })
+
+            if t in _HTML_HEADING_TAGS or role == "heading":
+                self._heading_stack.append({"tag": t, "nested": 1})
+                if self.form_stack:
+                    self.form_stack[-1]["headings"].append(" ")
+            else:
+                self._track_start(self._heading_stack, t)
+            self._in_heading = bool(self._heading_stack)
+
+            if t == "button" or role == "button":
+                self._button_stack.append({"tag": t, "nested": 1})
+                if self.form_stack:
+                    self.form_stack[-1]["buttons"].append(" ")
+                    btn_aria = attr_map.get("aria-label", "").strip()
+                    if btn_aria:
+                        self.form_stack[-1]["buttons"].append(btn_aria)
+                        self.form_stack[-1]["buttons"].append(" ")
+            else:
+                self._track_start(self._button_stack, t)
+            self._in_button = bool(self._button_stack)
+
+        if t == "input" and "disabled" not in attr_map:
+            input_type = attr_map.get("type", "").strip().lower()
+            cur_form = self.form_stack[-1] if self.form_stack else None
+            if input_type == "file":
+                if cur_form is not None:
+                    cur_form["has_file_input"] = True
+            elif input_type in ("submit", "button"):
+                btn_label = " ".join(
+                    p for p in (attr_map.get("value", ""), attr_map.get("aria-label", "")) if p
+                ).strip()
+                if cur_form is not None and btn_label:
+                    cur_form["buttons"].append(btn_label)
+            elif input_type not in ("hidden", "checkbox", "radio"):
+                in_chrome_only = bool(self.chrome_stack) and not bool(self.modal_stack)
+                if input_type == "password":
+                    if not in_chrome_only:
+                        self.has_password_input = True
+                        self.has_login_form = True
+                        if cur_form is not None:
+                            cur_form["has_password"] = True
+                else:
+                    ac = attr_map.get("autocomplete", "").strip().lower()
+                    hint = " ".join(
+                        attr_map.get(k, "")
+                        for k in ("name", "id", "autocomplete", "placeholder", "aria-label")
+                    )
+                    is_email_or_id = (
+                        input_type == "email"
+                        or (
+                            input_type in ("", "text", "tel")
+                            and bool(_HTML_LOGIN_INPUT_HINT_RE.search(hint))
+                        )
+                    )
+                    if is_email_or_id and not in_chrome_only:
+                        if cur_form is not None:
+                            cur_form["has_identifier"] = True
+                            if hint.strip():
+                                cur_form["hints"].append(hint)
+                            if _HTML_STRONG_AUTH_AC_RE.search(ac):
+                                cur_form["has_username_ac"] = True
+                        elif not _HTML_NON_LOGIN_FORM_RE.search(hint):
+                            if _HTML_STRONG_AUTH_AC_RE.search(ac):
+                                self.has_login_form = True
+                                self.has_login_input = True
+                            else:
+                                self.has_login_input = True
 
         if t == "iframe":
             raw_src = attr_map.get("src", "").strip()
@@ -2125,18 +2710,6 @@ class SimpleHtmlExtractor(HTMLParser):
                     self.total_iframe_count += 1
                     if len(self.iframe_urls) < MAX_LINKS:
                         self.iframe_urls.append(norm_src)
-
-        role = attr_map.get("role", "").strip().lower()
-        if not is_void:
-            if t == "main" or role == "main":
-                self.main_stack.append({"tag": t, "nested": 1})
-            else:
-                self._track_start(self.main_stack, t)
-                if not self.main_stack:
-                    if t in _HTML_CHROME_TAGS or role in _HTML_CHROME_ROLES:
-                        self.chrome_stack.append({"tag": t, "nested": 1})
-                    else:
-                        self._track_start(self.chrome_stack, t)
 
         if t == "title":
             self.in_title = True
@@ -2213,6 +2786,13 @@ class SimpleHtmlExtractor(HTMLParser):
         elif t in _HTML_INLINE_SPACE_TAGS:
             self._append_text(" ")
 
+        self._track_end(self._heading_stack, t)
+        self._in_heading = bool(self._heading_stack)
+        self._track_end(self._button_stack, t)
+        self._in_button = bool(self._button_stack)
+        if t == "form" and self.form_stack:
+            self._finalize_form(self.form_stack.pop())
+        self._track_end(self.modal_stack, t)
         self._track_end(self.main_stack, t)
         self._track_end(self.chrome_stack, t)
 
@@ -2225,6 +2805,11 @@ class SimpleHtmlExtractor(HTMLParser):
             self._append_text(data)
             if self.in_a:
                 self.a_parts.append(data)
+            if self.form_stack:
+                if self._in_heading:
+                    self.form_stack[-1]["headings"].append(data)
+                if self._in_button:
+                    self.form_stack[-1]["buttons"].append(data)
 
 
 def _extract_html_document_full(html_text, base_url, extract_links=True):
@@ -2296,6 +2881,7 @@ def _extract_html_document_full(html_text, base_url, extract_links=True):
         parser.iframe_urls,
         parser.has_password_input,
         parser.has_login_input,
+        parser.has_login_form,
         parser.raw_link_count,
         truncation_meta,
     )
@@ -2306,80 +2892,23 @@ def browse_with_http(req, deadline=None, opener=None):
     url = str(req.get("url") or "").strip()
     ok_url, reason, hop_ips = resolve_and_check_url(url, bypass_cache=True)
     if not ok_url:
-        return {
-            "success": False,
-            "engine": "guard",
-            "final_url": _strip_url_userinfo(url),
-            "http_status": None,
-            "content_type": None,
-            "title": "",
-            "text": "",
-            "links": [],
-            "iframe_urls": [],
-            "worker_text_truncated": False,
-            "raw_text_chars": 0,
-            "worker_links_truncated": False,
-            "raw_link_count": 0,
-            "link_labels_truncated": False,
-            "iframes_omitted": 0,
-            "actions_executed": 0,
-            "action_error": None,
-            "bot_challenge_detected": False,
-            "login_wall_detected": False,
-            "empty_shell_detected": False,
-            "screenshot_base64": None,
-            "error": _redact_error_text(reason),
-        }
+        return _error_result(
+            _redact_error_text(reason),
+            engine="guard",
+            final_url=_strip_url_userinfo(url),
+        )
     if req.get("actions"):
-        return {
-            "success": False,
-            "engine": "urllib-http",
-            "final_url": _strip_url_userinfo(url),
-            "http_status": None,
-            "content_type": None,
-            "title": "",
-            "text": "",
-            "links": [],
-            "iframe_urls": [],
-            "worker_text_truncated": False,
-            "raw_text_chars": 0,
-            "worker_links_truncated": False,
-            "raw_link_count": 0,
-            "link_labels_truncated": False,
-            "iframes_omitted": 0,
-            "actions_executed": 0,
-            "action_error": None,
-            "bot_challenge_detected": False,
-            "login_wall_detected": False,
-            "empty_shell_detected": False,
-            "screenshot_base64": None,
-            "error": "Interactive browser actions require the Python `playwright` package in the host Python environment outside the workspace (install on the host, for example `pip install --user playwright && playwright install chromium`).",
-        }
+        return _error_result(
+            "Interactive browser actions require the Python `playwright` package in the host Python environment outside the workspace (install on the host, for example `pip install --user playwright && playwright install chromium`).",
+            engine="urllib-http",
+            final_url=_strip_url_userinfo(url),
+        )
     if req.get("screenshot"):
-        return {
-            "success": False,
-            "engine": "urllib-http",
-            "final_url": _strip_url_userinfo(url),
-            "http_status": None,
-            "content_type": None,
-            "title": "",
-            "text": "",
-            "links": [],
-            "iframe_urls": [],
-            "worker_text_truncated": False,
-            "raw_text_chars": 0,
-            "worker_links_truncated": False,
-            "raw_link_count": 0,
-            "link_labels_truncated": False,
-            "iframes_omitted": 0,
-            "actions_executed": 0,
-            "action_error": None,
-            "bot_challenge_detected": False,
-            "login_wall_detected": False,
-            "empty_shell_detected": False,
-            "screenshot_base64": None,
-            "error": "Rendered PNG screenshots require the Python `playwright` package in the host Python environment outside the workspace (install on the host, for example `pip install --user playwright && playwright install chromium`).",
-        }
+        return _error_result(
+            "Rendered PNG screenshots require the Python `playwright` package in the host Python environment outside the workspace (install on the host, for example `pip install --user playwright && playwright install chromium`).",
+            engine="urllib-http",
+            final_url=_strip_url_userinfo(url),
+        )
 
     timeout_s = max(5, min(180, int(req.get("timeout_seconds") or 45)))
     if deadline is None:
@@ -2393,6 +2922,7 @@ def browse_with_http(req, deadline=None, opener=None):
     content_type = None
     content_encoding = None
     raw_body = b""
+    decomp_warning = None
 
     try:
         for hops in range(MAX_HTTP_REDIRECTS + 1):
@@ -2484,63 +3014,40 @@ def browse_with_http(req, deadline=None, opener=None):
                 except Exception:
                     pass
 
-        decompressed = decompress_http_body(raw_body, content_encoding)
+        try:
+            decompressed = decompress_http_body(raw_body, content_encoding) if raw_body else b""
+        except Exception as decomp_exc:
+            if http_status is not None and http_status >= 400:
+                # Preserve HTTP 4xx/5xx status (e.g. 403/404) instead of masking it with a
+                # Content-Encoding error when CDNs ignore Accept-Encoding on error pages.
+                decompressed = b""
+                decomp_warning = (
+                    f"HTTP {http_status} body could not be decompressed "
+                    f"({_redact_error_text(decomp_exc)})."
+                )
+            else:
+                raise
     except BlockedUrlError as exc:
-        return {
-            "success": False,
-            "engine": "guard",
-            "final_url": _strip_url_userinfo(current_url),
-            "http_status": None,
-            "content_type": None,
-            "title": "",
-            "text": "",
-            "links": [],
-            "iframe_urls": [],
-            "worker_text_truncated": False,
-            "raw_text_chars": 0,
-            "worker_links_truncated": False,
-            "raw_link_count": 0,
-            "link_labels_truncated": False,
-            "iframes_omitted": 0,
-            "actions_executed": 0,
-            "action_error": None,
-            "bot_challenge_detected": False,
-            "login_wall_detected": False,
-            "empty_shell_detected": False,
-            "screenshot_base64": None,
-            "error": _redact_error_text(exc),
-        }
+        return _error_result(
+            _redact_error_text(exc),
+            engine="guard",
+            final_url=_strip_url_userinfo(current_url),
+        )
     except Exception as exc:
-        return {
-            "success": False,
-            "engine": "urllib-http",
-            "final_url": _strip_url_userinfo(current_url),
-            "http_status": http_status,
-            "content_type": content_type,
-            "title": "",
-            "text": "",
-            "links": [],
-            "iframe_urls": [],
-            "worker_text_truncated": False,
-            "raw_text_chars": 0,
-            "worker_links_truncated": False,
-            "raw_link_count": 0,
-            "link_labels_truncated": False,
-            "iframes_omitted": 0,
-            "actions_executed": 0,
-            "action_error": None,
-            "bot_challenge_detected": False,
-            "login_wall_detected": False,
-            "empty_shell_detected": False,
-            "screenshot_base64": None,
-            "error": f"HTTP retrieval failed: {_redact_error_text(exc)}",
-        }
+        return _error_result(
+            f"HTTP retrieval failed: {_redact_error_text(exc)}",
+            engine="urllib-http",
+            final_url=_strip_url_userinfo(current_url),
+            http_status=http_status,
+            content_type=content_type,
+        )
 
     decoded_text = decode_http_text(decompressed, content_type)
     ct_lower = (content_type or "").lower()
     is_plain = ct_lower.startswith("text/plain") or ct_lower.startswith("application/json")
     has_password_input = False
     has_login_input = False
+    has_login_form = False
     raw_dom_link_count = None
     if is_plain:
         title = ""
@@ -2566,6 +3073,7 @@ def browse_with_http(req, deadline=None, opener=None):
             iframe_urls,
             has_password_input,
             has_login_input,
+            has_login_form,
             raw_dom_link_count,
             truncation_meta,
         ) = _extract_html_document_full(
@@ -2581,6 +3089,7 @@ def browse_with_http(req, deadline=None, opener=None):
         has_password_input=has_password_input,
         http_status=http_status,
         has_login_input=has_login_input,
+        has_login_form=has_login_form,
     )
     empty_shell = detect_empty_shell(
         text,
@@ -2605,7 +3114,7 @@ def browse_with_http(req, deadline=None, opener=None):
         and not login_wall
         and not empty_shell
     )
-    return {
+    res = {
         "success": ok,
         "engine": "urllib-http",
         "final_url": _strip_url_userinfo(current_url),
@@ -2632,6 +3141,9 @@ def browse_with_http(req, deadline=None, opener=None):
         "screenshot_base64": None,
         "error": error,
     }
+    if decomp_warning:
+        res["warning"] = decomp_warning
+    return res
 
 
 def _can_use_http_fallback(req):
@@ -2643,14 +3155,25 @@ def _can_use_http_fallback(req):
     )
 
 
-def _http_fallback_usable(http_res):
+def _http_fallback_usable(http_res, *, after_playwright_error=False):
+    if http_res.get("engine") == "guard":
+        return True
+    if http_res.get("success"):
+        return True
+    if after_playwright_error:
+        # Static HTTP cannot execute JS: never mask a real Playwright crash/timeout/launch
+        # error with an empty JS shell, a plain 200 failure, or a urllib-only 403/429 block.
+        if http_res.get("empty_shell_detected"):
+            return False
+        if http_res.get("login_wall_detected"):
+            return True
+        status = http_res.get("http_status")
+        return status in (401, 404, 410, 451)
     return bool(
-        http_res.get("success")
-        or http_res.get("bot_challenge_detected")
+        http_res.get("bot_challenge_detected")
         or http_res.get("login_wall_detected")
         or http_res.get("empty_shell_detected")
         or http_res.get("http_status") is not None
-        or http_res.get("engine") == "guard"
     )
 
 
@@ -2669,10 +3192,15 @@ _DEAD_BROWSER_IPC_MARKERS = (
     "pipe closed",
     "driver closed",
     "channel closed",
-    "eof",
+    "unexpected eof",
     "browser has disconnected",
-    "disconnected",
+    "browser disconnected",
+    "target disconnected",
+    "driver disconnected",
+    "connection disconnected",
+    "websocket disconnected",
 )
+_DEAD_BROWSER_EOF_RE = re.compile(r"\beof\b")
 
 
 def _is_dead_browser_or_ipc_error(exc, browser=None):
@@ -2687,7 +3215,10 @@ def _is_dead_browser_or_ipc_error(exc, browser=None):
     msg = str(exc or "").lower()
     if "net::err_" in msg:
         return False
-    return any(marker in msg for marker in _DEAD_BROWSER_IPC_MARKERS)
+    return (
+        any(marker in msg for marker in _DEAD_BROWSER_IPC_MARKERS)
+        or bool(_DEAD_BROWSER_EOF_RE.search(msg))
+    )
 
 
 class _PlaywrightDaemonSession:
@@ -2809,44 +3340,12 @@ def _execute_request(req, daemon_session=None):
     url = str(req.get("url") or "").strip()
     ok_url, url_reason = check_url_allowed(url, bypass_cache=True)
     if not ok_url:
-        return {
-            "success": False,
-            "engine": "guard",
-            "error": _redact_error_text(url_reason),
-            "text": "",
-            "links": [],
-            "iframe_urls": [],
-            "worker_text_truncated": False,
-            "raw_text_chars": 0,
-            "worker_links_truncated": False,
-            "raw_link_count": 0,
-            "link_labels_truncated": False,
-            "iframes_omitted": 0,
-            "bot_challenge_detected": False,
-            "login_wall_detected": False,
-            "empty_shell_detected": False,
-        }
+        return _error_result(_redact_error_text(url_reason), engine="guard")
     for act in req.get("actions") or []:
         if isinstance(act, dict) and act.get("kind") == "goto":
             ok_goto, goto_reason = check_url_allowed(act.get("url"), bypass_cache=True)
             if not ok_goto:
-                return {
-                    "success": False,
-                    "engine": "guard",
-                    "error": _redact_error_text(goto_reason),
-                    "text": "",
-                    "links": [],
-                    "iframe_urls": [],
-                    "worker_text_truncated": False,
-                    "raw_text_chars": 0,
-                    "worker_links_truncated": False,
-                    "raw_link_count": 0,
-                    "link_labels_truncated": False,
-                    "iframes_omitted": 0,
-                    "bot_challenge_detected": False,
-                    "login_wall_detected": False,
-                    "empty_shell_detected": False,
-                }
+                return _error_result(_redact_error_text(goto_reason), engine="guard")
 
     timeout_secs = max(5, min(180, int(req.get("timeout_seconds") or 45)))
     deadline = time.monotonic() + timeout_secs
@@ -2862,63 +3361,50 @@ def _execute_request(req, daemon_session=None):
             if daemon_session is not None:
                 return daemon_session.browse(req, deadline=deadline)
             return browse_with_playwright(req, deadline=deadline)
+        except BlockedUrlError as exc:
+            return _error_result(
+                _redact_error_text(exc),
+                engine="guard",
+                final_url=_strip_url_userinfo(url),
+            )
         except Exception as exc:
             redacted_exc = _redact_error_text(exc)
+            http_fallback_summary = None
             if (
                 _can_use_http_fallback(req)
-                and not isinstance(exc, BlockedUrlError)
                 and (deadline - time.monotonic()) >= 2.0
             ):
                 http_res = browse_with_http(req, deadline=deadline)
-                if _http_fallback_usable(http_res):
+                if _http_fallback_usable(http_res, after_playwright_error=True):
                     http_res["playwright_note"] = redacted_exc[:240]
                     return http_res
-            return {
-                "success": False,
-                "engine": "playwright",
-                "error": f"Browser navigation failed: {redacted_exc}",
-                "text": "",
-                "links": [],
-                "iframe_urls": [],
-                "worker_text_truncated": False,
-                "raw_text_chars": 0,
-                "worker_links_truncated": False,
-                "raw_link_count": 0,
-                "link_labels_truncated": False,
-                "iframes_omitted": 0,
-                "bot_challenge_detected": False,
-                "login_wall_detected": False,
-                "empty_shell_detected": False,
-            }
+                if http_res.get("empty_shell_detected"):
+                    http_fallback_summary = "static HTTP fallback saw only an unrendered JavaScript shell"
+                elif http_res.get("bot_challenge_detected"):
+                    http_fallback_summary = f"static HTTP fallback hit HTTP {http_res.get('http_status')} bot challenge"
+            err_msg = f"Browser navigation failed: {redacted_exc}"
+            if http_fallback_summary:
+                err_msg = f"{err_msg} ({http_fallback_summary})"
+            return _error_result(err_msg, engine="playwright")
 
     if _can_use_http_fallback(req):
         http_res = browse_with_http(req, deadline=deadline)
-        if _http_fallback_usable(http_res):
+        if _http_fallback_usable(http_res, after_playwright_error=False):
+            if http_res.get("empty_shell_detected") and http_res.get("error"):
+                http_res["error"] = (
+                    f"{http_res['error']} Install `playwright` in the host Python environment "
+                    f"(`pip install --user playwright && playwright install chromium`) for live JavaScript rendering."
+                )
             return http_res
 
-    return {
-        "success": False,
-        "engine": "none",
-        "error": (
-            "Playwright is required for live headless browser rendering (including JavaScript pages, "
-            "CSS selectors, interactive actions, and screenshots); unguarded Chrome CLI fallback is "
-            "disabled to prevent SSRF redirect bypasses. Install `playwright` in the host Python "
-            "environment outside the workspace (for example `pip install --user playwright && "
-            "playwright install chromium`)."
-        ),
-        "text": "",
-        "links": [],
-        "iframe_urls": [],
-        "worker_text_truncated": False,
-        "raw_text_chars": 0,
-        "worker_links_truncated": False,
-        "raw_link_count": 0,
-        "link_labels_truncated": False,
-        "iframes_omitted": 0,
-        "bot_challenge_detected": False,
-        "login_wall_detected": False,
-        "empty_shell_detected": False,
-    }
+    return _error_result(
+        "Playwright is required for live headless browser rendering (including JavaScript pages, "
+        "CSS selectors, interactive actions, and screenshots); unguarded Chrome CLI fallback is "
+        "disabled to prevent SSRF redirect bypasses. Install `playwright` in the host Python "
+        "environment outside the workspace (for example `pip install --user playwright && "
+        "playwright install chromium`).",
+        engine="none",
+    )
 
 
 _PROTO_STREAM = None
@@ -3083,22 +3569,11 @@ def run_daemon():
                 break
             last_request_time = time.monotonic()
             if raw_line is _OVERSIZED_LINE:
-                _emit_jsonl({
-                    "success": False,
-                    "error": f"Browse daemon request exceeded {DAEMON_MAX_LINE_BYTES} byte limit",
-                    "text": "",
-                    "links": [],
-                    "iframe_urls": [],
-                    "worker_text_truncated": False,
-                    "raw_text_chars": 0,
-                    "worker_links_truncated": False,
-                    "raw_link_count": 0,
-                    "link_labels_truncated": False,
-                    "iframes_omitted": 0,
-                    "bot_challenge_detected": False,
-                    "login_wall_detected": False,
-                    "empty_shell_detected": False,
-                })
+                _emit_jsonl(
+                    _error_result(
+                        f"Browse daemon request exceeded {DAEMON_MAX_LINE_BYTES} byte limit"
+                    )
+                )
                 continue
 
             stripped = raw_line.strip()
@@ -3109,44 +3584,16 @@ def run_daemon():
                 if not isinstance(req, dict):
                     raise ValueError("Browse input must be a JSON object")
             except Exception as exc:
-                _emit_jsonl({
-                    "success": False,
-                    "error": f"Invalid browse input: {_redact_error_text(exc)}",
-                    "text": "",
-                    "links": [],
-                    "iframe_urls": [],
-                    "worker_text_truncated": False,
-                    "raw_text_chars": 0,
-                    "worker_links_truncated": False,
-                    "raw_link_count": 0,
-                    "link_labels_truncated": False,
-                    "iframes_omitted": 0,
-                    "bot_challenge_detected": False,
-                    "login_wall_detected": False,
-                    "empty_shell_detected": False,
-                })
+                _emit_jsonl(_error_result(f"Invalid browse input: {_redact_error_text(exc)}"))
                 continue
 
             try:
                 res = _execute_request(req, daemon_session=session)
             except Exception as exc:
-                res = {
-                    "success": False,
-                    "engine": "daemon",
-                    "error": f"Unhandled daemon error: {_redact_error_text(exc)}",
-                    "text": "",
-                    "links": [],
-                    "iframe_urls": [],
-                    "worker_text_truncated": False,
-                    "raw_text_chars": 0,
-                    "worker_links_truncated": False,
-                    "raw_link_count": 0,
-                    "link_labels_truncated": False,
-                    "iframes_omitted": 0,
-                    "bot_challenge_detected": False,
-                    "login_wall_detected": False,
-                    "empty_shell_detected": False,
-                }
+                res = _error_result(
+                    f"Unhandled daemon error: {_redact_error_text(exc)}",
+                    engine="daemon",
+                )
             _emit_jsonl(res)
     finally:
         session.shutdown()
@@ -3169,22 +3616,7 @@ def main():
         if not isinstance(req, dict):
             raise ValueError("Browse input must be a JSON object")
     except Exception as exc:
-        print(json.dumps({
-            "success": False,
-            "error": f"Invalid browse input: {_redact_error_text(exc)}",
-            "text": "",
-            "links": [],
-            "iframe_urls": [],
-            "worker_text_truncated": False,
-            "raw_text_chars": 0,
-            "worker_links_truncated": False,
-            "raw_link_count": 0,
-            "link_labels_truncated": False,
-            "iframes_omitted": 0,
-            "bot_challenge_detected": False,
-            "login_wall_detected": False,
-            "empty_shell_detected": False,
-        }))
+        print(json.dumps(_error_result(f"Invalid browse input: {_redact_error_text(exc)}")))
         return 1
 
     res = _execute_request(req, daemon_session=None)

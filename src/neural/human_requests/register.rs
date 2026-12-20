@@ -5,7 +5,7 @@ use rusqlite::{params, params_from_iter, Connection};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(clap::Args, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -30,26 +30,7 @@ fn ids(db: &Connection, work: Option<&str>) -> Result<BTreeSet<String>> {
     // Prefer the opening activity to a head's claim about where it belongs.
     // Even if the opening and its head are both lost, the addressed issue
     // notice can still identify a request. It cannot tell us its status now.
-    let mut query = db.prepare_cached(if work.is_some() {
-        "WITH openings AS (
-             SELECT v.id,i.work writer,CASE WHEN json_valid(CAST(o.bytes AS TEXT))
-                    THEN json_extract(CAST(o.bytes AS TEXT),'$.work') END activity
-             FROM versions v LEFT JOIN invocations i ON i.id=v.invocation LEFT JOIN objects o USING(digest)
-             WHERE v.kind='human_request' AND v.revision=1
-         ), other_sources AS (
-             SELECT id,digest FROM heads WHERE kind='human_request'
-             UNION ALL SELECT v.id,v.digest FROM versions v WHERE v.kind='human_request'
-             AND NOT EXISTS (SELECT 1 FROM openings b WHERE b.id=v.id AND (b.writer IS NOT NULL OR b.activity IS NOT NULL))
-         ) SELECT id FROM openings WHERE writer=?1 OR activity=?1
-         UNION SELECT s.id FROM other_sources s JOIN objects o USING(digest) LEFT JOIN openings b ON b.id=s.id
-         WHERE b.writer IS NULL AND b.activity IS NULL
-         AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.work') END=?1"
-    } else {
-        "SELECT id FROM heads WHERE kind='human_request' UNION SELECT id FROM versions WHERE kind='human_request'"
-    })?;
-    let mut ids = query
-        .query_map(params_from_iter(work), |r| r.get(0))?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let mut ids = BTreeSet::new();
     let mut issues = db.prepare_cached(if work.is_some() {
         "SELECT digest FROM events WHERE work=?1 AND target='user' AND kind='human_request'"
     } else {
@@ -62,7 +43,91 @@ fn ids(db: &Connection, work: Option<&str>) -> Result<BTreeSet<String>> {
             }
         }
     }
+    if let Some(work_id) = work {
+        // Fast O(log N) lookup of openings authored by invocations in this work.
+        let mut by_invocation = db.prepare_cached(
+            "SELECT v.id FROM invocations i
+             JOIN versions v ON v.kind='human_request' AND v.invocation=i.id
+             WHERE i.work=?1 AND v.revision=1",
+        )?;
+        for id in by_invocation.query_map([work_id], |r| r.get::<_, String>(0))? {
+            ids.insert(id?);
+        }
+        // Only inspect orphan heads/versions lacking a valid opening invocation row
+        // (zero rows in healthy workspaces — avoids scanning other works' objects).
+        let mut orphans = db.prepare_cached(
+            "WITH orphan_sources AS (
+                 SELECT h.id,h.digest FROM heads h
+                 WHERE h.kind='human_request'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM versions v1 JOIN invocations i ON i.id=v1.invocation
+                       WHERE v1.kind='human_request' AND v1.id=h.id AND v1.revision=1
+                   )
+                 UNION ALL
+                 SELECT v.id,v.digest FROM versions v
+                 WHERE v.kind='human_request'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM versions v1 JOIN invocations i ON i.id=v1.invocation
+                       WHERE v1.kind='human_request' AND v1.id=v.id AND v1.revision=1
+                   )
+             )
+             SELECT DISTINCT s.id FROM orphan_sources s JOIN objects o USING(digest)
+             WHERE CASE WHEN json_valid(CAST(o.bytes AS TEXT))
+                   THEN json_extract(CAST(o.bytes AS TEXT),'$.work') END=?1",
+        )?;
+        for id in orphans.query_map([work_id], |r| r.get::<_, String>(0))? {
+            ids.insert(id?);
+        }
+    } else {
+        let mut all = db.prepare_cached(
+            "SELECT id FROM heads WHERE kind='human_request'
+             UNION SELECT id FROM versions WHERE kind='human_request'",
+        )?;
+        for id in all.query_map([], |r| r.get::<_, String>(0))? {
+            ids.insert(id?);
+        }
+    }
     Ok(ids)
+}
+
+/// Batch-load maximum revision noticed in `events` per `(request_id -> requester)`
+/// for a single activity, avoiding an O(M * U) rescan of `user_message` events.
+fn work_max_noticed_revisions(
+    db: &Connection,
+    work: &str,
+) -> Result<BTreeMap<String, BTreeMap<String, i64>>> {
+    let mut max_rev: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+    let mut query = db.prepare_cached(
+        "SELECT e.actor,
+                CASE WHEN json_valid(CAST(o.bytes AS TEXT))
+                     THEN json_extract(CAST(o.bytes AS TEXT), '$.reference') END
+         FROM events e JOIN objects o USING(digest)
+         WHERE e.work=?1 AND e.target='user' AND e.invocation IS NOT NULL
+           AND e.kind IN ('human_request_packet','human_request_withdrawn')
+         UNION ALL
+         SELECT e.target,
+                CASE WHEN json_valid(CAST(o.bytes AS TEXT))
+                     THEN json_extract(CAST(o.bytes AS TEXT), '$.human_request') END
+         FROM events e JOIN objects o USING(digest)
+         WHERE e.work=?1 AND e.invocation IS NULL
+           AND e.kind IN ('human_request_progress','user_message')",
+    )?;
+    let mut rows = query.query([work])?;
+    while let Some(row) = rows.next()? {
+        // Read only the address, never the operator's words or returned files.
+        if let Some((id, revision)) = row.get_ref(1)?.as_str().ok().and_then(following::address) {
+            let requester = row.get::<_, String>(0)?;
+            let entry = max_rev
+                .entry(id.to_owned())
+                .or_default()
+                .entry(requester)
+                .or_insert(0);
+            if revision > *entry {
+                *entry = revision;
+            }
+        }
+    }
+    Ok(max_rev)
 }
 
 /// A lost successor row plus a regressed head can agree with each other.
@@ -70,18 +135,30 @@ fn ids(db: &Connection, work: Option<&str>) -> Result<BTreeSet<String>> {
 /// that head, but does not supply the missing edition, its status or files.
 fn later_notice(db: &Connection, record: &store::Record) -> Result<bool> {
     let mut query = db.prepare_cached(
-        "SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),
-            CASE WHEN e.invocation IS NULL THEN '$.human_request' ELSE '$.reference' END) END
-         FROM events e JOIN objects o USING(digest) WHERE e.work=?1 AND (
-            (e.actor=?2 AND e.target='user' AND e.invocation IS NOT NULL
-             AND e.kind IN ('human_request_packet','human_request_withdrawn')) OR
-            (e.target=?2 AND e.invocation IS NULL AND e.kind IN ('human_request_progress','user_message')))",
+        "SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT))
+                     THEN json_extract(CAST(o.bytes AS TEXT), '$.reference') END
+         FROM events e JOIN objects o USING(digest)
+         WHERE e.work=?1 AND e.actor=?2 AND e.target='user' AND e.invocation IS NOT NULL
+           AND e.kind IN ('human_request_packet','human_request_withdrawn')
+         UNION ALL
+         SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT))
+                     THEN json_extract(CAST(o.bytes AS TEXT), '$.human_request') END
+         FROM events e JOIN objects o USING(digest)
+         WHERE e.work=?1 AND e.target=?2 AND e.invocation IS NULL
+           AND e.kind IN ('human_request_progress','user_message')",
     )?;
-    let mut rows = query.query(params![record.body["work"].as_str(), record.body["requester"].as_str()])?;
+    let mut rows =
+        query.query(params![record.body["work"].as_str(), record.body["requester"].as_str()])?;
     while let Some(row) = rows.next()? {
         // Read only the address, never the operator's words or returned files.
-        if row.get_ref(0)?.as_str().ok().and_then(following::address)
-            .is_some_and(|(id, revision)| id == record.reference.id && revision > record.reference.revision)
+        if row
+            .get_ref(0)?
+            .as_str()
+            .ok()
+            .and_then(following::address)
+            .is_some_and(|(id, revision)| {
+                id == record.reference.id && revision > record.reference.revision
+            })
         {
             return Ok(true);
         }
@@ -93,6 +170,15 @@ fn later_notice(db: &Connection, record: &store::Record) -> Result<bool> {
 /// Check the opening author, unchanged outside action, latest retained edition
 /// and status/holder pair before giving anyone an actionable current address.
 fn verified(db: &Connection, work: Option<&str>, id: &str) -> Result<store::Record> {
+    verified_with_notices(db, work, id, None)
+}
+
+fn verified_with_notices(
+    db: &Connection,
+    work: Option<&str>,
+    id: &str,
+    work_notices: Option<&BTreeMap<String, BTreeMap<String, i64>>>,
+) -> Result<store::Record> {
     let head = store::required(db, "human_request", id)?;
     let body = &head.body;
     let first = store::exact(db, &format!("human_request:{id}@1"))?;
@@ -125,7 +211,14 @@ fn verified(db: &Connection, work: Option<&str>, id: &str) -> Result<store::Reco
             "Request status, requester or holder is unavailable",
         ));
     }
-    if later_notice(db, &head)? {
+    let has_later = match work_notices {
+        Some(notices) => body["requester"]
+            .as_str()
+            .and_then(|req| notices.get(&head.reference.id)?.get(req))
+            .is_some_and(|&rev| rev > head.reference.revision),
+        None => later_notice(db, &head)?,
+    };
+    if has_later {
         return Err(failure("A later update was recorded for this request, but its current edition is unavailable"));
     }
     Ok(head)
@@ -246,17 +339,24 @@ fn file_count(record: &store::Record) -> Option<usize> {
 /// Operator observation, including the reason a known request is unavailable.
 /// A closure retains exactly this projection and does not change any holder.
 pub(crate) fn observations(db: &Connection, work: &str) -> Result<Vec<Value>> {
-    Ok(ids(db, Some(work))?
+    let ids = ids(db, Some(work))?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let notices = work_max_noticed_revisions(db, work)?;
+    Ok(ids
         .into_iter()
-        .map(|id| match current(db, work, &id) {
-            Ok(record) => {
-                let mut step = summary(&record);
-                step["source"] = json!(format!("object:{}", record.reference.digest));
-                step["file_count"] = json!(file_count(&record));
-                step
-            }
-            Err(e) => json!({"request_id":id,"unavailable":e.to_string()}),
-        })
+        .map(
+            |id| match verified_with_notices(db, Some(work), &id, Some(&notices)) {
+                Ok(record) => {
+                    let mut step = summary(&record);
+                    step["source"] = json!(format!("object:{}", record.reference.digest));
+                    step["file_count"] = json!(file_count(&record));
+                    step
+                }
+                Err(e) => json!({"request_id":id,"unavailable":e.to_string()}),
+            },
+        )
         .collect())
 }
 
@@ -273,27 +373,40 @@ pub(in crate::neural) fn supply_into(
     if ids.is_empty() {
         return Ok(());
     }
+    let notices = work_max_noticed_revisions(db, &part.work)?;
+    const MAX_PEER_OPEN_REQUESTS: usize = 24;
     let mut outside = json!({"lookup":"human.requests","activity":part.work});
     let mut own = Vec::new();
+    let mut peer_open = Vec::new();
+    let mut peer_open_total = 0usize;
     let mut changed = Vec::new();
     let mut unchanged = Vec::new();
     let ordinary = part.accepted && !recovering;
     let mut missing_comparisons = 0usize;
     let mut unavailable = 0usize;
     for id in ids {
-        let Ok(record) = current(db, &part.work, &id) else {
+        let Ok(record) = verified_with_notices(db, Some(&part.work), &id, Some(&notices)) else {
             unavailable += 1;
             continue;
         };
-        if record.body["requester"] == part.persona && active(&record.body) {
-            let b = &record.body;
-            let mut step = json!({"reference":record.reference.handle(),"title":b["title"],"state":b["state"],
-                "claimed_by":b["claimed_by"],"deliveries":b["deliveries"],"file_count":file_count(&record)});
-            if ordinary {
-                step["action"] = b["action"].clone();
-                step["return_requested"] = b["return_requested"].clone();
+        if active(&record.body) {
+            if record.body["requester"] == part.persona {
+                let b = &record.body;
+                let mut step = json!({"reference":record.reference.handle(),"title":b["title"],"state":b["state"],
+                    "claimed_by":b["claimed_by"],"deliveries":b["deliveries"],"file_count":file_count(&record)});
+                if ordinary {
+                    step["action"] = b["action"].clone();
+                    step["return_requested"] = b["return_requested"].clone();
+                }
+                own.push(step);
+            } else if part.accepted {
+                peer_open_total += 1;
+                if ordinary && peer_open.len() < MAX_PEER_OPEN_REQUESTS {
+                    // Public 5-field register summary only — never exposes the requester's
+                    // private action/return instructions, attachments, or human reports.
+                    peer_open.push(summary(&record));
+                }
             }
-            own.push(step);
         }
         match following::change(db, part, &record) {
             Ok(Some(change)) => changed.push(change),
@@ -322,22 +435,19 @@ pub(in crate::neural) fn supply_into(
     if unavailable != 0 {
         outside["status_unavailable_count"] = json!(unavailable);
     }
+    if part.accepted && recovering && peer_open_total > 0 {
+        outside["peer_open_count"] = json!(peer_open_total);
+    } else if ordinary && peer_open_total > peer_open.len() {
+        outside["peer_open_human_requests_omitted_count"] =
+            json!(peer_open_total - peer_open.len());
+    }
     if !own.is_empty() {
         target.insert("open_human_requests".into(), json!(own));
     }
-    target.insert("outside_steps".into(), outside);
-    Ok(())
-}
-
-pub(in crate::neural) fn supply(
-    db: &Connection,
-    part: &Participation,
-    data: &mut Value,
-) -> Result<()> {
-    let recovering = crate::neural::tray::has_context_recovery(data);
-    if let Some(map) = data.as_object_mut() {
-        supply_into(db, part, recovering, map)?;
+    if !peer_open.is_empty() {
+        target.insert("peer_open_human_requests".into(), json!(peer_open));
     }
+    target.insert("outside_steps".into(), outside);
     Ok(())
 }
 
@@ -345,12 +455,18 @@ pub(crate) fn list(db: &Connection, work: &str, query: Lookup) -> Result<Value> 
     if query.page_size == 0 {
         return Err(failure("Choose a positive request page size"));
     }
+    let ids = ids(db, Some(work))?;
+    let notices = if ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        work_max_noticed_revisions(db, work)?
+    };
     let mut entries = Vec::new();
     let mut matched = 0;
     let mut next = None;
     let mut unavailable = 0usize;
-    for id in ids(db, Some(work))? {
-        let Ok(record) = current(db, work, &id) else {
+    for id in ids {
+        let Ok(record) = verified_with_notices(db, Some(work), &id, Some(&notices)) else {
             unavailable += 1;
             continue;
         };

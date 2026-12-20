@@ -6,6 +6,28 @@ use super::super::*;
 use super::GHOST_BRONZE;
 use ai_personas::persona_model::{Appraisal, Evaluation};
 
+/// Precomputed unit direction vectors for the canonical 12-axis compass
+/// (clockwise starting from 12 o'clock = `-90°`, step `30°`), eliminating
+/// per-frame `sin`/`cos` trig calls on every repaint.
+const SPOKE_DIRS_12: [(f32, f32); 12] = [
+    (0.0_f32, -1.0_f32),
+    (0.5_f32, -0.866_025_4_f32),
+    (0.866_025_4_f32, -0.5_f32),
+    (1.0_f32, 0.0_f32),
+    (0.866_025_4_f32, 0.5_f32),
+    (0.5_f32, 0.866_025_4_f32),
+    (0.0_f32, 1.0_f32),
+    (-0.5_f32, 0.866_025_4_f32),
+    (-0.866_025_4_f32, 0.5_f32),
+    (-1.0_f32, 0.0_f32),
+    (-0.866_025_4_f32, -0.5_f32),
+    (-0.5_f32, -0.866_025_4_f32),
+];
+
+/// Unit vector for the single non-spoke `-105°` diagonal scale rail (midway
+/// between the 11 o'clock `-120°` and 12 o'clock `-90°` spokes).
+const SCALE_RAIL_DIR: (f32, f32) = (-0.258_819_04_f32, -0.965_925_8_f32);
+
 #[derive(Clone)]
 struct CachedHeroE1Eval {
     model_key: String,
@@ -79,12 +101,12 @@ pub(super) fn paint_hero_compass(
     let amber_ink = p.ink(p.amber);
 
     let (min_r, max_r, pad_h, min_well_h) = if compact {
-        (52.0_f32, 72.0_f32, 58.0_f32, 166.0_f32)
+        (58.0_f32, 86.0_f32, 52.0_f32, 224.0_f32)
     } else {
-        (60.0_f32, 82.0_f32, 64.0_f32, 196.0_f32)
+        (66.0_f32, 88.0_f32, 56.0_f32, 228.0_f32)
     };
     let well_w = ui.available_width().max(220.0_f32);
-    let width_radius = ((well_w * 0.5_f32) - 54.0_f32).clamp(min_r, max_r);
+    let width_radius = ((well_w * 0.5_f32) - 48.0_f32).clamp(min_r, max_r);
     let radius = match max_well_h {
         Some(budget_h) => {
             let height_radius = ((budget_h - pad_h) * 0.5_f32).clamp(min_r, max_r);
@@ -113,7 +135,12 @@ pub(super) fn paint_hero_compass(
 
     let mut spokes = Vec::with_capacity(n);
     for (i, axis) in contract.outputs.iter().enumerate() {
-        let dir = radar_dir(i, n);
+        let dir = if n == 12 {
+            let (x, y) = SPOKE_DIRS_12[i];
+            egui::vec2(x, y)
+        } else {
+            radar_dir(i, n)
+        };
         let (cos_a, sin_a) = (dir.x, dir.y);
         let active_val = evaluation
             .outputs
@@ -275,17 +302,20 @@ pub(super) fn paint_hero_compass(
         if let Some(sp) = spokes.get(sel) {
             let dir = egui::vec2(sp.cos_a, sp.sin_a);
             painter.line_segment(
-                [center + dir * (radius * RADAR_MIN_RATIO), center + dir * (radius + 3.0_f32)],
-                Stroke::new(3.4_f32, accent_ink.gamma_multiply(0.18_f32)),
+                [center + dir * (radius * RADAR_MIN_RATIO), center + dir * radius],
+                Stroke::new(3.2_f32, accent_ink.gamma_multiply(0.18_f32)),
             );
             painter.line_segment(
-                [center + dir * (radius * RADAR_MIN_RATIO), center + dir * (radius + 3.0_f32)],
+                [center + dir * (radius * RADAR_MIN_RATIO), center + dir * radius],
                 Stroke::new(1.5_f32, accent_ink.gamma_multiply(0.85_f32)),
             );
-            painter.circle_stroke(
-                center + dir * radius,
-                2.6_f32,
-                Stroke::new(1.2_f32, accent_ink),
+            // Crisp outward focus tick clear of vertex orbs and rim labels (no colliding circle!)
+            painter.line_segment(
+                [
+                    center + dir * (radius + 1.5_f32),
+                    center + dir * (radius + 5.0_f32),
+                ],
+                Stroke::new(1.8_f32, accent_ink),
             );
         }
     }
@@ -467,23 +497,29 @@ pub(super) fn paint_hero_compass(
         }
     }
 
-    // Quiet off-spoke "0" and "+1" meridian indices tucked into open sectors (-75° and -105°)
-    // with subtle dial-bg pills so polygon lines never collide with numerals.
-    let paint_scale_tag = |angle_deg: f32, r_pos: f32, text: &str| {
-        let (sin_a, cos_a) = angle_deg.to_radians().sin_cos();
-        let pos = center + egui::vec2(cos_a, sin_a) * r_pos;
-        let g = painter.layout_no_wrap(text.to_owned(), FontId::monospace(9.5_f32), p.muted);
+    // Place "-1", "0", and "+1" scale labels along ONE non-spoke diagonal rail (-105°)
+    // with subtle dial-bg pills so polygon edges and radial rays never collide with numerals.
+    let rail_dir = egui::vec2(SCALE_RAIL_DIR.0, SCALE_RAIL_DIR.1);
+    let paint_scale_tag = |r_pos: f32, text: &str| {
+        let pos = center + rail_dir * r_pos;
+        let tag_col = p.ink_on(p.muted, dial_bg);
+        let g = painter.layout_no_wrap(text.to_owned(), FontId::monospace(9.0_f32), tag_col);
         let sz = g.size();
         let pill = egui::Rect::from_center_size(pos, sz + egui::vec2(4.0_f32, 1.5_f32));
         painter.rect_filled(
             pill,
             3.0_f32,
-            Color32::from_rgba_unmultiplied(dial_bg.r(), dial_bg.g(), dial_bg.b(), 218),
+            Color32::from_rgba_unmultiplied(dial_bg.r(), dial_bg.g(), dial_bg.b(), 232),
         );
-        painter.galley(egui::pos2(pos.x - sz.x * 0.5_f32, pos.y - sz.y * 0.5_f32), g, p.muted);
+        painter.galley(
+            egui::pos2(pos.x - sz.x * 0.5_f32, pos.y - sz.y * 0.5_f32),
+            g,
+            tag_col,
+        );
     };
-    paint_scale_tag(-75.0_f32, radius * RADAR_ZERO_RATIO, "0");
-    paint_scale_tag(-105.0_f32, radius - 7.0_f32, "+1");
+    paint_scale_tag((radius * RADAR_MIN_RATIO).max(11.0_f32), "−1");
+    paint_scale_tag(radius * RADAR_ZERO_RATIO, "0");
+    paint_scale_tag(radius - 7.5_f32, "+1");
 
     // 8. Glowing magnitude-scaled vertices (strictly finite axes only)
     let pinpoint_col = if dark {

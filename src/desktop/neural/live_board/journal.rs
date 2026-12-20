@@ -221,7 +221,7 @@ fn fallback_row_stance(
     row: &Value,
     participations: &[Value],
     evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
-    characters: &BTreeMap<String, super::super::data::Character>,
+    characters: &BTreeMap<String, Arc<super::super::data::Character>>,
 ) -> Option<CharacterStance> {
     if let Some(outputs) = row
         .get("evaluation")

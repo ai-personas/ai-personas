@@ -243,12 +243,8 @@ pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 /// Converts a linear RGB channel value in `[0.0, 1.0]` to an 8-bit sRGB channel
 /// using the standard IEC 61966-2-1 transfer function (for OKLCH persona hues).
+#[inline]
+#[allow(dead_code)]
 pub fn linear_to_srgb_u8(v: f32) -> u8 {
-    let c = v.clamp(0.0_f32, 1.0_f32);
-    let encoded = if c <= 0.003_130_8_f32 {
-        12.92_f32 * c
-    } else {
-        1.055_f32 * c.powf(1.0_f32 / 2.4_f32) - 0.055_f32
-    };
-    (encoded * 255.0_f32).round().clamp(0.0_f32, 255.0_f32) as u8
+    super::theme::linear_to_srgb_u8(v)
 }

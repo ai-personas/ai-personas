@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 fn clip_arguments(input: &Value) -> Option<Vec<String>> {
@@ -1315,7 +1315,7 @@ pub(super) fn load_characters_and_recovery(
     status: &Value,
     cache: &mut SnapshotCache,
     fast_only: bool,
-) -> neural::Result<(BTreeMap<String, Character>, BTreeMap<String, Value>, bool)> {
+) -> neural::Result<(BTreeMap<String, Arc<Character>>, BTreeMap<String, Value>, bool)> {
     let mut characters = BTreeMap::new();
     let mut active_character_keys = BTreeSet::new();
     let mut inference_recovery = BTreeMap::new();
@@ -1360,7 +1360,7 @@ pub(super) fn load_characters_and_recovery(
                     if !cached.full {
                         all_complete = false;
                     }
-                    cached.character.clone()
+                    Arc::clone(&cached.character)
                 } else {
                     all_complete = false;
                     let contract = standard_contract();
@@ -1373,26 +1373,27 @@ pub(super) fn load_characters_and_recovery(
                             "Character package owner or fingerprint differs",
                         ));
                     }
-                    let built = Character {
+                    let numerical = model.numerical_digest(contract).map_err(neural::failure)?;
+                    let built = Arc::new(Character {
                         model,
                         previous: None,
-                        numerical: String::new(),
+                        numerical,
                         baseline,
                         epoch1: None,
                         epoch1_baseline: None,
-                    };
+                    });
                     insert_capped(
                         &mut cache.characters,
                         key.clone(),
                         CachedCharacterEntry {
-                            character: built.clone(),
+                            character: Arc::clone(&built),
                             full: false,
                         },
                     );
                     built
                 }
             } else if let Some(cached) = cache.characters.get(&key).filter(|entry| entry.full) {
-                cached.character.clone()
+                Arc::clone(&cached.character)
             } else {
                 let contract = standard_contract();
                 let (model, baseline) = if let Some(partial) = cache.characters.get(&key) {
@@ -1448,19 +1449,19 @@ pub(super) fn load_characters_and_recovery(
                     previous.as_ref(),
                 );
                 let numerical = model.numerical_digest(contract).map_err(neural::failure)?;
-                let built = Character {
+                let built = Arc::new(Character {
                     model,
                     previous,
                     numerical,
                     baseline,
                     epoch1,
                     epoch1_baseline,
-                };
+                });
                 insert_capped(
                     &mut cache.characters,
                     key.clone(),
                     CachedCharacterEntry {
-                        character: built.clone(),
+                        character: Arc::clone(&built),
                         full: true,
                     },
                 );
@@ -1646,7 +1647,7 @@ pub(super) fn load_evaluations(
 pub(super) fn load_candidates_and_assessments(
     db: &Connection,
     cache: &mut SnapshotCache,
-) -> neural::Result<(Vec<Value>, Vec<Value>)> {
+) -> neural::Result<(Vec<Value>, Vec<Arc<Value>>)> {
     let mut candidates = Vec::new();
     let mut active_candidate_keys = BTreeSet::new();
     {
@@ -1698,7 +1699,7 @@ pub(super) fn load_candidates_and_assessments(
             let (id, revision, digest) = row?;
             let key = (id.clone(), revision, digest.clone());
             let entry = if let Some(cached) = cache.assessments.get(&key) {
-                cached.clone()
+                Arc::clone(cached)
             } else {
                 let body = read_verified_json(db, &digest)?;
                 let mut cases = Vec::new();
@@ -1754,7 +1755,7 @@ pub(super) fn load_candidates_and_assessments(
                     .as_u64()
                     .or_else(|| matched_replay_projection(db, &body["matched_input"]))
                     .or(max_projection);
-                let built = json!({
+                let built = Arc::new(json!({
                     "reference": format!("assessment:{id}@{revision}"),
                     "owner": body["owner"],
                     "kind": body["comparison_kind"],
@@ -1763,8 +1764,8 @@ pub(super) fn load_candidates_and_assessments(
                     "interruption": body["interruption"],
                     "replay_projection": replay_projection,
                     "cases": cases,
-                });
-                insert_capped(&mut cache.assessments, key.clone(), built.clone());
+                }));
+                insert_capped(&mut cache.assessments, key.clone(), Arc::clone(&built));
                 built
             };
             active_assessment_keys.insert(key);

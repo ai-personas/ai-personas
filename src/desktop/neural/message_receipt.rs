@@ -292,7 +292,13 @@ impl App {
                             }
                             return;
                         }
-                        let recipient = self.label(s(report, "recipient")).to_owned();
+                        let recipient_id = s(report, "recipient");
+                        let is_broadcast = recipient_id == "*";
+                        let recipient = if is_broadcast {
+                            "Everyone".to_owned()
+                        } else {
+                            self.label(recipient_id).to_owned()
+                        };
                         let delivery = report["delivery"].as_str();
                         let (heading, noun) = if delivery.is_some() {
                             ("Package feedback", "feedback")
@@ -376,7 +382,9 @@ impl App {
 
                         // Card 2: Receipt verification status & asking trace
                         let elsewhere = &report["read_elsewhere"];
-                        let recipient_state = if report["received"]["decision"].is_null() {
+                        let recipient_state = if report["received"]["decision"].is_null()
+                            && !is_broadcast
+                        {
                             let work = s(report, "work");
                             let open = self
                                 .home_index
@@ -385,6 +393,7 @@ impl App {
                             let parts = self.records("participation");
                             report["recipient"]
                                 .as_str()
+                                .filter(|pid| *pid != "*")
                                 .and_then(|pid| self.home_index.participations.get(pid))
                                 .and_then(|indices| {
                                     indices
@@ -504,8 +513,23 @@ impl App {
                                         let stamp = time_label(
                                             answer["sent_at"].as_i64().unwrap_or_default(),
                                         );
+                                        let replier = if is_broadcast {
+                                            answer["event"]
+                                                .as_i64()
+                                                .and_then(|seq| {
+                                                    self.events
+                                                        .binary_search_by_key(&seq, |e| {
+                                                            e["event"].as_i64().unwrap_or_default()
+                                                        })
+                                                        .ok()
+                                                        .map(|i| self.label(s(&self.events[i], "actor")))
+                                                })
+                                                .unwrap_or(recipient.as_str())
+                                        } else {
+                                            recipient.as_str()
+                                        };
                                         egui::CollapsingHeader::new(format!(
-                                            "{recipient} · {stamp}"
+                                            "{replier} · {stamp}"
                                         ))
                                         .default_open(answers.len() == 1)
                                         .show(ui, |ui| {
@@ -744,7 +768,7 @@ impl App {
                                     })
                                     .any(|e| {
                                         e["work"] == *work
-                                            && e["actor"] == *recipient_val
+                                            && (is_broadcast || e["actor"] == *recipient_val)
                                             && ((check_command
                                                 && e["kind"] == "tool_result"
                                                 && e["body"]["tool"] == "command.local")
@@ -756,6 +780,7 @@ impl App {
                         refresh = should_refresh;
                     });
             });
+        let win_rect = win.as_ref().map(|r| r.response.rect);
         if let Some(resp) = win {
             let layer_painter = ctx.layer_painter(resp.response.layer_id);
             design::specimen_card_chrome(
@@ -767,12 +792,17 @@ impl App {
                 dark,
             );
         }
+        let scrim_dismiss = scrim_resp.clicked()
+            && win_rect.is_none_or(|rect| {
+                ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+                    .is_none_or(|pos| !rect.contains(pos))
+            });
         if visible
             && !popup_open_before
             && !egui::Popup::is_any_open(ctx)
             && !self.workspace_find.open
             && ctx.memory(|m| m.top_modal_layer().is_none())
-            && (scrim_resp.clicked()
+            && (scrim_dismiss
                 || (!ctx.wants_keyboard_input()
                     && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
         {

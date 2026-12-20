@@ -291,12 +291,26 @@ fn cached_overview_scope(
         "All stopped".to_owned()
     } else if scoped_retired > 0 && scoped_retired == total_scoped_personas {
         "All retired".to_owned()
-    } else if scoped_waiting > 0 && scoped_stopped > 0 {
-        format!("{scoped_waiting} waiting · {scoped_stopped} stopped")
-    } else if scoped_waiting > 0 {
-        format!("{scoped_waiting} waiting")
-    } else if scoped_stopped > 0 {
-        format!("{scoped_stopped} stopped")
+    } else if scoped_waiting > 0 || scoped_stopped > 0 {
+        let mut parts: Vec<String> = Vec::with_capacity(3);
+        if scoped_waiting > 0 {
+            if scoped_stopped > 0 || scoped_idle > 0 {
+                parts.push(format!("{scoped_waiting} wait"));
+            } else {
+                parts.push(format!("{scoped_waiting} waiting"));
+            }
+        }
+        if scoped_stopped > 0 {
+            if scoped_waiting > 0 || scoped_idle > 0 {
+                parts.push(format!("{scoped_stopped} stop"));
+            } else {
+                parts.push(format!("{scoped_stopped} stopped"));
+            }
+        }
+        if scoped_idle > 0 {
+            parts.push(format!("{scoped_idle} quiet"));
+        }
+        parts.join(" · ")
     } else if open_work_indices.is_empty() {
         if dissolved_work_indices.is_empty() {
             "Ready for a brief".to_owned()
@@ -310,7 +324,7 @@ fn cached_overview_scope(
     let now_meta = if total_scoped_personas == 0 {
         "none".to_owned()
     } else if !active_persona_indices.is_empty() {
-        format!("{} active", active_persona_indices.len())
+        format!("{} live", active_persona_indices.len())
     } else if scoped_uncertain > 0 {
         format!("{scoped_uncertain} uncertain")
     } else if scoped_paused > 0 {
@@ -320,15 +334,29 @@ fn cached_overview_scope(
     } else if scoped_retired == total_scoped_personas {
         "all retired".to_owned()
     } else if scoped_idle == total_scoped_personas {
-        "all idle".to_owned()
+        "all quiet".to_owned()
     } else if scoped_waiting == total_scoped_personas {
         "all waiting".to_owned()
-    } else if scoped_waiting > 0 && scoped_stopped > 0 {
-        format!("{scoped_waiting} waiting · {scoped_stopped} stopped")
-    } else if scoped_waiting > 0 {
-        format!("{scoped_waiting} waiting")
-    } else if scoped_stopped > 0 {
-        format!("{scoped_stopped} stopped")
+    } else if scoped_waiting > 0 || scoped_stopped > 0 {
+        let mut parts: Vec<String> = Vec::with_capacity(3);
+        if scoped_waiting > 0 {
+            parts.push(if scoped_stopped > 0 || scoped_idle > 0 {
+                format!("{scoped_waiting} wait")
+            } else {
+                format!("{scoped_waiting} waiting")
+            });
+        }
+        if scoped_stopped > 0 {
+            parts.push(if scoped_waiting > 0 || scoped_idle > 0 {
+                format!("{scoped_stopped} stop")
+            } else {
+                format!("{scoped_stopped} stopped")
+            });
+        }
+        if scoped_idle > 0 {
+            parts.push(format!("{scoped_idle} quiet"));
+        }
+        parts.join(" · ")
     } else if scoped_retired > 0 {
         format!("{scoped_retired} retired")
     } else {
@@ -516,12 +544,23 @@ pub(super) fn overview(
                 ui,
                 "Ensemble pulse",
                 eyebrow_tone,
-                scope_crumb,
+                None,
                 &scope.status_title,
                 focus,
                 actions,
                 false,
             );
+            // Full-width wrapped scoped work title directly beneath `ENSEMBLE PULSE`
+            // so long workshop prompts never truncate on the narrow eyebrow row.
+            if let Some(crumb) = scope_crumb.map(str::trim).filter(|s| !s.is_empty()) {
+                ui.add_space(2.0_f32);
+                ui.add(
+                    egui::Label::new(design::medium(crumb, 12.2_f32).color(p.text))
+                        .wrap()
+                        .selectable(false),
+                );
+                ui.add_space(2.0_f32);
+            }
 
             // Compact stat strip (pinned with header above the scrollable body so
             // scrolled-out text descenders never bleed across the Ensemble Pulse header)
@@ -599,10 +638,17 @@ pub(super) fn overview(
             }))
             .show_inside(ui, |ui| {
                 hairline_divider(ui);
-                let meta = (scope.open_work_indices.len() > 1).then(|| clip(&w.title, 26));
+                let composer_heading = if w.is_social() {
+                    "Message room"
+                } else {
+                    "Message the team"
+                };
+                let meta_title = (scope.open_work_indices.len() > 1)
+                    .then_some(w.title.trim())
+                    .filter(|s| !s.is_empty());
                 let show_header_invite = !w.members.is_empty() && work_has_invitable(view, w);
                 if show_header_invite {
-                    ui.add_space(7.0_f32);
+                    ui.add_space(6.0_f32);
                     egui::Sides::new()
                         .height(20.0_f32)
                         .shrink_left()
@@ -612,11 +658,11 @@ pub(super) fn overview(
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0_f32;
                                 ui.add(
-                                    egui::Label::new(design::caption("Message the team", p.muted))
+                                    egui::Label::new(design::caption(composer_heading, p.muted))
                                         .wrap_mode(egui::TextWrapMode::Extend)
                                         .selectable(false),
                                 );
-                                if let Some(ref m) = meta {
+                                if let Some(m) = meta_title {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(format!("· {m}"))
@@ -646,7 +692,7 @@ pub(super) fn overview(
                         );
                     ui.add_space(4.0_f32);
                 } else {
-                    overview_section_with_meta(ui, "Message the team", meta.as_deref());
+                    overview_section_with_meta(ui, composer_heading, meta_title);
                 }
                 let ctx_key = format!("overview:{}", w.id);
                 room_composer_ex(ui, view, state, &ctx_key, w, false, actions);
@@ -713,166 +759,190 @@ fn paint_overview_body(
 ) {
     let model = view.model;
 
-    // Happening Right Now (first section inside scroll body: top_margin = 4 already
-    // separates from the pinned header divider, so keep top spacing compact and crisp)
-    overview_section_with_meta_spaced(ui, "Happening right now", Some(&scope.now_meta), 4.0_f32);
+    // Compact 1-row-per-persona Live Roster so all 4+ personas are visible simultaneously
+    // without triplicating the Stage cards or slicing personas under `More`.
+    overview_section_with_meta_spaced(
+        ui,
+        if !scope.active_persona_indices.is_empty() {
+            "Live roster"
+        } else {
+            "Happening right now"
+        },
+        Some(&scope.now_meta),
+        4.0_f32,
+    );
 
+    let _ = (time, stream);
     if !scope.active_persona_indices.is_empty() {
-        for &p_idx in &scope.active_persona_indices {
-            let Some(base): Option<&PersonaNow> = model.personas.get(p_idx) else {
-                continue;
-            };
-            let person = model.persona_for_scope(&base.id, view.scope_work).unwrap_or(base);
-            let tone = state_color(person.state, p);
-            let hue = view.color(&person.id);
-            let trace = stream.trace(&person.id);
-            let resp = clickable_card(
-                ui,
-                ("overview-active", &person.id),
-                Some(tone),
-                false,
-                |ui| {
-                    ui.horizontal(|ui| {
-                        let (sigil_rect, _) =
-                            ui.allocate_exact_size(vec2(26.0_f32, 26.0_f32), Sense::hover());
-                        view.paint_sigil(ui, sigil_rect, &person.id);
-                        ui.vertical(|ui| {
-                            ui.set_width(ui.available_width().max(80.0_f32));
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
-                                ui.label(
-                                    design::semibold(&person.label, 13.0_f32).color(p.ink(hue)),
-                                );
-                                status_pill(
-                                    ui,
-                                    person.state.label(),
-                                    tone,
-                                    person.state.is_live(),
-                                );
-                                if let Some(elapsed) = person
-                                    .state
-                                    .is_live()
-                                    .then(|| stream::format_elapsed(person.call_started_at))
-                                    .flatten()
-                                {
-                                    ui.label(
-                                        RichText::new(elapsed)
-                                            .monospace()
-                                            .size(10.0_f32)
-                                            .color(p.ink(hue)),
-                                    );
+        editorial_card(ui, Some(TEAL), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0_f32;
+            for (row_idx, &p_idx) in scope.active_persona_indices.iter().enumerate() {
+                let Some(base): Option<&PersonaNow> = model.personas.get(p_idx) else {
+                    continue;
+                };
+                if row_idx > 0 {
+                    hairline_divider(ui);
+                }
+                let person = model.persona_for_scope(&base.id, view.scope_work).unwrap_or(base);
+                let hue = view.color(&person.id);
+                let (cog_label, pill_tone): (String, Color32) = if person.state.is_live() {
+                    if let Some(detail) = person.active_phase_detail.as_deref().and_then(non_empty) {
+                        if detail.eq_ignore_ascii_case("To Peer") {
+                            if let Some(tgt) =
+                                person.live_peer_target.as_deref().and_then(non_empty)
+                            {
+                                if tgt == "*" {
+                                    ("→ Room".to_owned(), p.amber)
+                                } else if tgt.eq_ignore_ascii_case("user") {
+                                    ("→ You".to_owned(), p.accent)
+                                } else {
+                                    (
+                                        format!("→ {}", clip(model.label(tgt), 14)),
+                                        view.color(tgt),
+                                    )
                                 }
-                                if let Some(tp) = stream::throughput_summary(person, trace) {
-                                    ui.label(
-                                        RichText::new(tp)
-                                            .monospace()
-                                            .size(10.0_f32)
-                                            .color(p.muted),
+                            } else {
+                                ("To Peer".to_owned(), p.blue)
+                            }
+                        } else if detail.eq_ignore_ascii_case("Considering invitation")
+                            || detail.eq_ignore_ascii_case("Stepping in")
+                            || person.tool.as_deref() == Some("peer.respond")
+                        {
+                            ("Stepping in".to_owned(), p.amber)
+                        } else if detail.eq_ignore_ascii_case("Composing")
+                            || detail.eq_ignore_ascii_case("Streaming response")
+                            || detail.eq_ignore_ascii_case("Drafting")
+                        {
+                            (detail.to_owned(), theme::GREEN)
+                        } else if detail.eq_ignore_ascii_case("Thinking")
+                            || detail.eq_ignore_ascii_case("Deciding")
+                            || detail.starts_with("Assessing")
+                        {
+                            (detail.to_owned(), p.purple)
+                        } else if person.state == NowState::Acting || detail.starts_with("Running") {
+                            let lower = detail.to_ascii_lowercase();
+                            let short = if lower.contains("birth")
+                                || lower.contains("sanctum")
+                                || lower.contains("forging")
+                            {
+                                "Awakening"
+                            } else if lower.starts_with("queued") {
+                                "Queued"
+                            } else if lower.starts_with("background") {
+                                "Background"
+                            } else if lower.starts_with("running")
+                                || lower.starts_with("calling")
+                                || lower.starts_with("using")
+                            {
+                                "Running"
+                            } else if lower.contains("invitation") {
+                                "Stepping in"
+                            } else if detail.len() <= 16 {
+                                detail
+                            } else {
+                                "Running"
+                            };
+                            (short.to_owned(), TEAL)
+                        } else {
+                            (detail.to_owned(), state_color(person.state, p))
+                        }
+                    } else if person.state == NowState::Thinking {
+                        ("Thinking".to_owned(), p.purple)
+                    } else if person.state == NowState::Acting {
+                        ("Acting".to_owned(), TEAL)
+                    } else {
+                        (person.state.label().to_owned(), state_color(person.state, p))
+                    }
+                } else {
+                    (person.state.label().to_owned(), state_color(person.state, p))
+                };
+                // Elapsed time only on Overview roster so KB/s is never duplicated from Mind Cards.
+                let quiet_metric = if person.state.is_live() {
+                    stream::format_elapsed(person.call_started_at)
+                } else {
+                    None
+                };
+
+                let row_scope = ui.scope(|ui| {
+                    egui::Sides::new()
+                        .height(28.0_f32)
+                        .shrink_left()
+                        .spacing(6.0_f32)
+                        .show(
+                            ui,
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                let (sigil_rect, _) = ui.allocate_exact_size(
+                                    vec2(24.0_f32, 24.0_f32),
+                                    Sense::hover(),
+                                );
+                                view.paint_sigil(ui, sigil_rect, &person.id);
+                                ui.add(
+                                    egui::Label::new(
+                                        design::semibold(&person.label, 12.5_f32)
+                                            .color(p.ink(hue)),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                                status_pill(ui, &cog_label, pill_tone, person.state.is_live());
+                            },
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                if let Some(ref metric) = quiet_metric {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(metric)
+                                                .monospace()
+                                                .size(10.0_f32)
+                                                .color(p.muted),
+                                        )
+                                        .selectable(false),
                                     );
                                 }
                                 if let Some(tool) = person.tool.as_deref().and_then(non_empty) {
                                     mono_badge(ui, &humanize_tool_name(tool), TEAL);
                                 }
-                            });
-                        });
+                            },
+                        );
+                });
+                let row_rect = row_scope.response.rect.expand2(vec2(3.0_f32, 1.5_f32));
+                let hit = ui
+                    .interact(
+                        row_rect,
+                        ui.make_persistent_id(("overview-live-roster", &person.id)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_ui(|ui| {
+                        ui.label(format!("{} · {cog_label}", person.label));
+                        if let Some(live_txt) = person
+                            .live_draft
+                            .as_deref()
+                            .filter(|t| person.state.is_live() && !t.trim().is_empty())
+                        {
+                            let tail = utf8_tail_ellipsis(live_txt, 160, 150);
+                            ui.weak(tail);
+                        } else if !person.doing.trim().is_empty() {
+                            ui.weak(document::excerpt(&person.doing, 140));
+                        }
                     });
-
-                    if person.state.is_live() {
-                        ui.add_space(5.0_f32);
-                        stream::paint_phase_stepper(ui, person, hue, time, p, dark);
-                        ui.add_space(4.0_f32);
-                        let wave_w = ui.available_width().max(96.0_f32);
-                        stream::paint_cadence_wave(
-                            ui,
-                            trace,
-                            person,
-                            hue,
-                            time,
-                            wave_w,
-                            18.0_f32,
-                            p,
-                            dark,
-                        );
-                    }
-
-                    if let Some(live_text) = person
-                        .live_draft
-                        .as_deref()
-                        .filter(|t| person.state.is_live() && !t.trim().is_empty())
-                    {
-                        ui.add_space(5.0_f32);
-                        let well_fill = if dark { p.plinth } else { p.field };
-                        let caret_col = stream::phosphor_caret_color(hue, time, p);
-                        let draft_resp = egui::Frame::new()
-                            .fill(well_fill)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(5)
-                            .inner_margin(egui::Margin {
-                                left: 10,
-                                right: 8,
-                                top: 5,
-                                bottom: 5,
-                            })
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let tail_chars = utf8_tail_ellipsis(live_text, 220, 210);
-                                let clean_tail = document::excerpt(&tail_chars, 210);
-                                let shown_tail = if clean_tail.is_empty() {
-                                    tail_chars
-                                } else {
-                                    clean_tail
-                                };
-                                let mut job = egui::text::LayoutJob::default();
-                                job.append(
-                                    &shown_tail,
-                                    0.0_f32,
-                                    egui::TextFormat {
-                                        font_id: FontId::proportional(11.8_f32),
-                                        color: p.text,
-                                        ..Default::default()
-                                    },
-                                );
-                                job.append(
-                                    " ▍",
-                                    0.0_f32,
-                                    egui::TextFormat {
-                                        font_id: FontId::monospace(11.8_f32),
-                                        color: caret_col,
-                                        ..Default::default()
-                                    },
-                                );
-                                ui.add(egui::Label::new(job).wrap().selectable(false));
-                            })
-                            .response;
-                        let dr = draft_resp.rect;
-                        let spine = egui::Rect::from_min_max(
-                            pos2(dr.left() + 1.0_f32, dr.top() + 3.0_f32),
-                            pos2(dr.left() + 3.0_f32, dr.bottom() - 3.0_f32),
-                        );
-                        ui.painter().rect_filled(
-                            spine,
-                            egui::CornerRadius::same(1),
-                            p.ink(hue).gamma_multiply(0.70_f32),
-                        );
-                    } else if !person.doing.trim().is_empty() {
-                        ui.add_space(4.0_f32);
-                        let doing_excerpt = document::excerpt(&person.doing, 160);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(doing_excerpt).size(12.0_f32).color(p.text),
-                            )
-                            .wrap()
-                            .selectable(false),
-                        );
-                    }
-                },
-            );
-            if resp.clicked() {
-                *focus = Focus::Persona(person.id.clone());
+                if hit.hovered() {
+                    ui.painter().rect_stroke(
+                        row_rect,
+                        5,
+                        Stroke::new(0.85_f32, p.border_for(hue)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if hit.clicked() {
+                    *focus = Focus::Persona(person.id.clone());
+                }
             }
-            ui.add_space(4.0_f32);
-        }
+        });
+
         if !scope.non_active_persona_indices.is_empty() {
+            ui.add_space(4.0_f32);
             paint_non_active_personas_card(
                 ui,
                 view,
@@ -885,7 +955,7 @@ fn paint_overview_body(
                 p,
             );
         } else if let Some((dock_label, dock_tip)) = dock_action {
-            ui.add_space(2.0_f32);
+            ui.add_space(3.0_f32);
             if compact_action_button(ui, dock_label, TEAL, true)
                 .on_hover_text(dock_tip)
                 .clicked()
@@ -916,21 +986,116 @@ fn paint_overview_body(
         );
     }
 
-    // Latest Deliveries (promoted near top when real deliverables exist so results are immediately visible)
-    if !scope.scoped_delivery_indices.is_empty() {
-        let deliveries_meta = format!("{} total", scope.scoped_delivery_indices.len());
-        overview_section_with_meta(ui, "Latest deliveries", Some(&deliveries_meta));
-        for &d_idx in scope.scoped_delivery_indices.iter().take(5) {
-            if let Some(d) = model.deliveries.get(d_idx) {
-                delivery_card(ui, view, &d.reference, focus, true);
+    // Compact Live Compass / VAD Divergence Strip (only when >=2 scoped personas carry VAD
+    // telemetry — gives high-value ensemble emotional spread without duplicating Stage cards).
+    let vad_points: Vec<(&PersonaNow, [f32; 3])> = scope
+        .scoped_persona_indices
+        .iter()
+        .filter_map(|&idx| model.personas.get(idx))
+        .map(|base| model.persona_for_scope(&base.id, view.scope_work).unwrap_or(base))
+        .filter_map(|person| {
+            let vad = person.vad?;
+            let finite = vad.iter().all(|v| v.is_finite());
+            let non_zero = vad.iter().any(|v| v.abs() > 0.01_f32);
+            (finite && non_zero).then_some((person, vad))
+        })
+        .collect();
+    if vad_points.len() >= 2 {
+        overview_section_with_meta(
+            ui,
+            "Ensemble compass · VAD spread",
+            Some(&format!("{} minds", vad_points.len())),
+        );
+        editorial_card(ui, None, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0_f32;
+            const AXES: [(&str, usize); 3] = [("Valence", 0), ("Arousal", 1), ("Dominance", 2)];
+            for (axis_lbl, axis_idx) in AXES {
+                let mut min_v = 1.0_f32;
+                let mut max_v = -1.0_f32;
+                for &(_, vad) in &vad_points {
+                    let v = vad[axis_idx].clamp(-1.0_f32, 1.0_f32);
+                    min_v = min_v.min(v);
+                    max_v = max_v.max(v);
+                }
+                let spread = (max_v - min_v).max(0.0_f32);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    let lbl_w = 56.0_f32;
+                    let (lr, _) =
+                        ui.allocate_exact_size(vec2(lbl_w, 13.0_f32), Sense::hover());
+                    let lg = egui::WidgetText::from(
+                        RichText::new(axis_lbl)
+                            .monospace()
+                            .size(9.5_f32)
+                            .color(p.muted),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        lbl_w,
+                        egui::TextStyle::Small,
+                    );
+                    ui.painter().galley(
+                        pos2(lr.left(), lr.center().y - lg.size().y * 0.5_f32),
+                        lg,
+                        p.muted,
+                    );
+                    let rail_w = (ui.available_width() - 34.0_f32).max(48.0_f32);
+                    let (rail_rect, rail_resp) =
+                        ui.allocate_exact_size(vec2(rail_w, 13.0_f32), Sense::hover());
+                    let painter = ui.painter();
+                    let cy = rail_rect.center().y;
+                    let track = egui::Rect::from_min_max(
+                        pos2(rail_rect.left(), cy - 2.0_f32),
+                        pos2(rail_rect.right(), cy + 2.0_f32),
+                    );
+                    painter.rect_filled(track, 2.0_f32, p.plinth);
+                    painter.line_segment(
+                        [
+                            pos2(rail_rect.center().x, cy - 4.0_f32),
+                            pos2(rail_rect.center().x, cy + 4.0_f32),
+                        ],
+                        Stroke::new(0.8_f32, p.hairline),
+                    );
+                    let x_for = |val: f32| -> f32 {
+                        let t = (val.clamp(-1.0_f32, 1.0_f32) + 1.0_f32) * 0.5_f32;
+                        rail_rect.left() + 4.0_f32 + t * (rail_rect.width() - 8.0_f32).max(1.0_f32)
+                    };
+                    if spread > 0.04_f32 {
+                        let span_rect = egui::Rect::from_min_max(
+                            pos2(x_for(min_v), cy - 1.5_f32),
+                            pos2(x_for(max_v), cy + 1.5_f32),
+                        );
+                        painter.rect_filled(
+                            span_rect,
+                            1.5_f32,
+                            p.accent.gamma_multiply(if dark { 0.30_f32 } else { 0.24_f32 }),
+                        );
+                    }
+                    for &(person, vad) in &vad_points {
+                        let dot_x = x_for(vad[axis_idx]);
+                        let dot_col = p.ink(view.color(&person.id));
+                        painter.circle_filled(pos2(dot_x, cy), 3.4_f32, p.panel);
+                        painter.circle_filled(pos2(dot_x, cy), 2.5_f32, dot_col);
+                    }
+                    rail_resp.on_hover_ui(|ui| {
+                        ui.label(format!("{axis_lbl} spread Δ {spread:.2}"));
+                        for &(person, vad) in &vad_points {
+                            ui.label(format!("{} · {:+.2}", person.label, vad[axis_idx]));
+                        }
+                    });
+                    ui.label(
+                        RichText::new(format!("Δ{spread:.1}"))
+                            .monospace()
+                            .size(9.5_f32)
+                            .color(p.muted_subtle()),
+                    );
+                });
             }
-        }
-        if secondary_link(ui, "Delivery desk & export ↗").clicked() {
-            actions.push(Action::OpenTool(Tool::Delivery));
-        }
+        });
     }
 
-    // Replies to You (dedicated section so peer chatter never hides persona replies to the human)
+    // Replies to You (surfaced directly under Live Roster / Compass above MESSAGE THE TEAM)
     let human_reply_seqs: &[i64] = match view.scope_work {
         Some(wid) => model
             .recent_human_replies_by_work
@@ -1017,6 +1182,20 @@ fn paint_overview_body(
                 }
             }
         });
+    }
+
+    // Latest Deliveries (promoted cleanly right below Replies to You when deliverables exist)
+    if !scope.scoped_delivery_indices.is_empty() {
+        let deliveries_meta = format!("{} total", scope.scoped_delivery_indices.len());
+        overview_section_with_meta(ui, "Latest deliveries", Some(&deliveries_meta));
+        for &d_idx in scope.scoped_delivery_indices.iter().take(5) {
+            if let Some(d) = model.deliveries.get(d_idx) {
+                delivery_card(ui, view, &d.reference, focus, true);
+            }
+        }
+        if secondary_link(ui, "Delivery desk & export ↗").clicked() {
+            actions.push(Action::OpenTool(Tool::Delivery));
+        }
     }
 
     // Latest Visual Changes (newest 2–3 collapsed visual deltas across workspace)

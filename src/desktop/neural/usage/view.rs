@@ -9,9 +9,11 @@ use super::{
     calls::{call_list, CallFilterCache, CallListData, CallListState},
     stats::{
         connection, counted_value, format_measure, format_measure_json, format_ms,
-        format_usd_micro, human_bytes, persona_name, ActivityStats, KindStats, PersonaIndex,
+        format_ms_human, format_usd_micro, human_bytes, persona_name, ActivityStats, KindStats,
+        PersonaIndex,
     },
 };
+use crate::desktop::fmt as desktop_fmt;
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Ui};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -61,10 +63,20 @@ pub(super) fn draw_activity_picker(
     });
 }
 
-pub(super) fn fact(ui: &mut Ui, label: &str, detail: String, color: Color32, sub: Option<&str>) {
+struct FactCardSpec<'a> {
+    label: &'a str,
+    header_pill: Option<(String, Color32, String)>,
+    detail: String,
+    detail_hover: String,
+    color: Color32,
+    sub_lines: &'a [String],
+    sub_hover: Option<String>,
+}
+
+fn fact_rich(ui: &mut Ui, spec: &FactCardSpec<'_>) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let ink = p.ink(color);
+    let ink = p.ink(spec.color);
     let resp = card(ui)
         .corner_radius(8)
         .stroke(Stroke::new(1.0_f32, p.border))
@@ -74,43 +86,71 @@ pub(super) fn fact(ui: &mut Ui, label: &str, detail: String, color: Color32, sub
             let inner_w = (ui.available_width() - 2.0_f32).max(0.0_f32);
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(label.to_uppercase())
-                        .monospace()
-                        .size(10.0_f32)
-                        .color(p.muted)
-                        .extra_letter_spacing(0.9_f32),
-                )
-                .truncate(),
-            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(spec.label.to_uppercase())
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted)
+                            .extra_letter_spacing(0.9_f32),
+                    )
+                    .truncate(),
+                );
+                if let Some((pill_txt, pill_tone, pill_tip)) = &spec.header_pill {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        pill(ui, pill_txt, *pill_tone, 0.0_f32).on_hover_text(pill_tip);
+                    });
+                }
+            });
             ui.add_space(2.0_f32);
             ui.add(
-                egui::Label::new(design::semibold(detail.as_str(), 23.0_f32).color(ink))
+                egui::Label::new(design::semibold(spec.detail.as_str(), 22.0_f32).color(ink))
                     .truncate(),
             )
-            .on_hover_text(if detail == "—" {
-                "No calls yet"
-            } else {
-                detail.as_str()
-            });
-            if let Some(sub) = sub {
-                if sub.trim().is_empty() {
-                    let row_h = ui
-                        .ctx()
-                        .fonts_mut(|f| f.row_height(&FontId::proportional(11.5_f32)));
+            .on_hover_text(spec.detail_hover.as_str());
+            let row_h = ui
+                .ctx()
+                .fonts_mut(|f| f.row_height(&FontId::proportional(11.5_f32)));
+            for line in spec.sub_lines {
+                if line.trim().is_empty() {
                     ui.allocate_space(egui::vec2(0.0_f32, row_h));
                 } else {
-                    ui.add(
-                        egui::Label::new(RichText::new(sub).size(11.5_f32).color(p.muted))
+                    let lbl = ui.add(
+                        egui::Label::new(RichText::new(line).size(11.5_f32).color(p.muted))
                             .truncate(),
-                    )
-                    .on_hover_text(sub);
+                    );
+                    if let Some(tip) = spec.sub_hover.as_deref() {
+                        lbl.on_hover_text(tip);
+                    } else {
+                        lbl.on_hover_text(line);
+                    }
                 }
             }
         })
         .response;
-    design::specimen_card_chrome(ui.painter(), resp.rect, 8.0_f32, Some(color), p, dark);
+    design::specimen_card_chrome(ui.painter(), resp.rect, 8.0_f32, Some(spec.color), p, dark);
+}
+
+pub(super) fn fact(ui: &mut Ui, label: &str, detail: String, color: Color32, sub: Option<&str>) {
+    let sub_lines: Vec<String> = sub.map(|s| vec![s.to_owned()]).unwrap_or_default();
+    let detail_hover = if detail == "—" {
+        "No calls yet".to_owned()
+    } else {
+        detail.clone()
+    };
+    fact_rich(
+        ui,
+        &FactCardSpec {
+            label,
+            header_pill: None,
+            detail,
+            detail_hover,
+            color,
+            sub_lines: &sub_lines,
+            sub_hover: None,
+        },
+    );
 }
 
 fn reasoning_receipts(
@@ -530,14 +570,20 @@ fn paint_audit_integrity_strip(
                 )
                 .on_hover_ui(|ui| {
                     let kind_line = |label: &str, ks: &KindStats| -> String {
-                        format!(
-                            "{label}: {} · Bytes {} · Tokens {} · Time {} · USD {}",
-                            counted(ks.count, "call", "calls"),
-                            format_measure(&ks.request_bytes, human_bytes),
-                            format_measure(&ks.total_tokens, |n| format!("{} tok", number(n))),
-                            format_measure(&ks.elapsed_ms, format_ms),
-                            format_measure(&ks.cost_microusd, format_usd_micro),
-                        )
+                        if ks.count == 0 {
+                            format!("{label}: 0 calls · — (unrun)")
+                        } else {
+                            format!(
+                                "{label}: {} · Bytes {} · Tokens {} · Time {} · USD {}",
+                                counted(ks.count, "call", "calls"),
+                                format_measure(&ks.request_bytes, human_bytes),
+                                format_measure(&ks.total_tokens, |n| {
+                                    format!("{} tok", desktop_fmt::compact_tokens(n))
+                                }),
+                                format_measure(&ks.elapsed_ms, format_ms_human),
+                                format_measure(&ks.cost_microusd, format_usd_micro),
+                            )
+                        }
                     };
                     let mut lines = vec![
                         kind_line("Ordinary turns", &stats.ordinary_turns),
@@ -602,6 +648,22 @@ fn paint_audit_integrity_strip(
     );
 }
 
+fn fmt_compact_tok_json(v: &Value) -> String {
+    let reported = v["reported"].as_u64().unwrap_or(0);
+    match v["sum"].as_u64() {
+        Some(sum) if reported > 0 => desktop_fmt::compact_tokens(sum),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn fmt_compact_bytes_json(v: &Value) -> String {
+    let reported = v["reported"].as_u64().unwrap_or(0);
+    match v["sum"].as_u64() {
+        Some(sum) if reported > 0 => human_bytes(sum),
+        _ => "unknown".to_owned(),
+    }
+}
+
 fn paint_four_unit_meter(ui: &mut Ui, report: &Value, stats: &ActivityStats, verifying: bool) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
@@ -622,68 +684,260 @@ fn paint_four_unit_meter(ui: &mut Ui, report: &Value, stats: &ActivityStats, ver
     let elapsed_ms = &totals["elapsed_ms"];
     let cost = &totals["actual_cost_microusd"];
 
-    let bytes_val = format_measure_json(req_bytes, human_bytes);
-    let bytes_sub = format!(
-        "Prompt: {} · Schema: {}",
+    // 1. RAW BYTES
+    let req_rep = req_bytes["reported"].as_u64().unwrap_or(0);
+    let req_miss = req_bytes["missing"].as_u64().unwrap_or(0);
+    let req_sum = req_bytes["sum"].as_u64().unwrap_or(0);
+    let bytes_pill = (req_rep > 0 && req_miss > 0).then(|| {
+        (
+            format!("+ {} unk", number(req_miss)),
+            p.amber,
+            format!("{} calls missing request byte size", number(req_miss)),
+        )
+    });
+    let bytes_val = if req_rep > 0 {
+        human_bytes(req_sum)
+    } else if sampled_calls == 0 {
+        "—".to_owned()
+    } else {
+        "unknown".to_owned()
+    };
+    let bytes_hover = if req_rep > 0 {
+        format!(
+            "{} bytes across {}/{} sampled calls",
+            number(req_sum),
+            number(req_rep),
+            number(sampled_calls)
+        )
+    } else {
+        "No request byte measurements".to_owned()
+    };
+    let bytes_sub_lines = [
+        format!("Prompt {}", fmt_compact_bytes_json(prompt_bytes)),
+        format!("Schema {}", fmt_compact_bytes_json(schema_bytes)),
+    ];
+    let bytes_sub_hover = format!(
+        "Prompt: {}\nSchema: {}",
         format_measure_json(prompt_bytes, human_bytes),
         format_measure_json(schema_bytes, human_bytes),
     );
-    let tok_val = format_measure_json(total_tokens, |n| format!("{} tok", number(n)));
-    let tok_sub = format!(
-        "In: {} · Cached: {} · Out: {}",
+
+    // 2. TOKENS (`+ N unknown` moved into header pill; compact headline + 2-line subline never clip)
+    let tok_rep = total_tokens["reported"].as_u64().unwrap_or(0);
+    let tok_miss = total_tokens["missing"].as_u64().unwrap_or(0);
+    let tok_sum = total_tokens["sum"].as_u64().unwrap_or(0);
+    let tok_pill = (tok_miss > 0 && sampled_calls > 0).then(|| {
+        (
+            format!("+ {} unknown", number(tok_miss)),
+            p.amber,
+            format!(
+                "{} of {} sampled calls did not report token counts.",
+                number(tok_miss),
+                number(sampled_calls)
+            ),
+        )
+    });
+    let tok_val = if tok_rep > 0 {
+        format!("{} tok", desktop_fmt::compact_tokens(tok_sum))
+    } else if sampled_calls == 0 {
+        "—".to_owned()
+    } else {
+        "unknown".to_owned()
+    };
+    let tok_hover = if tok_rep > 0 {
+        format!(
+            "{} total tokens ({}/{} calls reported · {} unmeasured)",
+            number(tok_sum),
+            number(tok_rep),
+            number(sampled_calls),
+            number(tok_miss),
+        )
+    } else {
+        "No provider token counts reported".to_owned()
+    };
+    let tok_sub_lines = [
+        format!(
+            "In {} · Out {}",
+            fmt_compact_tok_json(input_tokens),
+            fmt_compact_tok_json(output_tokens),
+        ),
+        if tok_miss > 0 {
+            format!(
+                "Cached {} · {} unmeasured",
+                fmt_compact_tok_json(cached_tokens),
+                number(tok_miss),
+            )
+        } else {
+            format!("Cached {}", fmt_compact_tok_json(cached_tokens))
+        },
+    ];
+    let tok_sub_hover = format!(
+        "Input: {}\nCached input: {}\nOutput: {}\nUnmeasured calls: {}",
         format_measure_json(input_tokens, number),
         format_measure_json(cached_tokens, number),
         format_measure_json(output_tokens, number),
+        number(tok_miss),
     );
-    let ms_val = format_measure_json(elapsed_ms, format_ms);
+
+    // 3. WALL-CLOCK (human-readable primary `2h 11m 38s` + exact ms subline `7,897,566 ms · 139/139 measured`)
     let ms_rep = elapsed_ms["reported"].as_u64().unwrap_or(0);
-    let ms_sub = if sampled_calls == 0 {
-        "No calls yet".to_owned()
+    let ms_miss = elapsed_ms["missing"].as_u64().unwrap_or(0);
+    let ms_sum = elapsed_ms["sum"].as_u64().unwrap_or(0);
+    let ms_pill = (ms_rep > 0 && ms_miss > 0).then(|| {
+        (
+            format!("+ {} unk", number(ms_miss)),
+            p.amber,
+            format!("{} calls missing wall-clock elapsed_ms", number(ms_miss)),
+        )
+    });
+    let ms_val = if ms_rep > 0 {
+        format_ms_human(ms_sum)
+    } else if sampled_calls == 0 {
+        "—".to_owned()
     } else {
+        "unknown".to_owned()
+    };
+    let ms_hover = if ms_rep > 0 {
         format!(
-            "Measured on {}/{} sampled",
+            "{} ms total wall-clock across {}/{} sampled calls",
+            number(ms_sum),
             number(ms_rep),
             number(sampled_calls)
         )
-    };
-    let usd_val = format_measure_json(cost, format_usd_micro);
-    let usd_rep = cost["reported"].as_u64().unwrap_or(0);
-    let usd_sub = if usd_rep == 0 {
-        "Provider-reported only (unknown ≠ $0)".to_owned()
     } else {
-        format!(
-            "Provider-reported · {}/{} sampled",
-            number(usd_rep),
-            number(sampled_calls)
-        )
+        "No wall-clock timing reported".to_owned()
     };
+    let ms_sub_lines = if sampled_calls == 0 {
+        ["No calls yet".to_owned(), String::new()]
+    } else if ms_rep > 0 {
+        [
+            format!(
+                "{} ms · {}/{} measured",
+                number(ms_sum),
+                number(ms_rep),
+                number(sampled_calls),
+            ),
+            format!("Avg {}/call", format_ms_human(ms_sum / ms_rep)),
+        ]
+    } else {
+        [
+            format!("0/{} measured", number(sampled_calls)),
+            String::new(),
+        ]
+    };
+
+    // 4. BILLED USD
+    let usd_rep = cost["reported"].as_u64().unwrap_or(0);
+    let usd_miss = cost["missing"].as_u64().unwrap_or(0);
+    let usd_sum = cost["sum"].as_u64().unwrap_or(0);
+    let usd_pill = (usd_rep > 0 && usd_miss > 0).then(|| {
+        (
+            format!("+ {} unk", number(usd_miss)),
+            p.amber,
+            format!("{} calls did not report USD charge", number(usd_miss)),
+        )
+    });
+    let usd_val = if usd_rep > 0 {
+        format_usd_micro(usd_sum)
+    } else if sampled_calls == 0 {
+        "—".to_owned()
+    } else {
+        "unknown".to_owned()
+    };
+    let usd_hover = if usd_rep > 0 {
+        format!(
+            "${:.6} USD reported on {}/{} sampled calls ({} unmeasured)",
+            usd_sum as f64 / 1_000_000.0_f64,
+            number(usd_rep),
+            number(sampled_calls),
+            number(usd_miss),
+        )
+    } else {
+        "Provider receipts did not report per-call USD charges (unknown ≠ $0)".to_owned()
+    };
+    let usd_sub_lines = if usd_rep == 0 {
+        [
+            "Provider-reported only".to_owned(),
+            "unknown ≠ $0".to_owned(),
+        ]
+    } else {
+        [
+            format!(
+                "Reported {}/{} sampled",
+                number(usd_rep),
+                number(sampled_calls)
+            ),
+            if usd_miss > 0 {
+                format!("{} unmeasured", number(usd_miss))
+            } else {
+                "100% cost-reported".to_owned()
+            },
+        ]
+    };
+
+    let specs = [
+        FactCardSpec {
+            label: "Raw bytes",
+            header_pill: bytes_pill,
+            detail: bytes_val,
+            detail_hover: bytes_hover,
+            color: TEAL,
+            sub_lines: &bytes_sub_lines,
+            sub_hover: Some(bytes_sub_hover),
+        },
+        FactCardSpec {
+            label: "Tokens",
+            header_pill: tok_pill,
+            detail: tok_val,
+            detail_hover: tok_hover,
+            color: theme::BLUE,
+            sub_lines: &tok_sub_lines,
+            sub_hover: Some(tok_sub_hover),
+        },
+        FactCardSpec {
+            label: "Wall-clock",
+            header_pill: ms_pill,
+            detail: ms_val,
+            detail_hover: ms_hover,
+            color: PURPLE,
+            sub_lines: &ms_sub_lines,
+            sub_hover: None,
+        },
+        FactCardSpec {
+            label: "Billed USD",
+            header_pill: usd_pill,
+            detail: usd_val,
+            detail_hover: usd_hover,
+            color: p.amber,
+            sub_lines: &usd_sub_lines,
+            sub_hover: None,
+        },
+    ];
 
     let avail_w = ui.available_width();
     if avail_w >= 760.0_f32 {
         ui.columns(4, |cols| {
-            fact(&mut cols[0], "Raw bytes", bytes_val.clone(), TEAL, Some(&bytes_sub));
-            fact(&mut cols[1], "Tokens", tok_val.clone(), theme::BLUE, Some(&tok_sub));
-            fact(&mut cols[2], "Wall-clock ms", ms_val.clone(), PURPLE, Some(&ms_sub));
-            fact(&mut cols[3], "Billed USD", usd_val.clone(), p.amber, Some(&usd_sub));
+            for (i, col) in cols.iter_mut().enumerate() {
+                fact_rich(col, &specs[i]);
+            }
         });
     } else if avail_w >= 420.0_f32 {
         ui.columns(2, |cols| {
-            fact(&mut cols[0], "Raw bytes", bytes_val.clone(), TEAL, Some(&bytes_sub));
-            fact(&mut cols[1], "Tokens", tok_val.clone(), theme::BLUE, Some(&tok_sub));
+            fact_rich(&mut cols[0], &specs[0]);
+            fact_rich(&mut cols[1], &specs[1]);
         });
         ui.add_space(6.0_f32);
         ui.columns(2, |cols| {
-            fact(&mut cols[0], "Wall-clock ms", ms_val.clone(), PURPLE, Some(&ms_sub));
-            fact(&mut cols[1], "Billed USD", usd_val.clone(), p.amber, Some(&usd_sub));
+            fact_rich(&mut cols[0], &specs[2]);
+            fact_rich(&mut cols[1], &specs[3]);
         });
     } else {
-        fact(ui, "Raw bytes", bytes_val, TEAL, Some(&bytes_sub));
-        ui.add_space(6.0_f32);
-        fact(ui, "Tokens", tok_val, theme::BLUE, Some(&tok_sub));
-        ui.add_space(6.0_f32);
-        fact(ui, "Wall-clock ms", ms_val, PURPLE, Some(&ms_sub));
-        ui.add_space(6.0_f32);
-        fact(ui, "Billed USD", usd_val, p.amber, Some(&usd_sub));
+        for (i, spec) in specs.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(6.0_f32);
+            }
+            fact_rich(ui, spec);
+        }
     }
 
     ui.add_space(8.0_f32);
@@ -703,38 +957,179 @@ fn paint_four_unit_meter(ui: &mut Ui, report: &Value, stats: &ActivityStats, ver
             section(
                 ui,
                 "4-unit attribution by call kind",
-                "Separate units: raw bytes, tokens, wall-clock ms, and billed USD",
+                "Separate units: raw bytes, tokens, wall-clock time, and billed USD",
             );
-            for (idx, (tag, label, tone, ks)) in rows.into_iter().enumerate() {
-                if idx > 0 {
-                    ui.add_space(4.0_f32);
-                    design::divider_h(ui);
-                    ui.add_space(4.0_f32);
-                }
-                let bytes_s = format_measure(&ks.request_bytes, human_bytes);
-                let tok_s = format_measure(&ks.total_tokens, |n| format!("{} tok", number(n)));
-                let ms_s = format_measure(&ks.elapsed_ms, format_ms);
-                let usd_s = format_measure(&ks.cost_microusd, format_usd_micro);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0_f32;
-                    design::pill_tag(ui, tag, tone, false, true);
-                    ui.label(design::semibold(label, 12.5_f32).color(p.text));
-                    ui.label(
-                        RichText::new(counted(ks.count, "call", "calls"))
-                            .monospace()
-                            .size(11.5_f32)
-                            .color(p.muted),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "Bytes: {bytes_s}  ·  Tokens: {tok_s}  ·  Time: {ms_s}  ·  USD: {usd_s}"
-                        ))
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(if ks.count > 0 { p.text } else { p.muted }),
-                    );
+            egui::ScrollArea::horizontal()
+                .id_salt("usage-four-unit-kind-scroll")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new("usage-four-unit-kind-grid")
+                        .num_columns(6)
+                        .striped(true)
+                        .spacing(egui::vec2(18.0_f32, 7.0_f32))
+                        .min_col_width(64.0_f32)
+                        .show(ui, |ui| {
+                            for hdr in [
+                                "CALL KIND",
+                                "CALLS",
+                                "RAW BYTES",
+                                "TOKENS",
+                                "WALL-CLOCK",
+                                "BILLED USD",
+                            ] {
+                                ui.label(design::caption(hdr, p.muted));
+                            }
+                            ui.end_row();
+
+                            for (tag, label, tone, ks) in rows {
+                                let unrun = ks.count == 0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    design::pill_tag(
+                                        ui,
+                                        tag,
+                                        if unrun { p.muted } else { tone },
+                                        false,
+                                        true,
+                                    );
+                                    ui.label(
+                                        design::semibold(label, 12.0_f32)
+                                            .color(if unrun { p.muted } else { p.text }),
+                                    );
+                                });
+                                ui.label(
+                                    RichText::new(counted(ks.count, "call", "calls"))
+                                        .monospace()
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                );
+
+                                if unrun {
+                                    for _ in 0..4 {
+                                        ui.label(
+                                            RichText::new("— (unrun)")
+                                                .monospace()
+                                                .size(11.5_f32)
+                                                .color(p.muted),
+                                        )
+                                        .on_hover_text(
+                                            "No calls of this kind ran in this activity.",
+                                        );
+                                    }
+                                    ui.end_row();
+                                    continue;
+                                }
+
+                                // Col 3: Raw bytes
+                                let (bytes_txt, bytes_col) = if ks.request_bytes.reported == 0 {
+                                    ("unknown".to_owned(), p.ink(p.amber))
+                                } else if ks.request_bytes.missing > 0 {
+                                    (
+                                        format!(
+                                            "{} (+{} unk)",
+                                            human_bytes(ks.request_bytes.sum),
+                                            number(ks.request_bytes.missing)
+                                        ),
+                                        p.text,
+                                    )
+                                } else {
+                                    (human_bytes(ks.request_bytes.sum), p.text)
+                                };
+                                ui.label(
+                                    RichText::new(bytes_txt)
+                                        .monospace()
+                                        .size(11.5_f32)
+                                        .color(bytes_col),
+                                )
+                                .on_hover_text(format_measure(&ks.request_bytes, |b| {
+                                    format!("{} ({} B)", human_bytes(b), number(b))
+                                }));
+
+                                // Col 4: Tokens
+                                let (tok_txt, tok_col) = if ks.total_tokens.reported == 0 {
+                                    ("unknown".to_owned(), p.ink(p.amber))
+                                } else if ks.total_tokens.missing > 0 {
+                                    (
+                                        format!(
+                                            "{} tok (+{} unk)",
+                                            desktop_fmt::compact_tokens(ks.total_tokens.sum),
+                                            number(ks.total_tokens.missing)
+                                        ),
+                                        p.text,
+                                    )
+                                } else {
+                                    (
+                                        format!(
+                                            "{} tok",
+                                            desktop_fmt::compact_tokens(ks.total_tokens.sum)
+                                        ),
+                                        p.text,
+                                    )
+                                };
+                                ui.label(
+                                    RichText::new(tok_txt)
+                                        .monospace()
+                                        .size(11.5_f32)
+                                        .color(tok_col),
+                                )
+                                .on_hover_text(format_measure(&ks.total_tokens, |n| {
+                                    format!("{} tok", number(n))
+                                }));
+
+                                // Col 5: Wall-clock
+                                let (ms_txt, ms_col) = if ks.elapsed_ms.reported == 0 {
+                                    ("unknown".to_owned(), p.ink(p.amber))
+                                } else if ks.elapsed_ms.missing > 0 {
+                                    (
+                                        format!(
+                                            "{} (+{} unk)",
+                                            format_ms_human(ks.elapsed_ms.sum),
+                                            number(ks.elapsed_ms.missing)
+                                        ),
+                                        p.text,
+                                    )
+                                } else {
+                                    (format_ms_human(ks.elapsed_ms.sum), p.text)
+                                };
+                                ui.label(
+                                    RichText::new(ms_txt)
+                                        .monospace()
+                                        .size(11.5_f32)
+                                        .color(ms_col),
+                                )
+                                .on_hover_text(format_measure(&ks.elapsed_ms, format_ms));
+
+                                // Col 6: Billed USD
+                                let (usd_txt, usd_col) = if ks.cost_microusd.reported == 0 {
+                                    ("unknown".to_owned(), p.ink(p.amber))
+                                } else if ks.cost_microusd.missing > 0 {
+                                    (
+                                        format!(
+                                            "{} (+{} unk)",
+                                            format_usd_micro(ks.cost_microusd.sum),
+                                            number(ks.cost_microusd.missing)
+                                        ),
+                                        p.ink(p.amber),
+                                    )
+                                } else {
+                                    (format_usd_micro(ks.cost_microusd.sum), p.text)
+                                };
+                                ui.label(
+                                    RichText::new(usd_txt)
+                                        .monospace()
+                                        .size(11.5_f32)
+                                        .color(usd_col),
+                                )
+                                .on_hover_text(if ks.cost_microusd.reported == 0 {
+                                    "Provider receipts did not report per-call USD charge (unknown ≠ $0)".to_owned()
+                                } else {
+                                    format_measure(&ks.cost_microusd, format_usd_micro)
+                                });
+
+                                ui.end_row();
+                            }
+                        });
                 });
-            }
         });
     design::specimen_card_chrome(
         ui.painter(),

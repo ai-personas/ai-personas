@@ -21,11 +21,16 @@ pub(super) const VISIBLE: &str = "((e.actor=?1 AND e.invocation IS NOT NULL) OR 
       AND accepted.seq<=e.seq
       AND json_valid(CAST(accept_body.bytes AS TEXT))
       AND json_type(CAST(accept_body.bytes AS TEXT),'$.accept')='true'
-      AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work
-       AND ended.seq>accepted.seq AND ended.seq<=e.seq
-       AND ((ended.actor=?1 AND ended.kind IN ('participation_left','invitation_response'))
-        OR (ended.target=?1 AND ended.kind IN ('invitation','persona_retired'))
-        OR ended.kind='activity_dissolved')))))
+      AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work AND ended.actor=?1
+       AND ended.kind IN ('participation_left','invitation_response')
+       AND ended.seq>accepted.seq AND ended.seq<=e.seq)
+      AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work AND ended.target=?1
+       AND ended.kind IN ('invitation','persona_retired')
+       AND ended.seq>accepted.seq AND ended.seq<=e.seq)
+      AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work AND ended.kind='activity_dissolved'
+       AND ended.seq>accepted.seq AND ended.seq<=e.seq))))
+  OR (e.target='user' AND e.kind IN ('reply','message') AND e.invocation IS NOT NULL AND EXISTS
+    (SELECT 1 FROM events inv WHERE inv.work=e.work AND inv.target=?1 AND inv.kind='invitation'))
   OR (e.target='*' AND e.kind IN ('invitation_response','participation_left') AND EXISTS
     (SELECT 1 FROM events notice JOIN objects body ON body.digest=notice.digest
      WHERE notice.target=?1 AND notice.actor=e.actor AND notice.invocation=e.invocation
@@ -195,12 +200,22 @@ impl Experience {
 
 pub(super) fn search(db: &Connection, actor: &str, query: &ExperienceQuery) -> Result<Value> {
     if query.considered { return recall::search(db, actor, query); }
-    let sql = format!("SELECT * FROM ({EVENTS} WHERE {VISIBLE} UNION ALL {DECISIONS} AND i.actor=?1)
-        WHERE (?2 IS NULL OR work=?2) AND (?3 IS NULL OR actor=?3) AND (?4 IS NULL OR kind=?4)
-        ORDER BY 8 DESC,1");
+    let sql = format!(
+        "SELECT * FROM (
+            {EVENTS} WHERE {VISIBLE}
+              AND (?2 IS NULL OR e.work=?2)
+              AND (?3 IS NULL OR e.actor=?3)
+              AND (?4 IS NULL OR e.kind=?4)
+            UNION ALL
+            {DECISIONS} AND i.actor=?1
+              AND (?2 IS NULL OR i.work=?2)
+              AND (?3 IS NULL OR i.actor=?3)
+              AND (?4 IS NULL OR ?4='accepted_decision')
+        ) ORDER BY 8 DESC,1"
+    );
     let regex = query.expression()?;
     let literal = query.query.to_lowercase();
-    let mut statement = db.prepare(&sql)?;
+    let mut statement = db.prepare_cached(&sql)?;
     let mut count = 0;
     let mut scanned_bytes: u64 = 0;
     let mut items = Vec::new();
@@ -234,19 +249,51 @@ fn lookup(db: &Connection, actor: Option<&str>, reference: &str) -> Result<Optio
         .ok_or_else(|| failure("Use an exact experience reference from discovery or your inbox"))?;
     let item = if let Some(sequence) = id.strip_prefix("event-") {
         let sql = format!("{EVENTS} WHERE e.seq=?2 AND (?1 IS NULL OR {VISIBLE})");
-        db.query_row(
-            &sql,
+        let mut stmt = db.prepare_cached(&sql)?;
+        stmt.query_row(
             params![actor, sequence.parse::<i64>()?],
             Experience::row,
-        ).optional()?
+        )
+        .optional()?
     } else {
         let sql = format!("{DECISIONS} AND i.id=?2 AND (?1 IS NULL OR i.actor=?1)");
-        db.query_row(&sql, params![actor, id], Experience::row).optional()?
+        let mut stmt = db.prepare_cached(&sql)?;
+        stmt.query_row(params![actor, id], Experience::row).optional()?
     };
     if item.as_ref().is_some_and(|item| item.id != id) {
         return Err(failure("Noncanonical experience identity"));
     }
     Ok(item)
+}
+
+/// Lightweight indexed existence and visibility check for an `experience:*@1` handle
+/// without loading bodies, running `character::verified_supply`, or scanning `responses_to_call`.
+#[allow(dead_code)]
+pub(super) fn exists(db: &Connection, actor: Option<&str>, reference: &str) -> Result<bool> {
+    let Some(id) = reference
+        .strip_prefix("experience:")
+        .and_then(|r| r.strip_suffix("@1"))
+    else {
+        return Ok(false);
+    };
+    if let Some(sequence) = id.strip_prefix("event-") {
+        let Ok(seq) = sequence.parse::<i64>() else {
+            return Ok(false);
+        };
+        if format!("event-{seq}") != id {
+            return Ok(false);
+        }
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM events e WHERE e.seq=?2 AND (?1 IS NULL OR {VISIBLE}))"
+        );
+        let mut stmt = db.prepare_cached(&sql)?;
+        Ok(stmt.query_row(params![actor, seq], |r| r.get(0))?)
+    } else {
+        let mut stmt = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM invocations i WHERE i.state='accepted' AND i.id=?2 AND (?1 IS NULL OR i.actor=?1))",
+        )?;
+        Ok(stmt.query_row(params![actor, id], |r| r.get(0))?)
+    }
 }
 
 fn locate(db: &Connection, actor: Option<&str>, reference: &str) -> Result<Experience> {
@@ -303,7 +350,7 @@ pub(super) fn metadata(db: &Connection, actor: Option<&str>, reference: &str) ->
 fn reply_recipient<'a>(exchange: &'a Experience, actor: &str) -> Option<&'a str> {
     let addressed = exchange.target == actor;
     match exchange.kind.as_str() {
-        "user_message" | "user_acceptance" | "requirements_amended" | "explicit_resume" if addressed || exchange.target == "*" => Some("user"),
+        "user_message" | "user_acceptance" | "requirements_amended" | "explicit_resume" | "human_request_progress" if addressed || exchange.target == "*" => Some("user"),
         "invitation" if addressed && exchange.invocation.is_none() => Some("user"),
         "message" if (addressed || exchange.target == "*") && exchange.actor != actor && exchange.invocation.is_some() => Some(&exchange.actor),
         "request_reply" | "request_delivery" | "requester_message" | "requester_review" | "request_joined" | "request_declined" | "request_left"
@@ -320,15 +367,16 @@ pub(super) fn reply_targets(db: &Connection, actor: &str, work: &str) -> Result<
 }
 
 pub(super) fn reply_targets_since(db: &Connection, actor: &str, work: &str, after:i64) -> Result<Vec<Value>> {
-    let latest_own_user_reply_seq: i64 = db.query_row(
-        "SELECT COALESCE(MAX(seq), 0) FROM events
-         WHERE work=?1 AND actor=?2 AND target='user' AND kind IN ('reply','message')",
-        params![work, actor],
-        |r| r.get(0),
-    )?;
+    let latest_own_user_reply_seq: i64 = {
+        let mut stmt = db.prepare_cached(
+            "SELECT COALESCE(MAX(seq), 0) FROM events
+             WHERE work=?1 AND actor=?2 AND target='user' AND kind IN ('reply','message')",
+        )?;
+        stmt.query_row(params![work, actor], |r| r.get(0))?
+    };
     let sql = format!("{EVENTS} WHERE {VISIBLE} AND e.work=?2 AND e.seq>?3 AND e.kind IN
-        ('user_message','user_acceptance','requirements_amended','explicit_resume','invitation','message','contribution_proposal','request_reply','request_delivery','requester_message','requester_review','request_joined','request_declined','request_left') ORDER BY e.seq DESC");
-    let mut statement = db.prepare(&sql)?;
+        ('user_message','user_acceptance','requirements_amended','explicit_resume','human_request_progress','invitation','message','contribution_proposal','request_reply','request_delivery','requester_message','requester_review','request_joined','request_declined','request_left') ORDER BY e.seq DESC");
+    let mut statement = db.prepare_cached(&sql)?;
     let mut seen = BTreeSet::new();
     let mut targets = Vec::new();
     for row in statement.query_map(params![actor, work,after], Experience::row)? {
@@ -408,17 +456,17 @@ pub(super) fn responses_to_call(
     let sql = format!("{EVENTS} JOIN objects b ON b.digest=e.digest
         WHERE {VISIBLE} AND e.work=?2 AND (e.actor<>?1 OR e.invocation IS NULL) AND (
           (e.kind IN ('message','reply','user_message','request_reply','requester_message','requester_review') AND
-            json_extract(CAST(b.bytes AS TEXT),'$.reply_to') IN (SELECT 'experience:event-'||parent.seq||'@1'
+            CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.reply_to') END IN (SELECT 'experience:event-'||parent.seq||'@1'
             FROM events parent WHERE parent.work=?2 AND parent.invocation=?3 AND (parent.kind<>'human_request'
-            OR (e.kind='user_message' AND e.invocation IS NULL AND json_type(CAST(b.bytes AS TEXT),'$.human_request')='text'))))
+            OR (e.kind='user_message' AND e.invocation IS NULL AND CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_type(CAST(b.bytes AS TEXT),'$.human_request') END='text'))))
           OR (e.kind='user_message' AND e.invocation IS NULL AND e.target=?1 AND EXISTS (
             SELECT 1 FROM versions v WHERE v.kind='delivery' AND v.invocation=?3
-            AND 'delivery:'||v.id||'@'||v.revision=json_extract(CAST(b.bytes AS TEXT),'$.delivery')))
+            AND 'delivery:'||v.id||'@'||v.revision=CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.delivery') END))
           OR (e.kind='user_acceptance' AND EXISTS (
             SELECT 1 FROM versions v WHERE v.kind='delivery' AND v.invocation=?3
-            AND 'delivery:'||v.id||'@'||v.revision=json_extract(CAST(b.bytes AS TEXT),'$.decision.delivery'))))
+            AND 'delivery:'||v.id||'@'||v.revision=CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.decision.delivery') END)))
         ORDER BY e.seq");
-    let mut statement = db.prepare(&sql)?;
+    let mut statement = db.prepare_cached(&sql)?;
     let mut replies = Vec::new();
     for row in statement.query_map(params![actor, work, call], Experience::row)? {
         let e = row?;
@@ -453,7 +501,7 @@ pub(super) fn responses_to_call(
     // Unlike a reply, the checker can also be the issuer exercising their own edition.
     let sql = format!("{EVENTS} JOIN objects b ON e.digest=b.digest WHERE e.kind='delivery_check'
         AND e.work=?1 AND e.target IN ('*', ?2) AND EXISTS (SELECT 1 FROM versions v WHERE v.kind='delivery'
-        AND v.invocation=?3 AND 'delivery:'||v.id||'@'||v.revision=json_extract(CAST(b.bytes AS TEXT),'$.delivery'))");
+        AND v.invocation=?3 AND 'delivery:'||v.id||'@'||v.revision=CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.delivery') END)");
     let mut checks = db.prepare_cached(&sql)?;
     for row in checks.query_map(params![work,actor,call], Experience::row)? {
         let event = row?;
@@ -629,11 +677,10 @@ pub(super) fn read(db: &Connection, actor: Option<&str>, reference: &str) -> Res
         }
     }
     if item.kind == "accepted_decision" {
-        let (snapshot, receipt): (String, Option<String>) = db.query_row(
-            "SELECT snapshot,receipt FROM invocations WHERE id=?1",
-            [&item.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (snapshot, receipt): (String, Option<String>) = {
+            let mut stmt = db.prepare_cached("SELECT snapshot,receipt FROM invocations WHERE id=?1")?;
+            stmt.query_row([&item.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        };
         event["snapshot"] = json!(format!("object:{snapshot}"));
         event["provider_receipt"] = json!(receipt.as_ref().map(|d| format!("object:{d}")));
         let usage = receipt.as_deref().map_or(Ok(None), |r| {
@@ -649,7 +696,7 @@ pub(super) fn read(db: &Connection, actor: Option<&str>, reference: &str) -> Res
         if let Err(error) = usage {
             event["character_use_error"] = json!(error.to_string());
         }
-        let mut statement = db.prepare(
+        let mut statement = db.prepare_cached(
             "SELECT seq,kind,target FROM events WHERE work=?1 AND invocation=?2
             AND kind IN ('reply','message','delivery','asset_feedback','request_message_sent','request_review_sent') ORDER BY seq",
         )?;

@@ -12,11 +12,13 @@ pub mod ledger;
 
 pub use ledger::FlowWorker;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const DETAIL_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DETAIL_CACHE_MAX_ENTRIES: usize = 128;
+const DETAIL_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Normalized destination of a flow relay.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -272,7 +274,6 @@ pub struct FlowLedger {
     pub hottest_peer_handoff: Option<HottestHandoff>,
     pub hottest_peer_handoff_by_work: BTreeMap<String, HottestHandoff>,
     pub total_commands: usize,
-    pub total_passing: usize,
     pub(crate) relay_index_by_seq: Arc<HashMap<i64, usize>>,
 }
 
@@ -424,7 +425,7 @@ pub struct FlowDetailCache {
     total_bytes: usize,
     max_bytes: usize,
     max_entries: usize,
-    in_flight: HashSet<FlowDetailKey>,
+    in_flight: HashMap<FlowDetailKey, Instant>,
 }
 
 impl Default for FlowDetailCache {
@@ -444,7 +445,7 @@ impl FlowDetailCache {
             total_bytes: 0,
             max_bytes: DETAIL_CACHE_MAX_BYTES,
             max_entries: DETAIL_CACHE_MAX_ENTRIES,
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
         }
     }
 
@@ -465,8 +466,21 @@ impl FlowDetailCache {
             self.move_to_front(idx);
             return self.nodes[idx].as_ref().map(|node| Arc::clone(&node.value));
         }
-        if self.in_flight.insert(key.clone()) {
-            worker.request_detail(key);
+        let now = Instant::now();
+        if self.in_flight.len() > 32 {
+            self.in_flight.retain(|_, sent_at| {
+                now.saturating_duration_since(*sent_at) < DETAIL_IN_FLIGHT_TIMEOUT
+            });
+        }
+        let already_pending = self.in_flight.get(&key).is_some_and(|sent_at| {
+            now.saturating_duration_since(*sent_at) < DETAIL_IN_FLIGHT_TIMEOUT
+        });
+        if !already_pending {
+            if worker.request_detail(key.clone()) {
+                self.in_flight.insert(key, now);
+            } else {
+                self.in_flight.remove(&key);
+            }
         }
         None
     }
@@ -512,7 +526,14 @@ impl FlowDetailCache {
     }
 
     pub fn is_loading(&self, key: &FlowDetailKey) -> bool {
-        self.in_flight.contains(key)
+        self.in_flight
+            .get(key)
+            .is_some_and(|sent_at| sent_at.elapsed() < DETAIL_IN_FLIGHT_TIMEOUT)
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_in_flight(&mut self) {
+        self.in_flight.clear();
     }
 
     fn move_to_front(&mut self, idx: usize) {
@@ -808,26 +829,80 @@ fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+fn parse_json_hex4(s: &str) -> Option<u16> {
+    let hex = s.as_bytes().get(..4)?;
+    let mut val = 0u16;
+    for &b in hex {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u16,
+            b'a'..=b'f' => (b - b'a' + 10) as u16,
+            b'A'..=b'F' => (b - b'A' + 10) as u16,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
 fn read_json_string(s: &str, start_quote: usize) -> (String, usize) {
     let mut out = String::new();
-    let mut escaped = false;
     let body = &s[start_quote + 1..];
-    for (rel_idx, ch) in body.char_indices() {
-        if escaped {
-            match ch {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' | 'r' | 't' => out.push(' '),
-                other => out.push(other),
-            }
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return (out, start_quote + 1 + rel_idx + 1);
-        } else {
+    let mut i = 0usize;
+    while i < body.len() {
+        let Some(ch) = body[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+        if ch == '"' {
+            return (out, start_quote + 1 + i);
+        }
+        if ch != '\\' {
             out.push(ch);
+            continue;
+        }
+        let Some(esc) = body[i..].chars().next() else {
+            break;
+        };
+        i += esc.len_utf8();
+        match esc {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            'b' | 'f' | 'n' | 'r' | 't' => out.push(' '),
+            'u' => {
+                if let Some(code) = parse_json_hex4(&body[i..]) {
+                    i += 4;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if body[i..].starts_with("\\u") {
+                            if let Some(low) = parse_json_hex4(&body[i + 2..]) {
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    i += 6;
+                                    let combined = 0x10000
+                                        + (((code as u32 - 0xD800) << 10)
+                                            | (low as u32 - 0xDC00));
+                                    if let Some(decoded) = char::from_u32(combined) {
+                                        out.push(decoded);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        out.push('\u{FFFD}');
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        out.push('\u{FFFD}');
+                    } else if let Some(decoded) = char::from_u32(code as u32) {
+                        if decoded.is_control() {
+                            out.push(' ');
+                        } else {
+                            out.push(decoded);
+                        }
+                    }
+                } else {
+                    out.push('\\');
+                    out.push('u');
+                }
+            }
+            other => out.push(other),
         }
     }
     (out, s.len())

@@ -26,7 +26,7 @@ impl Panel {
             |ui| {
                 ui.set_max_width(max_w);
                 card(ui)
-                    .fill(p.header)
+                    .fill(p.panel)
                     .corner_radius(7)
                     .inner_margin(egui::Margin::symmetric(10, 5))
                     .show(ui, |ui| {
@@ -65,11 +65,22 @@ impl Panel {
                                 };
                             let hover = if preset.inputs.is_empty() {
                                 format!("{}{auto_note}", preset.summary)
+                            } else if is_checked_calm_slice(preset.inputs) {
+                                format!(
+                                    "Checked calm (all 0.00, known=1)\n{}{auto_note}",
+                                    preset.summary
+                                )
                             } else {
                                 let detail = preset
                                     .inputs
                                     .iter()
-                                    .map(|&(id, v)| format!("{} {v:+.2}", title(id)))
+                                    .map(|&(id, v)| {
+                                        if v.abs() < 1e-6_f64 {
+                                            format!("{} 0.00·k=1", title(id))
+                                        } else {
+                                            format!("{} {v:+.2}", title(id))
+                                        }
+                                    })
                                     .collect::<Vec<_>>()
                                     .join("  ·  ");
                                 format!("{detail}\n{}{auto_note}", preset.summary)
@@ -488,11 +499,46 @@ pub(super) struct ScenarioPreset {
     pub(super) inputs: &'static [(&'static str, f64)],
 }
 
+const CHECKED_CALM_INPUTS: &[(&str, f64)] = &[
+    ("uncertainty", 0.0_f64),
+    ("ambiguity", 0.0_f64),
+    ("novelty", 0.0_f64),
+    ("evidence_conflict", 0.0_f64),
+    ("consequence", 0.0_f64),
+    ("reversibility", 0.0_f64),
+    ("urgency", 0.0_f64),
+    ("peer_relevance", 0.0_f64),
+    ("obligation_gap", 0.0_f64),
+    ("feasible_work", 0.0_f64),
+    ("progress", 0.0_f64),
+    ("repetition", 0.0_f64),
+    ("integration_gap", 0.0_f64),
+    ("social_opportunity", 0.0_f64),
+    ("criticism", 0.0_f64),
+    ("valence", 0.0_f64),
+    ("arousal", 0.0_f64),
+    ("dominance", 0.0_f64),
+];
+
+fn is_checked_calm_slice(items: &[(&str, f64)]) -> bool {
+    items.len() == CHECKED_CALM_INPUTS.len() && items.iter().all(|&(_, v)| v.abs() < 1e-6_f64)
+}
+
 pub(super) const SCENARIO_PRESETS: &[ScenarioPreset] = &[
     ScenarioPreset {
         label: "All unknown",
-        summary: "Baseline · every situational input left unknown",
+        summary: "Baseline · every situational input left untested (known=0)",
         inputs: &[],
+    },
+    ScenarioPreset {
+        label: "Checked calm (0.00)",
+        summary: "All 18 situational & VAD channels explicitly evaluated at 0.00 (known=1) — reveals .known-wired models vs untested baseline",
+        inputs: CHECKED_CALM_INPUTS,
+    },
+    ScenarioPreset {
+        label: "Uncertainty + stakes",
+        summary: "High epistemic uncertainty with major consequence — canonical diagnostic probe for uncertainty-wired evolution",
+        inputs: &[("uncertainty", 0.85_f64), ("consequence", 0.85_f64)],
     },
     ScenarioPreset {
         label: "High ambiguity + consequence",
@@ -535,9 +581,18 @@ pub(super) fn input_label(values: &Values) -> String {
     if values.is_empty() {
         return "All inputs unknown".into();
     }
+    if matches_preset(values, CHECKED_CALM_INPUTS) {
+        return "Checked calm (all 0.00, known=1)".into();
+    }
     values
         .iter()
-        .map(|(id, value)| format!("{} {value:+.2}", title(id)))
+        .map(|(id, value)| {
+            if value.abs() < 1e-6_f64 {
+                format!("{} 0.00·k=1", title(id))
+            } else {
+                format!("{} {value:+.2}", title(id))
+            }
+        })
         .collect::<Vec<_>>()
         .join("  ·  ")
 }

@@ -4,11 +4,11 @@
 //! prose, hardcoded actions, or host-selected decisions.
 
 use super::{
-    clean_zero, relu, Evaluation, FeatureContract, ForwardPass, ModelPackage, Output, Parameter,
-    Result, Tensor,
+    clean_zero, relu, round3, Evaluation, FeatureContract, ForwardPass, ModelPackage, Output,
+    Parameter, Result, Tensor,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Human-readable representation of a persona's own sparse parameters so the
 /// persona can inspect and author named-axis revisions without computing raw
@@ -77,58 +77,236 @@ pub fn readable_weights(package: &ModelPackage, contract: &FeatureContract) -> R
     Ok(view)
 }
 
-/// First-class, deterministic numerical character projection for reasoning.
-/// Groups exact evaluated outputs by strength across symmetric bipolar bands,
-/// surfaces within-persona relative contrast poles and profile tensions,
-/// highlights contextual and recent shifts along with their active forward
-/// terms (including hidden-unit input decomposition), and surfaces modeled VAD
-/// affect with explicit network coupling metadata.
-pub fn character_state(
-    package: &ModelPackage,
-    contract: &FeatureContract,
-    current: &Evaluation,
-    baseline: &Evaluation,
-    contextual: bool,
-) -> Result<Value> {
-    character_state_with_history(package, contract, current, baseline, contextual, None, None)
+const POLE_ABS_THRESHOLD: f64 = 0.20;
+const RELATIVE_CONTRAST_MIN_STD: f64 = 0.10;
+const RELATIVE_CONTRAST_Z: f64 = 1.0;
+const MAX_POLE_ITEMS: usize = 4;
+const TENSION_MIN_SPREAD: f64 = 0.60;
+
+struct AxisReading<'a> {
+    axis: &'a str,
+    base: f64,
+    now: f64,
+    delta: f64,
 }
 
-fn build_inclinations(
-    contract: &FeatureContract,
+#[derive(Clone, Copy)]
+struct PoleEntry<'a> {
+    value: f64,
+    axis: &'a str,
+    relative: bool,
+}
+
+fn collect_axis_readings<'a>(
+    contract: &'a FeatureContract,
     baseline: &Evaluation,
     active_eval: &Evaluation,
+) -> Vec<AxisReading<'a>> {
+    contract
+        .outputs
+        .iter()
+        .map(|axis| {
+            let base = baseline
+                .outputs
+                .get(&axis.id)
+                .map(|o| clean_zero(o.value))
+                .unwrap_or(0.0);
+            let now = active_eval
+                .outputs
+                .get(&axis.id)
+                .map(|o| clean_zero(o.value))
+                .unwrap_or(base);
+            let delta = clean_zero(now - base);
+            AxisReading {
+                axis: axis.id.as_str(),
+                base,
+                now,
+                delta,
+            }
+        })
+        .collect()
+}
+
+fn build_inclinations_from_readings(
+    readings: &[AxisReading<'_>],
 ) -> serde_json::Map<String, Value> {
     let mut inclinations = serde_json::Map::new();
-    for axis in &contract.outputs {
-        let base_val = baseline
-            .outputs
-            .get(&axis.id)
-            .map(|o| clean_zero(o.value))
-            .unwrap_or(0.0);
-        let now_val = active_eval
-            .outputs
-            .get(&axis.id)
-            .map(|o| clean_zero(o.value))
-            .unwrap_or(base_val);
-        let now_r = round3(now_val);
-        let base_r = round3(base_val);
-        let delta_r = round3(now_val - base_val);
+    for r in readings {
+        let now_r = round3(r.now);
+        let base_r = round3(r.base);
+        let delta_r = round3(r.delta);
         let mut entry = serde_json::Map::new();
         entry.insert("value".into(), json!(now_r));
         entry.insert("baseline".into(), json!(base_r));
         if delta_r != 0.0 {
             entry.insert("delta".into(), json!(delta_r));
         }
-        inclinations.insert(axis.id.clone(), Value::Object(entry));
+        inclinations.insert(r.axis.to_owned(), Value::Object(entry));
     }
     inclinations
+}
+
+fn compute_poles_and_tensions<'a>(
+    axes: &[(f64, &'a str)],
+    max_tension_pairs: usize,
+) -> (Vec<PoleEntry<'a>>, Vec<PoleEntry<'a>>, Vec<Value>) {
+    let mut all_desc = axes.to_vec();
+    all_desc.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let mut all_asc = axes.to_vec();
+    all_asc.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+    let n = all_desc.len() as f64;
+    let mean = if all_desc.is_empty() {
+        0.0
+    } else {
+        all_desc.iter().map(|(v, _)| *v).sum::<f64>() / n
+    };
+    let std = if all_desc.is_empty() {
+        0.0
+    } else {
+        let var = all_desc
+            .iter()
+            .map(|(v, _)| {
+                let d = *v - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / n;
+        var.sqrt()
+    };
+    let has_spread = std >= RELATIVE_CONTRAST_MIN_STD;
+
+    let dominant_poles: Vec<PoleEntry<'a>> = all_desc
+        .iter()
+        .copied()
+        .filter_map(|(v, axis)| {
+            let is_abs_dom = v >= POLE_ABS_THRESHOLD;
+            let z = if has_spread { (v - mean) / std } else { 0.0 };
+            let is_rel_dom = has_spread && z >= RELATIVE_CONTRAST_Z;
+            let is_rel_res = has_spread && z <= -RELATIVE_CONTRAST_Z;
+            if (is_abs_dom && !is_rel_res) || is_rel_dom {
+                Some(PoleEntry {
+                    value: v,
+                    axis,
+                    relative: !is_abs_dom,
+                })
+            } else {
+                None
+            }
+        })
+        .take(MAX_POLE_ITEMS)
+        .collect();
+
+    let restrained_poles: Vec<PoleEntry<'a>> = all_asc
+        .iter()
+        .copied()
+        .filter_map(|(v, axis)| {
+            let is_abs_res = v <= -POLE_ABS_THRESHOLD;
+            let z = if has_spread { (v - mean) / std } else { 0.0 };
+            let is_rel_res = has_spread && z <= -RELATIVE_CONTRAST_Z;
+            let is_rel_dom = has_spread && z >= RELATIVE_CONTRAST_Z;
+            if (is_abs_res && !is_rel_dom) || is_rel_res {
+                Some(PoleEntry {
+                    value: v,
+                    axis,
+                    relative: !is_abs_res,
+                })
+            } else {
+                None
+            }
+        })
+        .take(MAX_POLE_ITEMS)
+        .collect();
+
+    let mut profile_tensions: Vec<Value> = Vec::new();
+    let max_pairs = max_tension_pairs.min(all_desc.len() / 2);
+    for i in 0..max_pairs {
+        let (top_val, top_axis) = all_desc[i];
+        let (bottom_val, bottom_axis) = all_asc[i];
+        let spread = top_val - bottom_val;
+        if top_axis != bottom_axis && spread >= TENSION_MIN_SPREAD {
+            profile_tensions.push(json!({
+                "top_axis": top_axis,
+                "top_value": round3(top_val),
+                "bottom_axis": bottom_axis,
+                "bottom_value": round3(bottom_val),
+                "spread": round3(spread),
+            }));
+        }
+    }
+
+    (dominant_poles, restrained_poles, profile_tensions)
+}
+
+fn format_poles(items: &[PoleEntry<'_>]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| {
+            if item.relative {
+                json!({"axis": item.axis, "value": round3(item.value), "relative": true})
+            } else {
+                json!({"axis": item.axis, "value": round3(item.value)})
+            }
+        })
+        .collect()
+}
+
+fn steering_profile_from_readings(readings: &[AxisReading<'_>], contextual: bool) -> Value {
+    let all_axes: Vec<(f64, &str)> = readings.iter().map(|r| (r.now, r.axis)).collect();
+    let (dominant_poles, restrained_poles, profile_tensions) =
+        compute_poles_and_tensions(&all_axes, 2);
+
+    let mut situational_shifts: Vec<(f64, &str, Value)> = Vec::new();
+    if contextual {
+        for r in readings {
+            if r.delta.abs() >= 0.03 {
+                let mut entry = json!({
+                    "axis": r.axis,
+                    "baseline": round3(r.base),
+                    "value": round3(r.now),
+                    "delta": round3(r.delta),
+                });
+                if is_sign_reversal(r.base, r.now) {
+                    entry["reversed"] = json!(true);
+                }
+                situational_shifts.push((r.delta.abs(), r.axis, entry));
+            }
+        }
+        situational_shifts.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        situational_shifts.truncate(4);
+    }
+
+    let mut profile = json!({
+        "dominant_poles": format_poles(&dominant_poles),
+        "restrained_poles": format_poles(&restrained_poles),
+        "profile_tensions": profile_tensions,
+    });
+    if !situational_shifts.is_empty() {
+        profile["situational_shifts"] = Value::Array(
+            situational_shifts.into_iter().map(|(_, _, v)| v).collect(),
+        );
+    }
+    profile
+}
+
+/// Compact, deterministic behavioral contrast geometry derived strictly from
+/// evaluated inclinations (and baseline-to-current shifts when contextual).
+/// Safe for both live `tray_1_compass` and blinded `blind_twin_compass`.
+pub fn steering_profile(
+    contract: &FeatureContract,
+    baseline: &Evaluation,
+    active_eval: &Evaluation,
+    contextual: bool,
+) -> Value {
+    let readings = collect_axis_readings(contract, baseline, active_eval);
+    steering_profile_from_readings(&readings, contextual)
 }
 
 /// Strictly blinded compass projection for matched blind-twin assessment arms.
 /// Emits ONLY `{basis, weather: {status, features (value & known ONLY — zero
 /// evidence handles or interpretation prose)}, inclinations: {axis: {value,
-/// baseline, delta?}}}` — stripping `package`, `weight_digest`, `epoch`, and
-/// `wired_inputs` so blind twin arms never leak which weights were edited.
+/// baseline, delta?}}, steering_profile}` — stripping `package`, `weight_digest`,
+/// `epoch`, and `wired_inputs` so blind twin arms never leak which weights were edited.
 pub fn blind_twin_compass(
     contract: &FeatureContract,
     base_eval: &Evaluation,
@@ -157,7 +335,9 @@ pub fn blind_twin_compass(
     }
 
     let active_eval = contextual_eval.unwrap_or(base_eval);
-    let inclinations = build_inclinations(contract, base_eval, active_eval);
+    let readings = collect_axis_readings(contract, base_eval, active_eval);
+    let inclinations = build_inclinations_from_readings(&readings);
+    let profile = steering_profile_from_readings(&readings, contextual_eval.is_some());
 
     json!({
         "basis": basis,
@@ -166,6 +346,7 @@ pub fn blind_twin_compass(
             "features": Value::Object(features),
         },
         "inclinations": Value::Object(inclinations),
+        "steering_profile": profile,
     })
 }
 
@@ -220,7 +401,9 @@ pub fn tray_1_compass(
     });
 
     let active_eval = contextual.unwrap_or(baseline);
-    let inclinations = build_inclinations(contract, baseline, active_eval);
+    let readings = collect_axis_readings(contract, baseline, active_eval);
+    let inclinations = build_inclinations_from_readings(&readings);
+    let profile = steering_profile_from_readings(&readings, contextual.is_some());
 
     let wired_inputs: BTreeMap<String, Vec<String>> = package
         .appraisal_connections(contract)
@@ -236,6 +419,7 @@ pub fn tray_1_compass(
         "basis": basis,
         "weather": weather,
         "inclinations": Value::Object(inclinations),
+        "steering_profile": profile,
         "wired_inputs": wired_inputs,
     })
 }
@@ -283,74 +467,7 @@ pub fn character_state_with_history(
     moderate_negative.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
     strong_negative.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
 
-    let mut all_desc = all_axes.clone();
-    all_desc.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    let mut all_asc = all_axes;
-    all_asc.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-
-    let mean = if all_desc.is_empty() {
-        0.0
-    } else {
-        all_desc.iter().map(|(v, _)| *v).sum::<f64>() / (all_desc.len() as f64)
-    };
-
-    let dominant_poles: Vec<(f64, &str)> = {
-        let strong: Vec<(f64, &str)> = all_desc
-            .iter()
-            .copied()
-            .filter(|(v, _)| *v >= 0.45)
-            .take(6)
-            .collect();
-        if strong.len() >= 3 {
-            strong
-        } else {
-            all_desc
-                .iter()
-                .copied()
-                .filter(|(v, _)| *v >= 0.45 || (*v >= 0.20 && (*v - mean) >= 0.35))
-                .take(4)
-                .collect()
-        }
-    };
-    let dominant_set: BTreeSet<&str> = dominant_poles.iter().map(|(_, axis)| *axis).collect();
-
-    let restrained_poles: Vec<(f64, &str)> = {
-        let strong: Vec<(f64, &str)> = all_asc
-            .iter()
-            .copied()
-            .filter(|(v, axis)| !dominant_set.contains(*axis) && *v <= -0.45)
-            .take(6)
-            .collect();
-        if strong.len() >= 3 {
-            strong
-        } else {
-            all_asc
-                .iter()
-                .copied()
-                .filter(|(v, axis)| {
-                    !dominant_set.contains(*axis) && (*v <= -0.20 || (mean - *v) >= 0.35)
-                })
-                .take(4)
-                .collect()
-        }
-    };
-
-    let mut tensions: Vec<Value> = Vec::new();
-    let max_pairs = 3.min(all_desc.len() / 2);
-    for i in 0..max_pairs {
-        let (top_val, top_axis) = all_desc[i];
-        let (bottom_val, bottom_axis) = all_asc[i];
-        let spread = top_val - bottom_val;
-        if top_axis != bottom_axis && spread >= 0.60 {
-            tensions.push(json!({
-                "top_axis": top_axis,
-                "top_value": round3(top_val),
-                "bottom_axis": bottom_axis,
-                "bottom_value": round3(bottom_val),
-                "spread": round3(spread),
-            }));
-        }
-    }
+    let (dominant_poles, restrained_poles, tensions) = compute_poles_and_tensions(&all_axes, 3);
 
     let format_band = |items: &[(f64, &str)]| -> Vec<Value> {
         items
@@ -519,8 +636,8 @@ pub fn character_state_with_history(
         "basis": if contextual { "contextual" } else { "baseline" },
         "summary": summary,
         "inclinations": current.inclinations().into_iter().map(|(k, v)| (k, round3(v))).collect::<BTreeMap<_, _>>(),
-        "dominant_poles": format_band(&dominant_poles),
-        "restrained_poles": format_band(&restrained_poles),
+        "dominant_poles": format_poles(&dominant_poles),
+        "restrained_poles": format_poles(&restrained_poles),
         "profile_tensions": tensions,
         "bands": {
             "strong_drives": format_band(&strong_positive),
@@ -529,7 +646,6 @@ pub fn character_state_with_history(
             "moderate_restraint": format_band(&moderate_negative),
             "strong_restraint": format_band(&strong_negative),
         },
-        "projection_version": 15,
     });
     if !shifts.is_empty() {
         state["situational_shifts"] = Value::Array(shifts.into_iter().map(|(_, _, v)| v).collect());
@@ -885,8 +1001,8 @@ fn model_change_drivers(
 #[allow(clippy::too_many_arguments)]
 fn build_summary(
     contextual: bool,
-    dominant: &[(f64, &str)],
-    restrained: &[(f64, &str)],
+    dominant: &[PoleEntry<'_>],
+    restrained: &[PoleEntry<'_>],
     moderate: &[(f64, &str)],
     tensions: &[Value],
     affect: &serde_json::Map<String, Value>,
@@ -902,6 +1018,32 @@ fn build_summary(
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let fmt_poles = |items: &[PoleEntry<'_>]| -> String {
+        items
+            .iter()
+            .map(|p| format!("{} ({})", p.axis, fmt_signed2(p.value)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let format_pole_section =
+        |items: &[PoleEntry<'_>], label: &str, rel_label: &str, rel_tag: &str| -> String {
+            if items.iter().all(|p| p.relative) {
+                format!("{rel_label}: {}.", fmt_poles(items))
+            } else {
+                let formatted = items
+                    .iter()
+                    .map(|p| {
+                        if p.relative {
+                            format!("{} ({}, {rel_tag})", p.axis, fmt_signed2(p.value))
+                        } else {
+                            format!("{} ({})", p.axis, fmt_signed2(p.value))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{label}: {formatted}.")
+            }
+        };
     let mut parts = Vec::new();
     parts.push(if contextual {
         "Active contextual character state:".to_owned()
@@ -909,32 +1051,23 @@ fn build_summary(
         "Active baseline character state (all situational inputs currently unknown):".to_owned()
     });
     if !dominant.is_empty() {
-        parts.push(format!("Dominant poles: {}.", fmt_list(dominant)));
+        parts.push(format_pole_section(
+            dominant,
+            "Dominant poles",
+            "Relatively dominant poles",
+            "relative high",
+        ));
     } else if !moderate.is_empty() {
         let cap = moderate.len().min(3);
         parts.push(format!("Moderate leanings: {}.", fmt_list(&moderate[..cap])));
     }
     if !restrained.is_empty() {
-        let all_relative = restrained.iter().all(|(v, _)| *v > -0.20);
-        if all_relative {
-            parts.push(format!(
-                "Relatively restrained poles: {}.",
-                fmt_list(restrained)
-            ));
-        } else {
-            let formatted = restrained
-                .iter()
-                .map(|(v, axis)| {
-                    if *v <= -0.20 {
-                        format!("{axis} ({})", fmt_signed2(*v))
-                    } else {
-                        format!("{axis} ({}, relative low)", fmt_signed2(*v))
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            parts.push(format!("Restrained poles: {formatted}."));
-        }
+        parts.push(format_pole_section(
+            restrained,
+            "Restrained poles",
+            "Relatively restrained poles",
+            "relative low",
+        ));
     }
     if dominant.is_empty() && moderate.is_empty() && restrained.is_empty() {
         parts.push("All inclinations are currently balanced near neutral (within ±0.20).".to_owned());
@@ -1052,10 +1185,6 @@ fn build_summary(
         }
     }
     parts.join(" ")
-}
-
-fn round3(v: f64) -> f64 {
-    clean_zero((v * 1000.0).round() / 1000.0)
 }
 
 fn fmt_signed2(v: f64) -> String {

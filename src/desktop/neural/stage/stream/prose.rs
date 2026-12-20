@@ -125,8 +125,157 @@ thread_local! {
         RefCell::new(BoundedFifoCache::new(PROSE_CACHE_CAP));
     static INLINE_MD_JOB_CACHE: RefCell<BoundedFifoCache<Arc<egui::text::LayoutJob>>> =
         RefCell::new(BoundedFifoCache::new(PROSE_CACHE_CAP));
+    static INLINE_MD_GALLEY_CACHE: RefCell<BoundedFifoCache<Arc<egui::Galley>>> =
+        RefCell::new(BoundedFifoCache::new(PROSE_CACHE_CAP));
     static FIT_DOCKED_PROSE_CACHE: RefCell<BoundedFifoCache<(Arc<egui::text::LayoutJob>, f32)>> =
         RefCell::new(BoundedFifoCache::new(PROSE_CACHE_CAP));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProseBaseStyle {
+    /// Crisp upright Inter (outward speech / peer dialogue / public reply).
+    Upright,
+    /// Editorial serif italic (`Instrument Serif Italic` at >= 13pt via
+    /// `design::display_italic_font_for`) for inner thinking / reasoning.
+    EditorialItalic,
+}
+
+/// Sanitize live voice/preview strings for studio presentation:
+/// strips raw `[Turn N · <id>]` tags, `Tools: <rpc> · ` prefixes (converting them
+/// into a clean human cognitive badge hint), and noisy `Thinking:` / `Working:` / `Note:`
+/// tracker prefixes while leaving raw payloads untouched in `Raw Log`.
+pub(super) fn sanitize_live_voice_prose(raw: &str) -> (Option<String>, String) {
+    let mut s = raw
+        .trim_matches('\u{feff}')
+        .trim_start_matches(['\r', '\n'])
+        .trim();
+    if s.is_empty() {
+        return (None, String::new());
+    }
+
+    // Strip leading `[Turn N ...]` tags (e.g. `[Turn 4 · inv-abc123] `)
+    while let Some(rest) = s.strip_prefix("[Turn ") {
+        if let Some(close) = rest.find(']') {
+            let after = rest[close + 1..].trim_start_matches([' ', ':', '·', '-', '—', '\n', '\r']);
+            s = after;
+        } else {
+            break;
+        }
+    }
+
+    let mut hint: Option<String> = None;
+
+    // Strip `Tools: <tool_name> · <body>` or `Tool: <tool_name> · <body>`
+    if let Some(after_tools) = s
+        .strip_prefix("Tools: ")
+        .or_else(|| s.strip_prefix("Tool: "))
+        .or_else(|| s.strip_prefix("Tools:"))
+    {
+        let after_tools = after_tools.trim_start();
+        let (tool_part, body_part) = if let Some((t, b)) = after_tools.split_once(" · ") {
+            (t.trim(), b.trim())
+        } else if let Some((t, b)) = after_tools.split_once(": ") {
+            (t.trim(), b.trim())
+        } else if let Some((t, b)) = after_tools.split_once('\n') {
+            (t.trim(), b.trim())
+        } else {
+            (after_tools.trim(), "")
+        };
+        let first_tool = tool_part
+            .split([',', ' ', '›'])
+            .next()
+            .unwrap_or(tool_part)
+            .trim();
+        let badge = match first_tool {
+            "peer.message" => "Messaging peer".to_owned(),
+            "peer.respond" => {
+                if body_part.to_ascii_lowercase().contains("declin") {
+                    "Declining invitation".to_owned()
+                } else {
+                    "Accepting invitation".to_owned()
+                }
+            }
+            "peer.invite" => "Inviting peer".to_owned(),
+            "persona.initialize" => "Forging M0 compass".to_owned(),
+            "asset.save" => "Saving artifact".to_owned(),
+            "asset.read" => "Reading artifact".to_owned(),
+            "result.deliver" => "Delivering".to_owned(),
+            "result.review" => "Reviewing".to_owned(),
+            other if !other.is_empty() => super::human_tool_verb_active(other, false),
+            _ => "Working".to_owned(),
+        };
+        hint = Some(badge);
+        s = body_part;
+    }
+
+    // Strip noisy live-preview tracker prefixes (`Thinking: `, `Working: `, `Note: `)
+    if let Some(rest) = s
+        .strip_prefix("Thinking: ")
+        .or_else(|| s.strip_prefix("Working: "))
+        .or_else(|| s.strip_prefix("Note: "))
+    {
+        s = rest.trim_start();
+    }
+
+    // Strip any embedded `[Turn N · <id>]` fragments inside the body
+    let cleaned = if s.contains("[Turn ") {
+        let mut out = String::with_capacity(s.len());
+        let mut cur = 0usize;
+        while let Some(rel) = s[cur..].find("[Turn ") {
+            let start = cur + rel;
+            out.push_str(&s[cur..start]);
+            if let Some(close_rel) = s[start..].find(']') {
+                cur = start + close_rel + 1;
+                while cur < s.len() && matches!(s.as_bytes()[cur], b' ' | b':') {
+                    cur += 1;
+                }
+            } else {
+                out.push_str(&s[start..]);
+                cur = s.len();
+                break;
+            }
+        }
+        out.push_str(&s[cur..]);
+        out.trim().to_owned()
+    } else {
+        s.trim().to_owned()
+    };
+
+    (hint, cleaned)
+}
+
+/// Paint a smooth top-edge vertical scroll fade (`bg` 100% → `TRANSPARENT`) plus a
+/// thin overhang cap so bottom-pinned streaming prose dissolves gracefully instead
+/// of being guillotined mid-glyph at the top of the well.
+pub(super) fn paint_top_scroll_fade(ui: &Ui, viewport: Rect, bg: Color32, max_fade_h: f32) {
+    let fade_h = max_fade_h.min(viewport.height() * 0.42_f32);
+    if fade_h < 4.0_f32 || viewport.width() < 8.0_f32 {
+        return;
+    }
+    let margin = ui.visuals().clip_rect_margin.max(3.0_f32) + 1.0_f32;
+    let solid = Color32::from_rgb(bg.r(), bg.g(), bg.b());
+    let cap_rect = Rect::from_min_max(
+        pos2(viewport.left() - margin, viewport.top() - margin),
+        pos2(viewport.right() + margin, viewport.top()),
+    );
+    let fade_rect = Rect::from_min_max(
+        pos2(viewport.left(), viewport.top()),
+        pos2(viewport.right(), viewport.top() + fade_h),
+    );
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(fade_rect.left_top(), solid);
+    mesh.colored_vertex(fade_rect.right_top(), solid);
+    mesh.colored_vertex(fade_rect.right_bottom(), Color32::TRANSPARENT);
+    mesh.colored_vertex(fade_rect.left_bottom(), Color32::TRANSPARENT);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    let extended_clip = Rect::from_min_max(
+        pos2(viewport.left() - margin, viewport.top() - margin),
+        pos2(viewport.right() + margin, viewport.bottom()),
+    );
+    let painter = ui.painter().with_clip_rect(extended_clip.intersect(ui.clip_rect()));
+    painter.rect_filled(cap_rect, CornerRadius::ZERO, solid);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn plain_markdown_inline(text: &str) -> Arc<str> {
@@ -178,41 +327,22 @@ fn plain_markdown_inline(text: &str) -> Arc<str> {
     shared
 }
 
-/// Lightweight inline Markdown → `Arc<LayoutJob>` renderer for compact editorial prose
-/// panes (Mind Cards, live streaming drafts, Flow payload capsules). Preserves
-/// Studio semibold/italic emphasis, monospace inline code spans, bullets, and
-/// crisp paragraph breaks without oversized heading margins or raw `**`/`#` leaks.
-pub(super) fn inline_markdown_layout_job(
+fn build_inline_markdown_layout_job(
     text: &str,
     size: f32,
+    base_style: ProseBaseStyle,
     base_color: Color32,
     surface_bg: Color32,
     p: theme::Palette,
     dark: bool,
-) -> Arc<egui::text::LayoutJob> {
+) -> egui::text::LayoutJob {
     let code_bg = if dark { p.plinth } else { p.header };
     let code_fg = p.ink_on(p.accent, code_bg);
     let muted_fg = p.muted_subtle();
     let heading_fg = p.ink_on(base_color, surface_bg);
-
-    let cache_key = if text.len() <= PROSE_CACHE_MAX_INPUT_BYTES {
-        let mut h = Fnv64::new();
-        h.write_str(text);
-        h.write_u32(size.to_bits());
-        h.write_u8(u8::from(dark));
-        h.write_color(base_color);
-        h.write_color(surface_bg);
-        h.write_color(code_bg);
-        h.write_color(code_fg);
-        h.write_color(muted_fg);
-        h.write_color(heading_fg);
-        let k = h.finish();
-        if let Some(hit) = INLINE_MD_JOB_CACHE.with(|c| c.borrow().get(k)) {
-            return hit;
-        }
-        Some(k)
-    } else {
-        None
+    let base_break_font = match base_style {
+        ProseBaseStyle::EditorialItalic => design::display_italic_font_for(" ", size),
+        ProseBaseStyle::Upright => FontId::proportional(size),
     };
 
     let mut job = egui::text::LayoutJob::default();
@@ -234,7 +364,7 @@ pub(super) fn inline_markdown_layout_job(
                 text_str,
                 0.0_f32,
                 egui::TextFormat {
-                    font_id: FontId::proportional(size),
+                    font_id: base_break_font.clone(),
                     color: base_color,
                     ..Default::default()
                 },
@@ -330,7 +460,7 @@ pub(super) fn inline_markdown_layout_job(
                         " · ",
                         0.0_f32,
                         egui::TextFormat {
-                            font_id: FontId::proportional(size),
+                            font_id: base_break_font.clone(),
                             color: muted_fg,
                             ..Default::default()
                         },
@@ -347,7 +477,7 @@ pub(super) fn inline_markdown_layout_job(
                         " ",
                         0.0_f32,
                         egui::TextFormat {
-                            font_id: FontId::proportional(size),
+                            font_id: base_break_font.clone(),
                             color: base_color,
                             ..Default::default()
                         },
@@ -412,6 +542,16 @@ pub(super) fn inline_markdown_layout_job(
                         },
                         Color32::TRANSPARENT,
                     )
+                } else if base_style == ProseBaseStyle::EditorialItalic {
+                    (
+                        design::display_italic_font_for(slice, size),
+                        if quote_depth > 0 {
+                            muted_fg
+                        } else {
+                            base_color
+                        },
+                        Color32::TRANSPARENT,
+                    )
                 } else if is_ital {
                     (
                         FontId::new(size, theme::font_italic()),
@@ -432,7 +572,8 @@ pub(super) fn inline_markdown_layout_job(
                         font_id,
                         color,
                         background,
-                        italics: is_ital && is_bold,
+                        italics: is_bold
+                            && (is_ital || base_style == ProseBaseStyle::EditorialItalic),
                         strikethrough: if strike_depth > 0 {
                             Stroke::new(1.0_f32, muted_fg)
                         } else {
@@ -446,11 +587,169 @@ pub(super) fn inline_markdown_layout_job(
         }
     }
 
+    job
+}
+
+/// Lightweight inline Markdown → `Arc<LayoutJob>` renderer for compact editorial prose
+/// panes (Mind Cards, live streaming drafts, Flow payload capsules). Preserves
+/// Studio semibold/italic emphasis, monospace inline code spans, bullets, and
+/// crisp paragraph breaks without oversized heading margins or raw `**`/`#` leaks.
+pub(super) fn inline_markdown_layout_job(
+    text: &str,
+    size: f32,
+    base_color: Color32,
+    surface_bg: Color32,
+    p: theme::Palette,
+    dark: bool,
+) -> Arc<egui::text::LayoutJob> {
+    let code_bg = if dark { p.plinth } else { p.header };
+    let code_fg = p.ink_on(p.accent, code_bg);
+    let muted_fg = p.muted_subtle();
+    let heading_fg = p.ink_on(base_color, surface_bg);
+
+    let cache_key = if text.len() <= PROSE_CACHE_MAX_INPUT_BYTES {
+        let mut h = Fnv64::new();
+        h.write_str(text);
+        h.write_u32(size.to_bits());
+        h.write_u8(u8::from(dark));
+        h.write_color(base_color);
+        h.write_color(surface_bg);
+        h.write_color(code_bg);
+        h.write_color(code_fg);
+        h.write_color(muted_fg);
+        h.write_color(heading_fg);
+        let k = h.finish();
+        if let Some(hit) = INLINE_MD_JOB_CACHE.with(|c| c.borrow().get(k)) {
+            return hit;
+        }
+        Some(k)
+    } else {
+        None
+    };
+
+    let job = build_inline_markdown_layout_job(
+        text,
+        size,
+        ProseBaseStyle::Upright,
+        base_color,
+        surface_bg,
+        p,
+        dark,
+    );
     let shared = Arc::new(job);
     if let Some(k) = cache_key {
         INLINE_MD_JOB_CACHE.with(|c| c.borrow_mut().insert(k, Arc::clone(&shared)));
     }
     shared
+}
+
+/// Cached wrapped `Arc<egui::Galley>` keyed by text, style, width bucket,
+/// `theme::galley_epoch`, and font atlas size — zero `LayoutJob` clones and zero
+/// re-shaping across 30 Hz caret-blink frames.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inline_markdown_galley(
+    ui: &Ui,
+    text: &str,
+    size: f32,
+    base_style: ProseBaseStyle,
+    base_color: Color32,
+    surface_bg: Color32,
+    wrap_w: f32,
+    p: theme::Palette,
+    dark: bool,
+) -> Arc<egui::Galley> {
+    let bucketed_w = wrap_w.max(1.0_f32).floor();
+    let wrap_w_bucket = bucketed_w as u32;
+    let epoch = theme::galley_epoch(ui.ctx());
+    let atlas_size = ui.ctx().fonts_mut(|f| f.font_image_size());
+    let code_bg = if dark { p.plinth } else { p.header };
+    let code_fg = p.ink_on(p.accent, code_bg);
+    let muted_fg = p.muted_subtle();
+    let heading_fg = p.ink_on(base_color, surface_bg);
+
+    let cache_key = if text.len() <= PROSE_CACHE_MAX_INPUT_BYTES {
+        let mut h = Fnv64::new();
+        h.write_str(text);
+        h.write_u32(size.to_bits());
+        h.write_u32(wrap_w_bucket);
+        h.write_u8(base_style as u8);
+        h.write_u64(epoch);
+        h.write_u64(atlas_size[0] as u64);
+        h.write_u64(atlas_size[1] as u64);
+        h.write_color(base_color);
+        h.write_color(surface_bg);
+        h.write_color(code_bg);
+        h.write_color(code_fg);
+        h.write_color(muted_fg);
+        h.write_color(heading_fg);
+        let k = h.finish();
+        if let Some(hit) = INLINE_MD_GALLEY_CACHE.with(|c| c.borrow().get(k)) {
+            return hit;
+        }
+        Some(k)
+    } else {
+        None
+    };
+
+    let mut job = build_inline_markdown_layout_job(
+        text, size, base_style, base_color, surface_bg, p, dark,
+    );
+    job.wrap.max_width = bucketed_w;
+    job.halign = Align::LEFT;
+    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+    if let Some(k) = cache_key {
+        INLINE_MD_GALLEY_CACHE.with(|c| c.borrow_mut().insert(k, Arc::clone(&galley)));
+    }
+    galley
+}
+
+/// Paint wrapped streaming prose from `INLINE_MD_GALLEY_CACHE` (`WidgetText::Galley`
+/// fast path: zero `LayoutJob` clones, full drag-to-select) and paint the pulsing `▍`
+/// phosphor caret directly from the cached galley's last-row rect (`O(1)`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_cached_streaming_prose(
+    ui: &mut Ui,
+    text: &str,
+    size: f32,
+    base_style: ProseBaseStyle,
+    base_color: Color32,
+    surface_bg: Color32,
+    caret_color: Color32,
+    text_w: f32,
+    p: theme::Palette,
+    dark: bool,
+) -> egui::Response {
+    let caret_w = 4.5_f32;
+    let caret_gap = 2.5_f32;
+    let wrap_w = (text_w - caret_w - caret_gap - 1.0_f32).max(60.0_f32);
+    let galley = inline_markdown_galley(
+        ui,
+        text.trim_end(),
+        size,
+        base_style,
+        base_color,
+        surface_bg,
+        wrap_w,
+        p,
+        dark,
+    );
+    let resp = ui.add(egui::Label::new(Arc::clone(&galley)).selectable(true));
+    let galley_pos = resp.rect.left_top();
+    let caret_rect = if let Some(last_row) = galley.rows.last() {
+        let row_r = last_row.rect().translate(galley_pos.to_vec2());
+        let caret_h = (row_r.height() * 0.78_f32).clamp(9.0_f32, size.max(10.0_f32));
+        let cx = (row_r.right() + caret_gap).min(galley_pos.x + text_w - caret_w);
+        let cy = row_r.center().y - caret_h * 0.5_f32;
+        Rect::from_min_size(pos2(cx, cy), vec2(caret_w, caret_h))
+    } else {
+        let caret_h = (size * 0.9_f32).clamp(9.0_f32, 14.0_f32);
+        Rect::from_min_size(galley_pos, vec2(caret_w, caret_h))
+    };
+    if ui.is_rect_visible(caret_rect) {
+        ui.painter()
+            .rect_filled(caret_rect, CornerRadius::same(1), caret_color);
+    }
+    resp
 }
 
 /// Repair an upstream mid-word char-sliced preview (e.g. `"rather th…"` or `"rather th..."`)
@@ -804,7 +1103,7 @@ pub(crate) fn paint_phase_stepper(
 /// - When live awaiting TTFT or running a tool (0 bytes/s): renders honest live status
 ///   (`Awaiting response…` / `Running tool…`) + real elapsed seconds (1 Hz, zero fake wave).
 /// - When streaming bytes: renders the real 28-bar byte-throughput sparkline + explicit rate (`1.4 KB/s`).
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn paint_cadence_wave(
     ui: &mut Ui,
     trace: Option<&PersonaStreamTrace>,
@@ -813,6 +1112,37 @@ pub(crate) fn paint_cadence_wave(
     time: f64,
     width: f32,
     height: f32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    paint_cadence_wave_inner(ui, trace, person, hue, time, width, height, true, p, dark);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_cadence_wave_bars_only(
+    ui: &mut Ui,
+    trace: Option<&PersonaStreamTrace>,
+    person: &PersonaNow,
+    hue: Color32,
+    time: f64,
+    width: f32,
+    height: f32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    paint_cadence_wave_inner(ui, trace, person, hue, time, width, height, false, p, dark);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_cadence_wave_inner(
+    ui: &mut Ui,
+    trace: Option<&PersonaStreamTrace>,
+    person: &PersonaNow,
+    hue: Color32,
+    time: f64,
+    width: f32,
+    height: f32,
+    show_rate: bool,
     p: theme::Palette,
     dark: bool,
 ) {
@@ -845,9 +1175,11 @@ pub(crate) fn paint_cadence_wave(
     let ink = p.ink_on(hue, well_fill);
 
     if let Some(tr) = trace.filter(|_| has_real_flow) {
-        // Reserve explicit rate readout on the right whenever sparkline + rate fit cleanly (`14.2 KB/s`, `380 B/s`, or `4.2 KB`).
-        let rate_str: Option<String> = if tr.bytes_per_sec > 0.0_f32 && tr.bytes_per_sec.is_finite()
-        {
+        // Reserve explicit rate readout on the right ONLY when `show_rate` is enabled
+        // (avoids duplicating the Mind Card Row 1 rate readout).
+        let rate_str: Option<String> = if !show_rate {
+            None
+        } else if tr.bytes_per_sec > 0.0_f32 && tr.bytes_per_sec.is_finite() {
             Some(format_rate(tr.bytes_per_sec.max(1.0_f32)))
         } else if person.stream_bytes > 0 {
             Some(format_bytes(person.stream_bytes))
@@ -1187,8 +1519,24 @@ fn paint_streaming_draft_well_labeled(
     let hdr_h = 15.0_f32;
     let hdr_gap = 3.0_f32;
     let chrome_h = frame_pad_y + hdr_h + hdr_gap;
-    let max_scroll_h = (max_height - chrome_h).max(0.0_f32);
+    let line_h = ui
+        .ctx()
+        .fonts_mut(|f| f.row_height(&FontId::proportional(12.2_f32)))
+        .max(14.0_f32);
+    let raw_max_scroll_h = (max_height - chrome_h).max(0.0_f32);
+    let max_scroll_h = if raw_max_scroll_h >= line_h {
+        (raw_max_scroll_h / line_h).floor() * line_h
+    } else {
+        raw_max_scroll_h
+    };
     let min_scroll_h = (min_height - chrome_h).clamp(0.0_f32, max_scroll_h);
+    let (voice_hint, clean_body) = sanitize_live_voice_prose(text);
+    let eff_header = voice_hint.as_deref().unwrap_or(header_label);
+    let display_text = if clean_body.is_empty() {
+        text.trim_end()
+    } else {
+        clean_body.as_str()
+    };
 
     egui::Frame::new()
         .fill(well_fill)
@@ -1206,7 +1554,7 @@ fn paint_streaming_draft_well_labeled(
                         ui.set_width(inner_w);
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
                         let breath = 0.45_f32
-                            + 0.55_f32 * (((time * 3.8_f64).sin() as f32) * 0.5_f32 + 0.5_f32);
+                            + 0.55_f32 * design::organic_breath(time, 3.2_f64, 0.0_f64);
                         let (dot_r, _) =
                             ui.allocate_exact_size(vec2(7.0_f32, 7.0_f32), Sense::hover());
                         ui.painter().circle_filled(
@@ -1218,24 +1566,24 @@ fn paint_streaming_draft_well_labeled(
                             .circle_filled(dot_r.center(), 2.1_f32, badge_ink);
                         ui.add(
                             egui::Label::new(
-                                design::mono_bold(header_label, 9.5_f32).color(badge_ink),
+                                design::mono_bold(eff_header, 9.5_f32).color(badge_ink),
                             )
                             .truncate()
                             .selectable(false),
                         );
                         if truncated {
                             ui.label(
-                                RichText::new("· Excerpt")
+                                RichText::new("· Live tail")
                                     .monospace()
                                     .size(9.5_f32)
                                     .color(p.muted),
                             )
-                            .on_hover_text("Showing the beginning of the live reply draft.");
+                            .on_hover_text("Showing the latest 4 KB tail of the live reply draft.");
                         }
                     },
                 );
 
-                egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt(id_salt)
                     .min_scrolled_height(min_scroll_h)
                     .max_height(max_scroll_h)
@@ -1244,33 +1592,30 @@ fn paint_streaming_draft_well_labeled(
                     .show(ui, |ui| {
                         let text_w = ui.available_width().max(100.0_f32);
                         ui.set_width(text_w);
-                        let mut job = (*inline_markdown_layout_job(
-                            text.trim_end(),
+                        paint_cached_streaming_prose(
+                            ui,
+                            display_text,
                             12.2_f32,
+                            ProseBaseStyle::Upright,
                             p.text,
                             well_fill,
+                            caret_col,
+                            text_w,
                             p,
                             dark,
-                        ))
-                        .clone();
-                        job.append(
-                            " ▍",
-                            0.0_f32,
-                            egui::TextFormat {
-                                font_id: FontId::monospace(12.2_f32),
-                                color: caret_col,
-                                ..Default::default()
-                            },
                         );
-                        ui.add(egui::Label::new(job).wrap().selectable(true));
                     });
+                if scroll_out.state.offset.y > 1.0_f32 {
+                    paint_top_scroll_fade(ui, scroll_out.inner_rect, well_fill, 18.0_f32);
+                }
             });
         });
 }
 
 /// Crisp 1-line live streaming snippet pill with inline blinking phosphor caret (`▍`)
-/// for active Persona cards on the Living Stage Canvas.
-#[allow(clippy::too_many_arguments)]
+/// for active Persona cards on the Living Stage Canvas. Fits strictly on whitespace
+/// word boundaries so left-clipped `...eritas's` and right-clipped `...dail ▍` never occur.
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn paint_live_snippet_line(
     ui: &mut Ui,
     text: &str,
@@ -1288,7 +1633,11 @@ pub(crate) fn paint_live_snippet_line(
     };
     let border = p.border_for(hue).gamma_multiply(0.65_f32);
     let caret_col = phosphor_caret_color(hue, time, p);
-    let char_budget = ((w / 6.8_f32).floor() as usize).clamp(18, 72);
+    let pad_x = 6.5_f32;
+    let caret_w = 4.2_f32;
+    let caret_gap = 2.5_f32;
+    let avail_text_w = (w - pad_x * 2.0_f32 - caret_w - caret_gap).max(24.0_f32);
+    let char_budget = ((avail_text_w / 5.4_f32).ceil() as usize).clamp(24, 140);
     let tail_snippet = live_tail_one_line(text, char_budget);
 
     let (rect, _) = ui.allocate_exact_size(vec2(w, 22.0_f32), Sense::hover());
@@ -1304,42 +1653,59 @@ pub(crate) fn paint_live_snippet_line(
         StrokeKind::Inside,
     );
 
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        &tail_snippet,
-        0.0_f32,
-        egui::TextFormat {
-            font_id: FontId::proportional(11.5_f32),
-            color: p.text,
-            ..Default::default()
-        },
-    );
-    job.append(
-        " ▍",
-        0.0_f32,
-        egui::TextFormat {
-            font_id: FontId::monospace(11.5_f32),
-            color: caret_col,
-            ..Default::default()
-        },
-    );
-    let galley = painter.layout_job(job);
+    let font = FontId::proportional(11.5_f32);
+    let had_leading_ellipsis = tail_snippet.starts_with('…');
+    let raw_words: Vec<&str> = tail_snippet
+        .trim_start_matches('…')
+        .split_whitespace()
+        .collect();
+    let mut fitted_galley: Option<Arc<egui::Galley>> = None;
+    for skip in 0..raw_words.len() {
+        let candidate = if had_leading_ellipsis || skip > 0 {
+            format!("… {}", raw_words[skip..].join(" "))
+        } else {
+            raw_words[skip..].join(" ")
+        };
+        let g = painter.layout_no_wrap(candidate, font.clone(), p.text);
+        if g.size().x <= avail_text_w + 0.5_f32 {
+            fitted_galley = Some(g);
+            break;
+        }
+    }
+    let galley = fitted_galley.unwrap_or_else(|| {
+        let fallback = raw_words.last().copied().unwrap_or(tail_snippet.as_str());
+        WidgetText::from(RichText::new(fallback).size(11.5_f32).color(p.text)).into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            avail_text_w,
+            TextStyle::Body,
+        )
+    });
     let gsz = galley.size();
-    let pad_x = 6.5_f32;
-    let text_x = if gsz.x + pad_x * 2.0_f32 > rect.width() {
-        rect.right() - pad_x - gsz.x
-    } else {
-        rect.left() + pad_x
-    };
-    painter.galley(
-        pos2(text_x, rect.center().y - gsz.y * 0.5_f32),
-        galley,
-        p.text,
+    let text_x = rect.left() + pad_x;
+    let cy = rect.center().y;
+    painter.galley(pos2(text_x, cy - gsz.y * 0.5_f32), galley, p.text);
+
+    let caret_h = (gsz.y * 0.76_f32).clamp(9.0_f32, 12.5_f32);
+    let caret_x = (text_x + gsz.x.min(avail_text_w) + caret_gap).min(rect.right() - pad_x - caret_w);
+    painter.rect_filled(
+        Rect::from_min_size(pos2(caret_x, cy - caret_h * 0.5_f32), vec2(caret_w, caret_h)),
+        CornerRadius::same(1),
+        caret_col,
     );
 }
 
 pub(super) fn live_tail_one_line(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim_end();
+    let (voice_hint, clean_body) = sanitize_live_voice_prose(text);
+    let effective = if clean_body.is_empty() {
+        match voice_hint {
+            Some(h) => return h,
+            None => text.trim_end(),
+        }
+    } else {
+        clean_body.as_str()
+    };
+    let trimmed = effective.trim_end();
     let tail_bytes = max_chars.saturating_mul(6).max(512);
     let (tail, sliced_prefix) = if trimmed.len() > tail_bytes {
         let mut start = trimmed.len().saturating_sub(tail_bytes);
@@ -1351,7 +1717,11 @@ pub(super) fn live_tail_one_line(text: &str, max_chars: usize) -> String {
         (trimmed, false)
     };
     let cleaned = plain_markdown_inline(tail);
-    let mut flat = String::with_capacity(cleaned.len().min(max_chars.saturating_mul(4).saturating_add(16)));
+    let mut flat = String::with_capacity(
+        cleaned
+            .len()
+            .min(max_chars.saturating_mul(4).saturating_add(16)),
+    );
     let mut prev_ws = false;
     for ch in cleaned.chars() {
         if ch.is_whitespace() {
@@ -1365,22 +1735,39 @@ pub(super) fn live_tail_one_line(text: &str, max_chars: usize) -> String {
         }
     }
     let flat = flat.trim();
-    let total = flat.chars().count();
-    if total <= max_chars && !sliced_prefix {
-        return flat.to_owned();
+    let words: Vec<&str> = flat.split_whitespace().collect();
+    if words.is_empty() {
+        return String::new();
     }
-    if total <= max_chars {
-        let clean = flat.split_once(' ').map_or(flat, |(_, rest)| rest);
-        return format!("…{clean}");
+    // When `sliced_prefix` cut through the very first word, drop `words[0]` if more words exist.
+    let usable: &[&str] = if sliced_prefix && words.len() > 1 {
+        &words[1..]
+    } else {
+        &words[..]
+    };
+    let mut kept_rev: Vec<&str> = Vec::with_capacity(usable.len());
+    let mut char_len = 0usize;
+    let budget = max_chars.saturating_sub(2).max(8);
+    for &w in usable.iter().rev() {
+        let wlen = w.chars().count();
+        let extra = if kept_rev.is_empty() { wlen } else { wlen + 1 };
+        if !kept_rev.is_empty() && char_len + extra > budget {
+            break;
+        }
+        kept_rev.push(w);
+        char_len += extra;
+        if char_len >= budget {
+            break;
+        }
     }
-    let keep = max_chars.saturating_sub(2);
-    let start = flat
-        .char_indices()
-        .nth(total.saturating_sub(keep))
-        .map_or(0, |(i, _)| i);
-    let slice = &flat[start..];
-    let clean = slice.split_once(' ').map_or(slice, |(_, rest)| rest);
-    format!("…{clean}")
+    kept_rev.reverse();
+    let dropped_prefix = sliced_prefix || kept_rev.len() < usable.len();
+    let joined = kept_rev.join(" ");
+    if dropped_prefix {
+        format!("…{joined}")
+    } else {
+        joined
+    }
 }
 
 /// Active tool chip + chronological micro execution trail (`a › b › c`).

@@ -297,16 +297,21 @@ impl App {
 
             let mut open_ref: Option<String> = None;
             ui.add_space(5.0_f32);
-            egui::Frame::new()
-                .fill(p.wash(PURPLE))
-                .stroke(Stroke::new(1.0_f32, p.border_for(PURPLE)))
+            let cord_frame = egui::Frame::new()
+                .fill(p.wash(ROLLBACK_CORAL_CRIMSON))
+                .stroke(Stroke::new(1.0_f32, p.border_for(ROLLBACK_CORAL_CRIMSON)))
                 .corner_radius(6)
-                .inner_margin(egui::Margin::symmetric(10, 8))
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 10,
+                    top: 8,
+                    bottom: 8,
+                })
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
-                        theme::badge(ui, "Rollback Cord", PURPLE);
+                        theme::badge(ui, "Rollback Cord", ROLLBACK_CORAL_CRIMSON);
                         match (restored_from_epoch, event_epoch) {
                             (Some(anc), Some(ep)) => {
                                 theme::badge(ui, &format!("Restored E{anc} → E{ep}"), TEAL);
@@ -379,6 +384,16 @@ impl App {
                         }
                     });
                 });
+            let r = cord_frame.response.rect.shrink(1.0_f32);
+            if r.height() > 14.0_f32 {
+                ui.painter().line_segment(
+                    [
+                        r.left_top() + egui::vec2(1.5_f32, 6.0_f32),
+                        r.left_bottom() + egui::vec2(1.5_f32, -6.0_f32),
+                    ],
+                    Stroke::new(2.5_f32, p.ink(ROLLBACK_CORAL_CRIMSON)),
+                );
+            }
             if let Some(reference) = open_ref {
                 self.open_resource(ui.ctx(), reference);
             }

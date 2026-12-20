@@ -200,10 +200,23 @@ impl Picker {
                         }
                         let trimmed = self.path.trim();
                         let has_path = !trimmed.is_empty();
-                        let enter =
-                            field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let esc =
-                            field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        let enter = has_path
+                            && field.lost_focus()
+                            && ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            });
+                        // Consume Escape inside the inline path bar so Esc closes ONLY this
+                        // sub-control and never dismisses the parent modal sheet.
+                        let esc = ui.is_enabled()
+                            && !egui::Popup::is_any_open(ui.ctx())
+                            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
+                            && !ui.ctx().data(|d| {
+                                d.get_temp::<bool>(egui::Id::new("studio_tool_sheet_occluded"))
+                                    .unwrap_or(false)
+                            })
+                            && ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                            });
                         let add = ui
                             .add_enabled(has_path, egui::Button::new("Add").small())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)

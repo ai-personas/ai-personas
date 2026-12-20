@@ -1,10 +1,10 @@
 //! `Focus::Delivery` delivery inspection, inline review controls, and artifact
 //! rows for the right Focus drawer.
 use super::{
-    compact_action_button, count_label, delivery_verdict, drawer_message_markdown, editorial_card,
-    hairline_divider, heading, humanize_token, mono_badge, non_empty, persona_chip,
-    quick_peek::paint_quick_peek_card, secondary_link, section, section_with_meta, status_pill,
-    timeline_section_if_any, work_chip, State, CORAL, TEAL,
+    compact_action_button, count_label, delivery_verdict, drawer_message_markdown,
+    drawer_scroll_body, editorial_card, hairline_divider, heading, humanize_token, mono_badge,
+    non_empty, persona_chip, quick_peek::paint_quick_peek_card, secondary_link, section,
+    section_with_meta, status_pill, timeline_section_if_any, work_chip, State, CORAL, TEAL,
 };
 use super::super::{
     canvas::StageDeltaView,
@@ -20,250 +20,6 @@ use crate::desktop::{
     theme,
 };
 use eframe::egui::{self, pos2, vec2, Color32, FontId, RichText, Sense, Stroke, Ui};
-
-// ---------------------------------------------------------------------------
-// Shared Non-Overlapping Drawer Scroll Body (with reserved `▾ More` footer)
-// ---------------------------------------------------------------------------
-
-/// Strictly bounded vertical scroll body with a dedicated, non-overlapping
-/// bottom `▾ More` footer row whenever additional content exists below the fold.
-/// Reserving a separate footer strip below the clipped `ScrollArea` guarantees
-/// `▾ More` never paints over text inside Timeline, Persona, or Work drawers,
-/// and clamping to `avail.height()` prevents overflowing bottom-pinned composers.
-pub(super) fn scroll_body_with_footer(
-    ui: &mut Ui,
-    id_salt: impl std::hash::Hash,
-    top_margin: i8,
-    bottom_margin: i8,
-    add_contents: impl FnOnce(&mut Ui),
-) {
-    let avail = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-    if avail.height() <= 1.0_f32 || avail.width() <= 1.0_f32 {
-        return;
-    }
-    let body_w = avail.width();
-    let body_h = avail.height();
-    let p = theme::palette(ui);
-    let dark = palette_is_dark(p);
-    let nudge_id = ui.id().with(("drawer-scroll-nudge", &id_salt));
-    let has_more_id = ui.id().with(("drawer-scroll-has-more", &id_salt));
-
-    const FOOTER_H: f32 = 28.0_f32;
-    let can_show_footer = body_w >= 72.0_f32 && body_h >= 96.0_f32;
-    let footer_reserved = can_show_footer
-        && ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(has_more_id))
-            .unwrap_or(false);
-    let scroll_h = if footer_reserved {
-        (body_h - FOOTER_H).max(40.0_f32)
-    } else {
-        body_h
-    };
-
-    let outer_spacing = ui.spacing().item_spacing;
-    ui.allocate_ui_with_layout(
-        vec2(body_w, body_h),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            ui.set_width(body_w);
-            ui.set_max_width(body_w);
-            ui.set_max_height(body_h);
-            ui.spacing_mut().item_spacing.y = 0.0_f32;
-            ui.visuals_mut().clip_rect_margin = 0.0_f32;
-            let outer_clip = ui.max_rect().intersect(ui.clip_rect());
-            ui.set_clip_rect(outer_clip);
-
-            // Strictly clipped ScrollArea occupies ONLY `scroll_h` above any footer.
-            let mut real_content_h = 0.0_f32;
-            let mut scroll_clip = outer_clip;
-            let scroll_out = ui
-                .allocate_ui_with_layout(
-                    vec2(body_w, scroll_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(body_w);
-                        ui.set_max_width(body_w);
-                        ui.set_max_height(scroll_h);
-                        ui.spacing_mut().item_spacing = outer_spacing;
-                        ui.visuals_mut().clip_rect_margin = 0.0_f32;
-                        scroll_clip = ui.max_rect().intersect(outer_clip);
-                        ui.set_clip_rect(scroll_clip);
-
-                        let mut scroll = egui::ScrollArea::vertical()
-                            .id_salt(id_salt)
-                            .max_width(body_w)
-                            .max_height(scroll_h)
-                            .auto_shrink([false, false]);
-                        if let Some(off) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(nudge_id)) {
-                            scroll = scroll.vertical_scroll_offset(off);
-                        }
-                        scroll.show(ui, |ui| {
-                            let content_top = ui.cursor().top();
-                            let inner_w = (body_w - 14.0_f32)
-                                .max(120.0_f32)
-                                .min((body_w - 10.0_f32).max(40.0_f32));
-                            egui::Frame::new()
-                                .inner_margin(egui::Margin {
-                                    left: 0,
-                                    right: 10,
-                                    top: top_margin,
-                                    bottom: 0,
-                                })
-                                .show(ui, |ui| {
-                                    ui.set_width(inner_w);
-                                    ui.set_max_width(inner_w);
-                                    add_contents(ui);
-                                    let real_content_bottom = ui.min_rect().bottom();
-                                    real_content_h =
-                                        (real_content_bottom - content_top).max(0.0_f32);
-                                    let trailing = f32::from(bottom_margin.max(0)) + 8.0_f32;
-                                    if trailing > 0.0_f32 {
-                                        ui.add_space(trailing);
-                                    }
-                                });
-                        })
-                    },
-                )
-                .inner;
-
-            let real_max_offset =
-                (real_content_h - scroll_out.inner_rect.height()).max(0.0_f32);
-            let scroll_max_offset =
-                (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0_f32);
-            let overflows_full = real_content_h > body_h + 4.0_f32;
-            let next_has_more = can_show_footer
-                && overflows_full
-                && real_max_offset > 4.0_f32
-                && scroll_out.state.offset.y < real_max_offset - 4.0_f32;
-
-            if next_has_more != footer_reserved {
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(has_more_id, next_has_more));
-                ui.ctx().request_repaint();
-            }
-
-            let panel_bg = Color32::from_rgb(p.panel.r(), p.panel.g(), p.panel.b());
-
-            // Subtle 8px internal fade inside `scroll_clip` right above the footer divider
-            if footer_reserved && next_has_more {
-                let fade_h = 8.0_f32.min(scroll_clip.height());
-                if fade_h > 0.5_f32 && scroll_clip.width() > 0.5_f32 {
-                    let fade_rect = egui::Rect::from_min_max(
-                        pos2(scroll_clip.left(), scroll_clip.bottom() - fade_h),
-                        scroll_clip.max,
-                    );
-                    let top_col = Color32::TRANSPARENT;
-                    let bot_col = Color32::from_rgba_unmultiplied(
-                        panel_bg.r(),
-                        panel_bg.g(),
-                        panel_bg.b(),
-                        if dark { 184 } else { 196 },
-                    );
-                    let mut mesh = egui::Mesh::default();
-                    mesh.colored_vertex(fade_rect.left_top(), top_col);
-                    mesh.colored_vertex(fade_rect.right_top(), top_col);
-                    mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
-                    mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
-                    mesh.add_triangle(0, 1, 2);
-                    mesh.add_triangle(0, 2, 3);
-                    ui.painter()
-                        .with_clip_rect(scroll_clip)
-                        .add(egui::Shape::mesh(mesh));
-                }
-            }
-
-            // Dedicated non-overlapping solid 28px footer bar strictly below the ScrollArea.
-            if footer_reserved {
-                let (_, footer_rect) = ui.allocate_space(vec2(body_w, FOOTER_H));
-                let footer_clip = footer_rect.intersect(outer_clip);
-                if footer_clip.height() >= 1.0_f32 {
-                    let painter = ui.painter().with_clip_rect(footer_clip);
-                    painter.rect_filled(footer_rect, egui::CornerRadius::ZERO, panel_bg);
-                    if next_has_more && footer_clip.height() >= 18.0_f32 {
-                        painter.line_segment(
-                            [
-                                pos2(footer_rect.left(), footer_rect.top() + 0.5_f32),
-                                pos2(footer_rect.right(), footer_rect.top() + 0.5_f32),
-                            ],
-                            Stroke::new(1.0_f32, p.border),
-                        );
-
-                        let galley = egui::WidgetText::from(design::mono_bold("▾ More", 9.5_f32))
-                            .into_galley(
-                                ui,
-                                Some(egui::TextWrapMode::Extend),
-                                f32::INFINITY,
-                                egui::TextStyle::Small,
-                            );
-                        let gsz = galley.size();
-                        let pill_w = (gsz.x + 14.0_f32)
-                            .ceil()
-                            .min((footer_rect.width() - 8.0_f32).max(24.0_f32));
-                        let pill_h = 18.0_f32;
-                        let pill_rect = egui::Rect::from_center_size(
-                            pos2(footer_rect.center().x, footer_rect.center().y + 0.5_f32),
-                            vec2(pill_w, pill_h),
-                        );
-                        let hit_h = 24.0_f32.min((footer_rect.height() - 2.0_f32).max(22.0_f32));
-                        let hit_rect = egui::Rect::from_center_size(
-                            pill_rect.center(),
-                            vec2((pill_w + 10.0_f32).min(footer_rect.width()), hit_h),
-                        )
-                        .intersect(footer_clip);
-                        let resp = ui
-                            .interact(hit_rect, nudge_id.with("more-btn"), Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Scroll down to see more");
-                        let hovered = resp.hovered() || resp.has_focus();
-                        let fill = if hovered {
-                            dual_wash(p, dark, p.accent)
-                        } else {
-                            p.field
-                        };
-                        let fill = Color32::from_rgb(fill.r(), fill.g(), fill.b());
-                        let ink = if hovered {
-                            p.ink_on(p.accent, fill)
-                        } else {
-                            p.ink_on(p.muted, fill)
-                        };
-                        let border = if hovered {
-                            dual_border(p, dark, p.accent)
-                        } else {
-                            p.border
-                        };
-                        painter.rect(
-                            pill_rect,
-                            egui::CornerRadius::same(9),
-                            fill,
-                            Stroke::new(0.8_f32, border),
-                            egui::StrokeKind::Inside,
-                        );
-                        painter.galley(
-                            pos2(
-                                pill_rect.center().x - gsz.x * 0.5_f32,
-                                pill_rect.center().y - gsz.y * 0.5_f32,
-                            ),
-                            galley,
-                            ink,
-                        );
-                        if resp.clicked() {
-                            let step = (scroll_h * 0.65_f32).max(110.0_f32);
-                            let raw = scroll_out.state.offset.y + step;
-                            let next = if real_max_offset - raw < 24.0_f32 {
-                                scroll_max_offset
-                            } else {
-                                raw.min(scroll_max_offset)
-                            };
-                            ui.ctx().data_mut(|d| d.insert_temp(nudge_id, next));
-                            ui.ctx().request_repaint();
-                        }
-                    }
-                }
-            }
-        },
-    );
-}
 
 // ---------------------------------------------------------------------------
 // 5. Focus::Delivery(ref) — Delivery Inspection & Direct Review
@@ -299,12 +55,20 @@ pub(super) fn delivery(
     };
     let p = theme::palette(ui);
 
-    // Reset transient inline return state & auto-peek primary artifact when switching deliveries
+    // Reset transient inline return state & smart-default quick-peek when switching deliveries:
+    // keep peek collapsed by default when >= 3 artifacts on shorter viewports (<760px) so
+    // all files and summary stay visible immediately above the fold.
     if state.return_delivery != reference {
         state.return_delivery = reference.to_owned();
         state.return_open = false;
         state.return_note.clear();
-        state.peek_ref = d.artifacts.first().map(|a| a.reference.clone());
+        let collapse_peek =
+            d.artifacts.len() >= 3 && ui.ctx().content_rect().height() < 760.0_f32;
+        state.peek_ref = if collapse_peek {
+            None
+        } else {
+            d.artifacts.first().map(|a| a.reference.clone())
+        };
     }
 
     let (verdict_label, verdict_tone) = delivery_verdict(d, p);
@@ -340,20 +104,268 @@ pub(super) fn delivery(
         },
     );
 
-    scroll_body_with_footer(ui, ("stage-drawer-delivery", reference), 4, 16, |ui| {
-    // Owner + Work chips + compact verdict stamp
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
-        status_pill(ui, verdict_label, verdict_tone, false);
-        if !d.owner.is_empty() {
-            ui.label(RichText::new("by").size(11.5_f32).color(p.muted));
-            persona_chip(ui, view, &d.owner, focus);
-        }
-        if !d.work.is_empty() {
-            ui.label(RichText::new("for").size(11.5_f32).color(p.muted));
+    let current_brief = model
+        .work(&d.work)
+        .map(|w| w.brief.trim())
+        .unwrap_or("");
+    let mandate = d.mandate.trim();
+    let brief = if !mandate.is_empty() {
+        mandate
+    } else {
+        current_brief
+    };
+    let brief_amended =
+        !mandate.is_empty() && !current_brief.is_empty() && mandate != current_brief;
+    let inline_guard = if brief_amended {
+        Some("The work brief was amended after this edition was issued. Open Delivery desk to confirm brief terms before recording your review.")
+    } else if brief.is_empty() {
+        Some("Brief reference unavailable for inline review.")
+    } else {
+        None
+    };
+    let inline_review_allowed = inline_guard.is_none();
+    if !inline_review_allowed {
+        state.return_open = false;
+    }
+
+    // Bottom-pinned Review Action Bar BEFORE `drawer_scroll_body` so [Accept], [Return…],
+    // and [Delivery desk ↗] stay immediately accessible above the fold regardless of quick-peek.
+    let avail_before_bar = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    let est_bar_h = if state.return_open && inline_review_allowed {
+        136.0_f32
+    } else if inline_guard.is_some() {
+        76.0_f32
+    } else {
+        56.0_f32
+    };
+    let action_panel = egui::TopBottomPanel::bottom(egui::Id::new(("drawer-delivery-actions", reference)))
+        .resizable(false)
+        .default_height(est_bar_h)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
+            left: 0,
+            right: 0,
+            top: 6,
+            bottom: 4,
+        }))
+        .show_inside(ui, |ui| {
+            hairline_divider(ui);
+            ui.add_space(5.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);
+                let accept_label = if d.accepted == Some(true) {
+                    "Accepted ✓"
+                } else {
+                    "Accept"
+                };
+                let can_accept = !view.busy && inline_review_allowed && d.accepted != Some(true);
+                let accept_resp = ui
+                    .add_enabled_ui(can_accept, |ui| theme::primary_btn(ui, accept_label))
+                    .inner;
+                let accept_resp =
+                    if let Some(msg) = inline_guard.filter(|_| d.accepted != Some(true)) {
+                        accept_resp.on_disabled_hover_text(msg)
+                    } else {
+                        accept_resp
+                    };
+                if accept_resp.clicked() {
+                    actions.push(Action::ReviewDelivery {
+                        delivery: reference.to_owned(),
+                        brief: brief.to_owned(),
+                        reject: false,
+                        reason: "Accepted from Stage".to_owned(),
+                    });
+                    state.return_open = false;
+                    state.return_note.clear();
+                }
+
+                let can_return_toggle = !view.busy && inline_review_allowed;
+                let return_label = if state.return_open && inline_review_allowed {
+                    "Return ▾"
+                } else {
+                    "Return…"
+                };
+                let return_resp = ui
+                    .add_enabled_ui(can_return_toggle, |ui| {
+                        theme::tinted_btn(ui, return_label, CORAL)
+                    })
+                    .inner;
+                let return_resp = if let Some(msg) = inline_guard {
+                    return_resp.on_disabled_hover_text(msg)
+                } else {
+                    return_resp
+                };
+                if return_resp.clicked() {
+                    state.return_open = !state.return_open;
+                }
+
+                if compact_action_button(ui, "Delivery desk ↗", p.accent, true)
+                    .on_hover_text("Open full Delivery desk to inspect all files and export package")
+                    .clicked()
+                {
+                    actions.push(Action::OpenTool(Tool::Delivery));
+                }
+            });
+
+            if let Some(msg) = inline_guard {
+                ui.add_space(4.0_f32);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(msg)
+                            .size(10.8_f32)
+                            .color(if brief_amended { p.ink(p.amber) } else { p.muted }),
+                    )
+                    .wrap(),
+                );
+            }
+
+            if state.return_open && inline_review_allowed {
+                ui.add_space(6.0_f32);
+                let edit_id = ui.make_persistent_id(("delivery-return-note", reference));
+                let has_focus = ui.memory(|m| m.has_focus(edit_id));
+                let shortcut =
+                    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
+                let shortcut_send =
+                    has_focus && ui.input_mut(|i| i.consume_shortcut(&shortcut));
+                ui.add(
+                    egui::TextEdit::multiline(&mut state.return_note)
+                        .id(edit_id)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::Margin::symmetric(8, 6))
+                        .hint_text("Note what should change before accepting…"),
+                );
+                ui.add_space(5.0_f32);
+                let can_return =
+                    !view.busy && inline_review_allowed && !state.return_note.trim().is_empty();
+                let mut do_return = shortcut_send && can_return;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    if compact_action_button(ui, "Send return", CORAL, can_return).clicked() {
+                        do_return = true;
+                    }
+                    if secondary_link(ui, "Cancel").clicked() {
+                        state.return_open = false;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} to send",
+                                ui.ctx().format_shortcut(&shortcut)
+                            ))
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted),
+                        );
+                    });
+                });
+                if do_return {
+                    actions.push(Action::ReviewDelivery {
+                        delivery: reference.to_owned(),
+                        brief: brief.to_owned(),
+                        reject: true,
+                        reason: state.return_note.trim().to_owned(),
+                    });
+                    state.return_note.clear();
+                    state.return_open = false;
+                }
+            }
+        });
+    let bar_rect = action_panel.response.rect;
+    if bar_rect.height() <= avail_before_bar.height() + 0.5_f32
+        && (bar_rect.bottom() - avail_before_bar.bottom()).abs() > 1.0_f32
+    {
+        ui.ctx().request_repaint();
+    }
+
+    drawer_scroll_body(ui, ("stage-drawer-delivery", reference), 4, 16, |ui| {
+    // Row 1: Verdict + Owner + right-aligned `v{rev} · N files` (no stranded `for`!)
+    let rev_tag = d
+        .reference
+        .rsplit_once('@')
+        .and_then(|(_, r)| r.parse::<u64>().ok())
+        .map(|r| format!("v{r}"));
+    let file_meta = match rev_tag {
+        Some(rv) => format!("{rv} · {}", count_label(d.artifacts.len(), "file", "files")),
+        None => count_label(d.artifacts.len(), "file", "files"),
+    };
+    egui::Sides::new()
+        .height(22.0_f32)
+        .shrink_left()
+        .spacing(6.0_f32)
+        .show(
+            ui,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                status_pill(ui, verdict_label, verdict_tone, false);
+                if !d.owner.is_empty() {
+                    ui.label(RichText::new("by").size(11.5_f32).color(p.muted));
+                    persona_chip(ui, view, &d.owner, focus);
+                }
+            },
+            |ui| {
+                ui.label(
+                    RichText::new(file_meta)
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(p.muted_subtle()),
+                );
+            },
+        );
+    // Row 2: Dedicated full-width `Work` row so the work chip never wraps awkwardly under a stranded `for`.
+    if !d.work.is_empty() {
+        ui.add_space(3.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
+            ui.label(design::caption("Work", p.muted));
             work_chip(ui, model, &d.work, focus);
-        }
-    });
+        });
+    }
+
+    // Compact 1-row 3-signal status strip: Checks · Peer reviews · Caveats
+    ui.add_space(6.0_f32);
+    let checks_sig = if d.checks_failed > 0 {
+        (format!("! {} failed", d.checks_failed), CORAL)
+    } else if d.checks_passed > 0 {
+        (format!("✓ {} checks", d.checks_passed), theme::GREEN)
+    } else if d.checks > 0 {
+        (count_label(d.checks, "check", "checks"), p.muted)
+    } else {
+        ("No checks".to_owned(), p.muted)
+    };
+    let peer_sig = if d.peer_concern > 0 {
+        (
+            format!("! {}", count_label(d.peer_concern, "concern", "concerns")),
+            CORAL,
+        )
+    } else if d.peer_supported > 0 {
+        (format!("✓ {} peer", d.peer_supported), theme::GREEN)
+    } else if d.peer_inconclusive > 0 {
+        (format!("? {} peer", d.peer_inconclusive), p.amber)
+    } else {
+        ("No peer review".to_owned(), p.muted)
+    };
+    let caveats_sig = if !d.remaining.is_empty() {
+        (format!("! {} open", d.remaining.len()), p.amber)
+    } else {
+        ("No caveats".to_owned(), p.muted)
+    };
+    egui::Frame::new()
+        .fill(p.field)
+        .stroke(Stroke::new(0.75_f32, p.hairline))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
+                mono_badge(ui, &checks_sig.0, checks_sig.1);
+                ui.label(RichText::new("·").size(10.5_f32).color(p.muted_subtle()));
+                mono_badge(ui, &peer_sig.0, peer_sig.1);
+                ui.label(RichText::new("·").size(10.5_f32).color(p.muted_subtle()));
+                mono_badge(ui, &caveats_sig.0, caveats_sig.1);
+            });
+        });
 
     // Summary / Supported Use (rendered markdown — surfaced first so results are immediately readable)
     if let Some(su) = non_empty(&d.supported_use) {
@@ -363,7 +375,8 @@ pub(super) fn delivery(
         });
     }
 
-    // Files & Artifacts ({count}) with inline quick-peek preview
+    // Files & Artifacts ({count}): render ALL compact artifact rows FIRST, then place the
+    // selected Quick Peek below all rows capped to 164px so Files 2–N are never buried!
     section_with_meta(ui, &format!("Files & artifacts ({})", d.artifacts.len()), None);
     if d.artifacts.is_empty() {
         editorial_card(ui, None, |ui| {
@@ -411,371 +424,219 @@ pub(super) fn delivery(
                     }
                     ArtifactRowAction::None => {}
                 }
-
-                if state.peek_ref.as_deref() == Some(artifact.reference.as_str()) {
-                    ui.add_space(4.0_f32);
-                    paint_quick_peek_card(
-                        ui,
-                        view,
-                        state,
-                        ledger,
-                        delta_service,
-                        delta_view,
-                        artifact,
-                    );
-                    ui.add_space(2.0_f32);
-                }
             }
-        });
-    }
 
-    // Checks & Review Card
-    section(ui, "Checks & review");
-    let current_brief = model
-        .work(&d.work)
-        .map(|w| w.brief.trim())
-        .unwrap_or("");
-    let mandate = d.mandate.trim();
-    let brief = if !mandate.is_empty() {
-        mandate
-    } else {
-        current_brief
-    };
-    let brief_amended =
-        !mandate.is_empty() && !current_brief.is_empty() && mandate != current_brief;
-    let inline_guard = if brief_amended {
-        Some("The work brief was amended after this edition was issued. Open Delivery desk to confirm brief terms before recording your review.")
-    } else if brief.is_empty() {
-        Some("Brief reference unavailable for inline review.")
-    } else {
-        None
-    };
-    let inline_review_allowed = inline_guard.is_none();
-    if !inline_review_allowed {
-        state.return_open = false;
-    }
-
-    let card_tone = if (d.checks_failed > 0 || d.peer_concern > 0) && d.accepted != Some(true) {
-        CORAL
-    } else {
-        verdict_tone
-    };
-    editorial_card(ui, Some(card_tone), |ui| {
-        // Status stamp + checks summary
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);
-            status_pill(ui, verdict_label, verdict_tone, false);
-            if d.checks > 0 {
-                if d.checks_passed > 0 {
-                    status_pill(ui, &format!("✓ {} passed", d.checks_passed), theme::GREEN, false);
-                }
-                if d.checks_failed > 0 {
-                    status_pill(ui, &format!("! {} failed", d.checks_failed), CORAL, false);
-                }
-                if d.checks_passed == 0 && d.checks_failed == 0 {
-                    status_pill(ui, &count_label(d.checks, "check", "checks"), p.muted, false);
-                }
-            } else {
-                ui.label(
-                    RichText::new("No automated checks recorded")
-                        .size(11.5_f32)
-                        .color(p.muted),
-                );
-            }
-        });
-
-        // Peer review summary strip (visible inline without opening Delivery Desk)
-        if d.peer_supported > 0 || d.peer_concern > 0 || d.peer_inconclusive > 0 {
-            ui.add_space(6.0_f32);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
-                ui.label(design::caption("Peer reviews", p.muted));
-                if d.peer_supported > 0 {
-                    status_pill(
-                        ui,
-                        &format!("✓ {} supported", d.peer_supported),
-                        theme::GREEN,
-                        false,
-                    );
-                }
-                if d.peer_concern > 0 {
-                    status_pill(
-                        ui,
-                        &format!("! {}", count_label(d.peer_concern, "concern", "concerns")),
-                        CORAL,
-                        false,
-                    );
-                }
-                if d.peer_inconclusive > 0 {
-                    status_pill(
-                        ui,
-                        &format!("? {} inconclusive", d.peer_inconclusive),
-                        p.amber,
-                        false,
-                    );
-                }
-            });
-        }
-
-        // Individual peer review findings (reviewer + verdict + criterion + finding preview)
-        if !d.peer_review_items.is_empty() {
-            ui.add_space(6.0_f32);
-            if d.peer_supported == 0 && d.peer_concern == 0 && d.peer_inconclusive == 0 {
-                ui.label(design::caption("Peer reviews", p.muted));
+            if let Some(peek_art) = state.peek_ref.as_deref().and_then(|pref| {
+                d.artifacts.iter().find(|a| a.reference == pref)
+            }) {
+                ui.add_space(6.0_f32);
+                hairline_divider(ui);
                 ui.add_space(4.0_f32);
+                egui::ScrollArea::vertical()
+                    .id_salt(("delivery-quick-peek-cap", reference, &peek_art.reference))
+                    .max_height(164.0_f32)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        paint_quick_peek_card(
+                            ui,
+                            view,
+                            state,
+                            ledger,
+                            delta_service,
+                            delta_view,
+                            peek_art,
+                        );
+                    });
             }
-            for (idx, (reviewer_id, verdict, criterion, finding)) in
-                d.peer_review_items.iter().enumerate()
-            {
-                if idx > 0 {
-                    hairline_divider(ui);
-                }
-                let verdict_trimmed = verdict.trim();
-                let (verdict_label, verdict_col): (std::borrow::Cow<'static, str>, Color32) =
-                    if verdict_trimmed.eq_ignore_ascii_case("supported") {
-                        ("Supported".into(), theme::GREEN)
-                    } else if verdict_trimmed.eq_ignore_ascii_case("concern") {
-                        ("Concern".into(), CORAL)
-                    } else if verdict_trimmed.eq_ignore_ascii_case("inconclusive") {
-                        ("Inconclusive".into(), p.amber)
-                    } else if verdict_trimmed.is_empty() {
-                        ("Reviewed".into(), p.muted)
-                    } else {
-                        (humanize_token(verdict_trimmed).into(), p.muted)
-                    };
+        });
+    }
+
+    // Checks & Peer Reviews detail card (shown when checks or peer reviews exist)
+    if d.checks > 0
+        || !d.checks_list.is_empty()
+        || d.peer_supported > 0
+        || d.peer_concern > 0
+        || d.peer_inconclusive > 0
+        || !d.peer_review_items.is_empty()
+    {
+        section(ui, "Checks & peer reviews");
+        let card_tone = if (d.checks_failed > 0 || d.peer_concern > 0) && d.accepted != Some(true) {
+            CORAL
+        } else {
+            verdict_tone
+        };
+        editorial_card(ui, Some(card_tone), |ui| {
+            // Peer review summary strip
+            if d.peer_supported > 0 || d.peer_concern > 0 || d.peer_inconclusive > 0 {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(5.0_f32, 3.0_f32);
-                    status_pill(ui, &verdict_label, verdict_col, false);
-                    if !reviewer_id.trim().is_empty() {
-                        if model.persona(reviewer_id).is_some() {
-                            persona_chip(ui, view, reviewer_id, focus);
-                        } else {
-                            ui.label(
-                                design::semibold(model.label(reviewer_id), 11.5_f32)
-                                    .color(p.ink(view.color(reviewer_id))),
-                            );
-                        }
+                    ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
+                    ui.label(design::caption("Peer reviews", p.muted));
+                    if d.peer_supported > 0 {
+                        status_pill(
+                            ui,
+                            &format!("✓ {} supported", d.peer_supported),
+                            theme::GREEN,
+                            false,
+                        );
                     }
-                    if let Some(crit) = non_empty(criterion) {
-                        let crit_excerpt = document::excerpt(crit, 96);
-                        if !crit_excerpt.is_empty() {
-                            ui.add(
-                                egui::Label::new(
-                                    design::semibold(crit_excerpt, 11.5_f32).color(p.text),
-                                )
-                                .wrap(),
-                            );
-                        }
+                    if d.peer_concern > 0 {
+                        status_pill(
+                            ui,
+                            &format!("! {}", count_label(d.peer_concern, "concern", "concerns")),
+                            CORAL,
+                            false,
+                        );
+                    }
+                    if d.peer_inconclusive > 0 {
+                        status_pill(
+                            ui,
+                            &format!("? {} inconclusive", d.peer_inconclusive),
+                            p.amber,
+                            false,
+                        );
                     }
                 });
-                if let Some(find) = non_empty(finding) {
-                    let preview = document::excerpt(find, 220);
-                    if !preview.is_empty() {
-                        ui.add_space(2.0_f32);
-                        let resp = ui.add(
-                            egui::Label::new(
-                                RichText::new(&preview).size(11.5_f32).color(p.muted),
-                            )
-                            .wrap(),
-                        );
-                        if preview != find {
-                            resp.on_hover_text(find);
-                        }
-                    }
-                }
             }
-        }
 
-        // Expandable individual checks_list
-        if !d.checks_list.is_empty() {
-            ui.add_space(6.0_f32);
-            egui::CollapsingHeader::new(
-                RichText::new(format!("Recorded checks ({})", d.checks_list.len()))
-                    .size(11.5_f32)
-                    .color(p.muted),
-            )
-            .id_salt(("delivery-checks", reference))
-            .default_open(d.checks_failed > 0)
-            .show(ui, |ui| {
-                for (idx, chk) in d.checks_list.iter().enumerate() {
+            // Individual peer review findings
+            if !d.peer_review_items.is_empty() {
+                ui.add_space(6.0_f32);
+                if d.peer_supported == 0 && d.peer_concern == 0 && d.peer_inconclusive == 0 {
+                    ui.label(design::caption("Peer reviews", p.muted));
+                    ui.add_space(4.0_f32);
+                }
+                for (idx, (reviewer_id, verdict, criterion, finding)) in
+                    d.peer_review_items.iter().enumerate()
+                {
                     if idx > 0 {
-                        ui.add_space(3.0_f32);
+                        hairline_divider(ui);
                     }
-                    let (mark, mark_col) = if chk.passed {
-                        ("✓", p.ink(theme::GREEN))
-                    } else {
-                        ("!", p.ink(CORAL))
-                    };
-                    let inner = ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
-                        ui.label(design::mono_bold(mark, 12.0_f32).color(mark_col));
-                        if let Some(purpose) = non_empty(&chk.purpose) {
-                            let purpose_text = document::excerpt(purpose, 180);
-                            if !purpose_text.is_empty() {
+                    let verdict_trimmed = verdict.trim();
+                    let (verdict_label, verdict_col): (std::borrow::Cow<'static, str>, Color32) =
+                        if verdict_trimmed.eq_ignore_ascii_case("supported") {
+                            ("Supported".into(), theme::GREEN)
+                        } else if verdict_trimmed.eq_ignore_ascii_case("concern") {
+                            ("Concern".into(), CORAL)
+                        } else if verdict_trimmed.eq_ignore_ascii_case("inconclusive") {
+                            ("Inconclusive".into(), p.amber)
+                        } else if verdict_trimmed.is_empty() {
+                            ("Reviewed".into(), p.muted)
+                        } else {
+                            (humanize_token(verdict_trimmed).into(), p.muted)
+                        };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5.0_f32, 3.0_f32);
+                        status_pill(ui, &verdict_label, verdict_col, false);
+                        if !reviewer_id.trim().is_empty() {
+                            if model.persona(reviewer_id).is_some() {
+                                persona_chip(ui, view, reviewer_id, focus);
+                            } else {
+                                ui.label(
+                                    design::semibold(model.label(reviewer_id), 11.5_f32)
+                                        .color(p.ink(view.color(reviewer_id))),
+                                );
+                            }
+                        }
+                        if let Some(crit) = non_empty(criterion) {
+                            let crit_excerpt = document::excerpt(crit, 96);
+                            if !crit_excerpt.is_empty() {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(purpose_text).size(12.0_f32).color(p.text),
+                                        design::semibold(crit_excerpt, 11.5_f32).color(p.text),
                                     )
                                     .wrap(),
                                 );
                             }
                         }
-                        if let Some(prog) = non_empty(&chk.program) {
-                            mono_badge(ui, prog, if chk.passed { TEAL } else { CORAL });
-                        }
                     });
-                    if chk.seq > 0 {
-                        let rect = inner.response.rect.expand2(vec2(2.0_f32, 1.0_f32));
-                        let chk_seq = chk.seq;
-                        let resp = ui
-                            .interact(
-                                rect,
-                                ui.make_persistent_id(("delivery-chk", reference, idx)),
-                                Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_ui(|ui| {
-                                ui.label(format!("Inspect check event #{chk_seq}"));
-                            });
-                        if resp.hovered() {
-                            ui.painter().rect_stroke(
-                                rect,
-                                4,
-                                Stroke::new(0.75_f32, p.border),
-                                egui::StrokeKind::Inside,
+                    if let Some(find) = non_empty(finding) {
+                        let preview = document::excerpt(find, 220);
+                        if !preview.is_empty() {
+                            ui.add_space(2.0_f32);
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&preview).size(11.5_f32).color(p.muted),
+                                )
+                                .wrap(),
                             );
-                        }
-                        if resp.clicked() {
-                            *focus = Focus::Event(chk.seq);
+                            if preview != find {
+                                resp.on_hover_text(find);
+                            }
                         }
                     }
                 }
-            });
-        }
-
-        // Direct Inline Accept / Return Controls
-        ui.add_space(8.0_f32);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);
-            let accept_label = if d.accepted == Some(true) {
-                "Accepted ✓"
-            } else {
-                "Accept"
-            };
-            let can_accept = !view.busy && inline_review_allowed && d.accepted != Some(true);
-            let accept_resp = ui
-                .add_enabled_ui(can_accept, |ui| theme::primary_btn(ui, accept_label))
-                .inner;
-            let accept_resp = if let Some(msg) = inline_guard.filter(|_| d.accepted != Some(true)) {
-                accept_resp.on_disabled_hover_text(msg)
-            } else {
-                accept_resp
-            };
-            if accept_resp.clicked() {
-                actions.push(Action::ReviewDelivery {
-                    delivery: reference.to_owned(),
-                    brief: brief.to_owned(),
-                    reject: false,
-                    reason: "Accepted from Stage".to_owned(),
-                });
-                state.return_open = false;
-                state.return_note.clear();
             }
 
-            let can_return_toggle = !view.busy && inline_review_allowed;
-            let return_label = if state.return_open && inline_review_allowed {
-                "Return ▾"
-            } else {
-                "Return…"
-            };
-            let return_resp = ui
-                .add_enabled_ui(can_return_toggle, |ui| {
-                    theme::tinted_btn(ui, return_label, CORAL)
-                })
-                .inner;
-            let return_resp = if let Some(msg) = inline_guard {
-                return_resp.on_disabled_hover_text(msg)
-            } else {
-                return_resp
-            };
-            if return_resp.clicked() {
-                state.return_open = !state.return_open;
+            // Expandable individual checks_list
+            if !d.checks_list.is_empty() {
+                ui.add_space(6.0_f32);
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("Recorded checks ({})", d.checks_list.len()))
+                        .size(11.5_f32)
+                        .color(p.muted),
+                )
+                .id_salt(("delivery-checks", reference))
+                .default_open(d.checks_failed > 0)
+                .show(ui, |ui| {
+                    for (idx, chk) in d.checks_list.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(3.0_f32);
+                        }
+                        let (mark, mark_col) = if chk.passed {
+                            ("✓", p.ink(theme::GREEN))
+                        } else {
+                            ("!", p.ink(CORAL))
+                        };
+                        let inner = ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
+                            ui.label(design::mono_bold(mark, 12.0_f32).color(mark_col));
+                            if let Some(purpose) = non_empty(&chk.purpose) {
+                                let purpose_text = document::excerpt(purpose, 180);
+                                if !purpose_text.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(purpose_text)
+                                                .size(12.0_f32)
+                                                .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                            if let Some(prog) = non_empty(&chk.program) {
+                                mono_badge(ui, prog, if chk.passed { TEAL } else { CORAL });
+                            }
+                        });
+                        if chk.seq > 0 {
+                            let rect = inner.response.rect.expand2(vec2(2.0_f32, 1.0_f32));
+                            let chk_seq = chk.seq;
+                            let resp = ui
+                                .interact(
+                                    rect,
+                                    ui.make_persistent_id(("delivery-chk", reference, idx)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_ui(|ui| {
+                                    ui.label(format!("Inspect check event #{chk_seq}"));
+                                });
+                            if resp.hovered() {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    4,
+                                    Stroke::new(0.75_f32, p.border),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if resp.clicked() {
+                                *focus = Focus::Event(chk.seq);
+                            }
+                        }
+                    }
+                });
             }
         });
-
-        if let Some(msg) = inline_guard {
-            ui.add_space(5.0_f32);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(msg)
-                        .size(11.0_f32)
-                        .color(if brief_amended { p.ink(p.amber) } else { p.muted }),
-                )
-                .wrap(),
-            );
-        }
-
-        if state.return_open && inline_review_allowed {
-            ui.add_space(6.0_f32);
-            let edit_id = ui.make_persistent_id(("delivery-return-note", reference));
-            let has_focus = ui.memory(|m| m.has_focus(edit_id));
-            let shortcut =
-                egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
-            let shortcut_send =
-                has_focus && ui.input_mut(|i| i.consume_shortcut(&shortcut));
-            ui.add(
-                egui::TextEdit::multiline(&mut state.return_note)
-                    .id(edit_id)
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY)
-                    .margin(egui::Margin::symmetric(8, 6))
-                    .hint_text("Note what should change before accepting…"),
-            );
-            ui.add_space(5.0_f32);
-            let can_return =
-                !view.busy && inline_review_allowed && !state.return_note.trim().is_empty();
-            let mut do_return = shortcut_send && can_return;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                if compact_action_button(ui, "Send return", CORAL, can_return).clicked() {
-                    do_return = true;
-                }
-                if secondary_link(ui, "Cancel").clicked() {
-                    state.return_open = false;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} to send",
-                            ui.ctx().format_shortcut(&shortcut)
-                        ))
-                        .monospace()
-                        .size(10.0_f32)
-                        .color(p.muted),
-                    );
-                });
-            });
-            if do_return {
-                actions.push(Action::ReviewDelivery {
-                    delivery: reference.to_owned(),
-                    brief: brief.to_owned(),
-                    reject: true,
-                    reason: state.return_note.trim().to_owned(),
-                });
-                state.return_note.clear();
-                state.return_open = false;
-            }
-        }
-
-        hairline_divider(ui);
-        ui.add_space(2.0_f32);
-        if compact_action_button(ui, "Delivery desk & export ↗", p.accent, true)
-            .on_hover_text("Open full Delivery desk to inspect all files and export package")
-            .clicked()
-        {
-            actions.push(Action::OpenTool(Tool::Delivery));
-        }
-    });
+    }
 
     // Remaining Items (rendered markdown bullet list)
     if !d.remaining.is_empty() {

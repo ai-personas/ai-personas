@@ -7,6 +7,7 @@
 pub(crate) mod onboarding;
 mod sse_frame;
 mod error_classify;
+mod repetition;
 mod sse;
 mod public_reply;
 mod reply_progress;
@@ -185,6 +186,8 @@ impl AccessMode {
 }
 
 const DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS: u64 = 8192;
+pub(crate) const CHAT_COMPLETIONS_TEMPERATURE: f64 = 0.5;
+pub(crate) const CHAT_COMPLETIONS_PRESENCE_PENALTY: f64 = 0.4;
 
 pub(crate) fn is_chat_completions_mode(mode: AccessMode) -> bool {
     matches!(mode, AccessMode::LocalLlm | AccessMode::ColabCli)
@@ -494,7 +497,7 @@ impl DirectSettings {
             } else {
                 effort.trim().into()
             },
-            max_output_tokens: Some(DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS),
+            max_output_tokens: None,
             endpoint_url: Some(base),
             credentials: CredentialReference::ApiKey {
                 key_env: SecretReference {
@@ -535,7 +538,7 @@ impl DirectSettings {
             } else {
                 trimmed_effort.into()
             },
-            max_output_tokens: Some(DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS),
+            max_output_tokens: None,
             endpoint_url: Some(normalized),
             credentials: CredentialReference::ApiKey {
                 key_env: SecretReference {
@@ -991,6 +994,8 @@ pub struct RequestAudit {
     pub max_output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1689,6 +1694,10 @@ pub struct ProviderRequest {
     /// schemas use structured JSON output. The application always validates the complete response.
     pub output_schema: Value,
     pub invocation_id: String,
+    /// Optional per-turn non-thinking output token ceiling for Chat Completions
+    /// (`LocalLlm`/`ColabCli`); doubled automatically when thinking effort is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens_cap: Option<u64>,
 }
 
 /// A complete application JSON object, without an encoded JSON-string carrier.
@@ -1733,6 +1742,48 @@ pub trait PreparedCall: Send {
 }
 
 const LIVE_PREVIEW_MAX_CHARS: usize = 280;
+const LIVE_DETAIL_MAX_CHARS: usize = 600;
+const LIVE_TARGET_MAX_BYTES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LivePreviewKind {
+    Thinking,
+    PeerMessage,
+    ToolPlan,
+    Decision,
+}
+
+impl LivePreviewKind {
+    pub fn from_wire_str(s: &str) -> Option<Self> {
+        match s {
+            "thinking" => Some(Self::Thinking),
+            "peer_message" => Some(Self::PeerMessage),
+            "tool_plan" => Some(Self::ToolPlan),
+            "decision" => Some(Self::Decision),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LivePreviewSnapshot {
+    pub preview: Option<String>,
+    pub reasoning: Option<String>,
+    pub peer_target: Option<String>,
+    pub peer_text: Option<String>,
+    pub kind: Option<LivePreviewKind>,
+}
+
+impl LivePreviewSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.preview.is_none()
+            && self.reasoning.is_none()
+            && self.peer_target.is_none()
+            && self.peer_text.is_none()
+            && self.kind.is_none()
+    }
+}
 
 fn normalize_live_preview(text: &str) -> Option<String> {
     let trimmed = text.trim();
@@ -1770,12 +1821,128 @@ fn normalize_live_preview(text: &str) -> Option<String> {
     Some(rev_chars.into_iter().collect())
 }
 
+fn normalize_live_multiline(text: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let window_bytes = max_chars.saturating_mul(8);
+    let (window, sliced_front) = if text.len() > window_bytes {
+        let mut start = text.len() - window_bytes;
+        while start < text.len() && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        (&text[start..], true)
+    } else {
+        (text, false)
+    };
+
+    let mut out = String::with_capacity(window.len().min(max_chars * 4 + 4));
+    let mut prev_space = true;
+    let mut newline_run: u8 = 0;
+    let mut prev_cr = false;
+
+    for ch in window.chars() {
+        if ch == '\r' {
+            if !out.is_empty() && newline_run < 2 {
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('\n');
+                newline_run += 1;
+            }
+            prev_space = true;
+            prev_cr = true;
+            continue;
+        }
+        if ch == '\n' {
+            if prev_cr {
+                prev_cr = false;
+                continue;
+            }
+            if !out.is_empty() && newline_run < 2 {
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('\n');
+                newline_run += 1;
+            }
+            prev_space = true;
+            continue;
+        }
+        prev_cr = false;
+        if ch.is_whitespace() {
+            if !prev_space && newline_run == 0 {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if !ch.is_control() {
+            out.push(ch);
+            prev_space = false;
+            newline_run = 0;
+        }
+    }
+    while out.ends_with(' ') || out.ends_with('\n') {
+        out.pop();
+    }
+    if out.is_empty() {
+        return None;
+    }
+    let total_chars = out.chars().count();
+    if !sliced_front && total_chars <= max_chars {
+        return Some(out);
+    }
+    let already_ellipsized = out.starts_with('…');
+    if total_chars <= max_chars && already_ellipsized {
+        return Some(out);
+    }
+    let tail_budget = max_chars.saturating_sub(1);
+    if tail_budget == 0 {
+        return None;
+    }
+    let skip = total_chars.saturating_sub(tail_budget);
+    let mut byte_idx = out
+        .char_indices()
+        .nth(skip)
+        .map_or(out.len(), |(i, _)| i);
+    if tail_budget > 32 {
+        let rem = &out.as_bytes()[byte_idx..];
+        let lookahead = rem.len().min(24);
+        if let Some(ws) = rem[..lookahead].iter().position(|&b| b == b' ' || b == b'\n') {
+            let mut next = byte_idx + ws + 1;
+            while next < out.len() && matches!(out.as_bytes()[next], b' ' | b'\n') {
+                next += 1;
+            }
+            if next < out.len() && out.is_char_boundary(next) {
+                byte_idx = next;
+            }
+        }
+    }
+    let mut clipped = String::with_capacity(out.len().saturating_sub(byte_idx) + 4);
+    clipped.push('…');
+    clipped.push_str(&out[byte_idx..]);
+    Some(clipped)
+}
+
+fn normalize_live_target(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed == "*"
+        || trimmed.len() > LIVE_TARGET_MAX_BYTES
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 #[derive(Clone, Debug)]
 pub struct Cancellation {
     sender: watch::Sender<bool>,
     stream_bytes: Arc<std::sync::atomic::AtomicU64>,
     reply: Option<Arc<reply_progress::ReplyProgress>>,
-    live_preview: Arc<std::sync::Mutex<(u64, Option<String>)>>,
+    live_preview: Arc<std::sync::Mutex<(u64, LivePreviewSnapshot)>>,
 }
 impl Default for Cancellation {
     fn default() -> Self {
@@ -1784,7 +1951,7 @@ impl Default for Cancellation {
             sender,
             stream_bytes: Default::default(),
             reply: None,
-            live_preview: Arc::new(std::sync::Mutex::new((0, None))),
+            live_preview: Arc::new(std::sync::Mutex::new((0, LivePreviewSnapshot::default()))),
         }
     }
 }
@@ -1802,6 +1969,7 @@ impl Cancellation {
 
     /// Record a whitespace-normalized, bounded (`<= 280` chars UTF-8 safe tail)
     /// ephemeral live preview snippet for in-flight reasoning/pre-reply streaming.
+    #[allow(dead_code)]
     pub(crate) fn record_live_preview(&self, text: &str) {
         if self.is_cancelled() {
             return;
@@ -1813,20 +1981,129 @@ impl Cancellation {
             .live_preview
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if state.1.as_deref() == Some(normalized.as_str()) {
+        if state.1.preview.as_deref() == Some(normalized.as_str()) {
             return;
         }
         state.0 = state.0.wrapping_add(1);
-        state.1 = Some(normalized);
+        state.1.preview = Some(normalized);
     }
 
-    /// Clear the current ephemeral live preview and bump its revision when changed.
+    /// Record in-flight reasoning preview and multi-line tail (`<= 600` chars).
+    pub(crate) fn record_live_reasoning(&self, preview: &str, reasoning: &str) {
+        if self.is_cancelled() {
+            return;
+        }
+        let norm_preview = normalize_live_preview(preview);
+        let norm_reasoning = normalize_live_multiline(reasoning, LIVE_DETAIL_MAX_CHARS);
+        if norm_preview.is_none() && norm_reasoning.is_none() {
+            return;
+        }
+        let mut state = self
+            .live_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        if norm_preview.is_some() && state.1.preview != norm_preview {
+            state.1.preview = norm_preview;
+            changed = true;
+        }
+        if norm_reasoning.is_some() && state.1.reasoning != norm_reasoning {
+            state.1.reasoning = norm_reasoning;
+            changed = true;
+        }
+        if state.1.kind != Some(LivePreviewKind::Thinking) {
+            state.1.kind = Some(LivePreviewKind::Thinking);
+            changed = true;
+        }
+        if changed {
+            state.0 = state.0.wrapping_add(1);
+        }
+    }
+
+    /// Capture trailing reasoning into `reasoning` without altering `preview`/`kind`/`peer_*`
+    /// (used once when transitioning from reasoning into JSON so final tokens are preserved).
+    pub(crate) fn update_live_reasoning_only(&self, reasoning: &str) {
+        if self.is_cancelled() {
+            return;
+        }
+        let Some(norm_reasoning) = normalize_live_multiline(reasoning, LIVE_DETAIL_MAX_CHARS) else {
+            return;
+        };
+        let mut state = self
+            .live_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.1.reasoning.as_deref() == Some(norm_reasoning.as_str()) {
+            return;
+        }
+        state.1.reasoning = Some(norm_reasoning);
+        state.0 = state.0.wrapping_add(1);
+    }
+
+    /// Record JSON-derived live preview, kind, and peer interaction fields while
+    /// preserving any previously captured `reasoning` tail untouched.
+    pub(crate) fn record_live_json(
+        &self,
+        preview: Option<&str>,
+        kind: LivePreviewKind,
+        peer_target: Option<&str>,
+        peer_text: Option<&str>,
+    ) {
+        if self.is_cancelled() {
+            return;
+        }
+        let norm_preview = preview.and_then(normalize_live_preview);
+        let norm_target = peer_target.and_then(normalize_live_target);
+        let norm_peer_text =
+            peer_text.and_then(|t| normalize_live_multiline(t, LIVE_DETAIL_MAX_CHARS));
+        let mut state = self
+            .live_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        if state.1.preview != norm_preview {
+            state.1.preview = norm_preview;
+            changed = true;
+        }
+        if state.1.kind != Some(kind) {
+            state.1.kind = Some(kind);
+            changed = true;
+        }
+        if state.1.peer_target != norm_target {
+            state.1.peer_target = norm_target;
+            changed = true;
+        }
+        if state.1.peer_text != norm_peer_text {
+            state.1.peer_text = norm_peer_text;
+            changed = true;
+        }
+        if changed {
+            state.0 = state.0.wrapping_add(1);
+        }
+    }
+
+    /// Withdraw legacy `live_preview` and `kind` once top-level `reply` starts streaming,
+    /// while preserving `reasoning`, `peer_target`, and `peer_text` for Persona Studio.
+    pub(crate) fn withdraw_live_preview_for_reply(&self) {
+        let mut state = self
+            .live_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cleared_preview = state.1.preview.take().is_some();
+        let cleared_kind = state.1.kind.take().is_some();
+        if cleared_preview || cleared_kind {
+            state.0 = state.0.wrapping_add(1);
+        }
+    }
+
+    /// Clear ALL ephemeral live preview telemetry (cancel, protocol/limit error, refusal, model mismatch).
     pub(crate) fn clear_live_preview(&self) {
         let mut state = self
             .live_preview
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if state.1.take().is_some() {
+        if !state.1.is_empty() {
+            state.1 = LivePreviewSnapshot::default();
             state.0 = state.0.wrapping_add(1);
         }
     }
@@ -1834,6 +2111,15 @@ impl Cancellation {
     /// Poll the ephemeral live preview with revision 0 initially. Returns
     /// `Some((rev, text))` whenever `state.0 != revision`.
     pub fn live_preview_since(&self, revision: u64) -> Option<(u64, Option<String>)> {
+        let state = self
+            .live_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (state.0 != revision).then(|| (state.0, state.1.preview.clone()))
+    }
+
+    /// Poll full structured live telemetry whenever `state.0 != revision`.
+    pub fn live_telemetry_since(&self, revision: u64) -> Option<(u64, LivePreviewSnapshot)> {
         let state = self
             .live_preview
             .lock()
@@ -2610,6 +2896,312 @@ fn response_only_body_with_chat_extensions(
     Ok(body)
 }
 
+fn estimate_chat_prompt_tokens(
+    profile: &WireProfile,
+    model: &str,
+    prompt: &str,
+    input_history: Option<&InputHistory>,
+    images: &[ImageInput],
+) -> u64 {
+    let mut text_bytes = profile.instructions.len().saturating_add(prompt.len());
+    let mut image_count = images.len();
+    if let Some(history) = input_history {
+        match history.items(model, profile) {
+            Ok(items) => {
+                for item in &items {
+                    if let Some(content) = item.get("content") {
+                        if let Some(s) = content.as_str() {
+                            text_bytes = text_bytes.saturating_add(s.len());
+                        } else if let Some(parts) = content.as_array() {
+                            for part in parts {
+                                if matches!(
+                                    part.get("type").and_then(Value::as_str),
+                                    Some("input_image" | "image" | "image_url")
+                                ) {
+                                    image_count = image_count.saturating_add(1);
+                                } else if let Some(s) = part.get("text").and_then(Value::as_str) {
+                                    text_bytes = text_bytes.saturating_add(s.len());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(s) = item.get("reasoning_content").and_then(Value::as_str) {
+                        text_bytes = text_bytes.saturating_add(s.len());
+                    }
+                    if let Some(s) = item.get("reasoning").and_then(Value::as_str) {
+                        text_bytes = text_bytes.saturating_add(s.len());
+                    }
+                }
+            }
+            Err(_) => {
+                text_bytes = text_bytes.saturating_add(history.input_bytes().unwrap_or(0));
+            }
+        }
+    }
+    // Conservative ~3.0 bytes/token for dense JSON/code + 256-token chat template/tool overhead
+    // + 1024 tokens per image so `prompt_tokens + max_tokens` never exceeds `max_model_len`.
+    let text_tokens = (text_bytes as u64).div_ceil(3);
+    let image_tokens = (image_count as u64).saturating_mul(1024);
+    text_tokens.saturating_add(image_tokens).saturating_add(256)
+}
+
+fn live_effective_per_slot_ctx(
+    mode: AccessMode,
+    live_colab: Option<&crate::colab_cli::ManagedColabState>,
+    live_local: Option<&crate::local_llm::ManagedServerState>,
+) -> Option<u64> {
+    match mode {
+        AccessMode::ColabCli => live_colab.filter(|s| s.ctx_size > 0).map(|s| {
+            if s.engine == crate::colab_cli::ColabServingEngine::LlamaServer
+                && s.parallel_slots > 1
+            {
+                // Matches `--kv-unified-per-slot` ceiling in remote_server.rs.
+                let ctx = u64::from(s.ctx_size);
+                let divisor = u64::from(s.parallel_slots.clamp(1, 2));
+                (ctx / divisor).max(32_768).min(ctx)
+            } else {
+                u64::from(s.ctx_size)
+            }
+        }),
+        AccessMode::LocalLlm => live_local.and_then(|s| {
+            s.per_slot_context_tokens
+                .filter(|&n| n > 0)
+                .map(|n| n as u64)
+                .or_else(|| (s.ctx_size > 0).then_some(u64::from(s.ctx_size)))
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LlamaPrefixWarmupState {
+    Cold,
+    Warmed,
+    CooldownUntil(std::time::Instant),
+}
+
+struct LlamaPrefixWarmup {
+    endpoint: String,
+    cache_key: String,
+    body: Vec<u8>,
+}
+
+fn llama_prefix_warmup_slot(
+    endpoint: &str,
+    cache_key: &str,
+) -> Arc<tokio::sync::Mutex<LlamaPrefixWarmupState>> {
+    const MAX_ENTRIES: usize = 128;
+    static WARMUP_LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                (String, String),
+                Arc<tokio::sync::Mutex<LlamaPrefixWarmupState>>,
+            >,
+        >,
+    > = std::sync::OnceLock::new();
+    let map = WARMUP_LOCKS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (endpoint.to_owned(), cache_key.to_owned());
+    if let Some(slot) = guard.get(&key) {
+        return Arc::clone(slot);
+    }
+    if guard.len() >= MAX_ENTRIES {
+        guard.clear();
+    }
+    let slot = Arc::new(tokio::sync::Mutex::new(LlamaPrefixWarmupState::Cold));
+    guard.insert(key, Arc::clone(&slot));
+    slot
+}
+
+fn extract_shared_user_prefix(msgs: &[Value]) -> Option<&str> {
+    let msg1 = msgs
+        .get(1)
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))?;
+    let content1 = msg1
+        .get("content")
+        .and_then(|c| {
+            c.as_str().or_else(|| {
+                c.as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|part| part.get("text"))
+                    .and_then(Value::as_str)
+            })
+        })
+        .filter(|s| !s.is_empty())?;
+    let next_starts_persona_block = msgs
+        .get(2)
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|m| {
+            m.get("content").and_then(|c| {
+                c.as_str().or_else(|| {
+                    c.as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|part| part.get("text"))
+                        .and_then(Value::as_str)
+                })
+            })
+        })
+        .is_some_and(|s| s.starts_with("\"identity\":") || s.starts_with("\"initial_seed\":"));
+    if next_starts_persona_block {
+        return Some(content1);
+    }
+    let cut = [",\"initial_seed\":", ",\"identity\":"]
+        .into_iter()
+        .filter_map(|needle| content1.find(needle))
+        .min()?;
+    (cut > 0).then_some(&content1[..cut + 1])
+}
+
+fn build_llama_prefix_warmup(
+    settings: &DirectSettings,
+    profile: &WireProfile,
+    body_value: &Value,
+    live_colab: Option<&crate::colab_cli::ManagedColabState>,
+    live_local: Option<&crate::local_llm::ManagedServerState>,
+) -> Option<LlamaPrefixWarmup> {
+    let msgs = body_value.get("messages").and_then(Value::as_array)?;
+    let sys_msg = msgs
+        .first()
+        .filter(|msg| msg.get("role").and_then(Value::as_str) == Some("system"))?;
+    let sys_content = sys_msg
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let shared_user_prefix = extract_shared_user_prefix(msgs);
+    let endpoint = match settings.mode {
+        AccessMode::ColabCli => colab_target_endpoint(settings.endpoint_url.as_deref()),
+        AccessMode::LocalLlm => local_target_endpoint(settings.endpoint_url.as_deref())
+            .unwrap_or_else(|| profile.url.to_owned()),
+        _ => return None,
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"ai-personas-llama-prefix-warmup-v2\0");
+    hasher.update(profile.id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(settings.model.as_bytes());
+    hasher.update(b"\0");
+    if let Some(colab) = live_colab {
+        hasher.update(b"colab:");
+        hasher.update(colab.started_unix.to_le_bytes());
+        hasher.update(b":");
+        if let Some(ep_id) = colab.colab_endpoint_id.as_deref() {
+            hasher.update(ep_id.as_bytes());
+        }
+    } else if let Some(local) = live_local {
+        hasher.update(b"local:");
+        hasher.update(local.pid.to_le_bytes());
+        hasher.update(b":");
+        hasher.update(local.started_unix.to_le_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(re) = body_value.get("reasoning_effort").and_then(Value::as_str) {
+        hasher.update(re.as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(et) = body_value
+        .get("chat_template_kwargs")
+        .and_then(|k| k.get("enable_thinking"))
+        .and_then(Value::as_bool)
+    {
+        hasher.update([u8::from(et)]);
+    }
+    hasher.update(b"\0");
+    hasher.update(sys_content.as_bytes());
+    if let Some(shared) = shared_user_prefix {
+        hasher.update(b"\0");
+        hasher.update(shared.as_bytes());
+    }
+    let cache_key = hex::encode(hasher.finalize());
+
+    let warmup_user_content = shared_user_prefix.unwrap_or(".");
+    let mut warmup_value = json!({
+        "model": settings.model,
+        "stream": false,
+        "max_tokens": 1,
+        "temperature": 0.0,
+        "cache_prompt": true,
+        "messages": [
+            sys_msg.clone(),
+            {"role": "user", "content": warmup_user_content}
+        ],
+    });
+    if let Some(re) = body_value.get("reasoning_effort") {
+        warmup_value["reasoning_effort"] = re.clone();
+    }
+    if let Some(ctk) = body_value.get("chat_template_kwargs") {
+        warmup_value["chat_template_kwargs"] = ctk.clone();
+    }
+    let body = encoded(&warmup_value).ok()?;
+    Some(LlamaPrefixWarmup {
+        endpoint,
+        cache_key,
+        body,
+    })
+}
+
+async fn warm_llama_prefix_once(
+    warmup: LlamaPrefixWarmup,
+    mode: AccessMode,
+    bearer: Secret,
+    endpoint_override: Option<String>,
+    transport: &dyn HttpTransport,
+    total_deadline: tokio::time::Instant,
+) {
+    const WARMUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+    const FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+    const MAX_DRAIN_BYTES: usize = 65_536;
+
+    let slot = llama_prefix_warmup_slot(&warmup.endpoint, &warmup.cache_key);
+    let mut state = slot.lock().await;
+    match *state {
+        LlamaPrefixWarmupState::Warmed => return,
+        LlamaPrefixWarmupState::CooldownUntil(until) if std::time::Instant::now() < until => {
+            return;
+        }
+        _ => {}
+    }
+
+    let deadline = (tokio::time::Instant::now() + WARMUP_TIMEOUT).min(total_deadline);
+    let req = HttpRequest {
+        mode,
+        body: warmup.body,
+        bearer,
+        account_header: None,
+        endpoint_override,
+    };
+    let warmed_ok = match tokio::time::timeout_at(deadline, transport.post(req)).await {
+        Ok(Ok(mut resp)) if resp.status == 200 => {
+            let mut drained: usize = 0;
+            let mut clean_eof = false;
+            loop {
+                match tokio::time::timeout_at(deadline, resp.body.read()).await {
+                    Ok(Ok(Some(chunk))) => {
+                        drained = drained.saturating_add(chunk.len());
+                        if drained >= MAX_DRAIN_BYTES {
+                            clean_eof = true;
+                            break;
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        clean_eof = true;
+                        break;
+                    }
+                    Ok(Err(_)) | Err(_) => break,
+                }
+            }
+            clean_eof
+        }
+        _ => false,
+    };
+
+    *state = if warmed_ok {
+        LlamaPrefixWarmupState::Warmed
+    } else {
+        LlamaPrefixWarmupState::CooldownUntil(std::time::Instant::now() + FAILURE_COOLDOWN)
+    };
+}
+
 impl ModelProvider for DirectProvider {
     fn transport_profile(&self) -> Option<&str> {
         Some(self.inner.settings.mode.profile())
@@ -2668,24 +3260,55 @@ impl ModelProvider for DirectProvider {
                         .is_some_and(|s| s.engine.is_vllm_or_sglang()),
                     _ => false,
                 };
-            let effective_max_output_tokens = match settings.max_output_tokens {
-                Some(explicit) => Some(explicit),
-                None if is_chat_completions_mode(settings.mode) => {
-                    let cap = live_colab
-                        .as_ref()
-                        .filter(|s| s.ctx_size > 0)
-                        .map(|s| {
-                            u64::from(s.ctx_size / 2)
-                                .clamp(2048, DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS)
-                        })
-                        .unwrap_or(DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS);
-                    Some(cap)
+            let effective_max_output_tokens = if is_chat_completions_mode(settings.mode) {
+                let enable_thinking = matches!(
+                    settings.effort.trim().to_ascii_lowercase().as_str(),
+                    "medium" | "high" | "xhigh" | "max"
+                );
+                let adaptive_cap = request.max_output_tokens_cap.map(|base| {
+                    if enable_thinking {
+                        base.saturating_mul(2)
+                            .min(DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS)
+                    } else {
+                        base.min(DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS)
+                    }
+                });
+                let requested_max = match (settings.max_output_tokens, adaptive_cap) {
+                    (Some(explicit), Some(cap)) => explicit.min(cap),
+                    (Some(explicit), None) => explicit,
+                    (None, Some(cap)) => cap,
+                    (None, None) => DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS,
+                };
+                if let Some(ctx_tokens) = live_effective_per_slot_ctx(
+                    settings.mode,
+                    live_colab.as_ref(),
+                    live_local.as_ref(),
+                ) {
+                    let est_prompt_tokens = estimate_chat_prompt_tokens(
+                        &profile,
+                        &settings.model,
+                        &request.prompt,
+                        request.input_history.as_ref(),
+                        &request.images,
+                    );
+                    // Never request > ctx/2 (so 8K ctx caps at <=4096, 16K caps at <=8192)
+                    // and never allow `est_prompt_tokens + max_tokens > ctx_tokens - 128`.
+                    let tier_cap =
+                        (ctx_tokens / 2).clamp(512, DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS);
+                    let remaining_cap = ctx_tokens
+                        .saturating_sub(est_prompt_tokens)
+                        .saturating_sub(128)
+                        .max(256);
+                    Some(requested_max.min(tier_cap).min(remaining_cap))
+                } else {
+                    Some(requested_max)
                 }
-                None => None,
+            } else {
+                settings.max_output_tokens
             };
             let server_reasoning_budget = live_local.as_ref().and_then(|s| s.reasoning_budget);
             // Omit explicit `id_slot` on `llama-server` requests so the server's
-            // Longest Common Prefix similarity matcher (`--slot-prompt-similarity 0.50`)
+            // Longest Common Prefix similarity matcher (`--slot-prompt-similarity 0.15`)
             // routes each request to the slot with the longest matching prefix rather
             // than pinning colliding personas/works to a hashed slot.
             let preferred_slot_id: Option<i32> = None;
@@ -2707,6 +3330,19 @@ impl ModelProvider for DirectProvider {
                 &request.output_schema,
                 effective_max_output_tokens,
             )?;
+            let llama_prefix_warmup = if include_llama_cpp_extensions
+                && request.reusable_prefix_bytes.is_some()
+            {
+                build_llama_prefix_warmup(
+                    settings,
+                    &profile,
+                    &body_value,
+                    live_colab.as_ref(),
+                    live_local.as_ref(),
+                )
+            } else {
+                None
+            };
             let body = if is_chat_completions_profile(profile.id) {
                 chat_completions::encode_body(&body_value)?
             } else {
@@ -2726,6 +3362,10 @@ impl ModelProvider for DirectProvider {
                 .get("temperature")
                 .and_then(Value::as_f64)
                 .filter(|t| t.is_finite());
+            let presence_penalty = body_value
+                .get("presence_penalty")
+                .and_then(Value::as_f64)
+                .filter(|p| p.is_finite());
             let wire_reasoning_effort = body_value
                 .get("reasoning_effort")
                 .and_then(Value::as_str)
@@ -2765,18 +3405,27 @@ impl ModelProvider for DirectProvider {
                 transport_profile: profile.id.into(),
                 max_output_tokens: effective_max_output_tokens,
                 temperature,
+                presence_penalty,
                 wire_reasoning_effort,
                 enable_thinking,
                 server_reasoning_budget,
                 account_sha256: Some(settings.evidence.account_sha256.clone()),
                 image_inputs: request.images.iter().map(ImageInput::audit).collect(),
             };
+            let colab_runtime = live_colab.as_ref().and_then(|s| {
+                crate::colab_cli::runtime::receipt_metadata_from_state(
+                    s,
+                    settings.endpoint_url.as_deref(),
+                )
+            });
             Ok(DirectCall {
                 inner: self.inner.clone(),
                 body,
                 audit,
                 account,
                 web_search: web_search_offered,
+                llama_prefix_warmup,
+                colab_runtime,
             })
         };
         prepare()
@@ -2790,6 +3439,8 @@ struct DirectCall {
     audit: RequestAudit,
     account: Secret,
     web_search: bool,
+    llama_prefix_warmup: Option<LlamaPrefixWarmup>,
+    colab_runtime: Option<Value>,
 }
 impl PreparedCall for DirectCall {
     fn audit(&self) -> &RequestAudit {
@@ -2826,10 +3477,13 @@ impl DirectCall {
                 audit,
                 account,
                 web_search,
+                llama_prefix_warmup,
+                colab_runtime,
             } = *self;
             let mut receipt = AttemptReceipt::new(audit.clone());
             receipt.requested_model = Some(inner.settings.model.clone());
             receipt.intake_expires_at_unix = intake_expires_at_unix;
+            receipt.colab_runtime = colab_runtime;
             let intake_guard = intake_expires_at_unix
                 .map(|deadline| Arc::new(IntakeLaunchGuard::new(deadline, inner.clock.clone())));
             if cancellation.is_cancelled() {
@@ -2841,25 +3495,14 @@ impl DirectCall {
             let cred_inner = inner.clone();
             let expected_account = account.clone();
             let cred_task = tokio::task::spawn_blocking(move || {
-                let cred_res = cred_inner.credentials(Some(&expected_account));
-                let colab_runtime = if cred_inner.settings.mode == AccessMode::ColabCli {
-                    crate::colab_cli::live_receipt_metadata(
-                        cred_inner.settings.endpoint_url.as_deref(),
-                    )
-                } else {
-                    None
-                };
-                (cred_res, colab_runtime)
+                cred_inner.credentials(Some(&expected_account))
             });
             let cred_result = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Err(Failure::Cancelled),
                 timed = tokio::time::timeout(std::time::Duration::from_secs(30), cred_task) => {
                     match timed {
-                        Ok(Ok((res, colab_runtime))) => {
-                            receipt.colab_runtime = colab_runtime;
-                            res
-                        }
+                        Ok(Ok(res)) => res,
                         Ok(Err(_)) => Err(Failure::Network),
                         Err(_) => Err(Failure::Timeout),
                     }
@@ -2903,6 +3546,33 @@ impl DirectCall {
                 let running = async {
                     if cancellation.is_cancelled() {
                         return Err(Failure::Cancelled);
+                    }
+                    if let Some(warmup) = llama_prefix_warmup {
+                        let skip_for_tight_deadline =
+                            intake_expires_at_unix.is_some_and(|deadline_unix| {
+                                let Ok(deadline) = u64::try_from(deadline_unix) else {
+                                    return true;
+                                };
+                                inner
+                                    .clock
+                                    .unix_seconds()
+                                    .ok()
+                                    .is_none_or(|now| deadline.saturating_sub(now) < 30)
+                            });
+                        if !skip_for_tight_deadline {
+                            warm_llama_prefix_once(
+                                warmup,
+                                settings.mode,
+                                bearer.clone(),
+                                settings.endpoint_url.clone(),
+                                inner.transport.as_ref(),
+                                total_deadline,
+                            )
+                            .await;
+                        }
+                        if cancellation.is_cancelled() {
+                            return Err(Failure::Cancelled);
+                        }
                     }
                     let request = HttpRequest {
                         mode: settings.mode,
@@ -3028,6 +3698,8 @@ impl DirectCall {
             if is_colab
                 && !matches!(result, Err(Failure::Cancelled))
                 && !cancellation.is_cancelled()
+                && (receipt.colab_runtime.is_none()
+                    || started.elapsed() >= std::time::Duration::from_millis(1500))
             {
                 let endpoint_url = settings.endpoint_url.clone();
                 let meta_task = tokio::task::spawn_blocking(move || {
@@ -3191,6 +3863,10 @@ fn normalize_local_or_colab_model_id(raw: &str) -> String {
             normalized = rest.to_owned();
         } else if let Some(rest) = normalized.strip_prefix("hf.co/") {
             normalized = rest.to_owned();
+        } else if let Some(rest) = normalized.strip_prefix("hf://") {
+            normalized = rest.to_owned();
+        } else if let Some(rest) = normalized.strip_prefix("hf/") {
+            normalized = rest.to_owned();
         } else {
             break;
         }
@@ -3238,41 +3914,6 @@ pub(crate) fn retained_decision_matches(items: &Value, expected: &[u8], profile:
 }
 
 fn digest(bytes: &[u8]) -> String {
-    const LARGE_THRESHOLD: usize = 32_768;
-    const LARGE_CACHE_CAP: usize = 16;
-    static LARGE_DIGEST_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::VecDeque<(Arc<[u8]>, String)>>,
-    > = std::sync::OnceLock::new();
-    if bytes.len() >= LARGE_THRESHOLD {
-        let cache = LARGE_DIGEST_CACHE.get_or_init(|| {
-            std::sync::Mutex::new(std::collections::VecDeque::with_capacity(LARGE_CACHE_CAP))
-        });
-        {
-            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, sha)) = guard
-                .iter()
-                .rev()
-                .find(|(b, _)| b.len() == bytes.len() && b.as_ref() == bytes)
-            {
-                return sha.clone();
-            }
-        }
-        let sha = hex::encode(Sha256::digest(bytes));
-        {
-            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard
-                .iter()
-                .rev()
-                .any(|(b, _)| b.len() == bytes.len() && b.as_ref() == bytes)
-            {
-                if guard.len() >= LARGE_CACHE_CAP {
-                    guard.pop_front();
-                }
-                guard.push_back((Arc::from(bytes), sha.clone()));
-            }
-        }
-        return sha;
-    }
     hex::encode(Sha256::digest(bytes))
 }
 fn encoded<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Failure> {
