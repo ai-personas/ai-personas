@@ -741,7 +741,7 @@ impl Palette {
     pub fn border_for(&self, color: Color32) -> Color32 {
         let ink = self.ink(color);
         self.border
-            .lerp_to_gamma(ink, if self.dark { 0.42_f32 } else { 0.34_f32 })
+            .lerp_to_gamma(ink, if self.dark { 0.42_f32 } else { 0.56_f32 })
     }
 
     /// Resting card / folio elevation shadow (subtle ambient lift on hardware GL in Dark mode,

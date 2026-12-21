@@ -187,7 +187,11 @@ pub(super) fn paint_bipolar_tension_track(
         egui::pos2(x1, cy + 3.0_f32),
     );
     let trough_fill = p.plinth;
-    let trough_edge = p.border.gamma_multiply(if dark { 0.85_f32 } else { 0.95_f32 });
+    let trough_edge = if dark {
+        p.border.gamma_multiply(0.85_f32)
+    } else {
+        p.border.lerp_to_gamma(p.muted, 0.62_f32)
+    };
     painter.rect_filled(trough, 3.0_f32, trough_fill);
     painter.rect_stroke(
         trough,
@@ -196,7 +200,11 @@ pub(super) fn paint_bipolar_tension_track(
         egui::StrokeKind::Inside,
     );
 
-    let tick_col = p.border.gamma_multiply(if dark { 0.72_f32 } else { 0.85_f32 });
+    let tick_col = if dark {
+        p.border.gamma_multiply(0.72_f32)
+    } else {
+        p.border.lerp_to_gamma(p.muted, 0.62_f32)
+    };
     for &(tick_v, half_h) in &[
         (-1.0_f64, 4.2_f32),
         (-0.5_f64, 2.4_f32),
@@ -350,7 +358,7 @@ fn tension_heat_colors(
         if dark {
             0.34_f32 + 0.42_f32 * t
         } else {
-            0.32_f32 + 0.40_f32 * t
+            0.52_f32 + 0.40_f32 * t
         },
     );
     let text = p.ink_on(p.text, fill);
@@ -493,7 +501,7 @@ pub(super) fn paint_tension_matrix_panel(
         let plate_border = if dark {
             p.border.gamma_multiply(0.88_f32)
         } else {
-            p.border.lerp_to_gamma(p.muted, 0.24_f32)
+            p.border.lerp_to_gamma(p.muted, 0.60_f32)
         };
 
         let find_pair = |idx_a: usize, idx_b: usize| -> Option<&PairTension> {
@@ -677,8 +685,10 @@ pub(super) fn paint_tension_matrix_panel(
                                     if diag_hov { 1.15_f32 } else { 0.75_f32 },
                                     if diag_hov {
                                         diag_ink.gamma_multiply(0.75_f32)
-                                    } else {
+                                    } else if dark {
                                         p.border.gamma_multiply(0.55_f32)
+                                    } else {
+                                        p.border.lerp_to_gamma(p.muted, 0.62_f32)
                                     },
                                 ),
                                 egui::StrokeKind::Inside,
@@ -723,7 +733,16 @@ pub(super) fn paint_tension_matrix_panel(
                                 let (f, b, t) = tension_heat_colors(l1, dial_well, p, dark);
                                 (f, b, t, format!("{l1:.2}"))
                             }
-                            None => (dial_well, p.border, p.ink_on(p.muted, dial_well), "—".to_owned()),
+                            None => (
+                                dial_well,
+                                if dark {
+                                    p.border
+                                } else {
+                                    p.border.lerp_to_gamma(p.muted, 0.62_f32)
+                                },
+                                p.ink_on(p.muted, dial_well),
+                                "—".to_owned(),
+                            ),
                         };
                         let is_selected = active_pair_indices == Some(key_pair);
                         let is_hovered = hovered_pair == Some(key_pair);

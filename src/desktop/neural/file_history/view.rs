@@ -1724,9 +1724,11 @@ fn toolbar_stat_pill(ui: &mut Ui, text: &str, tint: Color32, p: theme::Palette, 
     let bg = p
         .panel
         .lerp_to_gamma(tint, if dark { 0.20_f32 } else { 0.14_f32 });
-    let border = p
-        .border
-        .lerp_to_gamma(tint, if dark { 0.42_f32 } else { 0.34_f32 });
+    let border = if dark {
+        p.border.lerp_to_gamma(tint, 0.42_f32)
+    } else {
+        p.border_for(tint)
+    };
     let ink = p.ink_on(tint, bg);
     let galley =
         ui.painter()
@@ -2296,16 +2298,18 @@ fn show_comparison_content(
                             .desired_width(132.0_f32),
                     );
                     if allow_shortcuts
-                        && !panel.query.is_empty()
-                        && (find_resp.has_focus()
-                            || find_resp.lost_focus()
-                            || !ui.ctx().wants_keyboard_input())
+                        && (find_resp.lost_focus()
+                            || (!panel.query.is_empty()
+                                && (find_resp.has_focus()
+                                    || !ui.ctx().wants_keyboard_input())))
                         && ui
                             .ctx()
                             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                     {
-                        panel.query.clear();
-                        panel.view.set_query(String::new());
+                        if !panel.query.is_empty() {
+                            panel.query.clear();
+                            panel.view.set_query(String::new());
+                        }
                         ui.ctx().request_repaint();
                     }
                     if find_resp.changed() {

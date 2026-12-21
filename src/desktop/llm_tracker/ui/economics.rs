@@ -4,11 +4,11 @@ use super::{
     charts::{paint_sparkline, SparklineSpec},
     compact_tokens,
     fmt::{
-        badge, billed_spend_tag, billing_color, clip_str, colab_cu_balance_tone,
-        colab_live_status_badge, colab_unprobed_status_badge, fmt_billed_usd,
-        fmt_market_equiv_usd, fmt_raw_bytes_summary, fmt_tok_s, fmt_tokens_with_unknown,
-        fmt_usd_compact_delta, frameless_link, legend_dot, plural, responsive_grid_4,
-        responsive_two_col, responsive_two_col_mut, show_instrument_card, show_section_card,
+        badge, billing_color, clip_str, colab_cu_balance_tone, colab_live_status_badge,
+        colab_unprobed_status_badge, fmt_billed_usd, fmt_market_equiv_usd, fmt_raw_bytes_summary,
+        fmt_row_billed, fmt_tok_s, fmt_tokens_with_unknown, fmt_usd_compact_delta, frameless_link,
+        legend_dot, plural, responsive_grid_4, responsive_two_col, responsive_two_col_mut,
+        show_instrument_card, show_section_card,
     },
     fmt_duration_ms, fmt_int, fmt_usd, fmt_usd_rate, fmt_usd_short,
 };
@@ -326,7 +326,7 @@ fn show_economics_verdict_ribbon(
             fmt_billed_usd(r.total.actual_billed_usd, r.total.unreported_cost_calls)
         ));
     } else if colab_active {
-        spend_parts.push("No direct USD API calls".to_owned());
+        spend_parts.push("No direct USD".to_owned());
     }
     if cs.total_net_cash_usd > 0.0001 {
         spend_parts.push(format!("{} cloud cash", fmt_usd(cs.total_net_cash_usd)));
@@ -1128,15 +1128,14 @@ fn show_econ_overview_pillar(
                                         .color(p.text),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let billed_tag =
-                                        billed_spend_tag(&acct.metrics, "Est. API", "Billed");
                                     mono_label(
                                         ui,
                                         format!(
-                                            "{billed_tag} {} · Market {}",
-                                            fmt_billed_usd(
-                                                acct.metrics.actual_billed_usd,
-                                                acct.metrics.unreported_cost_calls,
+                                            "{} · Market {}",
+                                            fmt_row_billed(
+                                                &acct.metrics,
+                                                Some(acct.billing_mode),
+                                                "Est. API",
                                             ),
                                             fmt_market_equiv_usd(
                                                 acct.metrics.market_equiv_usd,
@@ -1162,8 +1161,33 @@ fn show_econ_overview_pillar(
                             });
                         }
                         BillingMode::ColabCompute => {
+                            let is_free_plan =
+                                acct.verified_monthly_usd.is_some_and(|m| m <= 0.0);
+                            let cu_cost_tag = if is_free_plan {
+                                "$0 Free".to_owned()
+                            } else if acct.verified_monthly_usd.is_none()
+                                && acct.colab_estimated_cu_cost_usd <= 0.0001
+                            {
+                                "plan unknown".to_owned()
+                            } else {
+                                format!(
+                                    "~{} est.",
+                                    fmt_usd_short(acct.colab_estimated_cu_cost_usd)
+                                )
+                            };
+                            let summary_text = format!(
+                                "No direct USD · ~{:.2} CU ({cu_cost_tag}) | Est. API equiv. {}",
+                                acct.colab_estimated_cu_burned,
+                                fmt_market_equiv_usd(
+                                    acct.metrics.market_equiv_usd,
+                                    acct.metrics.total_tokens,
+                                    acct.metrics.unreported_token_calls,
+                                ),
+                            );
+                            let summary_col = p.ink_on(p.blue, p.panel);
+                            let mut summary_wrapped = false;
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
                                 if let Some(plan_lbl) = &acct.verified_plan_label {
                                     let plan_text = match acct.verified_monthly_usd {
                                         Some(m) if m > 0.0 => {
@@ -1186,8 +1210,6 @@ fn show_econ_overview_pillar(
                                         Some(inc) => format!("{rem_cu:.1} / {inc:.0} CU left"),
                                         None => format!("{rem_cu:.1} CU left"),
                                     };
-                                    let is_free_plan =
-                                        acct.verified_monthly_usd.is_some_and(|m| m <= 0.0);
                                     badge(
                                         ui,
                                         &cu_lbl,
@@ -1207,36 +1229,37 @@ fn show_econ_overview_pillar(
                                 if ui.small_button("View Colab Runtimes →").clicked() {
                                     ctrl.econ_tab = EconomicsSubTab::CloudCredits;
                                 }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let is_free_plan =
-                                        acct.verified_monthly_usd.is_some_and(|m| m <= 0.0);
-                                    let cu_cost_tag = if is_free_plan {
-                                        "$0 Free".to_owned()
-                                    } else if acct.verified_monthly_usd.is_none()
-                                        && acct.colab_estimated_cu_cost_usd <= 0.0001
-                                    {
-                                        "plan unknown".to_owned()
-                                    } else {
-                                        format!(
-                                            "~{} est.",
-                                            fmt_usd_short(acct.colab_estimated_cu_cost_usd)
-                                        )
-                                    };
-                                    mono_label(
-                                        ui,
-                                        format!(
-                                            "No direct USD API calls · ~{:.2} CU Colab ({cu_cost_tag}) | Est. API equiv. {}",
-                                            acct.colab_estimated_cu_burned,
-                                            fmt_market_equiv_usd(
-                                                acct.metrics.market_equiv_usd,
-                                                acct.metrics.total_tokens,
-                                                acct.metrics.unreported_token_calls,
-                                            ),
-                                        ),
-                                        p.ink_on(p.blue, p.panel),
-                                    );
-                                });
+                                let summary_w = egui::WidgetText::from(
+                                    RichText::new(&summary_text).monospace().size(11.0),
+                                )
+                                .into_galley(
+                                    ui,
+                                    Some(egui::TextWrapMode::Extend),
+                                    f32::INFINITY,
+                                    egui::FontSelection::Default,
+                                )
+                                .size()
+                                .x;
+                                if summary_w + 8.0 <= ui.available_size_before_wrap().x {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        mono_label(ui, summary_text.as_str(), summary_col);
+                                    });
+                                } else {
+                                    summary_wrapped = true;
+                                }
                             });
+                            if summary_wrapped {
+                                ui.add_space(3.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(summary_text)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(summary_col),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                             if let (Some(src), Some(ts)) =
                                 (&acct.verified_source, acct.verified_at_unix)
                             {
@@ -2776,7 +2799,7 @@ fn show_econ_cloud_pillar(
                                 ),
                                 (
                                     "HYPOTHETICAL API PRICE",
-                                    format!("~{}", fmt_usd(u.hypothetical_api_usd)),
+                                    fmt_market_equiv_usd(u.hypothetical_api_usd, u.total_tokens, 0),
                                     if u.models_observed.is_empty() {
                                         "No calls matched this deployment yet".to_owned()
                                     } else {

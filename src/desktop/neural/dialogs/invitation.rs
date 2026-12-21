@@ -291,7 +291,11 @@ pub(super) fn persona_select_chip(
         } else {
             p.muted_subtle()
         };
-        let dot_col = p.ink_on(avail.dot_color(p), fill).gamma_multiply(0.85_f32);
+        let dot_col = if dark {
+            p.ink_on(avail.dot_color(p), fill).gamma_multiply(0.85_f32)
+        } else {
+            p.ink_on(avail.dot_color(p), fill)
+        };
 
         if ui.is_rect_visible(rect) {
             ui.painter()
@@ -339,10 +343,15 @@ pub(super) fn persona_select_chip(
                     p.ink_on(hue, fill),
                 );
             } else {
+                let resting_circle = if dark {
+                    p.border
+                } else {
+                    p.border.lerp_to_gamma(p.muted, 0.55_f32)
+                };
                 ui.painter().circle_stroke(
                     ind_rect.center(),
                     4.2_f32,
-                    Stroke::new(1.0_f32, if hovered { p.muted } else { p.border }),
+                    Stroke::new(1.0_f32, if hovered { p.muted } else { resting_circle }),
                 );
             }
         }
@@ -1107,7 +1116,11 @@ pub(super) fn show_body(
             "Invitations are saved to the activity. Run the workspace to follow all eligible work.",
         )
     };
-    let primary_tone = is_social.then_some(Color32::from_rgb(66, 154, 124));
+    let primary_tone = is_social.then_some(if ui.visuals().dark_mode {
+        Color32::from_rgb(66, 154, 124)
+    } else {
+        Color32::from_rgb(26, 112, 86)
+    });
     let eligible = !sources.picker.busy()
         && !roster.selected.is_empty()
         && (is_social || !brief.trim().is_empty());

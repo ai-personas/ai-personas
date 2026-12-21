@@ -51,7 +51,7 @@ impl<'a> Draft<'a> {
 
     fn body(&self, ui: &mut Ui, height: f32) {
         let font = egui::FontId::proportional(14.0_f32);
-        let line_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
+        let line_height = ui.fonts_mut(|fonts| fonts.row_height(&font)).max(1.0_f32);
         let visible_height = (height / line_height).floor().max(1.0_f32) * line_height;
         let pane = ui.make_persistent_id(("draft-reading", self.id));
         let selection = egui::Id::new("selected-public-reply-text");

@@ -25,7 +25,8 @@ pub struct Close {
     pub evidence: Vec<String>,
 }
 
-/// Exact 10 canonical development lifecycle states (`README.md:413`).
+/// Canonical development lifecycle states (`README.md:413`), plus `Uncertain`
+/// for inconclusive follow-ups and retained historical records.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Disposition {
@@ -39,6 +40,7 @@ pub enum Disposition {
     Regressed,
     Rejected,
     ClosedNoChange,
+    Uncertain,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]

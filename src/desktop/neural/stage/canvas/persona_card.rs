@@ -229,10 +229,15 @@ fn paint_quiet_hallway_divider(ui: &mut Ui, width: f32, p: theme::Palette, dark:
     }
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
     let cy = rect.center().y;
+    let label_col = if dark {
+        p.muted.gamma_multiply(0.72_f32)
+    } else {
+        p.muted
+    };
     let galley = WidgetText::from(
         design::mono_bold("QUIET HALLWAY", 8.8_f32)
             .extra_letter_spacing(1.0_f32)
-            .color(p.muted.gamma_multiply(if dark { 0.72_f32 } else { 0.80_f32 })),
+            .color(label_col),
     )
     .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
     let gsz = galley.size();
@@ -240,7 +245,7 @@ fn paint_quiet_hallway_divider(ui: &mut Ui, width: f32, p: theme::Palette, dark:
     painter.galley(
         pos2(label_x, cy - gsz.y * 0.5_f32),
         galley,
-        p.muted.gamma_multiply(if dark { 0.72_f32 } else { 0.80_f32 }),
+        label_col,
     );
     let rule_x0 = label_x + gsz.x + 8.0_f32;
     if rule_x0 + 8.0_f32 < rect.right() {
@@ -314,12 +319,14 @@ pub(super) fn paint_personas_column<'a>(
                 .cmp(&a_auth)
                 .then_with(|| (b_revs > 0).cmp(&(a_revs > 0)))
                 .then_with(|| persona_wing_tier(a).cmp(&persona_wing_tier(b)))
+                .then_with(|| (b.epoch > 0).cmp(&(a.epoch > 0)))
                 .then_with(|| b_revs.cmp(&a_revs))
                 .then_with(|| b.turn.cmp(&a.turn))
                 .then_with(|| a.label.cmp(&b.label));
         }
         persona_wing_tier(a)
             .cmp(&persona_wing_tier(b))
+            .then_with(|| (b.epoch > 0).cmp(&(a.epoch > 0)))
             .then_with(|| b.turn.cmp(&a.turn))
             .then_with(|| b.last_created.unwrap_or(0).cmp(&a.last_created.unwrap_or(0)))
             .then_with(|| a.label.cmp(&b.label))
@@ -456,6 +463,11 @@ pub(super) fn paint_personas_column<'a>(
 
     ui.ctx()
         .data_mut(|d| d.insert_temp(overflow_mem_id, scroll_out.content_size.y));
+    if !in_delta_rail
+        && (scroll_out.content_size.y > col_rect.height() + 2.0_f32) != reserve_footer
+    {
+        ui.ctx().request_repaint();
+    }
 
     let (hidden_above, hidden_below, hidden_below_names) = scroll_out.inner;
     let max_offset = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0_f32);
@@ -496,7 +508,11 @@ pub(super) fn paint_personas_column<'a>(
 }
 
 fn paint_col_edge_fade(ui: &Ui, clip_rect: Rect, is_top: bool, canvas_bg: Color32) {
-    if clip_rect.width() < 80.0_f32 || clip_rect.height() < 48.0_f32 {
+    if !clip_rect.is_finite()
+        || !clip_rect.is_positive()
+        || clip_rect.width() < 80.0_f32
+        || clip_rect.height() < 48.0_f32
+    {
         return;
     }
     let fade_h = 12.0_f32;
@@ -1183,11 +1199,28 @@ fn paint_dashed_rect_border(
     gap_len: f32,
 ) {
     let step = (dash_len + gap_len).max(2.0_f32);
+    let inset = if rect.height() < 52.0_f32 {
+        5.0_f32
+    } else {
+        8.0_f32
+    };
     let edges: [(Pos2, Pos2); 4] = [
-        (pos2(rect.left() + 8.0_f32, rect.top() + 0.5_f32), pos2(rect.right() - 8.0_f32, rect.top() + 0.5_f32)),
-        (pos2(rect.right() - 0.5_f32, rect.top() + 8.0_f32), pos2(rect.right() - 0.5_f32, rect.bottom() - 8.0_f32)),
-        (pos2(rect.right() - 8.0_f32, rect.bottom() - 0.5_f32), pos2(rect.left() + 8.0_f32, rect.bottom() - 0.5_f32)),
-        (pos2(rect.left() + 0.5_f32, rect.bottom() - 8.0_f32), pos2(rect.left() + 0.5_f32, rect.top() + 8.0_f32)),
+        (
+            pos2(rect.left() + inset, rect.top() + 0.5_f32),
+            pos2(rect.right() - inset, rect.top() + 0.5_f32),
+        ),
+        (
+            pos2(rect.right() - 0.5_f32, rect.top() + inset),
+            pos2(rect.right() - 0.5_f32, rect.bottom() - inset),
+        ),
+        (
+            pos2(rect.right() - inset, rect.bottom() - 0.5_f32),
+            pos2(rect.left() + inset, rect.bottom() - 0.5_f32),
+        ),
+        (
+            pos2(rect.left() + 0.5_f32, rect.bottom() - inset),
+            pos2(rect.left() + 0.5_f32, rect.top() + inset),
+        ),
     ];
     for (a, b) in edges {
         let delta = b - a;
@@ -1409,13 +1442,16 @@ fn paint_persona_card(
     } else if is_weighing_invite {
         p.amber
     } else if is_paused_calm {
-        // Muted rose/amber ONLY on the compact `|| Paused` status badge
-        p.amber.lerp_to_gamma(CORAL_ISSUE, 0.42_f32)
+        // Calm warm amber ONLY on the compact `|| Paused` status badge
+        p.amber
     } else if is_live_in_card {
-        if is_tool_acting {
-            TEAL
-        } else {
-            persona_col
+        match posture_kind {
+            LivePostureKind::ToolActing => p.teal,
+            LivePostureKind::SteppingIn => p.amber,
+            LivePostureKind::AddressingPeer => p.blue,
+            LivePostureKind::ThinkingSelf => p.purple,
+            LivePostureKind::BirthSanctum => p.purple.lerp_to_gamma(p.amber, 0.35_f32),
+            LivePostureKind::Speaking => persona_col,
         }
     } else {
         state_color(display_state, p)
@@ -1452,12 +1488,16 @@ fn paint_persona_card(
                 p.panel.lerp_to_gamma(persona_col, amt)
             }
             LivePostureKind::AddressingPeer => {
-                let dual = persona_col.lerp_to_gamma(peer_target_hue.unwrap_or(persona_col), 0.38_f32);
-                p.panel.lerp_to_gamma(dual, if dark { 0.095_f32 } else { 0.055_f32 })
+                let peer_col = peer_target_hue.unwrap_or(p.blue);
+                p.panel.lerp_to_gamma(
+                    if dark { peer_col } else { p.ink(peer_col) },
+                    if dark { 0.085_f32 } else { 0.042_f32 },
+                )
             }
             LivePostureKind::SteppingIn => {
-                let thresh = persona_col.lerp_to_gamma(p.amber, 0.48_f32);
-                p.panel.lerp_to_gamma(thresh, if dark { 0.090_f32 } else { 0.055_f32 })
+                // Pure warm amber/brass wash (never sRGB-averaged with cool persona hues!)
+                p.panel
+                    .lerp_to_gamma(p.amber, if dark { 0.095_f32 } else { 0.055_f32 })
             }
             LivePostureKind::ThinkingSelf | LivePostureKind::BirthSanctum => {
                 let amt = if dark { 0.065_f32 + 0.020_f32 * live_breath } else { 0.038_f32 + 0.012_f32 * live_breath };
@@ -1501,12 +1541,15 @@ fn paint_persona_card(
                 Stroke::new(1.4_f32, p.ink_on(persona_col, fill).gamma_multiply(0.88_f32))
             }
             LivePostureKind::AddressingPeer => {
-                let dual = persona_col.lerp_to_gamma(peer_target_hue.unwrap_or(persona_col), 0.45_f32);
-                Stroke::new(1.3_f32, p.ink_on(dual, fill).gamma_multiply(0.82_f32))
+                let accent = peer_target_hue.unwrap_or(p.blue);
+                Stroke::new(1.3_f32, p.ink_on(accent, fill).gamma_multiply(0.84_f32))
             }
             LivePostureKind::SteppingIn => {
-                let thresh = persona_col.lerp_to_gamma(p.amber, 0.52_f32);
-                Stroke::new(1.25_f32, p.ink_on(thresh, fill).gamma_multiply(0.80_f32))
+                // Dashed golden doorway perimeter painted cleanly after Frame below
+                Stroke::new(
+                    0.6_f32,
+                    p.amber.gamma_multiply(if dark { 0.28_f32 } else { 0.22_f32 }),
+                )
             }
             LivePostureKind::ThinkingSelf | LivePostureKind::BirthSanctum => {
                 let b = 0.48_f32 + 0.30_f32 * live_breath;
@@ -1764,14 +1807,12 @@ fn paint_persona_card(
 
                             // Row 2: 2-line word-wrapped Live Utterance Well (4 cognitive postures) OR rejection reason OR humanized "Doing Now"
                             if let Some(ref utterance) = live_utterance {
-                                if in_social_room {
+                                if in_social_room
+                                    && !matches!(utterance, LiveUtterance::AddressingPeer { .. })
+                                {
                                     if let Some(ref note) = room_note {
-                                        social_footer_override = Some(match room_target_label {
-                                            Some(to_lbl) => {
-                                                format!("To {to_lbl} · {}", clip_words(note, 88))
-                                            }
-                                            None => format!("Latest · {}", clip_words(note, 96)),
-                                        });
+                                        social_footer_override =
+                                            Some(format!("Prior · {}", clip_words(note, 96)));
                                     }
                                 }
                                 paint_live_utterance_well(
@@ -2016,7 +2057,8 @@ fn paint_persona_card(
                         Some(LiveUtterance::AddressingPeer { peer_label, .. }) => {
                             Some(format!("↗ To {}", clip_words(peer_label, 18)))
                         }
-                        _ => flow_p.and_then(|fp| match fp.last_passed_to.as_ref()? {
+                        Some(_) => None,
+                        None => flow_p.and_then(|fp| match fp.last_passed_to.as_ref()? {
                             RelayTarget::Peer(peer_id) => {
                                 Some(format!("→ {}", clip_words(view.model.label(peer_id), 18)))
                             }
@@ -2049,6 +2091,24 @@ fn paint_persona_card(
                 ui.painter(),
                 card_rect,
                 Stroke::new(1.15_f32, p.ink_on(birth_hue, fill).gamma_multiply(0.85_f32)),
+                6.0_f32,
+                4.0_f32,
+            );
+        } else if is_live_in_card
+            && posture_kind == LivePostureKind::SteppingIn
+            && !selected
+            && !hovered
+            && !is_critical_alert
+        {
+            // Stepping-in doorway posture: crisp dashed golden border matching the Octagonal Table doorway
+            paint_dashed_rect_border(
+                ui.painter(),
+                card_rect,
+                Stroke::new(
+                    1.3_f32,
+                    p.ink_on(p.amber, fill)
+                        .gamma_multiply(if dark { 0.88_f32 } else { 0.86_f32 }),
+                ),
                 6.0_f32,
                 4.0_f32,
             );
@@ -2095,9 +2155,7 @@ fn paint_persona_card(
                     } else if is_live_in_card {
                         match posture_kind {
                             LivePostureKind::ToolActing => p.ink_on(TEAL, fill),
-                            LivePostureKind::SteppingIn => {
-                                p.ink_on(persona_col.lerp_to_gamma(p.amber, 0.45_f32), fill)
-                            }
+                            LivePostureKind::SteppingIn => p.ink_on(p.amber, fill),
                             LivePostureKind::Speaking => p.ink_on(persona_col, fill),
                             _ => p.ink_on(persona_col, fill).gamma_multiply(0.68_f32 + 0.30_f32 * live_breath),
                         }
@@ -2126,10 +2184,8 @@ fn paint_persona_card(
         } else if is_live_in_card {
             match posture_kind {
                 LivePostureKind::ToolActing => Some(TEAL),
-                LivePostureKind::SteppingIn => Some(persona_col.lerp_to_gamma(p.amber, 0.50_f32)),
-                LivePostureKind::AddressingPeer => {
-                    Some(persona_col.lerp_to_gamma(peer_target_hue.unwrap_or(persona_col), 0.45_f32))
-                }
+                LivePostureKind::SteppingIn => Some(p.amber),
+                LivePostureKind::AddressingPeer => Some(peer_target_hue.unwrap_or(p.blue)),
                 _ => Some(persona_col),
             }
         } else {
@@ -2533,13 +2589,17 @@ fn paint_horological_medallion(
     }
 
     // 2. Miniature 12-axis live compass bezel ticks around the circular medallion
+    // (skip solid outer ring when unborn `epoch == 0` so `design::persona_medallion`'s
+    // dashed birth curtain bezel remains crisp and unobstructed!)
     let bezel_r = sigil_sz * 0.5_f32 + 1.8_f32;
-    let bezel_col = if is_live || selected {
-        p.ink(aura_hue).gamma_multiply(if dark { 0.48_f32 } else { 0.42_f32 })
-    } else {
-        p.hairline.lerp_to_gamma(p.ink(persona_col), 0.28_f32)
-    };
-    painter.circle_stroke(center, bezel_r, Stroke::new(0.75_f32, bezel_col));
+    if person.epoch > 0 {
+        let bezel_col = if is_live || selected {
+            p.ink(aura_hue).gamma_multiply(if dark { 0.48_f32 } else { 0.42_f32 })
+        } else {
+            p.hairline.lerp_to_gamma(p.ink(persona_col), 0.28_f32)
+        };
+        painter.circle_stroke(center, bezel_r, Stroke::new(0.75_f32, bezel_col));
+    }
 
     let dirs = radar::radar_dirs_12();
     let live_vals = &person.radar_live;
@@ -2607,7 +2667,21 @@ fn paint_live_utterance_well(
     dark: bool,
 ) {
     let w = max_w.max(60.0_f32);
-    let h = if tight_vertical { 34.0_f32 } else { 40.0_f32 };
+    let is_italic_well = matches!(
+        utterance,
+        LiveUtterance::ThinkingSelf { .. } | LiveUtterance::BirthSanctum { .. }
+    );
+    let h = if tight_vertical {
+        if is_italic_well {
+            38.0_f32
+        } else {
+            34.0_f32
+        }
+    } else if is_italic_well {
+        42.0_f32
+    } else {
+        40.0_f32
+    };
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
@@ -2620,6 +2694,7 @@ fn paint_live_utterance_well(
     };
     let clip = ui.clip_rect().intersect(rect);
     let painter = ui.painter().with_clip_rect(clip);
+    let italic_sz = if tight_vertical { 12.8_f32 } else { 14.5_f32 };
 
     match utterance {
         LiveUtterance::ThinkingSelf { text } => {
@@ -2628,14 +2703,16 @@ fn paint_live_utterance_well(
             let well_fill = p
                 .plinth
                 .lerp_to_gamma(amethyst, if dark { 0.10_f32 } else { 0.055_f32 });
-            let inner_border = p
-                .ink_on(amethyst, well_fill)
-                .gamma_multiply(0.18_f32 + 0.16_f32 * breath);
+            let inner_border = p.ink_on(amethyst, well_fill).gamma_multiply(if dark {
+                0.18_f32 + 0.16_f32 * breath
+            } else {
+                0.38_f32 + 0.16_f32 * breath
+            });
             painter.rect(
                 rect,
                 CornerRadius::same(6),
                 well_fill,
-                Stroke::new(0.75_f32, inner_border),
+                Stroke::new(if dark { 0.75_f32 } else { 0.85_f32 }, inner_border),
                 StrokeKind::Inside,
             );
 
@@ -2682,7 +2759,7 @@ fn paint_live_utterance_well(
                 .text
                 .lerp_to_gamma(p.purple, if dark { 0.22_f32 } else { 0.16_f32 })
                 .gamma_multiply(if dark { 0.88_f32 } else { 0.90_f32 });
-            let font_id = design::display_italic_font_for(&snippet, 14.5_f32);
+            let font_id = design::display_italic_font_for(&snippet, italic_sz);
             let mut job = egui::text::LayoutJob::default();
             job.wrap.max_width = text_max_w;
             job.wrap.max_rows = 2;
@@ -2696,7 +2773,7 @@ fn paint_live_utterance_well(
                 },
             );
             let galley = painter.layout_job(job);
-            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 3.0_f32);
+            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 2.0_f32);
             painter.galley(pos2(text_x, gy), galley, text_col);
         }
         LiveUtterance::BirthSanctum { text } => {
@@ -2721,7 +2798,7 @@ fn paint_live_utterance_well(
                 .map(|t| tail_clean_words(t, root, char_budget))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Forging 18→12 character compass M0…".to_owned());
-            let font_id = design::display_italic_font_for(&body, 14.5_f32);
+            let font_id = design::display_italic_font_for(&body, italic_sz);
             let text_col = p.text.lerp_to_gamma(birth_hue, 0.18_f32);
             let mut job = egui::text::LayoutJob::default();
             job.wrap.max_width = text_max_w;
@@ -2736,29 +2813,44 @@ fn paint_live_utterance_well(
                 },
             );
             let galley = painter.layout_job(job);
-            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 3.0_f32);
+            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 2.0_f32);
             painter.galley(pos2(text_x, gy), galley, text_col);
         }
         LiveUtterance::SteppingIn { text } => {
-            let thresh = persona_col.lerp_to_gamma(p.amber, 0.50_f32);
-            let well_fill = p
-                .panel
-                .lerp_to_gamma(thresh, if dark { 0.13_f32 } else { 0.075_f32 });
-            painter.rect(
+            // Crisp warm amber/brass doorway well (never muddy sRGB-average with cool persona hues!)
+            let well_fill = if dark {
+                p.panel.lerp_to_gamma(p.amber, 0.14_f32)
+            } else {
+                p.field.lerp_to_gamma(p.amber, 0.11_f32)
+            };
+            let amber_ink = p.ink_on(p.amber, well_fill);
+            painter.rect_filled(rect, CornerRadius::same(6), well_fill);
+            paint_dashed_rect_border(
+                &painter,
                 rect,
-                CornerRadius::same(6),
-                well_fill,
-                Stroke::new(0.8_f32, p.ink_on(thresh, well_fill).gamma_multiply(0.42_f32)),
-                StrokeKind::Inside,
+                Stroke::new(
+                    1.05_f32,
+                    amber_ink.gamma_multiply(if dark { 0.80_f32 } else { 0.86_f32 }),
+                ),
+                5.0_f32,
+                3.5_f32,
             );
-            let text_x = rect.left() + 8.0_f32;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(rect.left() + 2.5_f32, rect.top() + 4.0_f32),
+                    pos2(rect.left() + 4.6_f32, rect.bottom() - 4.0_f32),
+                ),
+                CornerRadius::same(1),
+                amber_ink,
+            );
+            let text_x = rect.left() + 9.5_f32;
             let text_max_w = (rect.right() - 7.0_f32 - text_x).max(24.0_f32);
             let char_budget = (((text_max_w / 6.4_f32).floor() as usize).clamp(20, 72)) * 2;
             let body = text
                 .map(|t| tail_clean_words(t, root, char_budget))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Weighing invitation and stepping into the room…".to_owned());
-            let caret_col = stream::phosphor_caret_color(thresh, time, p);
+            let caret_col = stream::phosphor_caret_color(p.amber, time, p);
             let mut job = egui::text::LayoutJob::default();
             job.wrap.max_width = text_max_w;
             job.wrap.max_rows = 2;
@@ -2781,7 +2873,7 @@ fn paint_live_utterance_well(
                 },
             );
             let galley = painter.layout_job(job);
-            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 3.0_f32);
+            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 2.5_f32);
             painter.galley(pos2(text_x, gy), galley, p.text);
         }
         LiveUtterance::AddressingPeer {
@@ -2789,24 +2881,33 @@ fn paint_live_utterance_well(
             peer_label,
             peer_hue,
         } => {
-            let dual = persona_col.lerp_to_gamma(*peer_hue, 0.42_f32);
-            let well_fill = p
-                .panel
-                .lerp_to_gamma(dual, if dark { 0.13_f32 } else { 0.075_f32 });
-            let border_col = p.ink_on(*peer_hue, well_fill).gamma_multiply(0.58_f32);
+            let well_fill = if dark {
+                p.panel.lerp_to_gamma(*peer_hue, 0.14_f32)
+            } else {
+                p.field.lerp_to_gamma(p.ink(*peer_hue), 0.10_f32)
+            };
+            let peer_ink = p.ink_on(*peer_hue, well_fill);
+            let border_col = peer_ink.gamma_multiply(if dark { 0.65_f32 } else { 0.82_f32 });
             painter.rect(
                 rect,
                 CornerRadius::same(6),
                 well_fill,
-                Stroke::new(0.85_f32, border_col),
+                Stroke::new(if dark { 0.9_f32 } else { 1.0_f32 }, border_col),
                 StrokeKind::Inside,
             );
-            let text_x = rect.left() + 8.0_f32;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(rect.left() + 2.5_f32, rect.top() + 4.0_f32),
+                    pos2(rect.left() + 4.6_f32, rect.bottom() - 4.0_f32),
+                ),
+                CornerRadius::same(1),
+                peer_ink,
+            );
+            let text_x = rect.left() + 9.5_f32;
             let text_max_w = (rect.right() - 7.0_f32 - text_x).max(24.0_f32);
             let char_budget = (((text_max_w / 6.5_f32).floor() as usize).clamp(18, 68)) * 2;
             let snippet = tail_clean_words(text, root, char_budget);
             let ivory = if dark { Color32::from_rgb(248, 244, 234) } else { p.text };
-            let peer_ink = p.ink_on(*peer_hue, well_fill);
             let caret_col = stream::phosphor_caret_color(*peer_hue, time, p);
 
             let mut job = egui::text::LayoutJob::default();
@@ -2840,27 +2941,34 @@ fn paint_live_utterance_well(
                 },
             );
             let galley = painter.layout_job(job);
-            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 3.0_f32);
+            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 2.5_f32);
             painter.galley(pos2(text_x, gy), galley, ivory);
         }
         LiveUtterance::Speaking { text, to_you } => {
-            let speech_hue = if *to_you {
-                persona_col.lerp_to_gamma(p.amber, 0.25_f32)
+            let speech_hue = if *to_you { p.amber } else { persona_col };
+            let well_fill = if dark {
+                p.panel.lerp_to_gamma(speech_hue, 0.14_f32)
             } else {
-                persona_col
+                p.field.lerp_to_gamma(p.ink(speech_hue), 0.10_f32)
             };
-            let well_fill = p
-                .panel
-                .lerp_to_gamma(speech_hue, if dark { 0.14_f32 } else { 0.08_f32 });
-            let border_col = p.ink_on(speech_hue, well_fill).gamma_multiply(0.65_f32);
+            let speech_ink = p.ink_on(speech_hue, well_fill);
+            let border_col = speech_ink.gamma_multiply(if dark { 0.68_f32 } else { 0.82_f32 });
             painter.rect(
                 rect,
                 CornerRadius::same(6),
                 well_fill,
-                Stroke::new(0.9_f32, border_col),
+                Stroke::new(if dark { 0.9_f32 } else { 1.0_f32 }, border_col),
                 StrokeKind::Inside,
             );
-            let text_x = rect.left() + 8.0_f32;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(rect.left() + 2.5_f32, rect.top() + 4.0_f32),
+                    pos2(rect.left() + 4.6_f32, rect.bottom() - 4.0_f32),
+                ),
+                CornerRadius::same(1),
+                speech_ink,
+            );
+            let text_x = rect.left() + 9.5_f32;
             let text_max_w = (rect.right() - 7.0_f32 - text_x).max(24.0_f32);
             let char_budget = (((text_max_w / 6.5_f32).floor() as usize).clamp(20, 72)) * 2;
             let snippet = tail_clean_words(text, root, char_budget);
@@ -2889,7 +2997,7 @@ fn paint_live_utterance_well(
                 },
             );
             let galley = painter.layout_job(job);
-            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 3.0_f32);
+            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 2.5_f32);
             painter.galley(pos2(text_x, gy), galley, ivory);
         }
     }
@@ -2937,67 +3045,93 @@ fn paint_live_telemetry_bar(
 ) -> (Option<(Rect, String)>, Option<(Rect, String)>) {
     let gap = 6.0_f32;
 
-    // Priority 1: Posture / Second Heartbeat / Birth Sanctum / Tool badge (`TextWrapMode::Extend`)
-    let (primary_lbl, primary_tip, primary_tone): (Option<String>, Option<String>, Color32) =
-        if live_cmd_active {
-            (None, None, TEAL)
-        } else if is_birth_sanctum {
+    // Priority 1: Operational pill badge (Birth / 2nd Heartbeat / Tool) OR borderless contextual
+    // well eyebrow (`Speaking to room`, `Weighing invitation`, `↗ To Veritas`, `◎ Thinking to self`)
+    // so Row 3 never duplicates Row 1's status pill!
+    let (primary_lbl, primary_tip, primary_tone, primary_is_pill): (
+        Option<String>,
+        Option<String>,
+        Color32,
+        bool,
+    ) = if live_cmd_active {
+        (None, None, p.teal, false)
+    } else if is_birth_sanctum {
+        (
+            Some("Birth · Forging M0".to_owned()),
+            Some("Birth Sanctum · initializing 18→12 character compass M0".to_owned()),
+            p.purple.lerp_to_gamma(p.amber, 0.36_f32),
+            true,
+        )
+    } else if is_second_heartbeat {
+        (
+            Some("✦ 2nd Heartbeat".to_owned()),
+            person
+                .active_phase_detail
+                .clone()
+                .or_else(|| Some("Second Heartbeat character assessment / refinement".to_owned())),
+            p.purple,
+            true,
+        )
+    } else if let Some((tool_txt, tip)) =
+        active_tool_label.filter(|_| posture_kind != LivePostureKind::SteppingIn)
+    {
+        (Some(clip_words(&tool_txt, 16)), tip.or(Some(tool_txt)), p.teal, true)
+    } else {
+        match (posture_kind, utterance) {
             (
-                Some("Birth · Forging M0".to_owned()),
-                Some("Birth Sanctum · initializing 18→12 character compass M0".to_owned()),
-                p.purple.lerp_to_gamma(p.amber, 0.36_f32),
-            )
-        } else if is_second_heartbeat {
-            (
-                Some("✦ 2nd Heartbeat".to_owned()),
-                person
-                    .active_phase_detail
-                    .clone()
-                    .or_else(|| Some("Second Heartbeat character assessment / refinement".to_owned())),
+                LivePostureKind::AddressingPeer,
+                Some(LiveUtterance::AddressingPeer {
+                    peer_label,
+                    peer_hue,
+                    ..
+                }),
+            ) => (
+                Some(format!("↗ To {}", clip_words(peer_label, 12))),
+                Some(format!("Addressing {peer_label}")),
+                *peer_hue,
+                false,
+            ),
+            (LivePostureKind::Speaking, Some(LiveUtterance::Speaking { to_you: true, .. })) => (
+                Some("Speaking to you".to_owned()),
+                Some("Replying directly to you".to_owned()),
+                p.amber,
+                false,
+            ),
+            (LivePostureKind::Speaking, _) => (
+                Some("Speaking to room".to_owned()),
+                Some("Speaking in the room".to_owned()),
+                persona_col,
+                false,
+            ),
+            (LivePostureKind::SteppingIn, _) => (
+                Some("Weighing invitation".to_owned()),
+                Some("Weighing invitation and joining".to_owned()),
+                p.amber,
+                false,
+            ),
+            (LivePostureKind::ToolActing, _) => (
+                Some("Running craft tool".to_owned()),
+                person.active_phase_detail.clone(),
+                p.teal,
+                false,
+            ),
+            _ => (
+                Some("◎ Thinking to self".to_owned()),
+                person.active_phase_detail.clone(),
                 p.purple,
-            )
-        } else if let Some((tool_txt, tip)) =
-            active_tool_label.filter(|_| posture_kind != LivePostureKind::SteppingIn)
-        {
-            (Some(clip_words(&tool_txt, 16)), tip.or(Some(tool_txt)), TEAL)
-        } else {
-            match (posture_kind, utterance) {
-                (LivePostureKind::AddressingPeer, Some(LiveUtterance::AddressingPeer { peer_label, peer_hue, .. })) => (
-                    Some(format!("↗ To {}", clip_words(peer_label, 12))),
-                    Some(format!("Addressing {peer_label}")),
-                    *peer_hue,
-                ),
-                (LivePostureKind::Speaking, Some(LiveUtterance::Speaking { to_you: true, .. })) => (
-                    Some("✦ To You".to_owned()),
-                    Some("Replying directly to you".to_owned()),
-                    p.amber,
-                ),
-                (LivePostureKind::Speaking, _) => (
-                    Some("✦ Speaking".to_owned()),
-                    Some("Speaking in the room".to_owned()),
-                    persona_col,
-                ),
-                (LivePostureKind::SteppingIn, _) => (
-                    Some("✧ Stepping in".to_owned()),
-                    Some("Weighing invitation and joining".to_owned()),
-                    p.amber,
-                ),
-                (LivePostureKind::ToolActing, _) => (
-                    Some("Acting".to_owned()),
-                    person.active_phase_detail.clone(),
-                    TEAL,
-                ),
-                _ => (
-                    Some("◎ Thinking to self".to_owned()),
-                    person.active_phase_detail.clone(),
-                    p.purple,
-                ),
-            }
-        };
+                false,
+            ),
+        }
+    };
 
     let primary_g = primary_lbl.as_ref().map(|lbl| {
-        let bf = widgets::dual_wash(p, dark, primary_tone);
-        let bi = p.ink_on(primary_tone, bf);
+        let (bf, bi) = if primary_is_pill {
+            let bf = widgets::dual_wash(p, dark, primary_tone);
+            let bi = p.ink_on(primary_tone, bf);
+            (Some(bf), bi)
+        } else {
+            (None, p.ink(primary_tone))
+        };
         let g = WidgetText::from(design::mono_bold(lbl, 9.2_f32).color(bi)).into_galley(
             ui,
             Some(TextWrapMode::Extend),
@@ -3052,9 +3186,10 @@ fn paint_live_telemetry_bar(
         }
     };
 
-    let show_primary = primary_g
-        .as_ref()
-        .is_some_and(|(g, ..)| take_if_fits(&mut used, g.size().x.ceil() + 11.0_f32));
+    let show_primary = primary_g.as_ref().is_some_and(|(g, bf, _)| {
+        let pad = if bf.is_some() { 11.0_f32 } else { 2.0_f32 };
+        take_if_fits(&mut used, g.size().x.ceil() + pad)
+    });
     let show_vad = finite_vad.is_some() && take_if_fits(&mut used, 16.0_f32);
     let show_pull = compass_pull_chip
         .as_ref()
@@ -3069,20 +3204,36 @@ fn paint_live_telemetry_bar(
             if show_primary {
                 if let Some((g, bf, bi)) = primary_g {
                     let sz = g.size();
-                    let (r, _) =
-                        ui.allocate_exact_size(vec2((sz.x + 11.0_f32).ceil(), 16.0_f32), Sense::hover());
-                    ui.painter().rect_filled(r, CornerRadius::same(8), bf);
-                    ui.painter().rect_stroke(
-                        r,
-                        CornerRadius::same(8),
-                        Stroke::new(0.7_f32, bi.gamma_multiply(0.32_f32)),
-                        StrokeKind::Inside,
-                    );
-                    ui.painter().galley(
-                        pos2(r.center().x - sz.x * 0.5_f32, r.center().y - sz.y * 0.5_f32),
-                        g,
-                        bi,
-                    );
+                    let r = if let Some(fill) = bf {
+                        let (r, _) = ui.allocate_exact_size(
+                            vec2((sz.x + 11.0_f32).ceil(), 16.0_f32),
+                            Sense::hover(),
+                        );
+                        ui.painter().rect_filled(r, CornerRadius::same(8), fill);
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(8),
+                            Stroke::new(0.7_f32, bi.gamma_multiply(0.32_f32)),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().galley(
+                            pos2(r.center().x - sz.x * 0.5_f32, r.center().y - sz.y * 0.5_f32),
+                            g,
+                            bi,
+                        );
+                        r
+                    } else {
+                        let (r, _) = ui.allocate_exact_size(
+                            vec2((sz.x + 2.0_f32).ceil(), 16.0_f32),
+                            Sense::hover(),
+                        );
+                        ui.painter().galley(
+                            pos2(r.left(), r.center().y - sz.y * 0.5_f32),
+                            g,
+                            bi,
+                        );
+                        r
+                    };
                     if let Some(tip) = primary_tip {
                         tip_hit = Some((r, tip));
                     }
@@ -4263,9 +4414,7 @@ fn paint_model_epoch_pill(
     p: theme::Palette,
     dark: bool,
 ) {
-    let tone = if is_birth {
-        p.purple.lerp_to_gamma(p.amber, 0.36_f32)
-    } else if epoch > 1 {
+    let tone = if is_birth || epoch == 0 || epoch > 1 {
         p.amber
     } else {
         persona_col
@@ -4385,8 +4534,8 @@ fn paint_persona_header(
     let row_h = if compact_hdr { 21.0_f32 } else { 24.0_f32 };
     let name_sz = if compact_hdr { 18.5_f32 } else { 20.5_f32 };
 
-    // Always show `M{epoch - 1}` when `epoch >= 1` (plus `E0` in Birth Sanctum), never hiding `M0`!
-    let has_epoch_badge = person.epoch >= 1 || is_birth_sanctum;
+    // Always show `E0` for unborn seeds and `M{epoch - 1}` for adopted epochs (`epoch >= 1`).
+    let has_epoch_badge = true;
     let epoch_w = if has_epoch_badge {
         let eg = WidgetText::from(design::mono_bold(model_epoch_tag(person.epoch), 9.6_f32))
             .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
@@ -4619,11 +4768,15 @@ fn paint_persona_footer(
     } else if is_birth_sanctum {
         Some("Birth Sanctum · awaiting M0 compass".to_owned())
     } else if in_social_room {
-        social_footer
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| clip_words(s, 112))
-            .or_else(|| directional_hint.map(|d| d.to_owned()))
+        if display_state.is_live() && directional_hint.is_some() {
+            directional_hint.map(|d| d.to_owned())
+        } else {
+            social_footer
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| clip_words(s, 112))
+                .or_else(|| directional_hint.map(|d| d.to_owned()))
+        }
     } else if let Some(next) = person.next_step.as_deref().filter(|s| !s.trim().is_empty()) {
         let clean = humanize_studio_prose(next, root);
         let prefix = match directional_hint {
@@ -4762,9 +4915,9 @@ fn paint_status_pill_galley(
             painter.circle_filled(c, 1.3_f32, ink);
         }
         NowState::Paused => {
-            let bw = 1.7_f32;
-            let bh = 6.2_f32;
-            let gap = 1.5_f32;
+            let bw = 1.6_f32;
+            let bh = 5.8_f32;
+            let gap = 1.4_f32;
             painter.rect_filled(
                 Rect::from_center_size(pos2(c.x - (bw + gap) * 0.5_f32, c.y), vec2(bw, bh)),
                 CornerRadius::same(1),

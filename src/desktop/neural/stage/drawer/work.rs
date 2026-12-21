@@ -828,7 +828,10 @@ pub(super) fn work(
                 };
                 let frame_resp = egui::Frame::new()
                     .fill(card_bg)
-                    .stroke(Stroke::new(0.75_f32, p.hairline))
+                    .stroke(Stroke::new(
+                        0.75_f32,
+                        if dark { p.hairline } else { p.border },
+                    ))
                     .corner_radius(6)
                     .inner_margin(egui::Margin {
                         left: 11,

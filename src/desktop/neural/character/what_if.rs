@@ -384,7 +384,14 @@ fn what_if_bipolar_fader(
             } else if hovered {
                 Stroke::new(1.0_f32, p.border.lerp_to_gamma(ink, 0.45_f32))
             } else {
-                Stroke::new(1.0_f32, p.border)
+                Stroke::new(
+                    1.0_f32,
+                    if p.dark {
+                        p.border
+                    } else {
+                        p.border.lerp_to_gamma(p.muted, 0.58_f32)
+                    },
+                )
             };
             painter.rect(slot, 4.0_f32, slot_fill, slot_stroke, egui::StrokeKind::Inside);
 
@@ -412,7 +419,7 @@ fn what_if_bipolar_fader(
                 painter.rect_filled(
                     fill_rect,
                     2.5_f32,
-                    ink.gamma_multiply(if p.dark { 0.48_f32 } else { 0.34_f32 }),
+                    ink.gamma_multiply(if p.dark { 0.48_f32 } else { 0.65_f32 }),
                 );
             }
 
@@ -446,8 +453,10 @@ fn what_if_bipolar_fader(
                 ink.gamma_multiply(0.88_f32)
             } else if hovered {
                 p.muted.gamma_multiply(0.92_f32)
-            } else {
+            } else if p.dark {
                 p.border
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.58_f32)
             };
             let tick_col = if hovered {
                 p.muted.gamma_multiply(0.90_f32)
@@ -1024,7 +1033,14 @@ impl App {
                                     let painter = ui.painter();
                                     painter.line_segment(
                                         [egui::pos2(x(-1.0_f64), y), egui::pos2(x(1.0_f64), y)],
-                                        Stroke::new(1.0_f32, p.border),
+                                        Stroke::new(
+                                            1.0_f32,
+                                            if p.dark {
+                                                p.border
+                                            } else {
+                                                p.border.lerp_to_gamma(p.muted, 0.58_f32)
+                                            },
+                                        ),
                                     );
                                     painter.line_segment(
                                         [

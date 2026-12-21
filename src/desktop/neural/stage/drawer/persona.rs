@@ -1244,7 +1244,7 @@ fn paint_persona_chapter_bar(
             pos2(bar_rect.left(), bar_rect.bottom() - 0.5_f32),
             pos2(bar_rect.right(), bar_rect.bottom() - 0.5_f32),
         ],
-        Stroke::new(0.85_f32, p.hairline),
+        Stroke::new(0.85_f32, if dark { p.hairline } else { p.border }),
     );
 
     let top_corners = egui::CornerRadius {
@@ -3044,7 +3044,7 @@ pub(super) fn paint_command_terminal_card(
                     pos2(rule_r.left(), rule_r.center().y),
                     pos2(rule_r.right(), rule_r.center().y),
                 ],
-                Stroke::new(0.75_f32, p.hairline),
+                Stroke::new(0.75_f32, if dark { p.hairline } else { p.border }),
             );
 
             let paint_well_contents = |ui: &mut Ui, compact_preview: bool| {
@@ -5420,7 +5420,14 @@ fn paint_compact_radar(
     painter.circle_stroke(
         center,
         radius + 3.5_f32,
-        Stroke::new(0.75_f32, p.hairline),
+        Stroke::new(
+            0.75_f32,
+            if dark {
+                p.hairline
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.55_f32)
+            },
+        ),
     );
 
     let point_for = |i: usize, val: f32| -> Pos2 {
@@ -5820,6 +5827,7 @@ fn paint_vad_strip(ui: &mut Ui, vad: [f32; 3], hue: Color32, p: theme::Palette) 
 }
 
 fn paint_bipolar_bar(ui: &mut Ui, val: f32, bar_color: Color32, height: f32, p: theme::Palette) {
+    let dark = palette_is_dark(p);
     let w = ui.available_width().max(24.0_f32);
     let (rect, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
     let painter = ui.painter();
@@ -5828,7 +5836,14 @@ fn paint_bipolar_bar(ui: &mut Ui, val: f32, bar_color: Color32, height: f32, p: 
     painter.rect_stroke(
         rect,
         r,
-        Stroke::new(0.6_f32, p.hairline),
+        Stroke::new(
+            0.6_f32,
+            if dark {
+                p.hairline
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.55_f32)
+            },
+        ),
         egui::StrokeKind::Inside,
     );
     let mid_x = rect.center().x;

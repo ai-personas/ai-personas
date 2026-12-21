@@ -942,7 +942,10 @@ impl App {
                     if seg_bottom > seg_top {
                         painter.line_segment(
                             [egui::pos2(x, seg_top), egui::pos2(x, seg_bottom)],
-                            Stroke::new(1.5_f32, ink.gamma_multiply(0.45_f32)),
+                            Stroke::new(
+                                1.5_f32,
+                                ink.gamma_multiply(if p.dark { 0.45_f32 } else { 0.72_f32 }),
+                            ),
                         );
                     }
                     let center = egui::pos2(x, dot_y);
@@ -1138,7 +1141,14 @@ fn life_filter_rail(
     ui.push_id(id, |ui| {
         egui::Frame::new()
             .fill(rail_fill)
-            .stroke(Stroke::new(1.0_f32, p.hairline))
+            .stroke(Stroke::new(
+                1.0_f32,
+                if p.dark {
+                    p.hairline
+                } else {
+                    p.border.lerp_to_gamma(p.muted, 0.60_f32)
+                },
+            ))
             .corner_radius(7)
             .inner_margin(egui::Margin::same(3))
             .show(ui, |ui| {
@@ -1189,7 +1199,11 @@ fn life_filter_rail(
                         } else if hovered {
                             (p.hover.gamma_multiply(0.78_f32), Stroke::NONE, p.text)
                         } else if is_empty {
-                            (Color32::TRANSPARENT, Stroke::NONE, p.muted.gamma_multiply(0.55_f32))
+                            (
+                                Color32::TRANSPARENT,
+                                Stroke::NONE,
+                                p.muted.gamma_multiply(if p.dark { 0.55_f32 } else { 0.85_f32 }),
+                            )
                         } else if is_character_lit {
                             (Color32::TRANSPARENT, Stroke::NONE, p.text)
                         } else {
@@ -1231,7 +1245,10 @@ fn life_filter_rail(
                             let wf = p.wash(TEAL);
                             (wf, p.ink_on(TEAL, wf))
                         } else if is_empty {
-                            (Color32::TRANSPARENT, p.muted.gamma_multiply(0.45_f32))
+                            (
+                                Color32::TRANSPARENT,
+                                p.muted.gamma_multiply(if p.dark { 0.45_f32 } else { 0.86_f32 }),
+                            )
                         } else {
                             (p.field.gamma_multiply(0.85_f32), p.muted)
                         };

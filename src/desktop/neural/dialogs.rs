@@ -324,7 +324,7 @@ fn placeholder_color(dark: bool) -> Color32 {
     if dark {
         Color32::from_rgb(112, 117, 128)
     } else {
-        Color32::from_rgb(138, 134, 126)
+        Color32::from_rgb(104, 98, 88)
     }
 }
 
@@ -1792,16 +1792,26 @@ impl App {
                                 let mut resp = if footer.primary_danger {
                                     theme::danger_btn(ui, label)
                                 } else if let Some(tone) = footer.primary_tone {
-                                    let btn_text = if ui.visuals().dark_mode {
-                                        Color32::from_rgb(15, 25, 22)
+                                    let (btn_text, btn_fill, btn_stroke) = if p.dark {
+                                        (
+                                            Color32::from_rgb(15, 25, 22),
+                                            tone,
+                                            tone.gamma_multiply(1.15_f32),
+                                        )
                                     } else {
-                                        Color32::from_rgb(252, 252, 250)
+                                        let light_text = Color32::from_rgb(252, 252, 250);
+                                        let fill = p.ink_on(tone, light_text);
+                                        (
+                                            light_text,
+                                            fill,
+                                            fill.lerp_to_gamma(Color32::BLACK, 0.22_f32),
+                                        )
                                     };
                                     let btn = egui::Button::new(
                                         design::semibold(label, 13.5_f32).color(btn_text),
                                     )
-                                    .fill(tone)
-                                    .stroke(Stroke::new(1.0_f32, tone.gamma_multiply(1.15_f32)))
+                                    .fill(btn_fill)
+                                    .stroke(Stroke::new(1.0_f32, btn_stroke))
                                     .corner_radius(7)
                                     .min_size(egui::vec2(0.0_f32, 28.0_f32));
                                     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)

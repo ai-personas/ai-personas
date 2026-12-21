@@ -3925,7 +3925,13 @@ fn paint_hscroll_overflow_controls_labeled(
     dark: bool,
 ) {
     let viewport = spec.viewport;
-    if viewport.width() < 48.0_f32 || viewport.height() < 24.0_f32 {
+    if !viewport.is_finite()
+        || !viewport.is_positive()
+        || viewport.width() < 48.0_f32
+        || viewport.height() < 24.0_f32
+        || !spec.content_w.is_finite()
+        || !spec.offset_x.is_finite()
+    {
         return;
     }
     let max_offset = (spec.content_w - viewport.width()).max(0.0_f32);
@@ -4020,6 +4026,9 @@ fn paint_hscroll_overflow_controls_labeled(
 }
 
 fn paint_edge_fade(ui: &Ui, viewport: Rect, bg: Color32, is_left: bool, max_fade_w: f32) {
+    if !viewport.is_finite() || !viewport.is_positive() || !max_fade_w.is_finite() {
+        return;
+    }
     let fade_w = max_fade_w.min(viewport.width() * 0.24_f32);
     if fade_w < 6.0_f32 || viewport.height() < 6.0_f32 {
         return;
@@ -4086,6 +4095,12 @@ fn paint_overflow_nudge_pill(
     p: theme::Palette,
     dark: bool,
 ) -> bool {
+    if !viewport.is_finite()
+        || !viewport.is_positive()
+        || top_lane_h.is_some_and(|h| !h.is_finite())
+    {
+        return false;
+    }
     let font_sz = if top_lane_h.is_some() { 9.5_f32 } else { 9.8_f32 };
     let galley = WidgetText::from(design::mono_bold(label, font_sz)).into_galley(
         ui,
@@ -4172,8 +4187,10 @@ fn paint_overflow_nudge_pill(
                 solid_bg,
             )
         };
-        painter.rect_filled(solid_r, CornerRadius::ZERO, solid_bg);
-        if fade_r.width() >= 2.0_f32 {
+        if solid_r.is_finite() && solid_r.is_positive() {
+            painter.rect_filled(solid_r, CornerRadius::ZERO, solid_bg);
+        }
+        if fade_r.is_finite() && fade_r.is_positive() && fade_r.width() >= 2.0_f32 {
             let mut mesh = egui::Mesh::default();
             mesh.colored_vertex(fade_r.left_top(), l_col);
             mesh.colored_vertex(fade_r.right_top(), r_col);

@@ -313,7 +313,9 @@ pub(super) fn paint_operator_crest(ui: &Ui, rect: egui::Rect, p: theme::Palette)
     let center = rect.center();
     let r = (rect.width().min(rect.height()) * 0.5_f32).max(4.0_f32);
     let fill = operator_glass_fill(p, false);
-    let rim = p.border.lerp_to_gamma(p.muted, if p.dark { 0.42_f32 } else { 0.34_f32 });
+    let rim = p
+        .border
+        .lerp_to_gamma(p.muted, if p.dark { 0.42_f32 } else { 0.58_f32 });
     let icon_col = p.ink_on(p.muted, fill);
     painter.circle_filled(center, r, fill);
     painter.circle_stroke(center, r - 0.75_f32, Stroke::new(1.2_f32, rim));
@@ -455,7 +457,8 @@ impl Map {
         }
         let used_above_graph = (ui.cursor().top() - content_top_y).max(0.0_f32);
         let fold_room = viewport_h.map(|vh| vh - used_above_graph - 6.0_f32);
-        let selected = if ui.available_width() >= 340.0_f32 {
+        let showed_graph = ui.available_width() >= 340.0_f32;
+        let selected = if showed_graph {
             graph(
                 ui,
                 visible,
@@ -519,7 +522,48 @@ impl Map {
             .wrap(),
         );
         let encounter = if docked {
-            None
+            if showed_graph {
+                let used_so_far = (ui.cursor().top() - content_top_y).max(0.0_f32);
+                let remaining_h = match viewport_h {
+                    Some(vh) if vh.is_finite() => (vh - used_so_far).max(0.0_f32),
+                    _ => ui.available_height().max(0.0_f32),
+                };
+                if remaining_h >= 110.0_f32 {
+                    ui.add_space(5.0_f32);
+                    let roster_h = match viewport_h {
+                        Some(vh) if vh.is_finite() => {
+                            (vh - (ui.cursor().top() - content_top_y) - 2.0_f32).floor()
+                        }
+                        _ => (ui.available_height() - 2.0_f32).floor(),
+                    };
+                    if roster_h >= 102.0_f32 {
+                        docked_peer_roster(
+                            ui,
+                            visible,
+                            total,
+                            start,
+                            end,
+                            names,
+                            owner,
+                            work,
+                            names.persona(owner),
+                            events,
+                            flow,
+                            active_selected,
+                            roster_h,
+                            paint_sigil,
+                            color_for,
+                            state_for,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             latest_encounters(ui, visible, events, names, paint_sigil, color_for)
         };
@@ -804,6 +848,767 @@ fn latest_encounters(
         });
         ui.add_space(6.0_f32);
     }
+    action
+}
+
+fn clamp_finite(value: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if lo <= hi && lo.is_finite() && hi.is_finite() && value.is_finite() {
+        value.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn latest_contact_quote(
+    contact: &MapContact,
+    names: &NameCache,
+    owner: &str,
+    work: Option<&str>,
+    owner_name: &str,
+    events: &[Value],
+    flow: &FlowLedger,
+    out_edge: Option<&PairFlowEdge>,
+    in_edge: Option<&PairFlowEdge>,
+) -> Option<(String, String)> {
+    let latest_from_relay: Option<(String, String)> = if let Some(wid) = work {
+        flow.relays
+            .iter()
+            .rev()
+            .find(|r| {
+                r.work_id == wid
+                    && ((r.from_actor == owner
+                        && r.to.peer_id() == Some(contact.person.id.as_str()))
+                        || (r.from_actor == contact.person.id && r.to.peer_id() == Some(owner)))
+            })
+            .map(|r| {
+                let spk = if r.from_actor == owner {
+                    owner_name.to_owned()
+                } else if r.from_actor == contact.person.id {
+                    contact.name.clone()
+                } else {
+                    names.persona(&r.from_actor).to_owned()
+                };
+                let txt = if !r.body_preview.trim().is_empty() {
+                    r.body_preview.clone()
+                } else {
+                    r.headline.clone()
+                };
+                (spk, txt)
+            })
+    } else {
+        None
+    };
+    let latest_from_event: Option<(String, String)> = contact
+        .latest
+        .as_deref()
+        .and_then(|reference| reader::event(events, reference))
+        .and_then(|ev| {
+            let body = &ev["body"];
+            let txt = [
+                "text",
+                "reason",
+                "title",
+                "contribution",
+                "finding",
+                "description",
+            ]
+            .iter()
+            .find_map(|key| body[*key].as_str().filter(|v| !v.trim().is_empty()))?;
+            let raw_sender = reader::sender(names, ev);
+            let spk = raw_sender
+                .strip_suffix(" · operator")
+                .unwrap_or(&raw_sender)
+                .to_owned();
+            Some((spk, txt.to_owned()))
+        });
+    let latest_from_edge: Option<(String, String)> = match (out_edge, in_edge) {
+        (Some(a), Some(b)) => {
+            if a.latest_created >= b.latest_created {
+                a.latest_headline
+                    .as_deref()
+                    .map(|h| (owner_name.to_owned(), h.to_owned()))
+                    .or_else(|| {
+                        b.latest_headline
+                            .as_deref()
+                            .map(|h| (contact.name.clone(), h.to_owned()))
+                    })
+            } else {
+                b.latest_headline
+                    .as_deref()
+                    .map(|h| (contact.name.clone(), h.to_owned()))
+                    .or_else(|| {
+                        a.latest_headline
+                            .as_deref()
+                            .map(|h| (owner_name.to_owned(), h.to_owned()))
+                    })
+            }
+        }
+        (Some(a), None) => a
+            .latest_headline
+            .as_deref()
+            .map(|h| (owner_name.to_owned(), h.to_owned())),
+        (None, Some(b)) => b
+            .latest_headline
+            .as_deref()
+            .map(|h| (contact.name.clone(), h.to_owned())),
+        (None, None) => None,
+    };
+    latest_from_relay
+        .or(latest_from_event)
+        .or(latest_from_edge)
+}
+
+fn format_contact_quote_line(speaker: &str, raw: &str) -> Option<String> {
+    let clean = strip_inline_markdown(raw);
+    let trimmed = clean
+        .trim()
+        .trim_end_matches('↗')
+        .trim()
+        .trim_matches(|ch: char| matches!(ch, '"' | '“' | '”'))
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let spk_prefix = format!("{speaker}:");
+    if trimmed.starts_with(&spk_prefix) {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("{speaker}: “{trimmed}”"))
+    }
+}
+
+/// Compact clickable Peer Roster / Correspondence Index docked below the Orbital Flow Observatory
+/// whenever the left split pane has vertical room (`remaining_h >= 110px`), synchronizing active
+/// selection with the right-hand Dossier pane and scrolling smoothly when there are many peers.
+#[allow(clippy::too_many_arguments)]
+fn docked_peer_roster(
+    ui: &mut Ui,
+    contacts: &[MapContact],
+    total: usize,
+    page_start: usize,
+    page_end: usize,
+    names: &NameCache,
+    owner: &str,
+    work: Option<&str>,
+    owner_name: &str,
+    events: &[Value],
+    flow: &FlowLedger,
+    active_selected: Option<&Contact>,
+    max_height: f32,
+    paint_sigil: &dyn Fn(&Ui, egui::Rect, &str),
+    color_for: &dyn Fn(&str) -> Color32,
+    state_for: &dyn Fn(&str) -> Option<String>,
+) -> Option<Action> {
+    const HEADER_H: f32 = 26.0_f32;
+    const PAD_X: f32 = 8.0_f32;
+    const PAD_Y: f32 = 6.0_f32;
+    const ROW_H: f32 = 44.0_f32;
+    const ROW_GAP: f32 = 4.0_f32;
+    const CHROME_H: f32 = HEADER_H + 3.0_f32;
+
+    if contacts.is_empty() || max_height < CHROME_H + ROW_H {
+        return None;
+    }
+
+    let width = ui.available_width().max(120.0_f32);
+    let natural_list_h = contacts.len() as f32 * ROW_H
+        + contacts.len().saturating_sub(1) as f32 * ROW_GAP;
+    let natural_card_h = CHROME_H + PAD_Y * 2.0_f32 + natural_list_h;
+    let card_h = natural_card_h.min(max_height);
+    let (_, card_rect) = ui.allocate_space(egui::vec2(width, card_h));
+
+    let p = theme::palette(ui);
+    let dark = p.dark;
+    let owner_ink = p.ink(color_for(owner));
+    let teal_ink = p.ink(TEAL);
+    let amber_ink = p.ink(p.amber);
+    let outer_border = p.border_for(p.muted);
+
+    let header_rect = egui::Rect::from_min_max(
+        egui::pos2(card_rect.left() + 1.0_f32, card_rect.top() + 1.0_f32),
+        egui::pos2(
+            card_rect.right() - 1.0_f32,
+            card_rect.top() + 1.0_f32 + HEADER_H,
+        ),
+    );
+    let card_painter = ui.painter_at(card_rect);
+    card_painter.rect_filled(card_rect, 9.0_f32, p.field);
+    card_painter.rect_filled(
+        header_rect,
+        egui::CornerRadius {
+            nw: 8,
+            ne: 8,
+            sw: 0,
+            se: 0,
+        },
+        p.header,
+    );
+    card_painter.line_segment(
+        [
+            egui::pos2(header_rect.left(), header_rect.bottom()),
+            egui::pos2(header_rect.right(), header_rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, p.hairline),
+    );
+    card_painter.rect_stroke(
+        card_rect,
+        9.0_f32,
+        Stroke::new(1.0_f32, outer_border),
+        egui::StrokeKind::Inside,
+    );
+    design::specimen_card_chrome(&card_painter, card_rect, 9.0_f32, None, p, dark);
+
+    let hdr_cy = header_rect.center().y;
+    let hdr_ink = p.ink_on(p.muted, p.header);
+    let title_galley = card_painter.layout_no_wrap(
+        "PEER ROSTER".to_owned(),
+        FontId::monospace(10.0_f32),
+        hdr_ink,
+    );
+    let title_sz = title_galley.size();
+    let title_x = header_rect.left() + 12.0_f32;
+    card_painter.galley(
+        egui::pos2(title_x, hdr_cy - title_sz.y * 0.5_f32),
+        title_galley,
+        hdr_ink,
+    );
+
+    let saved_notes = contacts
+        .iter()
+        .filter(|c| c.note_status == AccountStatus::Current)
+        .count() as u64;
+    let count_summary = if total > PAGE_SIZE {
+        let range = format!("{}–{page_end} of {total}", page_start + 1);
+        if saved_notes > 0 {
+            format!(
+                "{range} · {}",
+                counted(saved_notes, "saved note", "saved notes")
+            )
+        } else {
+            range
+        }
+    } else if saved_notes > 0 {
+        format!(
+            "{} · {}",
+            counted(contacts.len() as u64, "peer", "peers"),
+            counted(saved_notes, "saved note", "saved notes")
+        )
+    } else {
+        counted(contacts.len() as u64, "peer", "peers")
+    };
+    let meta_max_w =
+        (header_rect.right() - 12.0_f32 - (title_x + title_sz.x + 12.0_f32)).max(0.0_f32);
+    if meta_max_w >= 40.0_f32 {
+        let meta_galley = egui::WidgetText::from(
+            RichText::new(count_summary)
+                .monospace()
+                .size(10.0_f32)
+                .color(hdr_ink),
+        )
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            meta_max_w,
+            egui::FontSelection::Default,
+        );
+        let msz = meta_galley.size();
+        card_painter.galley(
+            egui::pos2(
+                header_rect.right() - 12.0_f32 - msz.x,
+                hdr_cy - msz.y * 0.5_f32,
+            ),
+            meta_galley,
+            hdr_ink,
+        );
+    }
+
+    let list_rect = egui::Rect::from_min_max(
+        egui::pos2(card_rect.left() + 1.0_f32, header_rect.bottom() + 1.0_f32),
+        egui::pos2(card_rect.right() - 1.0_f32, card_rect.bottom() - 1.0_f32),
+    );
+    let mut list_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("docked-peer-roster-list", owner))
+            .max_rect(list_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    list_ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+    let inner_w = list_rect.width().max(100.0_f32);
+    let mut action: Option<Action> = None;
+
+    let scroll_out = egui::ScrollArea::vertical()
+        .id_salt(("docked-peer-roster-scroll", owner))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .auto_shrink([false, false])
+        .show(&mut list_ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0_f32;
+            ui.add_space(PAD_Y);
+            for (idx, contact) in contacts.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(ROW_GAP);
+                }
+                let (_, slot_rect) = ui.allocate_space(egui::vec2(inner_w, ROW_H));
+                let row_rect = egui::Rect::from_min_max(
+                    egui::pos2(slot_rect.left() + PAD_X, slot_rect.top()),
+                    egui::pos2(slot_rect.right() - PAD_X, slot_rect.bottom()),
+                );
+                if !ui.is_rect_visible(row_rect) {
+                    continue;
+                }
+
+                let is_selected = active_selected.is_some_and(|sel| *sel == contact.person);
+                let is_op = is_non_persona(&contact.person);
+                let peer_ink = if is_op {
+                    operator_neutral_ink(p)
+                } else {
+                    p.ink(color_for(&contact.person.id))
+                };
+                let (out_edge, in_edge) = match (is_op, work) {
+                    (false, None) => flow.pair_summary(owner, &contact.person.id),
+                    _ => (None, None),
+                };
+                let problem_count = out_edge.map_or(0, |e| e.problem_count)
+                    + in_edge.map_or(0, |e| e.problem_count);
+                let quote_text = latest_contact_quote(
+                    contact,
+                    names,
+                    owner,
+                    work,
+                    owner_name,
+                    events,
+                    flow,
+                    out_edge,
+                    in_edge,
+                )
+                .and_then(|(spk, raw)| format_contact_quote_line(&spk, &raw));
+                let peer_state = (!is_op).then(|| state_for(&contact.person.id)).flatten();
+
+                let resp = ui
+                    .interact(
+                        row_rect,
+                        ui.id().with((
+                            "docked-peer-row",
+                            idx,
+                            contact.role,
+                            &contact.person.id,
+                        )),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "{} ({}) · {}",
+                            contact.name,
+                            contact.role,
+                            contact.note_status.label()
+                        ));
+                        if let Some(st) = &peer_state {
+                            ui.weak(st);
+                        }
+                        ui.label(format!(
+                            "{} sent · {} received · {} shared · {}",
+                            contact.sent,
+                            contact.received,
+                            contact.shared,
+                            counted(contact.activity_count, "activity", "activities")
+                        ));
+                        if problem_count > 0 {
+                            ui.label(format!(
+                                "⚠ {} flow {} recorded",
+                                problem_count,
+                                if problem_count == 1 {
+                                    "problem"
+                                } else {
+                                    "problems"
+                                }
+                            ));
+                        }
+                        if let Some(q) = &quote_text {
+                            ui.add_space(2.0_f32);
+                            ui.label(truncate_words_clean(q, 320));
+                        }
+                        if !is_selected {
+                            ui.weak("Click to inspect exchanges");
+                        }
+                    });
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Button,
+                        ui.is_enabled(),
+                        is_selected,
+                        contact.label.as_str(),
+                    )
+                });
+                let is_hovered = resp.hovered() || resp.has_focus();
+                if resp.clicked() && !is_selected {
+                    action = Some(Action::Select(contact.person.clone()));
+                }
+
+                let row_fill = if is_op {
+                    operator_glass_fill(p, is_selected || is_hovered)
+                } else if is_selected {
+                    let base = p.panel.lerp_to_gamma(
+                        peer_ink,
+                        if dark { 0.18_f32 } else { 0.10_f32 },
+                    );
+                    Color32::from_rgb(base.r(), base.g(), base.b())
+                } else if is_hovered {
+                    p.hover
+                } else {
+                    p.panel
+                };
+                let (row_stroke_w, row_border) = if resp.has_focus() {
+                    (1.4_f32, p.accent)
+                } else if is_selected {
+                    (1.25_f32, p.border_for(peer_ink))
+                } else if is_hovered {
+                    (1.15_f32, p.border_for(peer_ink))
+                } else {
+                    (1.0_f32, p.border_for(p.muted))
+                };
+
+                let painter = ui.painter_at(row_rect);
+                painter.rect(
+                    row_rect,
+                    7.0_f32,
+                    row_fill,
+                    Stroke::new(row_stroke_w, row_border),
+                    egui::StrokeKind::Inside,
+                );
+                if is_selected {
+                    let bar_col = p.ink_on(peer_ink, row_fill);
+                    let bar = egui::Rect::from_min_max(
+                        egui::pos2(row_rect.left() + 3.5_f32, row_rect.top() + 6.0_f32),
+                        egui::pos2(row_rect.left() + 6.5_f32, row_rect.bottom() - 6.0_f32),
+                    );
+                    painter.rect_filled(bar, 1.5_f32, bar_col);
+                }
+
+                let sigil_side = 26.0_f32;
+                let sigil_rect = egui::Rect::from_center_size(
+                    egui::pos2(row_rect.left() + 26.0_f32, row_rect.center().y),
+                    egui::Vec2::splat(sigil_side),
+                );
+                if is_op {
+                    paint_operator_crest(ui, sigil_rect, p);
+                } else {
+                    paint_sigil(ui, sigil_rect, &contact.person.id);
+                }
+                paint_account_ring(
+                    &painter,
+                    sigil_rect.center(),
+                    14.8_f32,
+                    contact.note_status,
+                    p,
+                );
+
+                let text_x = sigil_rect.right() + 11.0_f32;
+                let y1 = row_rect.top() + 13.5_f32;
+                let mut right_x = row_rect.right() - 10.0_f32;
+
+                if is_selected && row_rect.width() >= 320.0_f32 {
+                    let pill_fill = if dark { p.field } else { p.panel };
+                    let pill_fg = p.ink_on(peer_ink, pill_fill);
+                    let pill_border = p.border_for(peer_ink);
+                    let g = egui::WidgetText::from(
+                        design::mono_bold("Viewing", 9.5_f32).color(pill_fg),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::FontSelection::Default,
+                    );
+                    let gsz = g.size();
+                    let pill_w = (gsz.x + 10.0_f32).ceil();
+                    let pill_rect = egui::Rect::from_min_max(
+                        egui::pos2(right_x - pill_w, y1 - 8.5_f32),
+                        egui::pos2(right_x, y1 + 8.5_f32),
+                    );
+                    painter.rect(
+                        pill_rect,
+                        5.0_f32,
+                        pill_fill,
+                        Stroke::new(0.95_f32, pill_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        egui::pos2(
+                            pill_rect.center().x - gsz.x * 0.5_f32,
+                            pill_rect.center().y - gsz.y * 0.5_f32,
+                        ),
+                        g,
+                        pill_fg,
+                    );
+                    right_x = pill_rect.left() - 6.0_f32;
+                }
+
+                let badge_fill = if !dark && is_selected {
+                    p.panel
+                } else {
+                    p.field
+                };
+                let badge_border = if is_selected || is_hovered {
+                    p.border_for(peer_ink)
+                } else {
+                    p.border_for(p.muted)
+                };
+                if contact.sent > 0 || contact.received > 0 {
+                    let out_fg = p.ink_on(owner_ink, badge_fill);
+                    let in_fg = p.ink_on(peer_ink, badge_fill);
+                    let out_g = egui::WidgetText::from(
+                        design::mono_bold(format!("→{}", contact.sent), 10.0_f32).color(out_fg),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::FontSelection::Default,
+                    );
+                    let in_g = egui::WidgetText::from(
+                        design::mono_bold(format!("←{}", contact.received), 10.0_f32)
+                            .color(in_fg),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::FontSelection::Default,
+                    );
+                    let osz = out_g.size();
+                    let isz = in_g.size();
+                    let seg_gap = 7.0_f32;
+                    let pad_x = 6.0_f32;
+                    let badge_w = (pad_x * 2.0_f32 + osz.x + seg_gap + isz.x).ceil();
+                    let badge_rect = egui::Rect::from_min_max(
+                        egui::pos2(right_x - badge_w, y1 - 8.5_f32),
+                        egui::pos2(right_x, y1 + 8.5_f32),
+                    );
+                    painter.rect(
+                        badge_rect,
+                        5.0_f32,
+                        badge_fill,
+                        Stroke::new(0.95_f32, badge_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        egui::pos2(
+                            badge_rect.left() + pad_x,
+                            badge_rect.center().y - osz.y * 0.5_f32,
+                        ),
+                        out_g,
+                        out_fg,
+                    );
+                    painter.galley(
+                        egui::pos2(
+                            badge_rect.left() + pad_x + osz.x + seg_gap,
+                            badge_rect.center().y - isz.y * 0.5_f32,
+                        ),
+                        in_g,
+                        in_fg,
+                    );
+                    right_x = badge_rect.left() - 6.0_f32;
+                } else {
+                    let count_txt = if contact.shared > 0 {
+                        format!("{} shared", contact.shared)
+                    } else {
+                        "0 msgs".to_owned()
+                    };
+                    let count_fg = p.ink_on(p.muted, badge_fill);
+                    let count_g = egui::WidgetText::from(
+                        RichText::new(count_txt)
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(count_fg),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::FontSelection::Default,
+                    );
+                    let csz = count_g.size();
+                    let badge_w = (csz.x + 12.0_f32).ceil();
+                    let badge_rect = egui::Rect::from_min_max(
+                        egui::pos2(right_x - badge_w, y1 - 8.5_f32),
+                        egui::pos2(right_x, y1 + 8.5_f32),
+                    );
+                    painter.rect(
+                        badge_rect,
+                        5.0_f32,
+                        badge_fill,
+                        Stroke::new(0.95_f32, badge_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        egui::pos2(
+                            badge_rect.center().x - csz.x * 0.5_f32,
+                            badge_rect.center().y - csz.y * 0.5_f32,
+                        ),
+                        count_g,
+                        count_fg,
+                    );
+                    right_x = badge_rect.left() - 6.0_f32;
+                }
+
+                if problem_count > 0 {
+                    let warn_fg = p.ink_on(amber_ink, row_fill);
+                    let warn_g = egui::WidgetText::from(
+                        design::mono_bold(format!("⚠{problem_count}"), 10.0_f32).color(warn_fg),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::FontSelection::Default,
+                    );
+                    let wsz = warn_g.size();
+                    if right_x - wsz.x > text_x + 70.0_f32 {
+                        painter.galley(
+                            egui::pos2(right_x - wsz.x, y1 - wsz.y * 0.5_f32),
+                            warn_g,
+                            warn_fg,
+                        );
+                        right_x = right_x - wsz.x - 6.0_f32;
+                    }
+                }
+
+                let name_avail = (right_x - text_x - 4.0_f32).max(40.0_f32);
+                let name_col = if is_selected && !is_op {
+                    p.ink_on(peer_ink, row_fill)
+                } else {
+                    p.ink_on(p.text, row_fill)
+                };
+                let name_g = egui::WidgetText::from(
+                    design::semibold(contact.name.as_str(), 13.0_f32).color(name_col),
+                )
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    name_avail,
+                    egui::FontSelection::Default,
+                );
+                let nsz = name_g.size();
+                painter.galley(egui::pos2(text_x, y1 - nsz.y * 0.5_f32), name_g, name_col);
+
+                let tag_x = text_x + nsz.x + 6.0_f32;
+                let tag_avail = right_x - tag_x - 4.0_f32;
+                if tag_avail >= 48.0_f32 {
+                    let (tag_str, tag_col): (Option<String>, Color32) = if is_op {
+                        (Some("· Operator".to_owned()), p.ink_on(p.muted, row_fill))
+                    } else {
+                        match contact.note_status {
+                            AccountStatus::Current => (
+                                Some("· Saved note".to_owned()),
+                                p.ink_on(teal_ink, row_fill),
+                            ),
+                            AccountStatus::Retired => (
+                                Some("· Retired note".to_owned()),
+                                p.ink_on(p.muted, row_fill),
+                            ),
+                            AccountStatus::None if contact.activity_count > 0 => (
+                                Some(format!(
+                                    "· {}",
+                                    counted(contact.activity_count, "activity", "activities")
+                                )),
+                                p.ink_on(p.muted, row_fill),
+                            ),
+                            AccountStatus::None => (None, p.ink_on(p.muted, row_fill)),
+                        }
+                    };
+                    if let Some(tag) = tag_str {
+                        let tag_g = egui::WidgetText::from(
+                            RichText::new(tag).size(11.0_f32).color(tag_col),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Truncate),
+                            tag_avail,
+                            egui::FontSelection::Default,
+                        );
+                        let tsz = tag_g.size();
+                        painter.galley(
+                            egui::pos2(tag_x, y1 - tsz.y * 0.5_f32),
+                            tag_g,
+                            tag_col,
+                        );
+                    }
+                }
+
+                let preview_str = quote_text.unwrap_or_else(|| {
+                    if contact.shared > 0 && contact.activity_count > 0 {
+                        format!(
+                            "{} · {}",
+                            counted(
+                                contact.shared,
+                                "shared contribution",
+                                "shared contributions"
+                            ),
+                            counted(contact.activity_count, "activity", "activities")
+                        )
+                    } else if contact.shared > 0 {
+                        counted(
+                            contact.shared,
+                            "shared contribution",
+                            "shared contributions",
+                        )
+                    } else if contact.activity_count > 0 {
+                        format!(
+                            "{} · {}",
+                            counted(
+                                contact.activity_count,
+                                "shared activity",
+                                "shared activities"
+                            ),
+                            contact.note_status.label()
+                        )
+                    } else {
+                        contact.note_status.label().to_owned()
+                    }
+                });
+                let preview_col = p.ink_on(p.muted, row_fill);
+                let preview_avail = (row_rect.right() - 10.0_f32 - text_x).max(40.0_f32);
+                let preview_g = fit_single_line_words(
+                    ui,
+                    &preview_str,
+                    FontId::proportional(11.5_f32),
+                    preview_col,
+                    preview_avail,
+                );
+                let psz = preview_g.size();
+                let y2 = row_rect.bottom() - 12.0_f32;
+                painter.galley(
+                    egui::pos2(text_x, y2 - psz.y * 0.5_f32),
+                    preview_g,
+                    preview_col,
+                );
+            }
+            ui.add_space(PAD_Y);
+        });
+
+    let overflows_bottom =
+        scroll_out.state.offset.y + scroll_out.inner_rect.height() + 2.0_f32
+            < scroll_out.content_size.y;
+    if overflows_bottom {
+        let vp = scroll_out.inner_rect;
+        let fade_h = 14.0_f32.min(vp.height() * 0.25_f32);
+        let fade_rect = egui::Rect::from_min_max(
+            egui::pos2(vp.left() + 4.0_f32, vp.bottom() - fade_h),
+            egui::pos2(vp.right() - 4.0_f32, vp.bottom()),
+        );
+        let mut mesh = egui::Mesh::default();
+        let top_c = Color32::from_rgba_unmultiplied(p.field.r(), p.field.g(), p.field.b(), 0);
+        let bot_c = Color32::from_rgba_unmultiplied(p.field.r(), p.field.g(), p.field.b(), 230);
+        mesh.colored_vertex(fade_rect.left_top(), top_c);
+        mesh.colored_vertex(fade_rect.right_top(), top_c);
+        mesh.colored_vertex(fade_rect.right_bottom(), bot_c);
+        mesh.colored_vertex(fade_rect.left_bottom(), bot_c);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        list_ui.painter().with_clip_rect(vp).add(mesh);
+    }
+
     action
 }
 
@@ -1366,9 +2171,11 @@ fn graph(
                 (pos.y + 29.0_f32).min(stage.bottom() - 9.5_f32)
             };
             let mut pill_center = egui::pos2(
-                pos.x.clamp(
+                clamp_finite(
+                    pos.x,
                     stage.left() + pill_w * 0.5_f32,
                     stage.right() - pill_w * 0.5_f32,
+                    stage.center().x,
                 ),
                 desired_pill_y,
             );
@@ -1564,9 +2371,11 @@ fn graph(
             &ring_pts,
             Stroke::new(
                 0.85_f32,
-                palette
-                    .hairline
-                    .gamma_multiply(if dark { 0.85_f32 } else { 0.95_f32 }),
+                if dark {
+                    palette.hairline.gamma_multiply(0.85_f32)
+                } else {
+                    palette.border.lerp_to_gamma(palette.muted, 0.55_f32)
+                },
             ),
             4.0_f32,
             5.0_f32,
@@ -1647,9 +2456,11 @@ fn graph(
 
         if slot.out_count == 0 && slot.in_count == 0 {
             if contact.shared > 0 {
-                let col = palette
-                    .muted
-                    .gamma_multiply(if is_focused { 0.92_f32 } else { 0.58_f32 * alpha_scale });
+                let col = palette.muted.gamma_multiply(if is_focused {
+                    if dark { 0.92_f32 } else { 0.96_f32 }
+                } else {
+                    (if dark { 0.58_f32 } else { 0.85_f32 }) * alpha_scale
+                });
                 let neutral_ctrl = make_dual_lane_ctrl(
                     center,
                     slot.pos,
@@ -1788,7 +2599,7 @@ fn graph(
         31.5_f32,
         Stroke::new(
             1.4_f32,
-            owner_ink.gamma_multiply(if dark { 0.55_f32 } else { 0.45_f32 }),
+            owner_ink.gamma_multiply(if dark { 0.55_f32 } else { 0.65_f32 }),
         ),
     );
     paint_sigil(ui, focal_rect, owner);
@@ -1802,7 +2613,10 @@ fn graph(
             center_pill_rect,
             6.0_f32,
             center_pill_fill,
-            Stroke::new(1.0_f32, owner_ink.gamma_multiply(0.50_f32)),
+            Stroke::new(
+                1.0_f32,
+                owner_ink.gamma_multiply(if dark { 0.50_f32 } else { 0.72_f32 }),
+            ),
             egui::StrokeKind::Inside,
         );
         painter.galley(
@@ -1860,11 +2674,18 @@ fn graph(
                 painter.layout_no_wrap(act_txt, FontId::monospace(8.5_f32), palette.muted);
             let act_w = (act_galley.size().x + 7.0_f32).max(24.0_f32);
             let act_center = egui::pos2(
-                (slot.pos.x + act_dx).clamp(
+                clamp_finite(
+                    slot.pos.x + act_dx,
                     stage.left() + act_w * 0.5_f32,
                     stage.right() - act_w * 0.5_f32,
+                    stage.center().x,
                 ),
-                (slot.pos.y + act_dy).clamp(stage.top() + 8.0_f32, stage.bottom() - 8.0_f32),
+                clamp_finite(
+                    slot.pos.y + act_dy,
+                    stage.top() + 8.0_f32,
+                    stage.bottom() - 8.0_f32,
+                    stage.center().y,
+                ),
             );
             let act_rect = egui::Rect::from_center_size(act_center, egui::vec2(act_w, 13.0_f32));
             painter.rect(
@@ -1917,7 +2738,14 @@ fn graph(
             let stroke = if is_active_label {
                 Stroke::new(1.2_f32, slot.peer_ink.gamma_multiply(0.82_f32))
             } else {
-                Stroke::new(0.8_f32, palette.hairline)
+                Stroke::new(
+                    0.8_f32,
+                    if dark {
+                        palette.hairline
+                    } else {
+                        palette.border.lerp_to_gamma(palette.muted, 0.55_f32)
+                    },
+                )
             };
             let fg = if is_active_label {
                 palette.ink_on(slot.peer_ink, fill)
@@ -2184,91 +3012,17 @@ fn graph(
         let reviews = s.out_edge.map_or(0, |e| e.reviews) + s.in_edge.map_or(0, |e| e.reviews);
         let agreements =
             s.out_edge.map_or(0, |e| e.agreements) + s.in_edge.map_or(0, |e| e.agreements);
-        let latest_from_relay: Option<(String, String)> = if let Some(wid) = work {
-            flow.relays
-                .iter()
-                .rev()
-                .find(|r| {
-                    r.work_id == wid
-                        && ((r.from_actor == owner && r.to.peer_id() == Some(c.person.id.as_str()))
-                            || (r.from_actor == c.person.id && r.to.peer_id() == Some(owner)))
-                })
-                .map(|r| {
-                    let spk = if r.from_actor == owner {
-                        owner_name.to_owned()
-                    } else if r.from_actor == c.person.id {
-                        c.name.clone()
-                    } else {
-                        names.persona(&r.from_actor).to_owned()
-                    };
-                    let txt = if !r.body_preview.trim().is_empty() {
-                        r.body_preview.clone()
-                    } else {
-                        r.headline.clone()
-                    };
-                    (spk, txt)
-                })
-        } else {
-            None
-        };
-        let latest_from_event: Option<(String, String)> = c
-            .latest
-            .as_deref()
-            .and_then(|reference| reader::event(events, reference))
-            .and_then(|ev| {
-                let body = &ev["body"];
-                let txt = [
-                    "text",
-                    "reason",
-                    "title",
-                    "contribution",
-                    "finding",
-                    "description",
-                ]
-                .iter()
-                .find_map(|key| body[*key].as_str().filter(|v| !v.trim().is_empty()))?;
-                let raw_sender = reader::sender(names, ev);
-                let spk = raw_sender
-                    .strip_suffix(" · operator")
-                    .unwrap_or(&raw_sender)
-                    .to_owned();
-                Some((spk, txt.to_owned()))
-            });
-        let latest_from_edge: Option<(String, String)> = match (s.out_edge, s.in_edge) {
-            (Some(a), Some(b)) => {
-                if a.latest_created >= b.latest_created {
-                    a.latest_headline
-                        .as_deref()
-                        .map(|h| (owner_name.to_owned(), h.to_owned()))
-                        .or_else(|| {
-                            b.latest_headline
-                                .as_deref()
-                                .map(|h| (c.name.clone(), h.to_owned()))
-                        })
-                } else {
-                    b.latest_headline
-                        .as_deref()
-                        .map(|h| (c.name.clone(), h.to_owned()))
-                        .or_else(|| {
-                            a.latest_headline
-                                .as_deref()
-                                .map(|h| (owner_name.to_owned(), h.to_owned()))
-                        })
-                }
-            }
-            (Some(a), None) => a
-                .latest_headline
-                .as_deref()
-                .map(|h| (owner_name.to_owned(), h.to_owned())),
-            (None, Some(b)) => b
-                .latest_headline
-                .as_deref()
-                .map(|h| (c.name.clone(), h.to_owned())),
-            (None, None) => None,
-        };
-        let latest_quote = latest_from_relay
-            .or(latest_from_event)
-            .or(latest_from_edge);
+        let latest_quote = latest_contact_quote(
+            c,
+            names,
+            owner,
+            work,
+            owner_name,
+            events,
+            flow,
+            s.out_edge,
+            s.in_edge,
+        );
 
         let mut x = readout_rect.left() + 12.0_f32;
         let cy = if two_row_readout {
@@ -2352,25 +3106,7 @@ fn graph(
             );
         }
         let headline_display = latest_quote
-            .and_then(|(spk, raw)| {
-                let clean = strip_inline_markdown(&raw);
-                let trimmed = clean
-                    .trim()
-                    .trim_end_matches('↗')
-                    .trim()
-                    .trim_matches(|ch: char| matches!(ch, '"' | '“' | '”'))
-                    .trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    let spk_prefix = format!("{spk}:");
-                    if trimmed.starts_with(&spk_prefix) {
-                        Some(trimmed.to_owned())
-                    } else {
-                        Some(format!("{spk}: “{trimmed}”"))
-                    }
-                }
-            })
+            .and_then(|(spk, raw)| format_contact_quote_line(&spk, &raw))
             .or_else(|| c.latest.as_ref().map(|_| "Open latest exchange".to_owned()));
         if let Some(hl) = headline_display {
             let clean_hl = hl.trim_end_matches('↗').trim_end();

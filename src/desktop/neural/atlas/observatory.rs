@@ -265,7 +265,7 @@ pub(super) fn paint_constellation_observatory(
     let plate_border = if dark {
         p.border.lerp_to_gamma(amethyst_ink, 0.16_f32)
     } else {
-        p.border.lerp_to_gamma(p.muted, 0.24_f32)
+        p.border.lerp_to_gamma(p.muted, 0.60_f32)
     };
     painter.rect_filled(rect, 8.0_f32, plate_fill);
     painter.rect_stroke(
@@ -288,7 +288,7 @@ pub(super) fn paint_constellation_observatory(
         radius + 3.2_f32,
         Stroke::new(
             0.85_f32,
-            brass_ink.gamma_multiply(if dark { 0.34_f32 } else { 0.28_f32 }),
+            brass_ink.gamma_multiply(if dark { 0.34_f32 } else { 0.72_f32 }),
         ),
     );
 
@@ -309,7 +309,7 @@ pub(super) fn paint_constellation_observatory(
     // ── Layer 2: 5 calibrated rings + sapphire dashed 0.0 meridian + brass vernier ticks ──
     let spoke_stroke = Stroke::new(
         0.65_f32,
-        sapphire_ink.gamma_multiply(if dark { 0.22_f32 } else { 0.18_f32 }),
+        sapphire_ink.gamma_multiply(if dark { 0.22_f32 } else { 0.70_f32 }),
     );
     for i in 0..n {
         let dir = dir_for(i);
@@ -321,11 +321,11 @@ pub(super) fn paint_constellation_observatory(
 
     let ring_stroke = Stroke::new(
         0.65_f32,
-        sapphire_ink.gamma_multiply(if dark { 0.20_f32 } else { 0.18_f32 }),
+        sapphire_ink.gamma_multiply(if dark { 0.20_f32 } else { 0.70_f32 }),
     );
     let rim_stroke = Stroke::new(
         1.15_f32,
-        brass_ink.gamma_multiply(if dark { 0.54_f32 } else { 0.48_f32 }),
+        brass_ink.gamma_multiply(if dark { 0.54_f32 } else { 0.72_f32 }),
     );
     for ratio in [0.14_f32, 0.355_f32, 0.785_f32] {
         painter.circle_stroke(center, radius * ratio, ring_stroke);
@@ -334,7 +334,7 @@ pub(super) fn paint_constellation_observatory(
 
     let zero_ring_stroke = Stroke::new(
         1.1_f32,
-        sapphire_ink.gamma_multiply(if dark { 0.64_f32 } else { 0.68_f32 }),
+        sapphire_ink.gamma_multiply(if dark { 0.64_f32 } else { 0.76_f32 }),
     );
     widgets::paint_dashed_circle(
         painter,
@@ -351,7 +351,7 @@ pub(super) fn paint_constellation_observatory(
     );
     let minor_tick = Stroke::new(
         0.7_f32,
-        sapphire_ink.gamma_multiply(if dark { 0.34_f32 } else { 0.36_f32 }),
+        sapphire_ink.gamma_multiply(if dark { 0.34_f32 } else { 0.70_f32 }),
     );
     for (t, &dir) in vernier_dirs_36().iter().enumerate() {
         if t % 3 == 0 {
@@ -477,7 +477,7 @@ pub(super) fn paint_constellation_observatory(
         if e1_pts.iter().filter(|p| p.is_some()).count() >= 2 {
             let ghost_stroke = Stroke::new(
                 1.15_f32,
-                ink.gamma_multiply((if dark { 0.56_f32 } else { 0.52_f32 }) * dim_mult),
+                ink.gamma_multiply((if dark { 0.56_f32 } else { 0.72_f32 }) * dim_mult),
             );
             for i in 0..n {
                 let next = (i + 1) % n;
@@ -492,7 +492,12 @@ pub(super) fn paint_constellation_observatory(
                         painter.circle_stroke(
                             pt,
                             1.8_f32,
-                            Stroke::new(0.95_f32, ink.gamma_multiply(0.62_f32 * dim_mult)),
+                            Stroke::new(
+                                0.95_f32,
+                                ink.gamma_multiply(
+                                    (if dark { 0.62_f32 } else { 0.74_f32 }) * dim_mult,
+                                ),
+                            ),
                         );
                     }
                 }
@@ -862,7 +867,14 @@ pub(super) fn paint_constellation_observatory(
             pill,
             3.5_f32,
             Color32::from_rgba_unmultiplied(dial_well.r(), dial_well.g(), dial_well.b(), 236),
-            Stroke::new(0.65_f32, p.border.gamma_multiply(0.55_f32)),
+            Stroke::new(
+                0.65_f32,
+                if dark {
+                    p.border.gamma_multiply(0.55_f32)
+                } else {
+                    p.border.lerp_to_gamma(p.muted, 0.64_f32)
+                },
+            ),
             egui::StrokeKind::Inside,
         );
         painter.galley(

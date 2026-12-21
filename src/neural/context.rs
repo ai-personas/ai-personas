@@ -539,7 +539,33 @@ fn recovery_core_tool_cards(accepted: bool) -> Result<&'static [String]> {
         .as_slice())
 }
 
+#[derive(Deserialize)]
+struct SnapshotWire {
+    contract_object: String,
+    invocation: String,
+    persona_revision: i64,
+    participation_revision: i64,
+    work: String,
+    actor: String,
+    epoch: u64,
+    model: Option<String>,
+    cursor: i64,
+    #[serde(default)]
+    observation_through: Option<i64>,
+    #[serde(default)]
+    work_delivery_head: Option<i64>,
+    data: Value,
+    #[serde(default)]
+    data_order: Vec<String>,
+    #[serde(default)]
+    nested_data_order: BTreeMap<String, Vec<String>>,
+    supplied_references: Vec<String>,
+    tool_names: Vec<String>,
+    image_blobs: Vec<(String, String)>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "SnapshotWire")]
 pub struct Snapshot {
     pub contract_object: String,
     pub invocation: String,
@@ -554,7 +580,7 @@ pub struct Snapshot {
     pub observation_through: i64,
     /// Latest `versions.rowid` among `delivery` versions belonging to this work
     /// when the snapshot was prepared (freshness fence for shared deliveries).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub work_delivery_head: Option<i64>,
     pub data: Value,
     /// Retain the actual wire ordering, independently of later layout changes.
@@ -565,6 +591,30 @@ pub struct Snapshot {
     pub supplied_references: Vec<String>,
     pub tool_names: Vec<String>,
     pub image_blobs: Vec<(String, String)>,
+}
+
+impl From<SnapshotWire> for Snapshot {
+    fn from(wire: SnapshotWire) -> Self {
+        Self {
+            contract_object: wire.contract_object,
+            invocation: wire.invocation,
+            persona_revision: wire.persona_revision,
+            participation_revision: wire.participation_revision,
+            work: wire.work,
+            actor: wire.actor,
+            epoch: wire.epoch,
+            model: wire.model,
+            cursor: wire.cursor,
+            observation_through: wire.observation_through.unwrap_or(wire.cursor),
+            work_delivery_head: wire.work_delivery_head,
+            data: wire.data,
+            data_order: wire.data_order,
+            nested_data_order: wire.nested_data_order,
+            supplied_references: wire.supplied_references,
+            tool_names: wire.tool_names,
+            image_blobs: wire.image_blobs,
+        }
+    }
 }
 
 /// Epoch-static & work-shared top-level snapshot keys placed BEFORE `stable_user_prefix_bytes`.
@@ -1121,6 +1171,13 @@ fn write_ordered_object(
 }
 
 fn render_data_with_splits(snapshot: &Snapshot) -> Result<RenderedData> {
+    if snapshot.data_order.is_empty() {
+        return Ok(RenderedData {
+            json: serde_json::to_string(&snapshot.data)?,
+            stable_split: None,
+            checkpoints: Vec::new(),
+        });
+    }
     let fields = snapshot
         .data
         .as_object()
@@ -1180,7 +1237,7 @@ fn render_data_with_splits(snapshot: &Snapshot) -> Result<RenderedData> {
         out.push(b':');
 
         let val = &fields[name];
-        if name == "shared_commission" {
+        if name == "shared_commission" && !snapshot.nested_data_order.is_empty() {
             let sc_obj = val
                 .as_object()
                 .ok_or_else(|| failure("shared_commission is not an object"))?;
@@ -1228,7 +1285,7 @@ fn render_data_with_splits(snapshot: &Snapshot) -> Result<RenderedData> {
                 Ok(())
             })?;
             continue;
-        } else if name == "tray_3_chosen_pages" {
+        } else if name == "tray_3_chosen_pages" && !snapshot.nested_data_order.is_empty() {
             let t3_obj = val
                 .as_object()
                 .ok_or_else(|| failure("tray_3_chosen_pages is not an object"))?;
@@ -1299,7 +1356,7 @@ fn render_data_with_splits(snapshot: &Snapshot) -> Result<RenderedData> {
                 Ok(())
             })?;
             continue;
-        } else if name == "tray_2_commission" {
+        } else if name == "tray_2_commission" && !snapshot.nested_data_order.is_empty() {
             let t2_obj = val
                 .as_object()
                 .ok_or_else(|| failure("tray_2_commission is not an object"))?;

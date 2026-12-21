@@ -248,6 +248,9 @@ pub(super) fn sanitize_live_voice_prose(raw: &str) -> (Option<String>, String) {
 /// thin overhang cap so bottom-pinned streaming prose dissolves gracefully instead
 /// of being guillotined mid-glyph at the top of the well.
 pub(super) fn paint_top_scroll_fade(ui: &Ui, viewport: Rect, bg: Color32, max_fade_h: f32) {
+    if !viewport.is_finite() || !viewport.is_positive() || !max_fade_h.is_finite() {
+        return;
+    }
     let fade_h = max_fade_h.min(viewport.height() * 0.42_f32);
     if fade_h < 4.0_f32 || viewport.width() < 8.0_f32 {
         return;

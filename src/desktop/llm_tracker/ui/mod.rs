@@ -188,20 +188,31 @@ pub fn paint_topbar_pill(
             } else if summary.unreported_token_calls > 0 && summary.total_tokens == 0 {
                 format!("{prefix}tokens unknown (+{} unk)", summary.unreported_token_calls)
             } else if summary.unreported_token_calls > 0 {
-                if summary.market_equiv_usd > 1e-9 {
+                if summary.market_equiv_usd >= 0.001 {
                     format!(
                         "{prefix}{tok_label} · ~{} +{} unk",
                         fmt_usd_short(summary.market_equiv_usd),
                         summary.unreported_token_calls,
                     )
+                } else if summary.market_equiv_usd > 1e-9 {
+                    format!(
+                        "{prefix}{tok_label} · <$0.001 +{} unk",
+                        summary.unreported_token_calls,
+                    )
                 } else {
                     format!("{prefix}{tok_label} · +{} unk", summary.unreported_token_calls)
                 }
-            } else {
+            } else if summary.market_equiv_usd > 1e-9 {
                 format!(
-                    "{prefix}{tok_label} · ~{}",
-                    fmt_usd_short(summary.market_equiv_usd)
+                    "{prefix}{tok_label} · {}",
+                    fmt_market_equiv_usd_short(
+                        summary.market_equiv_usd,
+                        summary.total_tokens,
+                        0,
+                    )
                 )
+            } else {
+                format!("{prefix}{tok_label}")
             }
         }
     } else {
@@ -238,17 +249,21 @@ pub fn paint_topbar_pill(
                 let actual_label =
                     if summary.actual_usd <= 1e-9 && summary.measured_cost_calls == 0 {
                         "unbilled".to_owned()
+                    } else if summary.actual_usd > 1e-9 && summary.actual_usd < 0.001 {
+                        "<$0.001".to_owned()
                     } else {
                         fmt_usd_short(summary.actual_usd)
                     };
-                format!(
-                    "{actual_label} / {} eq",
-                    fmt_market_equiv_usd_short(
-                        summary.market_equiv_usd,
-                        summary.total_tokens,
-                        summary.unreported_token_calls,
-                    )
-                )
+                let mkt_short = fmt_market_equiv_usd_short(
+                    summary.market_equiv_usd,
+                    summary.total_tokens,
+                    summary.unreported_token_calls,
+                );
+                if mkt_short == "—" {
+                    actual_label
+                } else {
+                    format!("{actual_label} / {mkt_short} eq")
+                }
             };
             format!("{prefix}{tok_label} tok{cache_part} · {cost_part}")
         }

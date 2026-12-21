@@ -234,11 +234,19 @@ pub(super) fn paint_hero_compass(
     // 2. Five calibrated concentric rings (-1.0, -0.5, dashed 0.0 meridian, +0.5, +1.0 rim)
     let floor_ring = Stroke::new(
         0.70_f32,
-        p.border.gamma_multiply(if dark { 0.65_f32 } else { 0.75_f32 }),
+        if dark {
+            p.border.gamma_multiply(0.65_f32)
+        } else {
+            p.border.lerp_to_gamma(p.muted, 0.58_f32)
+        },
     );
     let mid_ring = Stroke::new(
         0.55_f32,
-        p.hairline.gamma_multiply(if dark { 0.85_f32 } else { 0.90_f32 }),
+        if dark {
+            p.hairline.gamma_multiply(0.85_f32)
+        } else {
+            p.border.lerp_to_gamma(p.muted, 0.55_f32)
+        },
     );
     painter.circle_stroke(center, radius * RADAR_MIN_RATIO, floor_ring);
     painter.circle_stroke(center, radius * 0.355_f32, mid_ring);
@@ -255,7 +263,7 @@ pub(super) fn paint_hero_compass(
     painter.circle_stroke(center, radius * 0.785_f32, mid_ring);
     let rim_color = p
         .border
-        .lerp_to_gamma(p.muted, if dark { 0.24_f32 } else { 0.42_f32 });
+        .lerp_to_gamma(p.muted, if dark { 0.24_f32 } else { 0.62_f32 });
     painter.circle_stroke(center, radius, Stroke::new(1.05_f32, rim_color));
 
     // 3. Thirty-six vernier graduation ticks around the +1.0 rim (12 major + 24 minor)
@@ -265,9 +273,13 @@ pub(super) fn paint_hero_compass(
     );
     let minor_tick = Stroke::new(
         0.65_f32,
-        p.border
-            .lerp_to_gamma(p.muted, 0.28_f32)
-            .gamma_multiply(if dark { 0.80_f32 } else { 0.85_f32 }),
+        if dark {
+            p.border
+                .lerp_to_gamma(p.muted, 0.28_f32)
+                .gamma_multiply(0.80_f32)
+        } else {
+            p.border.lerp_to_gamma(p.muted, 0.56_f32)
+        },
     );
     for (tick, &dir) in vernier_dirs_36().iter().enumerate() {
         if tick % 3 == 0 {
@@ -289,7 +301,11 @@ pub(super) fn paint_hero_compass(
     // 4. Twelve radial spokes + active/hovered spoke highlight rays
     let spoke_stroke = Stroke::new(
         0.65_f32,
-        p.hairline.gamma_multiply(if dark { 0.80_f32 } else { 0.85_f32 }),
+        if dark {
+            p.hairline.gamma_multiply(0.80_f32)
+        } else {
+            p.border.lerp_to_gamma(p.muted, 0.55_f32)
+        },
     );
     for sp in &spokes {
         let dir = egui::vec2(sp.cos_a, sp.sin_a);

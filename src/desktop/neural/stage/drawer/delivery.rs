@@ -54,6 +54,7 @@ pub(super) fn delivery(
         return;
     };
     let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
 
     // Reset transient inline return state & smart-default quick-peek when switching deliveries:
     // keep peek collapsed by default when >= 3 artifacts on shorter viewports (<760px) so
@@ -352,7 +353,10 @@ pub(super) fn delivery(
     };
     egui::Frame::new()
         .fill(p.field)
-        .stroke(Stroke::new(0.75_f32, p.hairline))
+        .stroke(Stroke::new(
+            0.75_f32,
+            if dark { p.hairline } else { p.border },
+        ))
         .corner_radius(6)
         .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {

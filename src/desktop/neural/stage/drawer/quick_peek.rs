@@ -678,7 +678,10 @@ pub(super) fn paint_quick_peek_card(
     // Crisp hairline-framed tonal shelf with nested left spine accent
     let shelf_resp = egui::Frame::new()
         .fill(p.field)
-        .stroke(Stroke::new(0.85_f32, p.hairline))
+        .stroke(Stroke::new(
+            0.85_f32,
+            if dark { p.hairline } else { p.border },
+        ))
         .corner_radius(6)
         .inner_margin(egui::Margin {
             left: 11,

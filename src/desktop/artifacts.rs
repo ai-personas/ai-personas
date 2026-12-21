@@ -1706,6 +1706,7 @@ impl Viewer {
                             }
                             if matches!(&body, Body::Database(_)) {
                                 self.table = data_view::TableView::with_header(Some(true));
+                                self.last_dispatched_find.clear();
                             }
                             // Only workspace Markdown renders local `file://` images via egui's
                             // image cache; invalidate only the URIs referenced by this document.
@@ -3098,7 +3099,8 @@ impl Viewer {
                 None
             };
         let has_nav = text_match_info.is_some_and(|(tot, _, _, _)| tot > 0)
-            || reg_status.is_some_and(|(_, tot)| tot > 0);
+            || reg_status.is_some_and(|(_, tot)| tot > 0)
+            || table_status.is_some_and(|(_, tot)| tot > 0);
 
         // Offset left by 14pt beyond the normal 10pt margin (24pt total) so the `×`
         // button never overlaps a right-edge vertical scrollbar track.
@@ -3258,6 +3260,19 @@ impl Viewer {
                                 self.text_page = offset / (12 * 1024);
                             }
                         }
+                    }
+                }
+            } else if table_status.is_some_and(|(_, tot)| tot > 0) {
+                let rows = self.decoded.as_ref().and_then(|d| match &d.body {
+                    Body::Table(rows, _) => Some(rows.as_slice()),
+                    Body::Database(page) => Some(page.rows.as_slice()),
+                    _ => None,
+                });
+                if let Some(rows) = rows {
+                    if step > 0 {
+                        self.table.find_next(rows);
+                    } else {
+                        self.table.find_prev(rows);
                     }
                 }
             }
@@ -5613,6 +5628,7 @@ impl Viewer {
         if let Some((db, table, index)) = deferred_db {
             self.serial += 1;
             self.table = data_view::TableView::with_header(Some(true));
+            self.last_dispatched_find.clear();
             self.loading = self
                 .tx
                 .send(Request::Database(self.serial, db, table, index))

@@ -260,7 +260,7 @@ pub(super) fn revision_compact_stat(
                 }
             }
             DeltaVisual::Image(img) => {
-                if let Some(pct) = img.changed_pct {
+                if let Some(pct) = img.changed_pct.filter(|v| v.is_finite()) {
                     return Some((format!("{pct:.0}% Δ"), p.teal));
                 }
                 return Some((format!("{}×{}", img.after_size[0], img.after_size[1]), p.teal));
@@ -729,25 +729,38 @@ fn apply_delta_navigation(
     if total <= 1 {
         delta_view.playing = false;
     } else if delta_view.playing {
-        if delta_view.last_step_at <= 0.0_f64 || ui_now < delta_view.last_step_at {
-            delta_view.last_step_at = ui_now;
-        }
-        let elapsed = ui_now - delta_view.last_step_at;
-        if elapsed >= DELTA_PLAY_INTERVAL_SECS {
-            if *selected_idx < latest {
-                *selected_idx = selected_idx.saturating_add(1);
-                if let Some(rev) = ledger.revisions.get(filtered_indices[*selected_idx]) {
-                    delta_view.selected_rev_id = Some(rev.id);
-                }
+        if !ui_now.is_finite() {
+            delta_view.playing = false;
+        } else {
+            if !delta_view.last_step_at.is_finite()
+                || delta_view.last_step_at <= 0.0_f64
+                || ui_now < delta_view.last_step_at
+            {
                 delta_view.last_step_at = ui_now;
-            } else {
-                delta_view.playing = false;
             }
-        }
-        if delta_view.playing {
-            let rem = (DELTA_PLAY_INTERVAL_SECS - (ui_now - delta_view.last_step_at))
-                .clamp(0.05_f64, DELTA_PLAY_INTERVAL_SECS);
-            ui.ctx().request_repaint_after(Duration::from_secs_f64(rem));
+            let elapsed = (ui_now - delta_view.last_step_at).max(0.0_f64);
+            if elapsed >= DELTA_PLAY_INTERVAL_SECS {
+                if *selected_idx < latest {
+                    *selected_idx = selected_idx.saturating_add(1);
+                    if let Some(rev) = ledger.revisions.get(filtered_indices[*selected_idx]) {
+                        delta_view.selected_rev_id = Some(rev.id);
+                    }
+                    delta_view.last_step_at = ui_now;
+                } else {
+                    delta_view.playing = false;
+                }
+            }
+            if delta_view.playing {
+                let raw_rem = DELTA_PLAY_INTERVAL_SECS - (ui_now - delta_view.last_step_at);
+                let rem = if raw_rem.is_finite() {
+                    raw_rem
+                        .clamp(0.05_f64, DELTA_PLAY_INTERVAL_SECS)
+                        .max(0.0_f64)
+                } else {
+                    DELTA_PLAY_INTERVAL_SECS
+                };
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(rem));
+            }
         }
     }
 
@@ -1140,10 +1153,24 @@ fn paint_delta_revision_source_strip(
                         )
                         .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
                         let ssz = src_g.size();
-                        let (src_rect, src_resp) = ui.allocate_exact_size(
-                            vec2(ssz.x.ceil() + 10.0_f32, (ssz.y.ceil() + 3.0_f32).clamp(15.0_f32, height)),
-                            Sense::hover(),
-                        );
+                        let max_src_h = if height.is_finite() {
+                            height.max(15.0_f32)
+                        } else {
+                            15.0_f32
+                        };
+                        let raw_src_h = ssz.y.ceil() + 3.0_f32;
+                        let src_h = if raw_src_h.is_finite() {
+                            raw_src_h.clamp(15.0_f32, max_src_h)
+                        } else {
+                            15.0_f32
+                        };
+                        let src_w = if ssz.x.is_finite() {
+                            ssz.x.ceil().max(0.0_f32) + 10.0_f32
+                        } else {
+                            10.0_f32
+                        };
+                        let (src_rect, src_resp) =
+                            ui.allocate_exact_size(vec2(src_w, src_h), Sense::hover());
                         ui.painter().rect_filled(src_rect, CornerRadius::same(4), src_fill);
                         ui.painter().galley(
                             pos2(
@@ -1561,7 +1588,12 @@ fn paint_open_at_seams_metadata_inspector(
         .show(ui, |ui| {
             ui.set_width(table_inner_w);
             ui.spacing_mut().item_spacing.y = 3.0_f32;
-            let field_w = (table_inner_w * 0.18_f32).clamp(68.0_f32, 98.0_f32);
+            let raw_field_w = table_inner_w * 0.18_f32;
+            let field_w = if raw_field_w.is_finite() {
+                raw_field_w.clamp(68.0_f32, 98.0_f32)
+            } else {
+                68.0_f32
+            };
             let arrow_w = 18.0_f32;
             let col_w = ((table_inner_w - field_w - arrow_w - 18.0_f32) * 0.5_f32).max(48.0_f32);
 
@@ -2357,7 +2389,7 @@ fn paint_delta_micro_header(
 
                 // P0-5 Honest Follow-Tail Toggle: `Follow latest`
                 // Emerald breathing pulse dot ONLY when `any_live`; muted paused state when studio is paused!
-                let follow_breath = if animating && any_live && delta_view.follow_live {
+                let follow_breath = if animating && any_live && delta_view.follow_live && time.is_finite() {
                     design::organic_breath(time, 3.0_f64, 0.0_f64)
                 } else {
                     0.45_f32
@@ -2560,8 +2592,13 @@ fn paint_delta_chip_icon(painter: &egui::Painter, center: Pos2, icon: DeltaChipI
             breath,
         } => {
             if following && live {
-                let halo_r = 4.2_f32 + 1.2_f32 * breath;
-                let halo_a = 0.20_f32 + 0.16_f32 * breath;
+                let safe_breath = if breath.is_finite() {
+                    breath.clamp(0.0_f32, 1.0_f32)
+                } else {
+                    0.45_f32
+                };
+                let halo_r = 4.2_f32 + 1.2_f32 * safe_breath;
+                let halo_a = 0.20_f32 + 0.16_f32 * safe_breath;
                 painter.circle_filled(center, halo_r, ink.gamma_multiply(halo_a));
                 painter.circle_filled(center, 2.7_f32, ink);
             } else if following {
@@ -2737,18 +2774,39 @@ fn paint_delta_chip_btn_impl<T: Into<WidgetText>>(
     p: theme::Palette,
     dark: bool,
 ) -> bool {
+    let max_chip_h = DELTA_HEADER_H.max(20.0_f32);
     let (desired_w, desired_h) = match (icon, galley.as_ref()) {
         (Some(_), Some(g)) => {
             let sz = g.size();
-            let w = (7.5_f32 + DELTA_CHIP_ICON_W + DELTA_CHIP_ICON_GAP + sz.x + 8.0_f32).ceil();
-            let h = (sz.y.ceil() + 7.0_f32).clamp(20.0_f32, DELTA_HEADER_H);
+            let raw_w = 7.5_f32 + DELTA_CHIP_ICON_W + DELTA_CHIP_ICON_GAP + sz.x + 8.0_f32;
+            let w = if raw_w.is_finite() {
+                raw_w.ceil().max(22.0_f32)
+            } else {
+                22.0_f32
+            };
+            let raw_h = sz.y.ceil() + 7.0_f32;
+            let h = if raw_h.is_finite() {
+                raw_h.clamp(20.0_f32, max_chip_h)
+            } else {
+                20.0_f32
+            };
             (w, h)
         }
         (Some(_), None) => (22.0_f32, 20.0_f32),
         (None, Some(g)) => {
             let sz = g.size();
-            let w = (sz.x.ceil() + DELTA_CHIP_PAD_X).max(22.0_f32);
-            let h = (sz.y.ceil() + 7.0_f32).clamp(20.0_f32, DELTA_HEADER_H);
+            let raw_w = sz.x.ceil() + DELTA_CHIP_PAD_X;
+            let w = if raw_w.is_finite() {
+                raw_w.max(22.0_f32)
+            } else {
+                22.0_f32
+            };
+            let raw_h = sz.y.ceil() + 7.0_f32;
+            let h = if raw_h.is_finite() {
+                raw_h.clamp(20.0_f32, max_chip_h)
+            } else {
+                20.0_f32
+            };
             (w, h)
         }
         (None, None) => (22.0_f32, 20.0_f32),
@@ -2874,10 +2932,19 @@ fn paint_filmstrip_code_or_meta_thumb(
         pos2(rect.left() + 1.0_f32, rect.bottom() - BAR_H - 1.0_f32),
         pos2(rect.right() - 1.0_f32, rect.bottom() - 1.0_f32),
     );
-    let bar_w = bar_rect.width().max(1.0_f32);
+    let bar_w = if bar_rect.width().is_finite() {
+        bar_rect.width().max(1.0_f32)
+    } else {
+        1.0_f32
+    };
     if let Some((added, removed)) = revision_line_counts(delta) {
-        let sum = (added + removed).max(1) as f32;
-        let add_w = (bar_w * (added as f32 / sum)).round();
+        let sum = added.saturating_add(removed).max(1) as f32;
+        let raw_add_w = (bar_w * (added as f32 / sum)).round();
+        let add_w = if raw_add_w.is_finite() {
+            raw_add_w.clamp(0.0_f32, bar_w)
+        } else {
+            0.0_f32
+        };
         let rem_w = (bar_w - add_w).max(0.0_f32);
         if added > 0 && add_w > 0.5_f32 {
             painter.rect_filled(
@@ -2896,9 +2963,22 @@ fn paint_filmstrip_code_or_meta_thumb(
     } else if let Some(DeltaVisual::Archive(a)) = delta.map(|d| &d.visual) {
         let add = a.added.len();
         let rem = a.removed.len();
-        let sum = (add + rem + a.modified.len()).max(1) as f32;
-        let add_w = bar_w * (add as f32 / sum);
-        let mod_w = bar_w * (a.modified.len() as f32 / sum);
+        let sum = add
+            .saturating_add(rem)
+            .saturating_add(a.modified.len())
+            .max(1) as f32;
+        let raw_add_w = bar_w * (add as f32 / sum);
+        let add_w = if raw_add_w.is_finite() {
+            raw_add_w.clamp(0.0_f32, bar_w)
+        } else {
+            0.0_f32
+        };
+        let raw_mod_w = bar_w * (a.modified.len() as f32 / sum);
+        let mod_w = if raw_mod_w.is_finite() {
+            raw_mod_w.clamp(0.0_f32, (bar_w - add_w).max(0.0_f32))
+        } else {
+            0.0_f32
+        };
         let rem_w = (bar_w - add_w - mod_w).max(0.0_f32);
         if add_w > 0.5_f32 {
             painter.rect_filled(Rect::from_min_size(bar_rect.min, vec2(add_w, BAR_H)), CornerRadius::ZERO, p.green);
@@ -3057,16 +3137,35 @@ fn paint_delta_filmstrip(
 
     // P0-4: Responsive step card width computed from available width so `<= 4` cards fill width evenly
     let edge_pad_x = 4.0_f32;
-    let usable_w = (inner_w - edge_pad_x * 2.0_f32).max(150.0_f32);
+    let usable_w = if inner_w.is_finite() {
+        (inner_w - edge_pad_x * 2.0_f32).max(150.0_f32)
+    } else {
+        150.0_f32
+    };
     let step_w = if total == 0 {
         164.0_f32
     } else if total <= 4 {
         let gaps = (total.saturating_sub(1) as f32) * DELTA_STEP_GAP;
-        ((usable_w - gaps) / total as f32).clamp(152.0_f32, 280.0_f32)
+        let raw = (usable_w - gaps) / total as f32;
+        if raw.is_finite() {
+            raw.clamp(152.0_f32, 280.0_f32)
+        } else {
+            164.0_f32
+        }
     } else {
-        let visible_slots = (usable_w / 192.0_f32).floor().clamp(2.0_f32, 6.0_f32);
+        let raw_slots = (usable_w / 192.0_f32).floor();
+        let visible_slots = if raw_slots.is_finite() {
+            raw_slots.clamp(2.0_f32, 6.0_f32)
+        } else {
+            2.0_f32
+        };
         let gaps = (visible_slots - 1.0_f32) * DELTA_STEP_GAP;
-        ((usable_w - gaps) / visible_slots).clamp(160.0_f32, 220.0_f32)
+        let raw = (usable_w - gaps) / visible_slots;
+        if raw.is_finite() {
+            raw.clamp(160.0_f32, 220.0_f32)
+        } else {
+            164.0_f32
+        }
     };
 
     // Recessed filmstrip tray with crisp border + full-width author-hue scrubber
@@ -3140,15 +3239,22 @@ fn paint_delta_filmstrip(
                     }
                 }
 
-                let vis_start =
-                    (((viewport.min.x - edge_pad_x) / stride).floor().max(0.0_f32) as usize)
+                let raw_start = ((viewport.min.x - edge_pad_x) / stride).floor();
+                let vis_start = if raw_start.is_finite() {
+                    (raw_start.max(0.0_f32) as usize)
                         .saturating_sub(1)
-                        .min(total);
-                let vis_end =
-                    ((((viewport.max.x - edge_pad_x) / stride).ceil().max(0.0_f32) as usize)
-                        .saturating_add(2))
-                    .max(vis_start)
-                    .min(total);
+                        .min(total)
+                } else {
+                    0
+                };
+                let raw_end = ((viewport.max.x - edge_pad_x) / stride).ceil();
+                let vis_end = if raw_end.is_finite() {
+                    ((raw_end.max(0.0_f32) as usize).saturating_add(2))
+                        .max(vis_start)
+                        .min(total)
+                } else {
+                    total
+                };
 
                 for i in vis_start..vis_end {
                     let Some(rev) = ledger.revisions.get(filtered_indices[i]) else {
@@ -3423,24 +3529,31 @@ fn paint_delta_author_scrubber(
     }
     let (rect, resp) = ui.allocate_exact_size(vec2(width, DELTA_SCRUBBER_H), Sense::click_and_drag());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if !rect.is_finite() {
+        return;
+    }
 
     let pad_x = 8.0_f32;
     let x0 = rect.left() + pad_x;
     let x1 = (rect.right() - pad_x).max(x0 + 1.0_f32);
+    let span = (x1 - x0).max(1.0_f32);
     let cy = rect.center().y;
 
     if (resp.clicked() || resp.dragged()) && total > 1 {
         if let Some(pos) = resp.interact_pointer_pos() {
-            let frac = ((pos.x - x0) / (x1 - x0)).clamp(0.0_f32, 1.0_f32);
-            let target = ((frac * (total - 1) as f32).round() as usize).min(total - 1);
-            if target != *selected_idx {
-                *selected_idx = target;
-                if let Some(rev) = ledger.revisions.get(filtered_indices[target]) {
-                    delta_view.selected_rev_id = Some(rev.id);
-                    state.last_filmstrip_rev_id = Some(rev.id);
+            let raw_frac = (pos.x - x0) / span;
+            if raw_frac.is_finite() {
+                let frac = raw_frac.clamp(0.0_f32, 1.0_f32);
+                let target = ((frac * (total - 1) as f32).round() as usize).min(total - 1);
+                if target != *selected_idx {
+                    *selected_idx = target;
+                    if let Some(rev) = ledger.revisions.get(filtered_indices[target]) {
+                        delta_view.selected_rev_id = Some(rev.id);
+                        state.last_filmstrip_rev_id = Some(rev.id);
+                    }
+                    delta_view.follow_live = false;
+                    delta_view.playing = false;
                 }
-                delta_view.follow_live = false;
-                delta_view.playing = false;
             }
         }
     }
@@ -3542,7 +3655,12 @@ fn paint_delta_empty_surface(
         .show(ui, |ui| {
             ui.set_width(inner_w);
             ui.set_min_height((avail_h - 42.0_f32).max(120.0_f32));
-            ui.add_space(((avail_h - 140.0_f32) * 0.35_f32).clamp(8.0_f32, 96.0_f32));
+            let top_pad = (avail_h - 140.0_f32) * 0.35_f32;
+            ui.add_space(if top_pad.is_finite() {
+                top_pad.clamp(8.0_f32, 96.0_f32)
+            } else {
+                8.0_f32
+            });
             ui.vertical_centered(|ui| {
                 design::quiet_section_label(ui, "Changes");
                 ui.add_space(4.0_f32);

@@ -3,8 +3,8 @@
 use super::{
     breakdown::hover_row,
     fmt::{
-        badge, billed_spend_tag, billing_color, clip_str, colab_cu_balance_tone, fmt_billed_usd,
-        fmt_cache_pct, fmt_market_equiv_usd, fmt_raw_bytes_summary, fmt_tokens_with_unknown,
+        badge, billing_color, clip_str, colab_cu_balance_tone, fmt_cache_pct,
+        fmt_market_equiv_usd, fmt_raw_bytes_summary, fmt_row_billed, fmt_tokens_with_unknown,
         format_call_subcounts, is_colab_disconnect_call, mini_metric_bar,
         normalize_colab_hw_label, plural, section_card,
     },
@@ -256,7 +256,20 @@ pub(super) fn show_accounts_and_purposes_tab(
                 ui.add_space(5.0);
                 // When & Volumes summary line
                 let cache_str = format!("{} cache", fmt_cache_pct(acct.metrics.cache_hit_ratio()));
-                let billed_tag = billed_spend_tag(&acct.metrics, "Est. API", "Actual");
+                let acct_billed_str = if acct.metrics.calls > 0
+                    && acct.billing_mode == BillingMode::ColabCompute
+                    && acct.metrics.actual_billed_usd <= 1e-9
+                    && acct.metrics.measured_cost_calls == 0
+                    && !acct.metrics.has_unknown_cost()
+                    && acct.colab_estimated_cu_burned > 0.005
+                {
+                    format!(
+                        "No direct USD API · ~{:.2} CU",
+                        acct.colab_estimated_cu_burned,
+                    )
+                } else {
+                    fmt_row_billed(&acct.metrics, Some(acct.billing_mode), "Est. API")
+                };
                 let acct_calls_str = if acct.metrics.abandoned > 0
                     || acct.metrics.uncertain_calls > 0
                     || acct.metrics.rehearsals > 0
@@ -299,14 +312,10 @@ pub(super) fn show_accounts_and_purposes_tab(
                     );
                     ui.label(
                         RichText::new(format!(
-                            "{acct_calls_str} · {} tok{acct_bytes_part} · {cache_str} · {billed_tag} {} · Market {}",
+                            "{acct_calls_str} · {} tok{acct_bytes_part} · {cache_str} · {acct_billed_str} · Market {}",
                             fmt_tokens_with_unknown(
                                 acct.metrics.total_tokens,
                                 acct.metrics.unreported_token_calls,
-                            ),
-                            fmt_billed_usd(
-                                acct.metrics.actual_billed_usd,
-                                acct.metrics.unreported_cost_calls,
                             ),
                             fmt_market_equiv_usd(
                                 acct.metrics.market_equiv_usd,
@@ -372,18 +381,13 @@ pub(super) fn show_accounts_and_purposes_tab(
                         "Click to inspect this exact task in Observatory",
                         p,
                         |ui| {
-                            let purp_billed_tag =
-                                billed_spend_tag(&purp.metrics, "Est.", "Billed");
                             let purp_right_text = format!(
-                                "{} · {purp_billed_tag} {} · Market {}",
+                                "{} · {} · Market {}",
                                 fmt_tokens_with_unknown(
                                     purp.metrics.total_tokens,
                                     purp.metrics.unreported_token_calls,
                                 ),
-                                fmt_billed_usd(
-                                    purp.metrics.actual_billed_usd,
-                                    purp.metrics.unreported_cost_calls,
-                                ),
+                                fmt_row_billed(&purp.metrics, Some(acct.billing_mode), "Est."),
                                 fmt_market_equiv_usd(
                                     purp.metrics.market_equiv_usd,
                                     purp.metrics.total_tokens,

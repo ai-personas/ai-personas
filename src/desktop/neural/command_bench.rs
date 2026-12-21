@@ -647,7 +647,7 @@ impl Bench {
             ui.add_space(6.0_f32);
             if self.pending.is_some() {
                 ui.horizontal(|ui| {
-                    design::inline_calm_spinner(ui, 14.0_f32, TEAL);
+                    design::inline_calm_spinner(ui, 14.0_f32, p.ink(TEAL));
                     ui.weak("Waiting for the workspace…");
                 });
                 ui.add_space(4.0_f32);
@@ -991,6 +991,13 @@ impl Bench {
                         Stroke::new(1.1_f32, p.accent),
                         egui::StrokeKind::Inside,
                     );
+                } else if !p.dark {
+                    ui.painter().rect_stroke(
+                        rect,
+                        12.0_f32,
+                        Stroke::new(0.85_f32, p.border.lerp_to_gamma(p.muted, 0.50_f32)),
+                        egui::StrokeKind::Inside,
+                    );
                 }
                 let g_sz = galley.size();
                 ui.painter().galley(
@@ -1250,9 +1257,14 @@ impl Bench {
                                      desc: &str,
                                      tone: Color32,
                                      picked: &mut Option<Engine>| {
+                let resting_stroke = if dark {
+                    p.border
+                } else {
+                    p.border.lerp_to_gamma(p.muted, 0.50_f32)
+                };
                 let mut frame = egui::Frame::new()
                     .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .stroke(Stroke::new(1.0_f32, resting_stroke))
                     .corner_radius(9)
                     .inner_margin(egui::Margin::symmetric(13, 12))
                     .begin(ui);
@@ -2613,7 +2625,7 @@ fn show_bench_underline_tabs(
                         ui.painter().rect_stroke(
                             rect.expand2(egui::vec2(3.0_f32, 0.0_f32)),
                             4.0_f32,
-                            Stroke::new(1.25_f32, accent),
+                            Stroke::new(1.25_f32, p.ink(accent)),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -2647,9 +2659,14 @@ fn show_bench_underline_tabs(
         Stroke::new(1.0_f32, p.hairline),
     );
     if let Some((x0, x1, y)) = hover_underline {
+        let hover_col = if p.dark {
+            p.border
+        } else {
+            p.border.lerp_to_gamma(p.muted, 0.55_f32)
+        };
         ui.painter().line_segment(
             [egui::pos2(x0, y - 0.5_f32), egui::pos2(x1, y - 0.5_f32)],
-            Stroke::new(2.0_f32, p.border),
+            Stroke::new(2.0_f32, hover_col),
         );
     }
     if let Some((x0, x1, y)) = active_underline {

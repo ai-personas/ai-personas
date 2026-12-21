@@ -1193,7 +1193,7 @@ impl App {
             } else if needs_you_count > 0 {
                 Stroke::new(0.9_f32, p.border_for(p.amber))
             } else {
-                Stroke::new(0.9_f32, p.border)
+                Stroke::new(1.0_f32, ui.visuals().widgets.inactive.bg_stroke.color)
             };
             let text = if emphasized {
                 design::semibold(&label, 12.0_f32).color(ink)
@@ -1242,17 +1242,94 @@ impl App {
                 });
             changed
         };
-        let mut show_search = |ui: &mut Ui| -> bool {
-            let search_id = ui.id().with(("studio-search-field", "library-search"));
+        let mut show_search = |ui: &mut Ui, desired_w: f32| -> bool {
+            let edit_id = ui.id().with(("studio-search-field", "library-search"));
             if search_focus_req {
-                ui.memory_mut(|m| m.request_focus(search_id));
+                ui.memory_mut(|m| m.request_focus(edit_id));
             }
-            design::search_field(
-                ui,
-                &mut self.library_filter,
-                "Find studio or persona… (/)",
-                "library-search",
-            )
+            let focused = ui.memory(|m| m.has_focus(edit_id));
+            let has_text = !self.library_filter.is_empty();
+            let mut changed = false;
+            let stroke = if focused {
+                Stroke::new(1.2_f32, p.accent)
+            } else {
+                Stroke::new(1.0_f32, ui.visuals().widgets.inactive.bg_stroke.color)
+            };
+            let height = 28.0_f32;
+            let (box_rect, _) = ui.allocate_exact_size(
+                egui::vec2(desired_w.max(120.0_f32), height),
+                Sense::hover(),
+            );
+            ui.painter().rect(
+                box_rect,
+                6,
+                p.field,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            let inner_rect = box_rect.shrink2(egui::vec2(8.0_f32, 0.0_f32));
+            let mut inner = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(inner_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            inner.spacing_mut().item_spacing.x = 6.0_f32;
+            let (icon_rect, icon_resp) = inner.allocate_exact_size(
+                egui::vec2(13.0_f32, 13.0_f32),
+                Sense::click(),
+            );
+            if icon_resp
+                .on_hover_cursor(egui::CursorIcon::Text)
+                .clicked()
+            {
+                inner.memory_mut(|m| m.request_focus(edit_id));
+            }
+            theme::paint_icon(
+                inner.painter(),
+                icon_rect,
+                theme::Icon::Search,
+                if focused { p.accent } else { p.muted },
+            );
+            let clear_reserve = if has_text { 24.0_f32 } else { 0.0_f32 };
+            let edit_w = (inner.available_width() - clear_reserve).max(40.0_f32);
+            let resp = inner.add(
+                egui::TextEdit::singleline(&mut self.library_filter)
+                    .id(edit_id)
+                    .frame(false)
+                    .margin(egui::Margin::ZERO)
+                    .font(FontId::proportional(13.0_f32))
+                    .vertical_align(egui::Align::Center)
+                    .min_size(egui::vec2(edit_w, height - 2.0_f32))
+                    .desired_width(edit_w)
+                    .hint_text("Find studio or persona… (/)"),
+            );
+            if resp.changed() {
+                changed = true;
+            }
+            if has_text {
+                let (clear_rect, clear_resp) = inner.allocate_exact_size(
+                    egui::vec2(18.0_f32, 18.0_f32),
+                    Sense::click(),
+                );
+                let clear_resp = clear_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Clear search");
+                if clear_resp.hovered() || clear_resp.has_focus() {
+                    inner.painter().rect_filled(clear_rect, 4.0_f32, p.hover);
+                }
+                theme::paint_icon(
+                    inner.painter(),
+                    clear_rect.shrink(4.0_f32),
+                    theme::Icon::Close,
+                    if clear_resp.hovered() { p.text } else { p.muted },
+                );
+                if clear_resp.clicked() {
+                    self.library_filter.clear();
+                    changed = true;
+                    inner.memory_mut(|m| m.request_focus(edit_id));
+                }
+            }
+            changed
         };
 
         // Clean single-row triage + sort + search bar
@@ -1272,15 +1349,9 @@ impl App {
                     if show_sort_control(ui, &mut self.library_sort, "library-sort-wide") {
                         filter_changed = true;
                     }
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(248.0_f32, ui.spacing().interact_size.y),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            if show_search(ui) {
-                                filter_changed = true;
-                            }
-                        },
-                    );
+                    if show_search(ui, 248.0_f32) {
+                        filter_changed = true;
+                    }
                 });
             });
         } else {
@@ -1299,7 +1370,8 @@ impl App {
                 );
             });
             ui.add_space(6.0_f32);
-            if show_search(ui) {
+            let compact_w = ui.available_width();
+            if show_search(ui, compact_w) {
                 filter_changed = true;
             }
         }
@@ -2419,8 +2491,9 @@ fn paint_studio_spotlight(
                     }),
                 ),
             );
-            let sigil_rect = Rect::from_center_size(node.pos, Vec2::splat(node.diameter));
-            let mut spec = design::PersonaSigilSpec::seeded(&node.person.id);
+            let sigil_rect =
+                Rect::from_center_size(node.pos, Vec2::splat(aperture_r * 1.92_f32));
+            let mut spec = design::PersonaSigilSpec::seeded(&node.person.id).into_medallion();
             spec.epoch = node.person.epoch;
             spec.inclinations = node.person.inclinations;
             spec.vad = node.person.vad;
@@ -2614,11 +2687,16 @@ fn paint_studio_spotlight(
                 Pos2::new(rect.right() - 8.0_f32 - badge_w * 0.5_f32, crystal_mid_y),
                 egui::vec2(badge_w, badge_h),
             );
+            let more_border = if p.dark {
+                p.border
+            } else {
+                p.border_for(p.muted)
+            };
             painter.rect(
                 badge_rect,
                 10.0_f32,
                 p.header,
-                Stroke::new(0.8_f32, p.border),
+                Stroke::new(0.8_f32, more_border),
                 egui::StrokeKind::Inside,
             );
             painter.galley(
@@ -3249,9 +3327,11 @@ fn workspace_tile(
         if right_edge > inner_left + 72.0_f32 {
             let paused_fill = p.header;
             let paused_ink = p.ink_on(p.muted, paused_fill);
-            let paused_border = p
-                .border
-                .lerp_to_gamma(p.muted, if dark { 0.16_f32 } else { 0.28_f32 });
+            let paused_border = if p.dark {
+                p.border.lerp_to_gamma(p.muted, 0.16_f32)
+            } else {
+                p.border_for(p.muted)
+            };
             let paused_g = egui::WidgetText::from(
                 RichText::new(label.as_str())
                     .monospace()
@@ -3572,7 +3652,7 @@ fn workspace_tile(
                     },
                 ),
             );
-            let mut spec = design::PersonaSigilSpec::seeded(&person.id);
+            let mut spec = design::PersonaSigilSpec::seeded(&person.id).into_medallion();
             spec.epoch = person.epoch;
             spec.inclinations = person.inclinations;
             spec.vad = person.vad;
@@ -3605,11 +3685,16 @@ fn workspace_tile(
                 Pos2::new(x, chip_cy - chip_h * 0.5_f32),
                 egui::vec2(more_w, chip_h),
             );
+            let more_border = if p.dark {
+                p.border
+            } else {
+                p.border_for(p.muted)
+            };
             painter.rect(
                 more_rect,
                 7,
                 p.header,
-                Stroke::new(1.0_f32, p.border),
+                Stroke::new(1.0_f32, more_border),
                 egui::StrokeKind::Inside,
             );
             let mw = more_galley.size().x;
@@ -3807,11 +3892,14 @@ fn workspace_tile(
                     .map(|person| {
                         let mut s = person.label.clone();
                         if person.epoch > 1 && person.accepted_turns > 0 {
-                            s.push_str(&format!(" (E{}, {}t)", person.epoch, person.accepted_turns));
+                            s.push_str(&format!(
+                                "\u{00A0}(E{},\u{00A0}{}t)",
+                                person.epoch, person.accepted_turns
+                            ));
                         } else if person.epoch > 1 {
-                            s.push_str(&format!(" (E{})", person.epoch));
+                            s.push_str(&format!("\u{00A0}(E{})", person.epoch));
                         } else if person.accepted_turns > 0 {
-                            s.push_str(&format!(" ({}t)", person.accepted_turns));
+                            s.push_str(&format!("\u{00A0}({}t)", person.accepted_turns));
                         }
                         s
                     })

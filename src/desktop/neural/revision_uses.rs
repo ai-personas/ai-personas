@@ -12,6 +12,82 @@ use std::{
     sync::mpsc::{Receiver, TryRecvError},
 };
 
+pub(in crate::desktop::neural) fn is_pre_4_tray_archive_error(err: &str) -> bool {
+    err.contains("missing canonical Tray 1 compass")
+        || err.contains("missing provider_completion:")
+}
+
+pub(in crate::desktop::neural) fn render_pre_4_tray_archive_note(ui: &mut Ui, error: &str) {
+    let p = theme::palette(ui);
+    let fill = p.wash(p.amber);
+    let border = p.border_for(p.amber);
+    let heading_col = p.ink_on(p.amber, fill);
+    let body_col = p.ink_on(p.muted, fill);
+    let detail_col = p.ink_on(p.text, fill);
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(6)
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 10,
+            top: 8,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.0_f32;
+            ui.add(
+                egui::Label::new(
+                    design::semibold(
+                        "Pre-4-tray archive · Legacy receipt format",
+                        theme::SMALL_TEXT,
+                    )
+                    .color(heading_col),
+                )
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Recorded before canonical 4-tray receipts; cryptographic replay applies to 4-tray workspaces.",
+                    )
+                    .size(12.0_f32)
+                    .color(body_col),
+                )
+                .wrap(),
+            );
+            ui.add_space(1.0_f32);
+            egui::CollapsingHeader::new(
+                RichText::new("Archive details")
+                    .size(12.0_f32)
+                    .color(body_col),
+            )
+            .id_salt("pre-4-tray-archive-details")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(error)
+                            .size(12.0_f32)
+                            .color(detail_col),
+                    )
+                    .wrap(),
+                );
+            });
+        });
+    let r = frame.response.rect.shrink(1.0_f32);
+    if r.height() > 14.0_f32 {
+        ui.painter().line_segment(
+            [
+                r.left_top() + egui::vec2(1.5_f32, 6.0_f32),
+                r.left_bottom() + egui::vec2(1.5_f32, -6.0_f32),
+            ],
+            Stroke::new(2.5_f32, heading_col),
+        );
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiffKind {
     Added,
@@ -810,13 +886,19 @@ impl Panel {
                     );
                 }
                 Some(Err(error)) => {
-                    design::state_card(
-                        ui,
-                        design::StateKind::Error,
-                        "Could not inspect revision",
-                        error,
-                        |_| {},
-                    );
+                    if is_pre_4_tray_archive_error(error) {
+                        ui.push_id(&query.reference, |ui| {
+                            render_pre_4_tray_archive_note(ui, error);
+                        });
+                    } else {
+                        design::state_card(
+                            ui,
+                            design::StateKind::Error,
+                            "Could not inspect revision",
+                            error,
+                            |_| {},
+                        );
+                    }
                 }
                 Some(Ok(report)) => {
                     if let Some(rows) = report["decisions"].as_array() {

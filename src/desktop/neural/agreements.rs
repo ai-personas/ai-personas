@@ -836,10 +836,14 @@ fn paint_operator_sigil(ui: &mut Ui, mark_size: f32) -> Color32 {
     let (mark, _) = ui.allocate_exact_size(egui::vec2(mark_size, mark_size), egui::Sense::hover());
     ui.painter()
         .circle_filled(mark.center(), mark_size * 0.5_f32, palette.panel);
+    let ring_alpha = if palette.dark { 0.55_f32 } else { 0.72_f32 };
     ui.painter().circle_stroke(
         mark.center(),
         mark_size * 0.5_f32 - 0.5_f32,
-        Stroke::new(0.8_f32, palette.ink(theme::ACCENT).gamma_multiply(0.55_f32)),
+        Stroke::new(
+            0.8_f32,
+            palette.ink(theme::ACCENT).gamma_multiply(ring_alpha),
+        ),
     );
     theme::paint_icon(
         ui.painter(),
@@ -1014,11 +1018,16 @@ fn paint_consensus_bar(
         ui.allocate_exact_size(egui::vec2(width.max(24.0_f32), height), egui::Sense::hover());
     let radius = (height * 0.45_f32).round().max(2.0_f32) as u8;
     let painter = ui.painter();
+    let bar_border = if palette.dark {
+        palette.border
+    } else {
+        palette.border.lerp_to_gamma(palette.muted, 0.55_f32)
+    };
     painter.rect(
         bar,
         radius,
         palette.plinth,
-        Stroke::new(0.8_f32, palette.border),
+        Stroke::new(0.8_f32, bar_border),
         egui::StrokeKind::Inside,
     );
 
@@ -1079,7 +1088,11 @@ fn paint_consensus_bar(
             x += seg_w + gap;
         }
         if unsigned > 0 && x < inner.right() - 2.0_f32 {
-            let hatch_col = palette.hairline.gamma_multiply(0.95_f32);
+            let hatch_col = if palette.dark {
+                palette.hairline.gamma_multiply(0.95_f32)
+            } else {
+                palette.muted.gamma_multiply(0.75_f32)
+            };
             let mut hx = x + 3.0_f32;
             let dy = inner.height();
             while hx < inner.right() - 1.5_f32 {
@@ -1093,10 +1106,10 @@ fn paint_consensus_bar(
             }
         }
         if denom > 1 && denom <= 12 {
-            let tick_col = if ui.visuals().dark_mode {
+            let tick_col = if palette.dark {
                 palette.canvas.gamma_multiply(0.65_f32)
             } else {
-                palette.text.gamma_multiply(0.24_f32)
+                palette.muted.gamma_multiply(0.75_f32)
             };
             for seat in 1..denom {
                 let tx = inner.left() + inner.width() * (seat as f32 / denom as f32);
@@ -1121,15 +1134,24 @@ fn paint_pending_hatch_legend(ui: &mut Ui, unsigned: usize, text_size: f32) {
         ui.spacing_mut().item_spacing.x = 4.0_f32;
         let (swatch, _) = ui.allocate_exact_size(egui::vec2(12.0_f32, 7.0_f32), egui::Sense::hover());
         let painter = ui.painter();
+        let swatch_border = if palette.dark {
+            palette.border
+        } else {
+            palette.border.lerp_to_gamma(palette.muted, 0.55_f32)
+        };
         painter.rect(
             swatch,
             2,
             palette.plinth,
-            Stroke::new(0.7_f32, palette.border),
+            Stroke::new(0.7_f32, swatch_border),
             egui::StrokeKind::Inside,
         );
         let inner = swatch.shrink(1.0_f32);
-        let hatch_col = palette.hairline.gamma_multiply(0.95_f32);
+        let hatch_col = if palette.dark {
+            palette.hairline.gamma_multiply(0.95_f32)
+        } else {
+            palette.muted.gamma_multiply(0.75_f32)
+        };
         let mut hx = inner.left() + 2.5_f32;
         let dy = inner.height();
         while hx < inner.right() {

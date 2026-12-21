@@ -2004,26 +2004,40 @@ impl App {
                         0.68_f32
                     }
                 } else if is_live {
-                    0.52_f32 + 0.30_f32 * energy
+                    if dark {
+                        0.52_f32 + 0.30_f32 * energy
+                    } else {
+                        0.62_f32 + 0.24_f32 * energy
+                    }
                 } else if dark {
                     0.34_f32
                 } else {
-                    0.42_f32
+                    0.62_f32
                 }
             } else if is_live {
-                let floor = if e.tensor == Tensor::Direct {
-                    0.44_f32
+                let floor = if dark {
+                    if e.tensor == Tensor::Direct {
+                        0.44_f32
+                    } else {
+                        0.50_f32
+                    }
+                } else if e.tensor == Tensor::Direct {
+                    0.62_f32
                 } else {
-                    0.50_f32
+                    0.66_f32
                 };
                 floor + (0.94_f32 - floor) * energy
             } else {
                 // Power-curve dormant alpha so weak fibers recede cleanly while hero weights pop (+w teal vs −w coral)
                 let w_norm = (e.weight.abs() / geom.max_edge_weight).clamp(0.0_f64, 1.0_f64) as f32;
                 let mag = w_norm.powf(1.35_f32);
-                let base_alpha = 0.14_f32 + 0.56_f32 * mag;
+                let base_alpha = if dark {
+                    0.14_f32 + 0.56_f32 * mag
+                } else {
+                    0.65_f32 + 0.23_f32 * mag
+                };
                 if e.tensor == Tensor::Direct {
-                    base_alpha * 0.92_f32
+                    base_alpha * if dark { 0.92_f32 } else { 0.96_f32 }
                 } else {
                     base_alpha
                 }
@@ -2256,11 +2270,13 @@ impl App {
                     egui::Align2::RIGHT_CENTER,
                     "k=0",
                     FontId::monospace(9.0_f32),
-                    palette.muted.gamma_multiply(if has_spotlight && !focused {
-                        0.38_f32
+                    if has_spotlight && !focused {
+                        palette.muted.gamma_multiply(0.38_f32)
+                    } else if dark {
+                        palette.muted.gamma_multiply(0.68_f32)
                     } else {
-                        0.68_f32
-                    }),
+                        palette.muted_subtle()
+                    },
                 );
                 pos.x - 34.0_f32
             };
@@ -2342,13 +2358,18 @@ impl App {
 
                 // 270° background track + swept radial activation arc
                 let arc_r = medallion_r - 2.0_f32;
+                let track_col = if dark {
+                    palette.border.gamma_multiply(0.65_f32)
+                } else {
+                    palette.border.lerp_to_gamma(palette.muted, 0.58_f32)
+                };
                 paint_arc(
                     &p,
                     pos,
                     arc_r,
                     start_arc,
                     start_arc + sweep_270,
-                    Stroke::new(2.2_f32, palette.border.gamma_multiply(0.65_f32)),
+                    Stroke::new(2.2_f32, track_col),
                     24,
                 );
                 let end_arc = start_arc + sweep_270 * act_frac;
@@ -2398,8 +2419,10 @@ impl App {
                             0.25_f32
                         } else if is_primary {
                             0.90_f32
-                        } else {
+                        } else if dark {
                             0.55_f32
+                        } else {
+                            0.72_f32
                         }),
                     ),
                     14,
@@ -2557,7 +2580,20 @@ impl App {
             );
             let bar_mid = bar_rect.center().x;
             let bar_end = bar_mid + (value.clamp(-1.0_f64, 1.0_f64) as f32) * (bar_w * 0.5_f32);
-            p.rect_filled(bar_rect, 2, palette.header);
+            if dark {
+                p.rect_filled(bar_rect, 2, palette.header);
+            } else {
+                p.rect(
+                    bar_rect,
+                    2,
+                    palette.plinth,
+                    Stroke::new(
+                        0.8_f32,
+                        palette.border.lerp_to_gamma(palette.muted, 0.58_f32),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
             p.rect_filled(
                 egui::Rect::from_min_max(
                     egui::pos2(bar_mid.min(bar_end), bar_rect.top()),
@@ -3284,7 +3320,20 @@ impl App {
                                             let frac = (row.value / scale).clamp(-1.0_f64, 1.0_f64)
                                                 as f32;
                                             let end = mid + frac * (bar_rect.width() * 0.5_f32);
-                                            ui.painter().rect_filled(bar_rect, 2, p.header);
+                                            if dark {
+                                                ui.painter().rect_filled(bar_rect, 2, p.header);
+                                            } else {
+                                                ui.painter().rect(
+                                                    bar_rect,
+                                                    2,
+                                                    p.plinth,
+                                                    Stroke::new(
+                                                        0.8_f32,
+                                                        p.border.lerp_to_gamma(p.muted, 0.58_f32),
+                                                    ),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                            }
                                             ui.painter().rect_filled(
                                                 egui::Rect::from_min_max(
                                                     egui::pos2(mid.min(end), bar_rect.top()),

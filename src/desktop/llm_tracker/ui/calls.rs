@@ -2,9 +2,10 @@
 
 use super::{
     fmt::{
-        badge, billing_color, fmt_call_raw_bytes, fmt_tok_s, format_colab_accelerator_headline,
-        format_colab_compact_badge, format_colab_memory_spec, is_colab_disconnect_call,
-        is_true_rate_limit_or_quota, paint_inline_persona_sigil, persona_key,
+        badge, billing_color, fmt_call_raw_bytes, fmt_market_equiv_usd, fmt_tok_s,
+        format_colab_accelerator_headline, format_colab_compact_badge, format_colab_memory_spec,
+        is_colab_disconnect_call, is_true_rate_limit_or_quota, paint_inline_persona_sigil,
+        persona_key,
     },
     fmt_duration_ms, fmt_int, fmt_usd,
 };
@@ -376,12 +377,12 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
         ),
         CostObservation::ComputeUnits => (
             "Colab CU".to_owned(),
-            "Billed in Google Colab Compute Units ($0.00 direct API token charge)".to_owned(),
+            "Billed in Google Colab Compute Units (no direct API token charge)".to_owned(),
             p.blue,
         ),
         CostObservation::LocalPowerOnly => (
             "Local power".to_owned(),
-            "Self-hosted local inference ($0.00 API charge; electricity only)".to_owned(),
+            "Self-hosted local inference (no API token charge; electricity only)".to_owned(),
             p.teal,
         ),
         CostObservation::Unknown { reason } => (
@@ -391,7 +392,7 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
         ),
     };
     let market_str = if c.tokens_reported {
-        format!("~{}", fmt_usd(item.market_equiv_usd))
+        fmt_market_equiv_usd(item.market_equiv_usd, c.total_tokens, 0)
     } else {
         "unknown".to_owned()
     };

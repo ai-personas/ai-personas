@@ -125,16 +125,17 @@ fn location(
             }
         }
         let size = egui::vec2(ui.available_width().max(1.0_f32), ui.spacing().interact_size.y);
+        let hint = if folder {
+            "Choose destination folder…"
+        } else {
+            "Choose workspace archive…"
+        };
         ui.add_sized(
             size,
             egui::TextEdit::singleline(path)
                 .font(egui::FontId::proportional(14.0_f32))
                 .margin(egui::Margin::symmetric(8, 4))
-                .hint_text(if folder {
-                    "Choose destination folder…"
-                } else {
-                    "Choose workspace archive…"
-                }),
+                .hint_text(egui::RichText::new(hint).color(p.muted_subtle())),
         )
         .labelled_by(label.id)
         .changed()
@@ -394,7 +395,7 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Preserves exact compass weights, epochs, open promises & stopped states — never fabricates history.",
+                                "Preserves compass weights, epochs, open promises & stopped states — no fabricated history.",
                             )
                             .size(11.5_f32)
                             .color(p.muted_subtle()),

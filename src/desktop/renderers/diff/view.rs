@@ -3658,7 +3658,8 @@ fn paint_split_h_scrollbar(
     } else if resp.hovered() {
         p.muted.gamma_multiply(0.85_f32)
     } else {
-        p.muted.gamma_multiply(0.50_f32)
+        p.muted
+            .gamma_multiply(if p.dark { 0.50_f32 } else { 0.74_f32 })
     };
     painter.rect_filled(thumb_rect, CornerRadius::same(4), thumb_col);
 }
@@ -3836,8 +3837,16 @@ fn render_markdown_diff_preview(
                     let del_bg = p
                         .panel
                         .lerp_to_gamma(CORAL, if dark { 0.12_f32 } else { 0.08_f32 });
-                    let add_rail = theme::GREEN;
-                    let del_rail = CORAL.gamma_multiply(if dark { 0.85_f32 } else { 0.80_f32 });
+                    let add_rail = if dark {
+                        theme::GREEN
+                    } else {
+                        p.ink(theme::GREEN)
+                    };
+                    let del_rail = if dark {
+                        CORAL.gamma_multiply(0.85_f32)
+                    } else {
+                        p.ink(CORAL)
+                    };
 
                     for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
                         if file.hunks.len() > 1 || !hunk.section_heading.is_empty() {

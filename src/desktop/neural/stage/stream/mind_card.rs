@@ -319,7 +319,7 @@ pub(super) fn show_mode_delta_sequence(
                     }
                 }
 
-                if total_w > 1.0_f32 {
+                if total_w.is_finite() && total_w > 1.0_f32 && viewport.is_finite() {
                     let f0 = (viewport.min.x / total_w).clamp(0.0_f32, 1.0_f32);
                     let f1 = (viewport.max.x / total_w).clamp(f0, 1.0_f32);
                     viewport_frac = Some((f0, f1));
@@ -458,7 +458,7 @@ pub(super) fn show_mode_delta_sequence(
                         }
                     }
 
-                    if total_w > 1.0_f32 {
+                    if total_w.is_finite() && total_w > 1.0_f32 && viewport.is_finite() {
                         let f0 = (viewport.min.x / total_w).clamp(0.0_f32, 1.0_f32);
                         let f1 = (viewport.max.x / total_w).clamp(f0, 1.0_f32);
                         viewport_frac = Some((f0, f1));
@@ -1027,9 +1027,10 @@ pub(super) fn paint_mind_card_with_delta(
         0.0_f32
     };
 
-    let has_passing = flow_persona
-        .and_then(|fp| fp.last_passed_to.as_ref())
-        .is_some();
+    let has_passing = !is_live
+        && flow_persona
+            .and_then(|fp| fp.last_passed_to.as_ref())
+            .is_some();
     let has_weather_content =
         person.vad.is_some() || !person.top_drives.is_empty() || has_passing || person.epoch == 0;
     // Keep Row 5 Character Drives & compact VAD visible on ALL cards!
@@ -1807,18 +1808,20 @@ pub(super) fn paint_mind_card_with_delta(
                                     }
                                 },
                                 |ui| {
-                                    if let Some(fp) = flow_persona {
-                                        if let Some(target) = fp.last_passed_to.as_ref() {
-                                            if paint_passing_pill(
-                                                ui,
-                                                view,
-                                                target,
-                                                fp.last_passed_snippet.as_deref(),
-                                                fp.last_passed_created,
-                                                p,
-                                                dark,
-                                            ) {
-                                                passed_clicked = true;
+                                    if !person.state.is_live() {
+                                        if let Some(fp) = flow_persona {
+                                            if let Some(target) = fp.last_passed_to.as_ref() {
+                                                if paint_passing_pill(
+                                                    ui,
+                                                    view,
+                                                    target,
+                                                    fp.last_passed_snippet.as_deref(),
+                                                    fp.last_passed_created,
+                                                    p,
+                                                    dark,
+                                                ) {
+                                                    passed_clicked = true;
+                                                }
                                             }
                                         }
                                     }
@@ -1996,7 +1999,7 @@ impl MindStatusKind {
             Self::Thinking => p.purple,
             Self::SteppingIn => p.amber,
             Self::ToPeer => p.blue,
-            Self::Composing | Self::Ready => theme::GREEN,
+            Self::Composing | Self::Ready => p.green,
             Self::Acting => TEAL,
             Self::Waiting => p.amber,
             Self::Paused => p.amber,
@@ -2588,10 +2591,18 @@ fn paint_borderless_live_channel(
         raw_scroll_h
     };
     let caret_col = phosphor_caret_color(caret_tone, time, p);
+    let well_stroke = if !dark && matches!(channel, LiveChannelKind::Thinking { .. }) {
+        Stroke::new(
+            0.75_f32,
+            p.ink_on(p.purple, bg_fill).gamma_multiply(0.38_f32),
+        )
+    } else {
+        Stroke::NONE
+    };
 
     let frame_resp = egui::Frame::new()
         .fill(bg_fill)
-        .stroke(Stroke::NONE)
+        .stroke(well_stroke)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(pad)
         .show(ui, |ui| {
@@ -2794,9 +2805,18 @@ fn paint_contemplating_live_well(
         ("CONTEMPLATING", "Weighing what peers raised…")
     };
 
+    let well_stroke = if !dark {
+        Stroke::new(
+            0.75_f32,
+            p.ink_on(accent_tone, bg_fill).gamma_multiply(0.38_f32),
+        )
+    } else {
+        Stroke::NONE
+    };
+
     let frame_resp = egui::Frame::new()
         .fill(bg_fill)
-        .stroke(Stroke::NONE)
+        .stroke(well_stroke)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(pad)
         .show(ui, |ui| {

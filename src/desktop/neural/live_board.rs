@@ -1336,7 +1336,14 @@ impl App {
                 egui::pos2(div_x, rect.top() + 5.0_f32),
                 egui::pos2(div_x, rect.bottom() - 5.0_f32),
             ],
-            Stroke::new(0.7_f32, p.hairline),
+            Stroke::new(
+                0.7_f32,
+                if dark {
+                    p.hairline
+                } else {
+                    p.border.lerp_to_gamma(p.muted, 0.62_f32)
+                },
+            ),
         );
 
         let inner = egui::Rect::from_min_max(
@@ -1344,7 +1351,18 @@ impl App {
             egui::pos2(rect.right() - 7.0_f32, rect.bottom() - 4.5_f32),
         );
         let mid_y = inner.center().y;
-        painter.hline(inner.x_range(), mid_y, Stroke::new(0.6_f32, p.hairline));
+        painter.hline(
+            inner.x_range(),
+            mid_y,
+            Stroke::new(
+                0.6_f32,
+                if dark {
+                    p.hairline
+                } else {
+                    p.border.lerp_to_gamma(p.muted, 0.62_f32)
+                },
+            ),
+        );
 
         let live_tail_w = if has_live_stream { 12.0_f32 } else { 0.0_f32 };
         let track_w = (inner.width() - live_tail_w).max(12.0_f32);
@@ -1390,7 +1408,14 @@ impl App {
                 painter.vline(
                     start_x + idx as f32 * slot_w,
                     (inner.top() + 1.0_f32)..=(inner.bottom() - 1.0_f32),
-                    Stroke::new(0.5_f32, p.hairline.gamma_multiply(0.7_f32)),
+                    Stroke::new(
+                        0.5_f32,
+                        if dark {
+                            p.hairline.gamma_multiply(0.7_f32)
+                        } else {
+                            p.border.lerp_to_gamma(p.muted, 0.62_f32)
+                        },
+                    ),
                 );
             }
             if is_hovered {
@@ -3159,7 +3184,12 @@ impl App {
                                         br.center(),
                                         egui::vec2(br.width(), 3.5_f32),
                                     );
-                                    ui.painter().rect_filled(track, 1.5_f32, p.hairline);
+                                    let track_col = if p.dark {
+                                        p.hairline
+                                    } else {
+                                        p.border.lerp_to_gamma(p.muted, 0.55_f32)
+                                    };
+                                    ui.painter().rect_filled(track, 1.5_f32, track_col);
                                     let fill_r = egui::Rect::from_min_size(
                                         track.min,
                                         egui::vec2(track.width() * bar_frac, track.height()),
@@ -3539,12 +3569,20 @@ fn draw_trace(ui: &mut Ui, samples: &VecDeque<(i64, u64)>, color: Color32) {
         egui::vec2(ui.available_width(), 23.0_f32),
         egui::Sense::hover(),
     );
+    let p = theme::palette(ui);
     let area = rect.shrink2(egui::vec2(2.0_f32, 3.0_f32));
     let painter = ui.painter();
     painter.hline(
         area.x_range(),
         area.bottom(),
-        Stroke::new(1.0_f32, theme::palette(ui).hover),
+        Stroke::new(
+            1.0_f32,
+            if p.dark {
+                p.hover
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.55_f32)
+            },
+        ),
     );
     let points = samples
         .iter()

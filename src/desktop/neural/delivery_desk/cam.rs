@@ -1885,13 +1885,25 @@ fn paint_layer_swatch_glyph(
         Color32::from_black_alpha(if active { 88 } else { 52 })
     };
     if !active {
-        painter.rect_filled(rect, radius, color.gamma_multiply(0.16_f32));
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0_f32, color.gamma_multiply(0.55_f32)),
-            egui::StrokeKind::Inside,
-        );
+        if dark {
+            painter.rect_filled(rect, radius, color.gamma_multiply(0.16_f32));
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0_f32, color.gamma_multiply(0.55_f32)),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            let p = theme::Palette::new(false);
+            painter.rect_filled(rect, radius, p.plinth);
+            painter.rect_filled(rect, radius, color.gamma_multiply(0.16_f32));
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.muted, 0.55_f32)),
+                egui::StrokeKind::Inside,
+            );
+        }
         return;
     }
     match kind.role {

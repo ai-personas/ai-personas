@@ -2401,25 +2401,24 @@ fn paint_memory_readiness_meter(
             let w = ui.available_width().max(40.0_f32);
             let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 7.0_f32), Sense::hover());
             let painter = ui.painter();
-            let track_bg = if dark { p.plinth } else { p.header };
-            painter.rect_filled(rect, 3.5_f32, track_bg);
+            painter.rect_filled(rect, 3.5_f32, p.plinth);
             if fill_frac > 0.005_f32 {
                 let fill_w = (rect.width() * fill_frac).max(6.0_f32).min(rect.width());
                 let fill_rect =
                     Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
                 painter.rect_filled(fill_rect, 3.5_f32, bar_ink);
             }
+            let track_stroke = if overflow {
+                p.border_for(p.coral)
+            } else if dark {
+                p.hairline
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.55_f32)
+            };
             painter.rect_stroke(
                 rect,
                 3.5_f32,
-                Stroke::new(
-                    0.75_f32,
-                    if overflow {
-                        p.border_for(p.coral)
-                    } else {
-                        p.hairline
-                    },
-                ),
+                Stroke::new(0.75_f32, track_stroke),
                 egui::StrokeKind::Inside,
             );
         });
@@ -2452,7 +2451,7 @@ fn paint_memory_readiness_meter(
         let model_ink = p.ink(if overflow { p.coral } else { tone });
         let os_fill = p
             .muted
-            .gamma_multiply(if dark { 0.42_f32 } else { 0.34_f32 });
+            .gamma_multiply(if dark { 0.42_f32 } else { 0.62_f32 });
 
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 3.0_f32;
@@ -2476,8 +2475,7 @@ fn paint_memory_readiness_meter(
             let w = ui.available_width().max(40.0_f32);
             let (rect, bar_resp) = ui.allocate_exact_size(egui::vec2(w, 7.0_f32), Sense::hover());
             let painter = ui.painter();
-            let track_bg = if dark { p.plinth } else { p.header };
-            painter.rect_filled(rect, 3.5_f32, track_bg);
+            painter.rect_filled(rect, 3.5_f32, p.plinth);
 
             let os_frac = (os_used_gb / total_gb) as f32;
             let model_frac = (ram_used / total_gb) as f32;
@@ -2529,17 +2527,17 @@ fn paint_memory_readiness_meter(
                     );
                 }
             }
+            let track_stroke = if overflow {
+                p.border_for(p.coral)
+            } else if dark {
+                p.hairline
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.55_f32)
+            };
             painter.rect_stroke(
                 rect,
                 3.5_f32,
-                Stroke::new(
-                    0.75_f32,
-                    if overflow {
-                        p.border_for(p.coral)
-                    } else {
-                        p.hairline
-                    },
-                ),
+                Stroke::new(0.75_f32, track_stroke),
                 egui::StrokeKind::Inside,
             );
 
@@ -2857,8 +2855,17 @@ fn paint_model_specimen_row(
                     let bar_w = ui.available_width().max(48.0_f32);
                     let (bar_rect, _) =
                         ui.allocate_exact_size(egui::vec2(bar_w, 4.0_f32), Sense::hover());
-                    let track_bg = if dark { p.plinth } else { p.header };
-                    ui.painter().rect_filled(bar_rect, 2.0_f32, track_bg);
+                    if dark {
+                        ui.painter().rect_filled(bar_rect, 2.0_f32, p.plinth);
+                    } else {
+                        ui.painter().rect(
+                            bar_rect,
+                            2.0_f32,
+                            p.plinth,
+                            Stroke::new(0.75_f32, p.border.lerp_to_gamma(p.muted, 0.55_f32)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     let ratio = if constraining_pool_gb > 0.05 {
                         (m.estimate.required_memory_gb / constraining_pool_gb) as f32
                     } else {
@@ -3105,12 +3112,16 @@ fn paint_download_progress_card(
             let (track_rect, _) =
                 ui.allocate_exact_size(egui::vec2(track_w, 8.0_f32), Sense::hover());
             let painter = ui.painter();
-            let track_bg = if dark { p.plinth } else { p.header };
+            let track_stroke = if dark {
+                p.hairline
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.55_f32)
+            };
             painter.rect(
                 track_rect,
                 4.0_f32,
-                track_bg,
-                Stroke::new(0.75_f32, p.hairline),
+                p.plinth,
+                Stroke::new(0.75_f32, track_stroke),
                 egui::StrokeKind::Inside,
             );
             let fill_col = p.ink(if cancelling { p.amber } else { p.accent });

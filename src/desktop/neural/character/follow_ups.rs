@@ -1,4 +1,7 @@
 use super::*;
+use super::super::revision_uses::{
+    is_pre_4_tray_archive_error, render_pre_4_tray_archive_note,
+};
 use ai_personas::neural::{character_paths::Query, revision_uses::inspect_follow_up};
 use std::{collections::VecDeque, path::Path, sync::OnceLock};
 
@@ -204,6 +207,160 @@ fn paragraph(ui: &mut Ui, label: &str, value: &Value) {
 
 impl App {
     pub(super) fn development_follow_ups(&mut self, ui: &mut Ui, question: &str, body: &Value) {
+        let rollbacks = body["rollbacks"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if !rollbacks.is_empty() {
+            let owner = s(body, "owner");
+            let adoptions = body["adoptions"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for rollback in rollbacks {
+                let p = theme::palette(ui);
+                let call = s(rollback, "decision");
+                let from_pkg = s(rollback, "from");
+                let to_pkg = s(rollback, "to");
+                let reason = s(rollback, "reason").trim();
+                let matching_restore = adoptions.iter().find(|a| {
+                    a["kind"] == "rollback_restore"
+                        && ((!call.is_empty() && a["decision"].as_str() == Some(call))
+                            || (!to_pkg.is_empty() && a["model"].as_str() == Some(to_pkg)))
+                });
+                let restored_from_epoch = matching_restore
+                    .and_then(|a| a["restored_from_epoch"].as_u64());
+                let new_epoch = matching_restore.and_then(|a| a["epoch"].as_u64());
+                let matching_event = self.events.iter().rev().find(|e| {
+                    e["kind"] == "model_changed"
+                        && e["actor"] == owner
+                        && ((!call.is_empty() && e["invocation"].as_str() == Some(call))
+                            || (!to_pkg.is_empty()
+                                && e["body"]["choice"]["kind"] == "rollback"
+                                && e["body"]["model"].as_str() == Some(to_pkg)))
+                });
+                let event_epoch = matching_event
+                    .and_then(|e| e["body"]["epoch"].as_u64())
+                    .or(new_epoch);
+                let restored_weight_digest: Option<String> = matching_event
+                    .and_then(|e| e["body"]["numerical"].as_str())
+                    .filter(|v| !v.trim().is_empty())
+                    .map(str::to_owned);
+                let event_reason: Option<String> = matching_event
+                    .and_then(|e| e["body"]["choice"]["reason"].as_str())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned);
+                let display_reason: Option<String> = if !reason.is_empty() {
+                    Some(reason.to_owned())
+                } else {
+                    event_reason
+                };
+
+                let mut open_ref: Option<String> = None;
+                ui.add_space(5.0_f32);
+                let cord_frame = egui::Frame::new()
+                    .fill(p.wash(ROLLBACK_CORAL_CRIMSON))
+                    .stroke(Stroke::new(1.0_f32, p.border_for(ROLLBACK_CORAL_CRIMSON)))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 10,
+                        top: 8,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                            theme::badge(ui, "Rollback Cord", ROLLBACK_CORAL_CRIMSON);
+                            match (restored_from_epoch, event_epoch) {
+                                (Some(anc), Some(ep)) => {
+                                    theme::badge(ui, &format!("Restored E{anc} → E{ep}"), TEAL);
+                                }
+                                (Some(anc), None) => {
+                                    theme::badge(ui, &format!("Restored ancestor E{anc}"), TEAL);
+                                }
+                                (None, Some(ep)) => {
+                                    theme::badge(ui, &format!("Epoch {ep}"), TEAL);
+                                }
+                                (None, None) => {}
+                            }
+                            if let Some(wd) = restored_weight_digest.as_deref() {
+                                design::pill_tag(
+                                    ui,
+                                    &format!("Restored weights {}", short_hash(wd)),
+                                    TEAL,
+                                    false,
+                                    false,
+                                )
+                                .on_hover_text(format!("Restored ancestral weight digest: {wd}"));
+                            }
+                            if !to_pkg.is_empty() {
+                                design::pill_tag(
+                                    ui,
+                                    &format!("Ancestor pkg {}", short_hash(to_pkg)),
+                                    p.muted,
+                                    false,
+                                    false,
+                                )
+                                .on_hover_text(format!(
+                                    "Restored package: object:{to_pkg}\nReplaced package: {}",
+                                    if from_pkg.is_empty() { "—" } else { from_pkg }
+                                ));
+                            }
+                        });
+                        if let Some(text) = display_reason.as_deref() {
+                            ui.add_space(4.0_f32);
+                            document::message_markdown(ui, text);
+                        }
+                        ui.add_space(4.0_f32);
+                        ui.label(
+                            RichText::new(
+                                "Preservation guarantee: memories, open commitments, promises, and sleeping stops were preserved intact — rollback restores ancestral weights only without erasing workspace history or waking stopped participations.",
+                            )
+                            .size(11.0_f32)
+                            .color(p.muted),
+                        );
+                        ui.add_space(4.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            if !call.is_empty() {
+                                let reference = format!("experience:{call}@1");
+                                if ui
+                                    .small_button("Rollback decision ↗")
+                                    .on_hover_text(&reference)
+                                    .clicked()
+                                {
+                                    open_ref = Some(reference);
+                                }
+                            }
+                            if !to_pkg.is_empty() {
+                                let pkg_ref = format!("object:{to_pkg}");
+                                if ui
+                                    .small_button("Restored ancestor package ↗")
+                                    .on_hover_text(&pkg_ref)
+                                    .clicked()
+                                {
+                                    open_ref = Some(pkg_ref);
+                                }
+                            }
+                        });
+                    });
+                let r = cord_frame.response.rect.shrink(1.0_f32);
+                if r.height() > 14.0_f32 {
+                    ui.painter().line_segment(
+                        [
+                            r.left_top() + egui::vec2(1.5_f32, 6.0_f32),
+                            r.left_bottom() + egui::vec2(1.5_f32, -6.0_f32),
+                        ],
+                        Stroke::new(2.5_f32, p.ink(ROLLBACK_CORAL_CRIMSON)),
+                    );
+                }
+                if let Some(reference) = open_ref {
+                    self.open_resource(ui.ctx(), reference);
+                }
+            }
+        }
         let rows = body["follow_ups"]
             .as_array()
             .map(Vec::as_slice)
@@ -250,155 +407,7 @@ impl App {
                     });
             });
         }
-        let owner = s(body, "owner");
-        let adoptions = body["adoptions"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        for rollback in body["rollbacks"].as_array().into_iter().flatten() {
-            let p = theme::palette(ui);
-            let call = s(rollback, "decision");
-            let from_pkg = s(rollback, "from");
-            let to_pkg = s(rollback, "to");
-            let reason = s(rollback, "reason").trim();
-            let matching_restore = adoptions.iter().find(|a| {
-                a["kind"] == "rollback_restore"
-                    && ((!call.is_empty() && a["decision"].as_str() == Some(call))
-                        || (!to_pkg.is_empty() && a["model"].as_str() == Some(to_pkg)))
-            });
-            let restored_from_epoch = matching_restore
-                .and_then(|a| a["restored_from_epoch"].as_u64());
-            let new_epoch = matching_restore.and_then(|a| a["epoch"].as_u64());
-            let matching_event = self.events.iter().rev().find(|e| {
-                e["kind"] == "model_changed"
-                    && e["actor"] == owner
-                    && ((!call.is_empty() && e["invocation"].as_str() == Some(call))
-                        || (!to_pkg.is_empty()
-                            && e["body"]["choice"]["kind"] == "rollback"
-                            && e["body"]["model"].as_str() == Some(to_pkg)))
-            });
-            let event_epoch = matching_event
-                .and_then(|e| e["body"]["epoch"].as_u64())
-                .or(new_epoch);
-            let restored_weight_digest: Option<String> = matching_event
-                .and_then(|e| e["body"]["numerical"].as_str())
-                .filter(|v| !v.trim().is_empty())
-                .map(str::to_owned);
-            let event_reason: Option<String> = matching_event
-                .and_then(|e| e["body"]["choice"]["reason"].as_str())
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(str::to_owned);
-            let display_reason: Option<String> = if !reason.is_empty() {
-                Some(reason.to_owned())
-            } else {
-                event_reason
-            };
-
-            let mut open_ref: Option<String> = None;
-            ui.add_space(5.0_f32);
-            let cord_frame = egui::Frame::new()
-                .fill(p.wash(ROLLBACK_CORAL_CRIMSON))
-                .stroke(Stroke::new(1.0_f32, p.border_for(ROLLBACK_CORAL_CRIMSON)))
-                .corner_radius(6)
-                .inner_margin(egui::Margin {
-                    left: 12,
-                    right: 10,
-                    top: 8,
-                    bottom: 8,
-                })
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
-                        theme::badge(ui, "Rollback Cord", ROLLBACK_CORAL_CRIMSON);
-                        match (restored_from_epoch, event_epoch) {
-                            (Some(anc), Some(ep)) => {
-                                theme::badge(ui, &format!("Restored E{anc} → E{ep}"), TEAL);
-                            }
-                            (Some(anc), None) => {
-                                theme::badge(ui, &format!("Restored ancestor E{anc}"), TEAL);
-                            }
-                            (None, Some(ep)) => {
-                                theme::badge(ui, &format!("Epoch {ep}"), TEAL);
-                            }
-                            (None, None) => {}
-                        }
-                        if let Some(wd) = restored_weight_digest.as_deref() {
-                            design::pill_tag(
-                                ui,
-                                &format!("Restored weights {}", short_hash(wd)),
-                                TEAL,
-                                false,
-                                false,
-                            )
-                            .on_hover_text(format!("Restored ancestral weight digest: {wd}"));
-                        }
-                        if !to_pkg.is_empty() {
-                            design::pill_tag(
-                                ui,
-                                &format!("Ancestor pkg {}", short_hash(to_pkg)),
-                                p.muted,
-                                false,
-                                false,
-                            )
-                            .on_hover_text(format!(
-                                "Restored package: object:{to_pkg}\nReplaced package: {}",
-                                if from_pkg.is_empty() { "—" } else { from_pkg }
-                            ));
-                        }
-                    });
-                    if let Some(text) = display_reason.as_deref() {
-                        ui.add_space(4.0_f32);
-                        document::message_markdown(ui, text);
-                    }
-                    ui.add_space(4.0_f32);
-                    ui.label(
-                        RichText::new(
-                            "Preservation guarantee: memories, open commitments, promises, and sleeping stops were preserved intact — rollback restores ancestral weights only without erasing workspace history or waking stopped participations.",
-                        )
-                        .size(11.0_f32)
-                        .color(p.muted),
-                    );
-                    ui.add_space(4.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        if !call.is_empty() {
-                            let reference = format!("experience:{call}@1");
-                            if ui
-                                .small_button("Rollback decision ↗")
-                                .on_hover_text(&reference)
-                                .clicked()
-                            {
-                                open_ref = Some(reference);
-                            }
-                        }
-                        if !to_pkg.is_empty() {
-                            let pkg_ref = format!("object:{to_pkg}");
-                            if ui
-                                .small_button("Restored ancestor package ↗")
-                                .on_hover_text(&pkg_ref)
-                                .clicked()
-                            {
-                                open_ref = Some(pkg_ref);
-                            }
-                        }
-                    });
-                });
-            let r = cord_frame.response.rect.shrink(1.0_f32);
-            if r.height() > 14.0_f32 {
-                ui.painter().line_segment(
-                    [
-                        r.left_top() + egui::vec2(1.5_f32, 6.0_f32),
-                        r.left_bottom() + egui::vec2(1.5_f32, -6.0_f32),
-                    ],
-                    Stroke::new(2.5_f32, p.ink(ROLLBACK_CORAL_CRIMSON)),
-                );
-            }
-            if let Some(reference) = open_ref {
-                self.open_resource(ui.ctx(), reference);
-            }
-        }
-        if !rows.is_empty() {
+        if !rows.is_empty() || !rollbacks.is_empty() {
             ui.add_space(6.);
         }
     }
@@ -447,25 +456,30 @@ impl App {
                 });
             }
             Some(Err(error)) => {
-                let mut retry = false;
-                design::state_card(
-                    ui,
-                    design::StateKind::Error,
-                    "Verification link could not be confirmed",
-                    "The link between this judgment, its numerical input and its outcome could not be verified.",
-                    |ui| {
-                        if ui.small_button("Retry verification").clicked() {
-                            retry = true;
-                        }
-                    },
-                );
-                ui.add_space(4.0_f32);
-                ui.collapsing("Verification details", |ui| {
-                    ui.add(egui::Label::new(error).wrap());
-                });
-                if retry {
-                    clear_comparison(ui, &self.root, owner, question, index);
-                    ui.ctx().request_repaint();
+                if is_pre_4_tray_archive_error(error) {
+                    render_pre_4_tray_archive_note(ui, error);
+                    ui.add_space(4.0_f32);
+                } else {
+                    let mut retry = false;
+                    design::state_card(
+                        ui,
+                        design::StateKind::Error,
+                        "Verification link could not be confirmed",
+                        "The link between this judgment, its numerical input and its outcome could not be verified.",
+                        |ui| {
+                            if ui.small_button("Retry verification").clicked() {
+                                retry = true;
+                            }
+                        },
+                    );
+                    ui.add_space(4.0_f32);
+                    ui.collapsing("Verification details", |ui| {
+                        ui.add(egui::Label::new(error).wrap());
+                    });
+                    if retry {
+                        clear_comparison(ui, &self.root, owner, question, index);
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
             Some(Ok(report)) => self.follow_up_evidence(ui, body, row, report),

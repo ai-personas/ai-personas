@@ -3,10 +3,10 @@
 use super::{
     economics::begin_edit_model_rate,
     fmt::{
-        badge, billed_spend_tag, billing_color, clip_str, fmt_billed_usd, fmt_cache_pct,
-        fmt_market_equiv_usd, fmt_raw_bytes_summary, fmt_tokens_with_unknown,
-        format_call_subcounts, frameless_link, is_colab_disconnect_call, mini_metric_bar,
-        paint_inline_persona_sigil, persona_key, plural, show_section_card,
+        badge, billing_color, clip_str, fmt_cache_pct, fmt_market_equiv_usd,
+        fmt_raw_bytes_summary, fmt_row_billed, fmt_tokens_with_unknown, format_call_subcounts,
+        frameless_link, is_colab_disconnect_call, mini_metric_bar, paint_inline_persona_sigil,
+        persona_key, plural, show_section_card,
     },
     fmt_int, fmt_usd,
 };
@@ -34,36 +34,6 @@ fn fmt_net_cache_savings(m: &MetricBucket) -> String {
         )
     } else {
         fmt_usd(m.net_cache_savings_usd)
-    }
-}
-
-fn fmt_row_billed(
-    m: &MetricBucket,
-    mode: Option<BillingMode>,
-    est_label: &'static str,
-) -> String {
-    if m.calls == 0 {
-        return "Idle · 0 calls".to_owned();
-    }
-    if m.actual_billed_usd <= 1e-9
-        && m.measured_cost_calls == 0
-        && m.unreported_cost_calls == 0
-    {
-        match mode {
-            Some(BillingMode::PayPerToken) => "Billed USD: unknown".to_owned(),
-            Some(BillingMode::ColabCompute) => "No direct USD API · Colab CU".to_owned(),
-            Some(BillingMode::LocalSelfHosted) => "Local (power only)".to_owned(),
-            Some(BillingMode::FreeApi) => "Free tier (no API charge)".to_owned(),
-            Some(BillingMode::SubscriptionOAuth) => "OAuth plan".to_owned(),
-            Some(BillingMode::CloudSelfHosted) => "Cloud instance".to_owned(),
-            None => "Unbilled / plan".to_owned(),
-        }
-    } else {
-        let tag = billed_spend_tag(m, est_label, "Billed");
-        format!(
-            "{tag} {}",
-            fmt_billed_usd(m.actual_billed_usd, m.unreported_cost_calls)
-        )
     }
 }
 

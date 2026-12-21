@@ -197,7 +197,17 @@ fn show_profile_tensions_card(
                 egui::pos2(bar_rect.left(), bar_rect.top() + 1.5_f32),
                 egui::pos2(bar_rect.right(), bar_rect.bottom() - 1.5_f32),
             );
-            painter.rect_filled(track_rect, 3, p.field);
+            if p.dark {
+                painter.rect_filled(track_rect, 3, p.field);
+            } else {
+                painter.rect(
+                    track_rect,
+                    3,
+                    p.plinth,
+                    Stroke::new(0.85_f32, p.border.lerp_to_gamma(p.muted, 0.60_f32)),
+                    egui::StrokeKind::Inside,
+                );
+            }
             let map_x = |v: f64| -> f32 {
                 let norm = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5) as f32;
                 track_rect.left() + norm * track_rect.width()
@@ -208,14 +218,21 @@ fn show_profile_tensions_card(
                 egui::pos2(lo_x, track_rect.top()),
                 egui::pos2(hi_x.max(lo_x + 2.0_f32), track_rect.bottom()),
             );
-            painter.rect_filled(span_rect, 3, top_ink.gamma_multiply(0.45_f32));
+            painter.rect_filled(
+                span_rect,
+                3,
+                top_ink.gamma_multiply(if p.dark { 0.45_f32 } else { 0.70_f32 }),
+            );
             let zero_x = track_rect.center().x;
             painter.line_segment(
                 [
                     egui::pos2(zero_x, bar_rect.top()),
                     egui::pos2(zero_x, bar_rect.bottom()),
                 ],
-                Stroke::new(1.0_f32, p.muted.gamma_multiply(0.65_f32)),
+                Stroke::new(
+                    1.0_f32,
+                    p.muted.gamma_multiply(if p.dark { 0.65_f32 } else { 0.72_f32 }),
+                ),
             );
             let cy = track_rect.center().y;
             painter.circle_filled(egui::pos2(map_x(t.bottom_value), cy), 3.5_f32, bottom_ink);
@@ -1741,7 +1758,14 @@ impl App {
                                         gp.rect_stroke(
                                             track,
                                             2.5_f32,
-                                            Stroke::new(0.8_f32, p.border),
+                                            Stroke::new(
+                                                0.8_f32,
+                                                if dark {
+                                                    p.border
+                                                } else {
+                                                    p.border.lerp_to_gamma(p.muted, 0.58_f32)
+                                                },
+                                            ),
                                             egui::StrokeKind::Inside,
                                         );
                                         // [-1, +1] tanh output envelope ticks
@@ -1751,7 +1775,14 @@ impl App {
                                                     egui::pos2(tick_x, cy - 6.0_f32),
                                                     egui::pos2(tick_x, cy + 6.0_f32),
                                                 ],
-                                                Stroke::new(0.85_f32, p.muted.gamma_multiply(0.55_f32)),
+                                                Stroke::new(
+                                                    0.85_f32,
+                                                    p.muted.gamma_multiply(if dark {
+                                                        0.55_f32
+                                                    } else {
+                                                        0.68_f32
+                                                    }),
+                                                ),
                                             );
                                         }
                                         gp.line_segment(
@@ -1771,7 +1802,7 @@ impl App {
                                                     egui::pos2(x_zero.max(x_pre), cy + 2.2_f32),
                                                 ),
                                                 1.5_f32,
-                                                pre_ink.gamma_multiply(if dark { 0.45_f32 } else { 0.35_f32 }),
+                                                pre_ink.gamma_multiply(if dark { 0.45_f32 } else { 0.72_f32 }),
                                             );
                                         }
                                         gp.line_segment(
@@ -2205,7 +2236,11 @@ impl App {
                                 3,
                                 Stroke::new(
                                     if dark { 0.80_f32 } else { 0.95_f32 },
-                                    if dark { p.border } else { p.border.lerp_to_gamma(p.muted, 0.20_f32) },
+                                    if dark {
+                                        p.border
+                                    } else {
+                                        p.border.lerp_to_gamma(p.muted, 0.58_f32)
+                                    },
                                 ),
                                 egui::StrokeKind::Inside,
                             );

@@ -573,11 +573,9 @@ impl App {
             }
             self.stage_loading_panel(ctx, &mut actions);
             self.apply_stage_actions(ctx, actions);
+            let wants_kb = ctx.wants_keyboard_input();
             ctx.data_mut(|d| {
-                d.insert_temp(
-                    egui::Id::new("studio_prev_wants_kb"),
-                    ctx.wants_keyboard_input(),
-                );
+                d.insert_temp(egui::Id::new("studio_prev_wants_kb"), wants_kb);
             });
             return;
         }
@@ -845,11 +843,9 @@ impl App {
                 ctx.request_repaint();
             }
         }
+        let wants_kb = ctx.wants_keyboard_input();
         ctx.data_mut(|d| {
-            d.insert_temp(
-                egui::Id::new("studio_prev_wants_kb"),
-                ctx.wants_keyboard_input(),
-            );
+            d.insert_temp(egui::Id::new("studio_prev_wants_kb"), wants_kb);
         });
     }
 
@@ -3452,8 +3448,8 @@ pub(crate) fn state_color(state: model::NowState, p: theme::Palette) -> Color32 
         Thinking | Acting => p.teal,
         Uncertain => p.coral,
         Ready => p.green,
-        Waiting | Invited => p.amber,
-        Paused | Canceled => p.coral,
+        Waiting | Invited | Paused => p.amber,
+        Canceled => p.coral,
         Declined | Departed | Stopped | Idle | Retired => p.muted,
     }
 }
@@ -3794,6 +3790,20 @@ fn paint_stage_tracker_pill(
         } else {
             ""
         };
+        let fmt_market_short = |usd: f64| -> String {
+            if usd >= 0.001 {
+                format!("~{}", crate::desktop::llm_tracker::ui::fmt_usd_short(usd))
+            } else {
+                "<$0.001".to_owned()
+            }
+        };
+        let fmt_actual_short = |usd: f64| -> String {
+            if usd >= 0.001 {
+                crate::desktop::llm_tracker::ui::fmt_usd_short(usd)
+            } else {
+                "<$0.001".to_owned()
+            }
+        };
         if compact {
             match (burned.as_deref(), live_bal) {
                 (Some(b), _) => format!("Colab · {tok_with_unit} · ~{b} CU{unknown_suffix}"),
@@ -3805,32 +3815,32 @@ fn paint_stage_tracker_pill(
                         "Colab · unknown".to_owned()
                     } else {
                         let eq_compact = if cost_or_tokens_unknown {
-                            "unknown".to_owned()
+                            Some("unknown".to_owned())
                         } else if summary.unreported_token_calls > 0
                             && summary.market_equiv_usd > 1e-9
                         {
-                            format!(
-                                "~{} + {}?",
-                                crate::desktop::llm_tracker::ui::fmt_usd_short(
-                                    summary.market_equiv_usd
-                                ),
-                                summary.unreported_token_calls,
-                            )
-                        } else if summary.unreported_cost_calls > 0 && summary.actual_usd > 1e-9 {
-                            format!(
+                            Some(format!(
                                 "{} + {}?",
-                                crate::desktop::llm_tracker::ui::fmt_usd_short(summary.actual_usd),
+                                fmt_market_short(summary.market_equiv_usd),
+                                summary.unreported_token_calls,
+                            ))
+                        } else if summary.unreported_cost_calls > 0 && summary.actual_usd > 1e-9 {
+                            Some(format!(
+                                "{} + {}?",
+                                fmt_actual_short(summary.actual_usd),
                                 summary.unreported_cost_calls,
-                            )
+                            ))
+                        } else if summary.unreported_cost_calls > 0 {
+                            Some("unknown".to_owned())
+                        } else if summary.market_equiv_usd > 1e-9 {
+                            Some(fmt_market_short(summary.market_equiv_usd))
                         } else {
-                            format!(
-                                "~{}",
-                                crate::desktop::llm_tracker::ui::fmt_usd_short(
-                                    summary.market_equiv_usd
-                                ),
-                            )
+                            None
                         };
-                        format!("Colab · {tok_with_unit} · {eq_compact}")
+                        match eq_compact {
+                            Some(eq) => format!("Colab · {tok_with_unit} · {eq}"),
+                            None => format!("Colab · {tok_with_unit}"),
+                        }
                     }
                 }
             }
@@ -3839,26 +3849,27 @@ fn paint_stage_tracker_pill(
                 .cache_hit_pct
                 .map(|pct| format!(" · {:.0}% cache", pct))
                 .unwrap_or_default();
-            let eq_full = || {
+            let eq_full = || -> Option<String> {
                 if cost_or_tokens_unknown {
-                    "unknown".to_owned()
+                    Some("unknown".to_owned())
                 } else if summary.unreported_token_calls > 0 && summary.market_equiv_usd > 1e-9 {
-                    format!(
-                        "~{} + {} unknown eq",
-                        crate::desktop::llm_tracker::ui::fmt_usd_short(summary.market_equiv_usd),
+                    Some(format!(
+                        "{} + {} unknown eq",
+                        fmt_market_short(summary.market_equiv_usd),
                         summary.unreported_token_calls,
-                    )
+                    ))
                 } else if summary.unreported_cost_calls > 0 && summary.actual_usd > 1e-9 {
-                    format!(
+                    Some(format!(
                         "{} + {} unknown",
-                        crate::desktop::llm_tracker::ui::fmt_usd_short(summary.actual_usd),
+                        fmt_actual_short(summary.actual_usd),
                         summary.unreported_cost_calls,
-                    )
+                    ))
+                } else if summary.unreported_cost_calls > 0 {
+                    Some("unknown".to_owned())
+                } else if summary.market_equiv_usd > 1e-9 {
+                    Some(format!("{} eq", fmt_market_short(summary.market_equiv_usd)))
                 } else {
-                    format!(
-                        "~{} eq",
-                        crate::desktop::llm_tracker::ui::fmt_usd_short(summary.market_equiv_usd),
-                    )
+                    None
                 }
             };
             match (burned.as_deref(), live_bal) {
@@ -3870,10 +3881,14 @@ fn paint_stage_tracker_pill(
                 (None, Some(bal)) => {
                     format!("Colab · {tok_with_unit}{cache_part} · {bal:.1} CU left{unknown_suffix}")
                 }
-                (Some(b), None) => {
-                    format!("Colab · {tok_with_unit}{cache_part} · ~{b} CU · {}", eq_full())
-                }
-                (None, None) => format!("Colab · {tok_with_unit}{cache_part} · {}", eq_full()),
+                (Some(b), None) => match eq_full() {
+                    Some(eq) => format!("Colab · {tok_with_unit}{cache_part} · ~{b} CU · {eq}"),
+                    None => format!("Colab · {tok_with_unit}{cache_part} · ~{b} CU"),
+                },
+                (None, None) => match eq_full() {
+                    Some(eq) => format!("Colab · {tok_with_unit}{cache_part} · {eq}"),
+                    None => format!("Colab · {tok_with_unit}{cache_part}"),
+                },
             }
         }
     };
@@ -4030,27 +4045,43 @@ fn paint_stage_tracker_pill(
                 crate::desktop::llm_tracker::ui::fmt_int(summary.total_tokens)
             };
             let actual_tip = if summary.unreported_cost_calls == 0 {
-                crate::desktop::llm_tracker::ui::fmt_usd(summary.actual_usd)
-            } else if summary.actual_usd > 1e-9 {
+                if summary.actual_usd <= 1e-9 && summary.measured_cost_calls == 0 {
+                    "Colab CU (no direct USD API)".to_owned()
+                } else if summary.actual_usd > 1e-9 && summary.actual_usd < 0.0001 {
+                    "<$0.0001".to_owned()
+                } else {
+                    crate::desktop::llm_tracker::ui::fmt_usd(summary.actual_usd)
+                }
+            } else if summary.actual_usd >= 0.0001 {
                 format!(
                     "{} + {} unknown",
                     crate::desktop::llm_tracker::ui::fmt_usd(summary.actual_usd),
                     summary.unreported_cost_calls,
                 )
+            } else if summary.actual_usd > 1e-9 {
+                format!("<$0.0001 + {} unknown", summary.unreported_cost_calls)
             } else {
                 "unknown".to_owned()
             };
             let market_tip = if summary.unreported_token_calls == 0 {
-                format!(
-                    "~{}",
-                    crate::desktop::llm_tracker::ui::fmt_usd(summary.market_equiv_usd)
-                )
-            } else if summary.total_tokens > 0 && summary.market_equiv_usd > 1e-9 {
+                if summary.market_equiv_usd >= 0.0001 {
+                    format!(
+                        "~{}",
+                        crate::desktop::llm_tracker::ui::fmt_usd(summary.market_equiv_usd)
+                    )
+                } else if summary.market_equiv_usd > 1e-9 {
+                    "<$0.0001".to_owned()
+                } else {
+                    "—".to_owned()
+                }
+            } else if summary.total_tokens > 0 && summary.market_equiv_usd >= 0.0001 {
                 format!(
                     "~{} + {} unknown",
                     crate::desktop::llm_tracker::ui::fmt_usd(summary.market_equiv_usd),
                     summary.unreported_token_calls,
                 )
+            } else if summary.total_tokens > 0 && summary.market_equiv_usd > 1e-9 {
+                format!("<$0.0001 + {} unknown", summary.unreported_token_calls)
             } else {
                 "unknown".to_owned()
             };
@@ -4662,7 +4693,7 @@ fn paint_live_status_beacon(
         } else {
             format!("{paused_n} paused{elsewhere_suffix}")
         };
-        (PulseMark::Paused, text, p.coral, false)
+        (PulseMark::Paused, text, p.amber, false)
     } else if live_n > 0 {
         (
             PulseMark::Solid,
@@ -4674,7 +4705,7 @@ fn paint_live_status_beacon(
         (
             PulseMark::Paused,
             format!("Paused{elsewhere_suffix}"),
-            p.coral,
+            p.amber,
             false,
         )
     } else if pulse.finishing && (pulse.runner || running) {
@@ -4984,11 +5015,12 @@ fn paint_live_status_beacon(
             .saturating_add(paused_n)
             .saturating_add(uncertain_n);
         let idle_n = total_personas.saturating_sub(active_sum);
-        let segments: [(usize, Option<Color32>); 5] = [
+        let segments: [(usize, Option<Color32>); 6] = [
             (live_n, Some(p.teal)),
             (ready_n, Some(p.green)),
             (waiting_n, Some(p.amber)),
-            (paused_n.saturating_add(uncertain_n), Some(p.coral)),
+            (paused_n, Some(p.amber)),
+            (uncertain_n, Some(p.coral)),
             (idle_n, None),
         ];
         if discrete_pips {

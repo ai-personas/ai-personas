@@ -3,7 +3,7 @@
 use super::{
     compact_tokens,
     fmt::{
-        badge, billing_color, cache_color, clip_str, fmt_billed_usd, fmt_market_equiv_usd,
+        badge, billing_color, cache_color, clip_str, fmt_billed_or_mode, fmt_market_equiv_usd,
         fmt_tokens_with_unknown, layout_truncated, legend_dot, legend_line, persona_hue,
         persona_key, plural, show_instrument_card, HERO_CARD_INNER_MIN_H,
     },
@@ -208,9 +208,11 @@ pub(super) fn paint_cache_arc_dial_instrument(
 
             // 25-mark watchmaker vernier: 5 major ticks (0%, 25%, 50%, 75%, 100%) + 20 minor ticks
             let major_col = p.ink_on(p.muted, p.plinth).gamma_multiply(0.88);
-            let minor_col = p
-                .plinth
-                .lerp_to_gamma(p.muted, if p.dark { 0.38 } else { 0.46 });
+            let minor_col = if p.dark {
+                p.plinth.lerp_to_gamma(p.muted, 0.38)
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.58)
+            };
             for tick in 0..=24 {
                 let frac = tick as f32 / 24.0_f32;
                 let deg = start_deg + sweep_deg * frac;
@@ -240,7 +242,7 @@ pub(super) fn paint_cache_arc_dial_instrument(
             let track_col = if p.dark {
                 p.plinth.lerp_to_gamma(p.muted, 0.24)
             } else {
-                p.border.gamma_multiply(0.75)
+                p.border.lerp_to_gamma(p.muted, 0.58)
             };
             paint_arc(
                 ui.painter(),
@@ -422,7 +424,7 @@ pub(super) fn paint_cache_arc_dial_instrument(
                         ui.painter().rect_filled(
                             Rect::from_min_size(pos2(x, erect.top()), vec2(f_w, erect.height())),
                             CornerRadius::same(3),
-                            p.teal.gamma_multiply(if p.dark { 0.45 } else { 0.35 }),
+                            p.teal.gamma_multiply(if p.dark { 0.45 } else { 0.62 }),
                         );
                     }
                 }
@@ -978,6 +980,16 @@ pub(super) fn show_sankey_flow_ribbon_card(
                             .billing_mode
                             .unwrap_or(BillingMode::PayPerToken);
                         let base_col = billing_color(mode, p);
+                        let ribbon_col = if p.dark {
+                            base_col
+                        } else {
+                            p.ink_on(base_col, p.plinth)
+                        };
+                        let cache_col = if p.dark {
+                            p.green
+                        } else {
+                            p.ink_on(p.green, p.plinth)
+                        };
                         let cache_denom = if l.cache_reported_input_tokens > 0 {
                             l.cache_reported_input_tokens
                         } else {
@@ -993,8 +1005,8 @@ pub(super) fn show_sankey_flow_ribbon_card(
                             pts,
                             RibbonStyle {
                                 thickness: thicks[i],
-                                color: base_col,
-                                cache_color: p.green,
+                                color: ribbon_col,
+                                cache_color: cache_col,
                                 cache_frac,
                                 lit,
                                 dark: p.dark,
@@ -1202,19 +1214,6 @@ pub(super) fn show_sankey_flow_ribbon_card(
                 String::new()
             }
         };
-        let fmt_flow_actual = |node: &FlowNode| -> String {
-            if node.unreported_cost_calls == 0 && node.actual_usd <= 1e-9 {
-                match node.billing_mode {
-                    Some(BillingMode::ColabCompute) => "Colab CU".to_owned(),
-                    Some(BillingMode::LocalSelfHosted) => "Local (power only)".to_owned(),
-                    Some(BillingMode::FreeApi) => "Free tier".to_owned(),
-                    Some(BillingMode::SubscriptionOAuth) => "OAuth plan".to_owned(),
-                    _ => fmt_billed_usd(node.actual_usd, node.unreported_cost_calls),
-                }
-            } else {
-                fmt_billed_usd(node.actual_usd, node.unreported_cost_calls)
-            }
-        };
         let story = if let Some(ai) = hovered_acct {
             let a = &flow.accounts[ai];
             format!(
@@ -1226,7 +1225,7 @@ pub(super) fn show_sankey_flow_ribbon_card(
                 plural(a.calls, "call", "calls"),
                 fmt_tokens_with_unknown(a.tokens, a.unreported_token_calls),
                 fmt_cache_share(a),
-                fmt_flow_actual(a),
+                fmt_billed_or_mode(a.actual_usd, a.unreported_cost_calls, a.billing_mode),
                 fmt_market_equiv_usd(a.market_usd, a.tokens, a.unreported_token_calls),
             )
         } else if let Some(mi) = hovered_mod {
@@ -1240,7 +1239,7 @@ pub(super) fn show_sankey_flow_ribbon_card(
                 plural(m.calls, "call", "calls"),
                 fmt_tokens_with_unknown(m.tokens, m.unreported_token_calls),
                 fmt_cache_share(m),
-                fmt_flow_actual(m),
+                fmt_billed_or_mode(m.actual_usd, m.unreported_cost_calls, m.billing_mode),
                 fmt_market_equiv_usd(m.market_usd, m.tokens, m.unreported_token_calls),
             )
         } else if let Some(pi) = hovered_purp {
@@ -1524,7 +1523,7 @@ struct RibbonStyle {
 
 fn paint_bezier_ribbon(painter: &egui::Painter, center_pts: &[Pos2], style: RibbonStyle) {
     let alpha = if style.lit {
-        if style.dark { 0.34 } else { 0.28 }
+        if style.dark { 0.34 } else { 0.52 }
     } else if style.dark {
         0.07
     } else {
@@ -1544,7 +1543,11 @@ fn paint_bezier_ribbon(painter: &egui::Painter, center_pts: &[Pos2], style: Ribb
             Stroke::new(core_w, style.cache_color.gamma_multiply(core_alpha)),
         ));
     } else {
-        let spine_alpha = if style.lit { 0.55 } else { 0.12 };
+        let spine_alpha = if style.lit {
+            if style.dark { 0.55 } else { 0.72 }
+        } else {
+            0.12
+        };
         painter.add(Shape::line(
             center_pts.to_vec(),
             Stroke::new(
@@ -1591,8 +1594,9 @@ fn paint_flow_node(
         p.panel
     };
     let chrome_alpha = if lit { 1.0 } else { 0.55 };
+    let chrome_tone = if p.dark { tone } else { p.ink_on(tone, fill) };
     let border_col = if selected || hovered {
-        tone
+        chrome_tone
     } else if node.quota_blocked {
         p.coral.gamma_multiply(0.75)
     } else {
@@ -1616,7 +1620,7 @@ fn paint_flow_node(
             pos2(rect.left() + 4.0, rect.bottom() - 5.0),
         ),
         CornerRadius::same(2),
-        tone.gamma_multiply(chrome_alpha),
+        chrome_tone.gamma_multiply(chrome_alpha),
     );
 
     let inner_x = rect.left() + 10.0;
@@ -2777,6 +2781,15 @@ pub(super) fn show_daily_and_timeline_card(
     p: theme::Palette,
 ) {
     let show_daily_strip = r.daily.len() > 1 || ctrl.filter_day_utc.is_some();
+    let mut active_modes = r
+        .by_billing
+        .iter()
+        .filter(|(_, b)| b.calls > 0)
+        .map(|(&mode, _)| mode);
+    let sole_billing_mode = match (active_modes.next(), active_modes.next()) {
+        (Some(m), None) => Some(m),
+        _ => None,
+    };
 
     let has_true_quota_events = r.series.iter().any(|pt| pt.rate_limited > 0)
         || r.daily.iter().any(|d| d.rate_limited > 0);
@@ -2973,7 +2986,11 @@ pub(super) fn show_daily_and_timeline_card(
                                     fmt_int(d.calls),
                                     fmt_tokens_with_unknown(d.tokens, d.unreported_token_calls),
                                     fmt_int(d.cached_tokens),
-                                    fmt_billed_usd(d.actual_usd, d.unreported_cost_calls),
+                                    fmt_billed_or_mode(
+                                        d.actual_usd,
+                                        d.unreported_cost_calls,
+                                        sole_billing_mode,
+                                    ),
                                     fmt_market_equiv_usd(
                                         d.market_usd,
                                         d.tokens,
@@ -3228,7 +3245,11 @@ pub(super) fn show_daily_and_timeline_card(
                     fmt_int(pt.input_fresh),
                     fmt_int(pt.input_cached),
                     fmt_int(pt.output_tokens),
-                    fmt_billed_usd(pt.actual_usd, pt.unreported_cost_calls),
+                    fmt_billed_or_mode(
+                        pt.actual_usd,
+                        pt.unreported_cost_calls,
+                        sole_billing_mode,
+                    ),
                     fmt_market_equiv_usd(pt.market_usd, total_pt, pt.unreported_token_calls),
                 ));
             }
@@ -3237,12 +3258,21 @@ pub(super) fn show_daily_and_timeline_card(
         if !cur_run.is_empty() {
             cache_runs.push(cur_run);
         }
+        let curve_halo = p.plinth.gamma_multiply(0.92);
+        let curve_ink = if p.dark {
+            p.green
+        } else {
+            p.ink_on(p.green, p.plinth)
+        };
         for run in cache_runs {
             if run.len() >= 2 {
                 ui.painter()
-                    .add(Shape::line(run, Stroke::new(1.75_f32, p.green)));
+                    .add(Shape::line(run.clone(), Stroke::new(3.5_f32, curve_halo)));
+                ui.painter()
+                    .add(Shape::line(run, Stroke::new(1.75_f32, curve_ink)));
             } else if let Some(&pt) = run.first() {
-                ui.painter().circle_filled(pt, 2.5_f32, p.green);
+                ui.painter().circle_filled(pt, 3.6_f32, curve_halo);
+                ui.painter().circle_filled(pt, 2.5_f32, curve_ink);
             }
         }
     });

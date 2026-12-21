@@ -1263,8 +1263,8 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0_f32;
                         ui.horizontal_wrapped(|ui| {
-                            // Pure persona name only inside design::display (never arrows!)
-                            ui.label(design::display(&display_name, name_size).color(hue_ink));
+                            // Pure persona name only inside safe display serif (never arrows!)
+                            ui.label(design::safe_display_serif(&display_name, name_size, hue_ink));
                             if epoch > 0 {
                                 theme::badge(ui, &format!("Epoch {epoch}"), hue);
                             } else {
@@ -1700,11 +1700,14 @@ impl App {
                             Stroke::new(0.75_f32, p.hairline),
                         );
                     }
-                    let g = vp.layout_no_wrap(
-                        label,
-                        FontId::monospace(9.5_f32),
-                        if lit { col } else { muted_ink.gamma_multiply(0.72_f32) },
-                    );
+                    let text_col = if lit {
+                        col
+                    } else if dark {
+                        muted_ink.gamma_multiply(0.72_f32)
+                    } else {
+                        p.muted_subtle()
+                    };
+                    let g = vp.layout_no_wrap(label, FontId::monospace(9.5_f32), text_col);
                     let total_w = 11.0_f32 + g.size().x;
                     let start_x = x0 + ((col_w - total_w) * 0.5_f32).max(4.0_f32);
                     let dot_c = egui::pos2(start_x + 3.5_f32, cy);
@@ -1714,17 +1717,36 @@ impl App {
                                 &vp,
                                 dot_c,
                                 3.1_f32,
-                                Stroke::new(1.0_f32, if lit { col } else { muted_ink.gamma_multiply(0.55_f32) }),
+                                Stroke::new(
+                                    1.0_f32,
+                                    if lit {
+                                        col
+                                    } else {
+                                        muted_ink.gamma_multiply(if dark {
+                                            0.55_f32
+                                        } else {
+                                            0.70_f32
+                                        })
+                                    },
+                                ),
                                 6,
                             );
                         }
                         1 => {
-                            let c = if lit { col } else { sapph_ink.gamma_multiply(0.42_f32) };
+                            let c = if lit {
+                                col
+                            } else {
+                                sapph_ink.gamma_multiply(if dark { 0.42_f32 } else { 0.70_f32 })
+                            };
                             vp.circle_filled(dot_c, 3.2_f32, c);
                             vp.circle_filled(dot_c, 1.1_f32, vial_bg);
                         }
                         _ => {
-                            let c = if lit { col } else { em_ink.gamma_multiply(0.42_f32) };
+                            let c = if lit {
+                                col
+                            } else {
+                                em_ink.gamma_multiply(if dark { 0.42_f32 } else { 0.70_f32 })
+                            };
                             if lit {
                                 vp.circle_filled(dot_c, 4.8_f32, c.gamma_multiply(0.24_f32));
                             }
@@ -1734,7 +1756,7 @@ impl App {
                     vp.galley(
                         egui::pos2(start_x + 10.5_f32, cy - g.size().y * 0.5_f32),
                         g,
-                        if lit { col } else { muted_ink.gamma_multiply(0.72_f32) },
+                        text_col,
                     );
                 }
                 vial_resp.on_hover_text(format!(

@@ -172,7 +172,7 @@ fn paint_vad_dial_tile(ui: &mut Ui, slot: &VadSlot<'_>, compact: bool, p: theme:
     let track_color = if dark {
         p.border.gamma_multiply(0.65_f32)
     } else {
-        p.border.lerp_to_gamma(p.muted, 0.22_f32)
+        p.border.lerp_to_gamma(p.muted, 0.58_f32)
     };
     paint_arc(
         &painter,
@@ -193,7 +193,7 @@ fn paint_vad_dial_tile(ui: &mut Ui, slot: &VadSlot<'_>, compact: bool, p: theme:
         let tick_col = if is_zero {
             p.muted.gamma_multiply(if dark { 0.85_f32 } else { 0.90_f32 })
         } else {
-            p.muted.gamma_multiply(if dark { 0.38_f32 } else { 0.45_f32 })
+            p.muted.gamma_multiply(if dark { 0.38_f32 } else { 0.72_f32 })
         };
         painter.line_segment(
             [
@@ -806,7 +806,14 @@ pub(super) fn render_affective_circumplex_pad(
         } else if resp.hovered() {
             Stroke::new(1.0_f32, p.border.lerp_to_gamma(orb_ink, 0.40_f32))
         } else {
-            Stroke::new(1.0_f32, p.border)
+            Stroke::new(
+                1.0_f32,
+                if dark {
+                    p.border
+                } else {
+                    p.border.lerp_to_gamma(p.muted, 0.58_f32)
+                },
+            )
         };
         painter.rect(rect, 8.0_f32, well, frame_stroke, egui::StrokeKind::Inside);
 
@@ -896,17 +903,31 @@ pub(super) fn render_affective_circumplex_pad(
             &painter,
             center,
             half * 0.5_f32,
-            Stroke::new(0.75_f32, p.hairline.gamma_multiply(0.90_f32)),
+            Stroke::new(
+                0.75_f32,
+                if dark {
+                    p.hairline.gamma_multiply(0.90_f32)
+                } else {
+                    p.border.lerp_to_gamma(p.muted, 0.58_f32)
+                },
+            ),
             24,
         );
         painter.circle_stroke(
             center,
             half,
-            Stroke::new(0.85_f32, p.border.gamma_multiply(0.85_f32)),
+            Stroke::new(
+                0.85_f32,
+                if dark {
+                    p.border.gamma_multiply(0.85_f32)
+                } else {
+                    p.border.lerp_to_gamma(p.muted, 0.58_f32)
+                },
+            ),
         );
         let axis_stroke = Stroke::new(
             0.9_f32,
-            p.muted.gamma_multiply(if dark { 0.44_f32 } else { 0.52_f32 }),
+            p.muted.gamma_multiply(if dark { 0.44_f32 } else { 0.72_f32 }),
         );
         painter.line_segment(
             [egui::pos2(inner.left(), center.y), egui::pos2(inner.right(), center.y)],
@@ -949,7 +970,10 @@ pub(super) fn render_affective_circumplex_pad(
         );
 
         // Vernier half-step ticks along both axes
-        let tick_stroke = Stroke::new(0.85_f32, p.muted.gamma_multiply(0.55_f32));
+        let tick_stroke = Stroke::new(
+            0.85_f32,
+            p.muted.gamma_multiply(if dark { 0.55_f32 } else { 0.72_f32 }),
+        );
         for frac in [-0.5_f32, 0.5_f32] {
             let tx = center.x + frac * half;
             let ty = center.y - frac * half;

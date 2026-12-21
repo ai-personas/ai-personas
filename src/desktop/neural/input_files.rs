@@ -205,9 +205,17 @@ impl Picker {
                             && ui.input_mut(|i| {
                                 i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
                             });
+                        let prev_wants_kb = ui.ctx().data(|d| {
+                            d.get_temp::<bool>(egui::Id::new("studio_prev_wants_kb"))
+                                .unwrap_or(false)
+                        });
+                        let focus_allows_esc = field.has_focus()
+                            || field.lost_focus()
+                            || (!prev_wants_kb && !ui.ctx().wants_keyboard_input());
                         // Consume Escape inside the inline path bar so Esc closes ONLY this
                         // sub-control and never dismisses the parent modal sheet.
                         let esc = ui.is_enabled()
+                            && focus_allows_esc
                             && !egui::Popup::is_any_open(ui.ctx())
                             && ui.ctx().memory(|m| m.top_modal_layer().is_none())
                             && !ui.ctx().data(|d| {

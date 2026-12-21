@@ -191,6 +191,12 @@ impl Default for DeltaInspectorState {
     }
 }
 
+/// Paper Light structural stroke (`>= 3.3:1` non-text contrast on `p.plinth`, `p.field`, and `p.panel`).
+#[inline]
+fn light_plinth_border(p: theme::Palette) -> Color32 {
+    p.border.lerp_to_gamma(p.muted, 0.65_f32)
+}
+
 // ---------------------------------------------------------------------------
 // Component 2: Clickable Change Specimen Card (Live Dock & Focus Drawer)
 // ---------------------------------------------------------------------------
@@ -209,8 +215,16 @@ pub fn paint_delta_card(
     p: theme::Palette,
     dark: bool,
 ) -> egui::Response {
-    let w = card_w.max(160.0_f32);
-    let h = card_h.max(112.0_f32);
+    let w = if card_w.is_finite() {
+        card_w.max(160.0_f32)
+    } else {
+        160.0_f32
+    };
+    let h = if card_h.is_finite() {
+        card_h.max(112.0_f32)
+    } else {
+        112.0_f32
+    };
     let (alloc_id, slot_rect) = ui.allocate_space(vec2(w, h));
     if !ui.is_rect_visible(slot_rect) {
         return ui.interact(slot_rect, alloc_id, Sense::hover());
@@ -242,8 +256,10 @@ pub fn paint_delta_card(
         p.ink_on(persona_color, fill)
     } else if hovered {
         p.border_for(persona_color)
-    } else {
+    } else if dark {
         p.border
+    } else {
+        p.border_for(p.muted)
     };
     let stroke_w = if selected { 1.35_f32 } else { 0.9_f32 };
 
@@ -317,7 +333,11 @@ pub fn paint_delta_card(
                                         .size()
                                         .x
                                         .ceil();
-                                let min_name_w = name_natural_w.clamp(16.0_f32, 32.0_f32);
+                                let min_name_w = if name_natural_w.is_finite() {
+                                    name_natural_w.clamp(16.0_f32, 32.0_f32)
+                                } else {
+                                    16.0_f32
+                                };
                                 let base_pills_reserve = measure_micro_pill_w(ui, fmt_tag, true)
                                     + measure_micro_pill_w(ui, &rev_badge, true)
                                     + 7.0_f32;
@@ -1322,7 +1342,14 @@ fn paint_segmented_micro_toggle(
         outer_rect,
         CornerRadius::same(6),
         p.plinth,
-        Stroke::new(0.75_f32, p.hairline),
+        Stroke::new(
+            0.75_f32,
+            if dark {
+                p.hairline
+            } else {
+                light_plinth_border(p)
+            },
+        ),
         StrokeKind::Inside,
     );
 
@@ -1365,7 +1392,7 @@ fn paint_segmented_micro_toggle(
                 if dark {
                     p.border_for(p.accent)
                 } else {
-                    p.border
+                    p.border_for(p.muted)
                 },
             )
         } else {
@@ -1671,7 +1698,14 @@ fn paint_preview_loading_body(
     let pres = payload.probe.presentation;
     egui::Frame::new()
         .fill(p.plinth)
-        .stroke(Stroke::new(0.85_f32, p.hairline))
+        .stroke(Stroke::new(
+            0.85_f32,
+            if dark {
+                p.hairline
+            } else {
+                light_plinth_border(p)
+            },
+        ))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
@@ -1686,7 +1720,14 @@ fn paint_preview_loading_body(
                     mono_rect,
                     CornerRadius::same(4),
                     p.panel,
-                    Stroke::new(0.8_f32, p.border),
+                    Stroke::new(
+                        0.8_f32,
+                        if dark {
+                            p.border
+                        } else {
+                            p.border_for(p.muted)
+                        },
+                    ),
                     StrokeKind::Inside,
                 );
                 paint_monogram_mini_thumb(&painter, mono_rect, rev, pres.color, p, dark);
@@ -1733,7 +1774,14 @@ fn paint_preview_failed_body(
     let mut retry_clicked = false;
     egui::Frame::new()
         .fill(p.field)
-        .stroke(Stroke::new(0.85_f32, p.hairline))
+        .stroke(Stroke::new(
+            0.85_f32,
+            if dark {
+                p.hairline
+            } else {
+                p.border_for(p.muted)
+            },
+        ))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
@@ -1748,7 +1796,14 @@ fn paint_preview_failed_body(
                     mono_rect,
                     CornerRadius::same(4),
                     p.plinth,
-                    Stroke::new(0.8_f32, p.border),
+                    Stroke::new(
+                        0.8_f32,
+                        if dark {
+                            p.border
+                        } else {
+                            light_plinth_border(p)
+                        },
+                    ),
                     StrokeKind::Inside,
                 );
                 paint_monogram_mini_thumb(&painter, mono_rect, rev, theme::CORAL, p, dark);
@@ -1810,7 +1865,14 @@ fn paint_preview_oversize_body(
     let card_h = body_h.min(124.0_f32).max(76.0_f32);
     egui::Frame::new()
         .fill(p.field)
-        .stroke(Stroke::new(0.85_f32, p.hairline))
+        .stroke(Stroke::new(
+            0.85_f32,
+            if dark {
+                p.hairline
+            } else {
+                p.border_for(p.muted)
+            },
+        ))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
@@ -1825,7 +1887,14 @@ fn paint_preview_oversize_body(
                     mono_rect,
                     CornerRadius::same(4),
                     p.plinth,
-                    Stroke::new(0.8_f32, p.border),
+                    Stroke::new(
+                        0.8_f32,
+                        if dark {
+                            p.border
+                        } else {
+                            light_plinth_border(p)
+                        },
+                    ),
                     StrokeKind::Inside,
                 );
                 paint_monogram_mini_thumb(&painter, mono_rect, rev, p.accent, p, dark);

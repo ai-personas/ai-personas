@@ -279,6 +279,10 @@ fn layout_is_slim_rail(layout: &LayoutMetrics) -> bool {
         || (layout.col1.left() - layout.gutter_x0) < SLIM_RAIL_MIN_GUTTER_FOR_PILLS
 }
 
+fn bezier_is_finite(ctrl: [Pos2; 4]) -> bool {
+    ctrl.iter().all(|pt| pt.x.is_finite() && pt.y.is_finite())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn place_peer_pill_rect(
     ctrl: [Pos2; 4],
@@ -289,6 +293,16 @@ fn place_peer_pill_rect(
     body_clip: Rect,
     placed_pills: &[Rect],
 ) -> Option<Rect> {
+    if !bezier_is_finite(ctrl)
+        || !body_clip.is_finite()
+        || !pill_w.is_finite()
+        || !pill_h.is_finite()
+        || !min_x.is_finite()
+        || !max_x.is_finite()
+        || min_x > max_x
+    {
+        return None;
+    }
     let y_pad = 4.0_f32;
     if body_clip.height() < pill_h + y_pad * 2.0_f32 {
         return None;
@@ -348,6 +362,13 @@ fn place_slim_arc_hit(
     body_clip: Rect,
     placed: &[Rect],
 ) -> Option<Rect> {
+    if !bezier_is_finite(ctrl)
+        || !body_clip.is_finite()
+        || !gutter_x0.is_finite()
+        || !col1_left.is_finite()
+    {
+        return None;
+    }
     let hit_w = 24.0_f32;
     let hit_h = 22.0_f32;
     let min_x = gutter_x0 + 2.0_f32;
@@ -559,6 +580,7 @@ fn paint_dual_dot_pill_contents(
     dot_a_col: Color32,
     dot_b_col: Color32,
     text_ink: Color32,
+    live_pulse: Option<f32>,
 ) {
     let cy = pill_rect.center().y;
     let content_w = PEER_DOT_DIAM
@@ -570,8 +592,16 @@ fn paint_dual_dot_pill_contents(
         + pill.right_galley.size().x;
     let mut x = (pill_rect.center().x - content_w * 0.5_f32).max(pill_rect.left() + pill.pad_x * 0.5_f32);
 
-    // Dot A (4px colored persona dot)
-    painter.circle_filled(pos2(x + PEER_DOT_R, cy), PEER_DOT_R, dot_a_col);
+    // Dot A (4px colored persona dot + optional live pulse ring on active LiveIntent relays)
+    let dot_a_center = pos2(x + PEER_DOT_R, cy);
+    if let Some(breath) = live_pulse {
+        painter.circle_stroke(
+            dot_a_center,
+            PEER_DOT_R + 1.45_f32,
+            Stroke::new(0.95_f32, dot_a_col.gamma_multiply(0.50_f32 + 0.45_f32 * breath)),
+        );
+    }
+    painter.circle_filled(dot_a_center, PEER_DOT_R, dot_a_col);
     x += PEER_DOT_DIAM + pill.dot_gap;
 
     // Left text (`A ↔` or `A →`)
@@ -675,6 +705,9 @@ fn paint_gradient_bezier_ribbon(
     segments: usize,
     soft_gl: bool,
 ) {
+    if !bezier_is_finite(ctrl) || !width.is_finite() || width <= 0.0_f32 {
+        return;
+    }
     if soft_gl {
         paint_bezier_solid(
             painter,
@@ -725,7 +758,17 @@ fn paint_bezier_comet(
     tail_len: f32,
     intensity: f32,
     soft_gl: bool,
+    dark: bool,
 ) {
+    if !bezier_is_finite(ctrl)
+        || !cycle_t.is_finite()
+        || !tail_len.is_finite()
+        || !intensity.is_finite()
+        || tail_len <= 0.0_f32
+        || intensity <= 0.0_f32
+    {
+        return;
+    }
     let dst_pt = if forward { ctrl[3] } else { ctrl[0] };
 
     // Arrival rim-ripple flash when head crosses destination (`1.0 <= cycle_t < 1.24`)
@@ -754,10 +797,15 @@ fn paint_bezier_comet(
     if soft_gl {
         if cycle_t < 1.0_f32 {
             let head_col = col_start.lerp_to_gamma(col_end, head_u);
+            let bead_col = if dark {
+                head_col
+            } else {
+                head_col.lerp_to_gamma(Color32::from_rgb(24, 20, 16), 0.28_f32)
+            };
             painter.circle_filled(
                 head_pt,
                 2.6_f32,
-                head_col.gamma_multiply(0.92_f32 * intensity),
+                bead_col.gamma_multiply(0.92_f32 * intensity),
             );
         }
         return;
@@ -794,15 +842,33 @@ fn paint_bezier_comet(
     }
     painter.add(Shape::mesh(mesh));
 
-    // Crisp luminous core bead at head while in flight
+    // Crisp core bead at head while in flight:
+    // Obsidian Dark uses an incandescent ivory pinpoint; Paper Light uses a dark-inked jewel
+    // core framed by a subtle cream rim so it never washes out against warm paper.
     if cycle_t < 1.0_f32 {
         let env =
             (cycle_t / 0.08_f32).min(1.0_f32) * ((1.0_f32 - cycle_t) / 0.08_f32).min(1.0_f32);
-        painter.circle_filled(
-            head_pt,
-            1.45_f32,
-            Color32::from_rgba_unmultiplied(255, 253, 245, (230.0_f32 * env * intensity) as u8),
-        );
+        let head_alpha = (env * intensity).clamp(0.0_f32, 1.0_f32);
+        if dark {
+            painter.circle_filled(
+                head_pt,
+                1.45_f32,
+                Color32::from_rgba_unmultiplied(255, 253, 245, (230.0_f32 * head_alpha) as u8),
+            );
+        } else {
+            let jewel_col = col_start.lerp_to_gamma(col_end, head_u);
+            let dark_core = jewel_col.lerp_to_gamma(Color32::from_rgb(24, 20, 16), 0.42_f32);
+            painter.circle_filled(
+                head_pt,
+                2.25_f32,
+                Color32::from_rgba_unmultiplied(252, 248, 240, (225.0_f32 * head_alpha) as u8),
+            );
+            painter.circle_filled(
+                head_pt,
+                1.55_f32,
+                dark_core.gamma_multiply(0.96_f32 * head_alpha),
+            );
+        }
     }
 }
 
@@ -1203,21 +1269,23 @@ pub(super) fn paint_peer_arcs(
     }
     let hottest_arc_idx: Option<usize> = flow_hottest.and_then(|h| {
         arcs.iter().enumerate().find_map(|(idx, arc)| {
-            if h.from == arc.id_a && h.to == arc.id_b {
-                active_relays.entry(idx).or_insert(ActivePeerRelay::Hottest {
-                    handoff: h,
-                    forward: true,
-                });
-                Some(idx)
+            let forward = if h.from == arc.id_a && h.to == arc.id_b {
+                Some(true)
             } else if h.from == arc.id_b && h.to == arc.id_a {
-                active_relays.entry(idx).or_insert(ActivePeerRelay::Hottest {
-                    handoff: h,
-                    forward: false,
-                });
-                Some(idx)
+                Some(false)
             } else {
                 None
+            }?;
+            // Suppress stale historical `Hottest` promotion whenever genuine live peer intents
+            // are active so historical bonds remain resting/luminous and ONLY live intents fire
+            // blooming ribbons + comets.
+            if live_intents.is_empty() {
+                active_relays.entry(idx).or_insert(ActivePeerRelay::Hottest {
+                    handoff: h,
+                    forward,
+                });
             }
+            Some(idx)
         })
     });
 
@@ -1619,6 +1687,7 @@ pub(super) fn paint_peer_arcs(
                 0.20_f32,
                 intensity,
                 soft_gl,
+                dark,
             );
         }
     }
@@ -1834,6 +1903,8 @@ pub(super) fn paint_peer_arcs(
         from_base: Color32,
         to_base: Color32,
         bright: bool,
+        is_live: bool,
+        phase: f64,
         bloom_dampen: f32,
         is_tea: bool,
         clash_pt: Option<Pos2>,
@@ -1843,8 +1914,13 @@ pub(super) fn paint_peer_arcs(
         let arc = &arcs[spec.idx];
         let from_init = peer_initial(model, spec.relay.from_id());
         let to_init = peer_initial(model, spec.relay.to_id());
-        let count_lbl = if spec.relay.is_live_intent() && arc.count <= 1 {
-            "live".to_owned()
+        let is_live = spec.relay.is_live_intent();
+        let count_lbl = if is_live {
+            if arc.count <= 1 {
+                "live".to_owned()
+            } else {
+                format!("{}·live", arc.count)
+            }
         } else {
             arc.count.to_string()
         };
@@ -1962,7 +2038,9 @@ pub(super) fn paint_peer_arcs(
                 pill,
                 from_base: spec.from_base,
                 to_base: spec.to_base,
-                bright: hovered || spec.endpoint_lit || spec.relay.is_live_intent(),
+                bright: hovered || spec.endpoint_lit || is_live,
+                is_live,
+                phase: phase_for(spec.relay.from_id()),
                 bloom_dampen: spec.bloom_dampen,
                 is_tea: spec.is_tea,
                 clash_pt,
@@ -2136,7 +2214,15 @@ pub(super) fn paint_peer_arcs(
             ),
             StrokeKind::Inside,
         );
-        paint_dual_dot_pill_contents(painter, rp.rect, &rp.pill, dot_a_ink, dot_b_ink, text_ink);
+        paint_dual_dot_pill_contents(
+            painter,
+            rp.rect,
+            &rp.pill,
+            dot_a_ink,
+            dot_b_ink,
+            text_ink,
+            None,
+        );
         if let Some(cp) = rp.clash_pt {
             paint_clash_diamond(painter, cp, p, dark);
         }
@@ -2187,6 +2273,13 @@ pub(super) fn paint_peer_arcs(
             Stroke::new(1.2_f32, border_col),
             StrokeKind::Inside,
         );
+        let live_pulse = ap.is_live.then(|| {
+            if animating {
+                design::organic_breath(time, 2.8_f64, ap.phase)
+            } else {
+                0.55_f32
+            }
+        });
         paint_dual_dot_pill_contents(
             painter,
             ap.rect,
@@ -2194,6 +2287,7 @@ pub(super) fn paint_peer_arcs(
             dot_from_ink,
             dot_to_ink,
             text_ink,
+            live_pulse,
         );
         if let Some(cp) = ap.clash_pt {
             paint_clash_diamond(painter, cp, p, dark);
@@ -2222,6 +2316,48 @@ enum StrandPosture {
     Active,
     Invited,
     Inactive,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveStrandPosture {
+    /// Non-empty `live_reply` / `"Composing"` / `"Streaming response"` (or non-social task `Acting`).
+    Speaking,
+    /// Active `live_peer_target` / peer message without `live_reply`: energy flows through peer comet.
+    AddressingPeer,
+    /// Private inner reasoning (`ThinkingSelf`): no `live_reply`, no `live_peer_target`.
+    ThinkingSelf,
+}
+
+fn classify_live_strand_posture(person: &PersonaNow, is_social: bool) -> LiveStrandPosture {
+    let is_speaking = person
+        .live_reply
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || matches!(
+            person.active_phase_detail.as_deref(),
+            Some("Composing" | "Streaming response")
+        );
+    if is_speaking {
+        return LiveStrandPosture::Speaking;
+    }
+    let has_live_peer_target = person
+        .live_peer_target
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("user") && t != "*")
+        || person.live_kind == Some(LivePreviewKind::PeerMessage)
+        || person.active_phase_detail.as_deref() == Some("To Peer")
+        || person
+            .live_peer_text
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if has_live_peer_target {
+        return LiveStrandPosture::AddressingPeer;
+    }
+    if !is_social && person.state == NowState::Acting {
+        return LiveStrandPosture::Speaking;
+    }
+    LiveStrandPosture::ThinkingSelf
 }
 
 /// Evenly distributed terminal socket Y along a Work / Evening Tea card vertical edge.
@@ -2353,10 +2489,24 @@ pub(super) fn paint_persona_work_strands<'a>(
                 .is_some_and(|w| w.declined_members.iter().any(|(m, _)| m.as_str() == pid));
             let primary_matches_work = person.is_some_and(|pr| pr.work.as_deref() == Some(wid));
 
+            let is_stepping_in_live = person.is_some_and(|pr| {
+                pr.state.is_live()
+                    && (pr
+                        .tool
+                        .as_deref()
+                        .is_some_and(|t| t.contains("peer.respond") || t.contains("invitation"))
+                        || pr.active_phase_detail.as_deref().is_some_and(|d| {
+                            d.eq_ignore_ascii_case("Considering invitation")
+                                || d.to_ascii_lowercase().contains("invitation")
+                        }))
+            });
+
             let posture = if state == Some(NowState::Retired) {
                 StrandPosture::Inactive
             } else if is_invited
-                || (!is_member && primary_matches_work && state == Some(NowState::Invited))
+                || (!is_member
+                    && primary_matches_work
+                    && (state == Some(NowState::Invited) || is_stepping_in_live))
             {
                 StrandPosture::Invited
             } else if is_member
@@ -2378,8 +2528,15 @@ pub(super) fn paint_persona_work_strands<'a>(
                 return None;
             }
 
-            let is_live =
-                posture == StrandPosture::Active && person.is_some_and(|pr| pr.state.is_live());
+            let is_social_work = work.is_some_and(|w| w.is_social());
+            let is_live_speaking = posture == StrandPosture::Active
+                && person.is_some_and(|pr| {
+                    pr.state.is_live()
+                        && classify_live_strand_posture(pr, is_social_work)
+                            == LiveStrandPosture::Speaking
+                });
+            let is_live_invited =
+                posture == StrandPosture::Invited && person.is_some_and(|pr| pr.state.is_live());
             let both_lit = active_lit.has_persona(pid) && active_lit.has_work(wid);
             let is_peer_in_persona_focus =
                 matches!(focus, Focus::Persona(fp) if fp.as_str() != pid);
@@ -2387,7 +2544,7 @@ pub(super) fn paint_persona_work_strands<'a>(
                 0
             } else if both_lit {
                 if is_peer_in_persona_focus { 1 } else { 2 }
-            } else if active_lit.is_empty() && is_live {
+            } else if active_lit.is_empty() && (is_live_speaking || is_live_invited) {
                 2
             } else if !active_lit.is_empty() {
                 0
@@ -2457,6 +2614,14 @@ pub(super) fn paint_persona_work_strands<'a>(
         let is_social = model.work(s.wid).is_some_and(|w| w.is_social());
         let is_live =
             s.posture == StrandPosture::Active && person.is_some_and(|pr| pr.state.is_live());
+        let live_posture = if is_live {
+            person.map(|pr| classify_live_strand_posture(pr, is_social))
+        } else {
+            None
+        };
+        let is_live_speaking = live_posture == Some(LiveStrandPosture::Speaking);
+        let is_live_invited =
+            s.posture == StrandPosture::Invited && person.is_some_and(|pr| pr.state.is_live());
         let is_acting = s.posture == StrandPosture::Active
             && person.is_some_and(|pr| pr.state == NowState::Acting);
         let is_waiting = s.posture == StrandPosture::Active
@@ -2484,12 +2649,23 @@ pub(super) fn paint_persona_work_strands<'a>(
                 StrandPosture::Inactive => p.muted,
                 StrandPosture::Active => {
                     let base = p.ink(view.color(s.pid));
-                    if is_live {
-                        base.lerp_to_gamma(p.ink(if is_social { p.amber } else { TEAL }), 0.40_f32)
-                    } else if is_social {
-                        base.lerp_to_gamma(p.ink(p.amber), 0.28_f32)
-                    } else {
-                        base
+                    match live_posture {
+                        Some(LiveStrandPosture::Speaking) => base.lerp_to_gamma(
+                            p.ink(if is_social { p.amber } else { TEAL }),
+                            0.40_f32,
+                        ),
+                        Some(LiveStrandPosture::ThinkingSelf) => {
+                            base.lerp_to_gamma(p.ink(p.purple), 0.25_f32)
+                        }
+                        Some(LiveStrandPosture::AddressingPeer) => {
+                            if is_social {
+                                base.lerp_to_gamma(p.ink(p.amber), 0.18_f32)
+                            } else {
+                                base
+                            }
+                        }
+                        None if is_social => base.lerp_to_gamma(p.ink(p.amber), 0.28_f32),
+                        None => base,
                     }
                 }
             };
@@ -2497,7 +2673,7 @@ pub(super) fn paint_persona_work_strands<'a>(
                 work_id: s.wid,
                 pos: pt,
                 tone: socket_tone,
-                is_live,
+                is_live: is_live_speaking || is_live_invited,
                 lit,
             });
             pt
@@ -2508,13 +2684,20 @@ pub(super) fn paint_persona_work_strands<'a>(
 
         match s.posture {
             StrandPosture::Invited => {
-                // Pending invitation: unmistakable dashed amber strand
+                // Pending or live SteppingIn doorway: unmistakable dashed golden strand
                 let strand_col = p.ink(p.amber);
                 let (width, alpha) = match s.layer {
-                    2 => (1.9_f32, 0.90_f32),
+                    2 => (1.9_f32, 0.92_f32),
                     0 => (1.0_f32, if dark { 0.16_f32 } else { 0.24_f32 }),
                     _ => (1.45_f32, if dark { 0.72_f32 } else { 0.78_f32 }),
                 };
+                if is_live_invited && s.layer == 2 && !soft_gl {
+                    paint_bezier_solid(
+                        painter,
+                        ctrl,
+                        Stroke::new(width + 2.8_f32, strand_col.gamma_multiply(0.14_f32)),
+                    );
+                }
                 let stroke = Stroke::new(width, strand_col.gamma_multiply(alpha));
                 sample_bezier_into(ctrl, 24, &mut dash_pts);
                 painter.extend(Shape::dashed_line(&dash_pts, stroke, 5.0_f32, 3.5_f32));
@@ -2527,32 +2710,64 @@ pub(super) fn paint_persona_work_strands<'a>(
             }
             StrandPosture::Active => {
                 let base_col = p.ink(view.color(s.pid));
-                let terminal_hue = if is_social {
-                    p.ink(p.amber)
-                } else if is_live {
-                    p.ink(TEAL)
-                } else {
-                    base_col
-                };
-                let strand_col = if is_live {
-                    base_col.lerp_to_gamma(
-                        p.ink(if is_social { p.amber } else { TEAL }),
-                        0.40_f32,
-                    )
-                } else if is_social {
-                    base_col.lerp_to_gamma(p.ink(p.amber), 0.28_f32)
-                } else {
-                    base_col
+                let (start_hue, terminal_hue, strand_col) = match live_posture {
+                    Some(LiveStrandPosture::Speaking) => {
+                        let term = p.ink(if is_social { p.amber } else { TEAL });
+                        let mid = base_col.lerp_to_gamma(term, 0.40_f32);
+                        (base_col, term, mid)
+                    }
+                    Some(LiveStrandPosture::ThinkingSelf) => {
+                        let calm_amethyst = p.ink(p.purple);
+                        let s_col = base_col.lerp_to_gamma(calm_amethyst, 0.28_f32);
+                        let t_col = if is_social {
+                            p.ink(p.amber).lerp_to_gamma(calm_amethyst, 0.35_f32)
+                        } else {
+                            calm_amethyst
+                        };
+                        (s_col, t_col, s_col.lerp_to_gamma(t_col, 0.45_f32))
+                    }
+                    Some(LiveStrandPosture::AddressingPeer) => {
+                        let term = if is_social { p.ink(p.amber) } else { base_col };
+                        let mid = base_col.lerp_to_gamma(term, 0.25_f32);
+                        (base_col, term, mid)
+                    }
+                    None => {
+                        let term = if is_social { p.ink(p.amber) } else { base_col };
+                        let mid = if is_social {
+                            base_col.lerp_to_gamma(p.ink(p.amber), 0.28_f32)
+                        } else {
+                            base_col
+                        };
+                        (base_col, term, mid)
+                    }
                 };
 
-                let (width, alpha) = match s.layer {
-                    2 => (2.15_f32, 0.90_f32),
-                    0 => (1.0_f32, if dark { 0.12_f32 } else { 0.20_f32 }),
-                    _ => (1.3_f32, if dark { 0.48_f32 } else { 0.56_f32 }),
+                let (width, alpha) = match live_posture {
+                    Some(LiveStrandPosture::Speaking) => match s.layer {
+                        2 => (2.15_f32, 0.92_f32),
+                        0 => (1.0_f32, if dark { 0.12_f32 } else { 0.20_f32 }),
+                        _ => (1.5_f32, if dark { 0.62_f32 } else { 0.70_f32 }),
+                    },
+                    Some(LiveStrandPosture::ThinkingSelf) => match s.layer {
+                        2 => (1.65_f32, 0.84_f32),
+                        0 => (0.95_f32, if dark { 0.12_f32 } else { 0.18_f32 }),
+                        _ => (1.35_f32, if dark { 0.48_f32 } else { 0.56_f32 }),
+                    },
+                    Some(LiveStrandPosture::AddressingPeer) => match s.layer {
+                        2 => (1.55_f32, 0.78_f32),
+                        0 => (0.9_f32, if dark { 0.10_f32 } else { 0.16_f32 }),
+                        _ => (1.1_f32, if dark { 0.30_f32 } else { 0.40_f32 }),
+                    },
+                    None => match s.layer {
+                        2 => (2.0_f32, 0.88_f32),
+                        0 => (1.0_f32, if dark { 0.12_f32 } else { 0.20_f32 }),
+                        _ => (1.3_f32, if dark { 0.48_f32 } else { 0.56_f32 }),
+                    },
                 };
 
                 let is_selected_strand = *focus != Focus::None && both_lit;
-                let show_under_glow = s.layer == 2 && (is_selected_strand || !soft_gl);
+                let show_under_glow =
+                    s.layer == 2 && (is_selected_strand || (is_live_speaking && !soft_gl));
                 if show_under_glow && !soft_gl {
                     paint_bezier_solid(
                         painter,
@@ -2570,49 +2785,54 @@ pub(super) fn paint_persona_work_strands<'a>(
                         painter,
                         ctrl,
                         width,
-                        base_col.gamma_multiply(alpha),
+                        start_hue.gamma_multiply(alpha),
                         terminal_hue.gamma_multiply(alpha),
                         16,
                         soft_gl,
                     );
                 }
 
-                // Kinetic tapered comet packets ONLY when live (strict 0.0 Hz idle CPU, ZERO wraparound teleport!)
-                if is_live && s.layer != 0 {
-                    let streaming =
-                        person.is_some_and(|pr| pr.stream_bytes > 0 || pr.live_draft.is_some());
+                // Kinetic tapered comet packets ONLY for `Speaking` (or non-social task `Acting`):
+                // `ThinkingSelf` stays calm and quiet; `AddressingPeer` channels energy through
+                // its bold peer comet rather than firing competing Hearth comets.
+                if is_live_speaking && s.layer != 0 {
+                    let streaming = person.is_some_and(|pr| {
+                        pr.stream_bytes > 0 || pr.live_draft.is_some() || pr.live_reply.is_some()
+                    });
                     let speed = if is_acting {
                         0.58_f64
                     } else if streaming {
                         0.52_f64
                     } else {
-                        0.40_f64
+                        0.42_f64
                     };
                     let phase = phase_for(s.pid);
                     let lead_cycle = ((time * speed + phase) % 1.24_f64) as f32;
                     paint_bezier_comet(
                         painter,
                         ctrl,
-                        base_col,
+                        start_hue,
                         terminal_hue,
                         lead_cycle,
                         true,
                         0.20_f32,
                         1.0_f32,
                         soft_gl,
+                        dark,
                     );
                     if streaming || is_acting {
                         let echo_cycle = ((time * speed + phase + 0.62_f64) % 1.24_f64) as f32;
                         paint_bezier_comet(
                             painter,
                             ctrl,
-                            base_col,
+                            start_hue,
                             terminal_hue,
                             echo_cycle,
                             true,
                             0.16_f32,
                             0.68_f32,
                             soft_gl,
+                            dark,
                         );
                     }
                 }
@@ -2745,8 +2965,16 @@ pub(super) fn paint_work_delivery_strands<'a>(
     }
 }
 
-/// Warm amber/speaker-tinted Bezier speaker threads connecting Col 2 Evening Tea Hearth card's
-/// right edge to Col 3 Room Exchanges (including live `"Composing at the table…"` cards!).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SocialExchangeLivePosture {
+    Speaking,
+    SteppingIn,
+    AddressingPeer,
+    ThinkingSelf,
+}
+
+/// Posture-aware Bezier speaker threads connecting Col 2 Evening Tea Hearth card's
+/// right edge to Col 3 Room Exchanges (and live presence cards pinned at the top).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_social_exchange_strands<'a>(
     painter: &egui::Painter,
@@ -2770,8 +2998,11 @@ pub(super) fn paint_social_exchange_strands<'a>(
             by_work.entry(wid).or_default().push(i);
         }
     }
+    let mut dash_pts: Vec<Pos2> = Vec::new();
     for (wid, mut indices) in by_work {
         let w_rect = work_rects[wid];
+        let work = view.model.work(wid);
+        let is_social = work.is_none_or(|w| w.is_social());
         indices.sort_by(|&a, &b| {
             social_exchange_rects[a]
                 .3
@@ -2782,12 +3013,56 @@ pub(super) fn paint_social_exchange_strands<'a>(
         let total = indices.len();
         for (slot, i) in indices.into_iter().enumerate() {
             let (_, actor_id, seq, card_rect) = social_exchange_rects[i];
-            let is_live_composing = seq < 0;
+            let is_live_card = seq < 0;
             let is_top_filament = slot == 0;
             let start = pos2(w_rect.right(), distributed_socket_y(w_rect, slot, total));
             let end = card_rect.left_center();
             let dx = (end.x - start.x) * 0.48_f32;
             let ctrl = [start, pos2(start.x + dx, start.y), pos2(end.x - dx, end.y), end];
+
+            let person = if is_live_card {
+                view.model
+                    .persona_in_work(actor_id, wid)
+                    .or_else(|| view.model.persona(actor_id))
+            } else {
+                None
+            };
+            let live_posture = if is_live_card {
+                let is_stepping_in = work
+                    .is_some_and(|w| w.invited_members.iter().any(|m| m.as_str() == actor_id))
+                    || person.is_some_and(|pr| {
+                        pr.state == NowState::Invited
+                            || pr
+                                .tool
+                                .as_deref()
+                                .is_some_and(|t| {
+                                    t.contains("peer.respond") || t.contains("invitation")
+                                })
+                            || pr.active_phase_detail.as_deref().is_some_and(|d| {
+                                d.eq_ignore_ascii_case("Considering invitation")
+                                    || d.to_ascii_lowercase().contains("invitation")
+                            })
+                    });
+                if is_stepping_in {
+                    Some(SocialExchangeLivePosture::SteppingIn)
+                } else {
+                    Some(
+                        match person.map(|pr| classify_live_strand_posture(pr, is_social)) {
+                            Some(LiveStrandPosture::Speaking) => {
+                                SocialExchangeLivePosture::Speaking
+                            }
+                            Some(LiveStrandPosture::AddressingPeer) => {
+                                SocialExchangeLivePosture::AddressingPeer
+                            }
+                            Some(LiveStrandPosture::ThinkingSelf) | None => {
+                                SocialExchangeLivePosture::ThinkingSelf
+                            }
+                        },
+                    )
+                }
+            } else {
+                None
+            };
 
             let speaker_col = if view.model.persona(actor_id).is_some() {
                 p.ink(view.color(actor_id))
@@ -2800,68 +3075,206 @@ pub(super) fn paint_social_exchange_strands<'a>(
             let lit = active_lit.is_empty()
                 || active_lit.has_persona(actor_id)
                 || active_lit.has_work(wid);
-            let alpha = if is_live_composing {
-                0.90_f32
-            } else if !lit {
-                if dark { 0.14_f32 } else { 0.20_f32 }
-            } else if is_top_filament {
-                if dark { 0.68_f32 } else { 0.72_f32 }
-            } else if !active_lit.is_empty() {
-                0.76_f32
-            } else if dark {
-                0.38_f32
-            } else {
-                0.46_f32
-            };
-            // Subtle luminous output glow on the primary Hearth -> top of ROOM EXCHANGES filament
-            if !soft_gl && lit && (is_live_composing || is_top_filament) {
-                paint_bezier_solid(
-                    painter,
-                    ctrl,
-                    Stroke::new(
-                        if is_live_composing { 4.8_f32 } else { 3.8_f32 },
-                        brass_start
-                            .lerp_to_gamma(speaker_col, 0.5_f32)
-                            .gamma_multiply(if is_live_composing { 0.18_f32 } else { 0.12_f32 }),
-                    ),
-                );
+
+            match live_posture {
+                Some(SocialExchangeLivePosture::Speaking) => {
+                    let alpha = if !lit {
+                        if dark { 0.14_f32 } else { 0.20_f32 }
+                    } else {
+                        0.90_f32
+                    };
+                    if !soft_gl && lit {
+                        paint_bezier_solid(
+                            painter,
+                            ctrl,
+                            Stroke::new(
+                                4.8_f32,
+                                brass_start
+                                    .lerp_to_gamma(speaker_col, 0.5_f32)
+                                    .gamma_multiply(0.18_f32),
+                            ),
+                        );
+                    }
+                    paint_gradient_bezier_ribbon(
+                        painter,
+                        ctrl,
+                        1.85_f32,
+                        brass_start.gamma_multiply(alpha),
+                        speaker_col.gamma_multiply(alpha),
+                        16,
+                        soft_gl,
+                    );
+                    if animating && lit {
+                        let cycle_t =
+                            ((time * 0.46_f64 + phase_for(actor_id)) % 1.24_f64) as f32;
+                        paint_bezier_comet(
+                            painter,
+                            ctrl,
+                            brass_start,
+                            speaker_col,
+                            cycle_t,
+                            true,
+                            0.22_f32,
+                            0.95_f32,
+                            soft_gl,
+                            dark,
+                        );
+                    }
+                    work_right_sockets.push(WorkTerminalSocket {
+                        work_id: wid,
+                        pos: start,
+                        tone: speaker_col,
+                        is_live: true,
+                        lit,
+                    });
+                }
+                Some(SocialExchangeLivePosture::SteppingIn) => {
+                    // Dashed golden doorway filament (matches Col 1 -> Col 2 Invited strand; NO comet)
+                    let doorway_col = p.ink(p.amber);
+                    let (width, alpha) = if !lit {
+                        (1.0_f32, if dark { 0.14_f32 } else { 0.22_f32 })
+                    } else {
+                        (1.5_f32, if dark { 0.76_f32 } else { 0.82_f32 })
+                    };
+                    if !soft_gl && lit {
+                        paint_bezier_solid(
+                            painter,
+                            ctrl,
+                            Stroke::new(width + 2.4_f32, doorway_col.gamma_multiply(0.12_f32)),
+                        );
+                    }
+                    sample_bezier_into(ctrl, 24, &mut dash_pts);
+                    painter.extend(Shape::dashed_line(
+                        &dash_pts,
+                        Stroke::new(width, doorway_col.gamma_multiply(alpha)),
+                        5.0_f32,
+                        3.5_f32,
+                    ));
+                    work_right_sockets.push(WorkTerminalSocket {
+                        work_id: wid,
+                        pos: start,
+                        tone: doorway_col,
+                        is_live: true,
+                        lit,
+                    });
+                }
+                Some(SocialExchangeLivePosture::ThinkingSelf) => {
+                    // Quiet calm amethyst-tinted thin filament (NO comet, NO brass output glow)
+                    let calm_amethyst = p.ink(p.purple);
+                    let start_col = calm_amethyst.lerp_to_gamma(brass_start, 0.22_f32);
+                    let end_col = calm_amethyst.lerp_to_gamma(speaker_col, 0.28_f32);
+                    let alpha = if !lit {
+                        if dark { 0.12_f32 } else { 0.18_f32 }
+                    } else if dark {
+                        0.36_f32
+                    } else {
+                        0.44_f32
+                    };
+                    paint_gradient_bezier_ribbon(
+                        painter,
+                        ctrl,
+                        1.15_f32,
+                        start_col.gamma_multiply(alpha),
+                        end_col.gamma_multiply(alpha),
+                        14,
+                        soft_gl,
+                    );
+                    work_right_sockets.push(WorkTerminalSocket {
+                        work_id: wid,
+                        pos: start,
+                        tone: end_col,
+                        is_live: false,
+                        lit,
+                    });
+                }
+                Some(SocialExchangeLivePosture::AddressingPeer) => {
+                    // Restrained secondary filament (muted speaker/target tint; NO comet, NO brass glow)
+                    let target_col = person
+                        .and_then(|pr| pr.live_peer_target.as_deref())
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("user") && *t != "*")
+                        .map(|tgt| {
+                            if view.model.persona(tgt).is_some() {
+                                p.ink(view.color(tgt))
+                            } else if let Some(other) = view.model.personas.iter().find(|other| {
+                                other.id.as_str() != actor_id
+                                    && other.label.eq_ignore_ascii_case(tgt)
+                            }) {
+                                p.ink(view.color(&other.id))
+                            } else {
+                                p.ink(view.color(tgt))
+                            }
+                        });
+                    let end_col = target_col
+                        .map_or(speaker_col, |tc| speaker_col.lerp_to_gamma(tc, 0.50_f32));
+                    let start_col = speaker_col.lerp_to_gamma(brass_start, 0.20_f32);
+                    let alpha = if !lit {
+                        if dark { 0.12_f32 } else { 0.18_f32 }
+                    } else if dark {
+                        0.34_f32
+                    } else {
+                        0.42_f32
+                    };
+                    paint_gradient_bezier_ribbon(
+                        painter,
+                        ctrl,
+                        1.15_f32,
+                        start_col.gamma_multiply(alpha),
+                        end_col.gamma_multiply(alpha),
+                        14,
+                        soft_gl,
+                    );
+                    work_right_sockets.push(WorkTerminalSocket {
+                        work_id: wid,
+                        pos: start,
+                        tone: end_col,
+                        is_live: false,
+                        lit,
+                    });
+                }
+                None => {
+                    let alpha = if !lit {
+                        if dark { 0.14_f32 } else { 0.20_f32 }
+                    } else if is_top_filament {
+                        if dark { 0.68_f32 } else { 0.72_f32 }
+                    } else if !active_lit.is_empty() {
+                        0.76_f32
+                    } else if dark {
+                        0.38_f32
+                    } else {
+                        0.46_f32
+                    };
+                    // Subtle luminous output glow ONLY on the primary Hearth -> historical top filament
+                    if !soft_gl && lit && is_top_filament {
+                        paint_bezier_solid(
+                            painter,
+                            ctrl,
+                            Stroke::new(
+                                3.8_f32,
+                                brass_start
+                                    .lerp_to_gamma(speaker_col, 0.5_f32)
+                                    .gamma_multiply(0.12_f32),
+                            ),
+                        );
+                    }
+                    paint_gradient_bezier_ribbon(
+                        painter,
+                        ctrl,
+                        if is_top_filament { 1.55_f32 } else { 1.20_f32 },
+                        brass_start.gamma_multiply(alpha),
+                        speaker_col.gamma_multiply(alpha),
+                        16,
+                        soft_gl,
+                    );
+                    work_right_sockets.push(WorkTerminalSocket {
+                        work_id: wid,
+                        pos: start,
+                        tone: speaker_col,
+                        is_live: is_top_filament,
+                        lit,
+                    });
+                }
             }
-            paint_gradient_bezier_ribbon(
-                painter,
-                ctrl,
-                if is_live_composing {
-                    1.85_f32
-                } else if is_top_filament {
-                    1.55_f32
-                } else {
-                    1.20_f32
-                },
-                brass_start.gamma_multiply(alpha),
-                speaker_col.gamma_multiply(alpha),
-                16,
-                soft_gl,
-            );
-            if animating && is_live_composing {
-                let cycle_t = ((time * 0.46_f64 + phase_for(actor_id)) % 1.24_f64) as f32;
-                paint_bezier_comet(
-                    painter,
-                    ctrl,
-                    brass_start,
-                    speaker_col,
-                    cycle_t,
-                    true,
-                    0.22_f32,
-                    0.95_f32,
-                    soft_gl,
-                );
-            }
-            work_right_sockets.push(WorkTerminalSocket {
-                work_id: wid,
-                pos: start,
-                tone: speaker_col,
-                is_live: is_live_composing || is_top_filament,
-                lit,
-            });
         }
     }
 }
@@ -2911,7 +3324,38 @@ pub(super) fn paint_anchor_ports(
         }
         let person = scoped_by_id.get(pid).copied();
         let is_live = person.is_some_and(|pr| pr.state.is_live());
-        let is_invited = person.is_some_and(|pr| pr.state == NowState::Invited);
+        let is_member_in_visible_work = work_rects.keys().any(|&wid| {
+            view.model
+                .work(wid)
+                .is_some_and(|w| w.members.iter().any(|m| m.as_str() == pid))
+        });
+        let is_invited_in_visible_work = work_rects.keys().any(|&wid| {
+            view.model
+                .work(wid)
+                .is_some_and(|w| w.invited_members.iter().any(|m| m.as_str() == pid))
+        });
+        let primary_is_invited = person
+            .and_then(|pr| pr.work.as_deref())
+            .filter(|wid| work_rects.contains_key(wid))
+            .and_then(|wid| view.model.work(wid))
+            .is_some_and(|w| {
+                w.invited_members.iter().any(|m| m.as_str() == pid)
+                    && !w.members.iter().any(|m| m.as_str() == pid)
+            });
+        let is_invited = person.is_some_and(|pr| pr.state == NowState::Invited)
+            || primary_is_invited
+            || (is_invited_in_visible_work && !is_member_in_visible_work)
+            || person.is_some_and(|pr| {
+                pr.state.is_live()
+                    && (pr
+                        .tool
+                        .as_deref()
+                        .is_some_and(|t| t.contains("peer.respond") || t.contains("invitation"))
+                        || pr.active_phase_detail.as_deref().is_some_and(|d| {
+                            d.eq_ignore_ascii_case("Considering invitation")
+                                || d.to_ascii_lowercase().contains("invitation")
+                        }))
+            });
         let is_inactive = person.is_some_and(|pr| {
             matches!(
                 pr.state,

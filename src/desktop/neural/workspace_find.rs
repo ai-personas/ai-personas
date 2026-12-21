@@ -65,9 +65,9 @@ impl App {
         // overlays/dialogs own Ctrl+F instead of workspace-wide Find stealing it.
         let local_find_panel_active = self.file_history.is_open()
             || matches!(self.tool, Some(Tool::Artifacts | Tool::Delivery))
-            || self.viewer.find_is_open()
-            || self.files.find_is_open()
-            || self.delivery_desk.find_is_open();
+            || (matches!(self.tool, Some(Tool::Artifacts))
+                && (self.viewer.find_is_open() || self.files.find_is_open()))
+            || (matches!(self.tool, Some(Tool::Delivery)) && self.delivery_desk.find_is_open());
         let blocking_overlay_active = self.workspace_find.open
             || self.stage.palette.open
             || self.dialog.is_some()

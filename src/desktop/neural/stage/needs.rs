@@ -39,7 +39,7 @@ fn need_urgency_rank(kind: NeedKind) -> u8 {
 fn is_critical_need(kind: NeedKind) -> bool {
     matches!(
         kind,
-        NeedKind::UncertainEffect | NeedKind::Paused | NeedKind::RejectionLoop { .. }
+        NeedKind::UncertainEffect | NeedKind::RejectionLoop { .. }
     )
 }
 
@@ -51,6 +51,9 @@ fn paint_horizontal_scroll_fade_mesh(
     solid_bg: Color32,
     fade_to_right: bool,
 ) {
+    if !rect.is_finite() || !rect.is_positive() {
+        return;
+    }
     let w = rect.width();
     let h = rect.height();
     if w <= 0.5_f32 || h <= 0.5_f32 {
@@ -531,7 +534,7 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
             Pos2::new(r.left(), r.top() + 0.5_f32),
             Pos2::new(r.right(), r.top() + 0.5_f32),
         ],
-        Stroke::new(1.0_f32, p.hairline),
+        Stroke::new(1.0_f32, if dark { p.hairline } else { p.border }),
     );
 }
 
@@ -550,6 +553,9 @@ fn paint_left_overflow_fade(
     p: theme::Palette,
     dark: bool,
 ) -> bool {
+    if !rect.is_finite() || !rect.is_positive() {
+        return false;
+    }
     let galley = WidgetText::from(design::semibold("‹", 12.0_f32)).into_galley(
         ui,
         Some(TextWrapMode::Extend),
@@ -639,6 +645,9 @@ fn paint_overflow_fade(
     p: theme::Palette,
     dark: bool,
 ) -> bool {
+    if !rect.is_finite() || !rect.is_positive() {
+        return false;
+    }
     let (galley, badge_w) = match precomputed_badge {
         Some(b) => b,
         None => {
@@ -732,7 +741,7 @@ fn separator(ui: &mut egui::Ui, p: theme::Palette) {
             Pos2::new(sep.center().x, sep.top() + 2.0_f32),
             Pos2::new(sep.center().x, sep.bottom() - 2.0_f32),
         ],
-        Stroke::new(0.75_f32, p.hairline),
+        Stroke::new(0.75_f32, if p.dark { p.hairline } else { p.border }),
     );
 }
 
@@ -782,7 +791,7 @@ fn prepare_item<'a>(
     let (tone, cta_label, target) = match need.kind {
         NeedKind::Request => (p.amber, "Reply →", Focus::Request(need.reference.clone())),
         NeedKind::Paused => (
-            p.coral,
+            p.amber,
             "Resume →",
             if let Some(id) = need.persona.as_deref().filter(|id| !id.is_empty()) {
                 Focus::Persona(id.to_owned())
@@ -1108,7 +1117,7 @@ fn paint_compound_need_pill(
         p.text.lerp_to_gamma(ink, if dark { 0.35_f32 } else { 0.42_f32 })
     };
     let cta_ink = if cta_disabled {
-        p.ink_on(p.muted, cta_fill).gamma_multiply(0.62_f32)
+        p.ink_on(p.muted_subtle(), cta_fill)
     } else {
         p.ink_on(tone, cta_fill)
     };

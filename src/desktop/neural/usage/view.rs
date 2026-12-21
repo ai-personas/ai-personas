@@ -613,7 +613,17 @@ fn paint_audit_integrity_strip(
                     egui::vec2(ui.available_width().max(60.0_f32), 4.0_f32),
                     egui::Sense::hover(),
                 );
-                ui.painter().rect_filled(bar, 2.0_f32, p.field);
+                if dark {
+                    ui.painter().rect_filled(bar, 2.0_f32, p.field);
+                } else {
+                    ui.painter().rect(
+                        bar,
+                        2.0_f32,
+                        p.plinth,
+                        Stroke::new(0.75_f32, p.border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 let ver_frac = (verified_inputs as f64 / call_count as f64).clamp(0.0, 1.0) as f32;
                 let ver_w = (bar.width() * ver_frac).min(bar.width());
                 if ver_w >= 1.5_f32 {
@@ -1227,7 +1237,17 @@ fn paint_four_tray_card(ui: &mut Ui, report: &Value, verifying: bool) {
                     egui::vec2(ui.available_width().max(40.0_f32), 4.5_f32),
                     egui::Sense::hover(),
                 );
-                ui.painter().rect_filled(bar, 2.0_f32, p.field);
+                if dark {
+                    ui.painter().rect_filled(bar, 2.0_f32, p.field);
+                } else {
+                    ui.painter().rect(
+                        bar,
+                        2.0_f32,
+                        p.plinth,
+                        Stroke::new(0.75_f32, p.border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 if let Some(b) = sum_opt.filter(|&b| b > 0 && max_bytes > 0) {
                     let frac = (b as f64 / max_bytes as f64) as f32;
                     let fill_w = (bar.width() * frac).max(3.0_f32).min(bar.width());

@@ -1669,7 +1669,11 @@ impl App {
                                         if sent > 0 {
                                             p.ink_on(owner_ink, surface)
                                         } else {
-                                            p.muted.gamma_multiply(0.55_f32)
+                                            p.muted.gamma_multiply(if dark {
+                                                0.55_f32
+                                            } else {
+                                                0.85_f32
+                                            })
                                         },
                                     ),
                                 )
@@ -1690,7 +1694,11 @@ impl App {
                                         if recv > 0 {
                                             peer_ink
                                         } else {
-                                            p.muted.gamma_multiply(0.55_f32)
+                                            p.muted.gamma_multiply(if dark {
+                                                0.55_f32
+                                            } else {
+                                                0.85_f32
+                                            })
                                         },
                                     ),
                                 )
@@ -2177,7 +2185,7 @@ impl App {
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 7.0_f32;
                                 self.persona_avatar(ui, &pid, 34.0_f32);
-                                ui.label(design::display(&current, 22.0_f32).color(p.text))
+                                ui.label(design::safe_display_serif(&current, 22.0_f32, p.text))
                                     .on_hover_text(&pid);
                                 if epoch > 0 {
                                     info_badge(ui, &format!("E{epoch}"), color, true, None);
@@ -2362,13 +2370,11 @@ impl App {
                                     }
                                 });
                                 ui.add(
-                                    egui::Label::new(
-                                        design::display(
-                                            &current,
-                                            if compact_hero { 26.0_f32 } else { 34.0_f32 },
-                                        )
-                                        .color(p.text),
-                                    )
+                                    egui::Label::new(design::safe_display_serif(
+                                        &current,
+                                        if compact_hero { 26.0_f32 } else { 34.0_f32 },
+                                        p.text,
+                                    ))
                                     .truncate(),
                                 )
                                 .on_hover_text(&pid);
@@ -3816,7 +3822,14 @@ impl App {
                                 ui.painter().rect_filled(groove, 2.0_f32, p.plinth);
                                 ui.painter().line_segment(
                                     [egui::pos2(mid_x, cy - 4.5_f32), egui::pos2(mid_x, cy + 4.5_f32)],
-                                    Stroke::new(0.85_f32, Color32::from_rgb(206, 172, 108)),
+                                    Stroke::new(
+                                        0.85_f32,
+                                        if p.dark {
+                                            Color32::from_rgb(206, 172, 108)
+                                        } else {
+                                            p.ink(p.amber)
+                                        },
+                                    ),
                                 );
                                 let frac = (*val as f32).clamp(-1.0_f32, 1.0_f32);
                                 let x_end = mid_x + frac * (tr.width() * 0.5_f32);
@@ -4953,7 +4966,7 @@ fn paint_hero_mini_compass(
     let brass = if dark {
         Color32::from_rgb(208, 174, 108)
     } else {
-        Color32::from_rgb(154, 118, 56)
+        amber_ink
     };
 
     let dir_for = |i: usize| -> egui::Vec2 {
@@ -4986,32 +4999,44 @@ fn paint_hero_mini_compass(
         Color32::from_rgba_unmultiplied(78, 104, 152, 22)
     };
     painter.circle_filled(center, equator_r, restraint_wash);
+    let light_rim = p.border.lerp_to_gamma(p.muted, 0.55_f32);
     painter.circle_stroke(
         center,
         radius + 2.0_f32,
-        Stroke::new(
-            1.0_f32,
-            if dark {
-                p.border
-            } else {
-                p.border.lerp_to_gamma(p.muted, 0.30_f32)
-            },
-        ),
+        Stroke::new(1.0_f32, if dark { p.border } else { light_rim }),
     );
     painter.circle_stroke(
         center,
         inner_r,
-        Stroke::new(0.7_f32, p.border.gamma_multiply(0.55_f32)),
+        Stroke::new(
+            0.7_f32,
+            if dark {
+                p.border.gamma_multiply(0.55_f32)
+            } else {
+                light_rim
+            },
+        ),
     );
     // Distinct brass 0.0 neutral equator ring
     painter.circle_stroke(
         center,
         equator_r,
-        Stroke::new(1.25_f32, brass.gamma_multiply(if dark { 0.82_f32 } else { 0.88_f32 })),
+        Stroke::new(
+            1.25_f32,
+            if dark {
+                brass.gamma_multiply(0.82_f32)
+            } else {
+                brass
+            },
+        ),
     );
     let spoke_stroke = Stroke::new(
         0.6_f32,
-        p.hairline.gamma_multiply(if dark { 0.88_f32 } else { 0.92_f32 }),
+        if dark {
+            p.hairline.gamma_multiply(0.88_f32)
+        } else {
+            light_rim
+        },
     );
     for i in 0..n {
         let dir = dir_for(i);

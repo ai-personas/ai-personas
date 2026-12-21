@@ -100,9 +100,11 @@ impl Window {
                         );
                         responsibilities::paint_human_crest(ui, crest_rect, role_color, true);
                         ui.add(
-                            egui::Label::new(
-                                design::display(s(role, "operator"), 20.0_f32).color(p.text),
-                            )
+                            egui::Label::new(design::safe_display_serif(
+                                s(role, "operator"),
+                                20.0_f32,
+                                p.text,
+                            ))
                             .wrap(),
                         );
                         design::pill_tag(ui, role_label, role_color, false, true);

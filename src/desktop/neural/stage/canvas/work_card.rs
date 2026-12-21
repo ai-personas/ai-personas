@@ -9,7 +9,11 @@ use super::super::{
 use super::{
     append_radial_pool, edges, lit_opacity, tooltips_allowed, LitSet, COL_INSET_X, CORAL_ISSUE,
 };
-use crate::desktop::{design, neural::geom::cubic_bezier_point, theme};
+use crate::desktop::{
+    design,
+    neural::geom::{cubic_bezier_point, paint_bezier_arrowhead},
+    theme,
+};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect,
     RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, Vec2, WidgetText,
@@ -1070,7 +1074,8 @@ fn paint_octagonal_atelier_table<'a>(
             let is_hot = hottest.is_some_and(|h| {
                 (h.from == id_a && h.to == id_b) || (h.from == id_b && h.to == id_a)
             });
-            let active_chord = is_hot || is_live_chord;
+            // Keep historical `is_hot` chords resting when genuine live peer chords are active.
+            let active_chord = is_live_chord || (is_hot && live_peer_chords.is_empty());
             let forward = if live_ab && !live_ba {
                 true
             } else if live_ba && !live_ab {
@@ -1123,8 +1128,9 @@ fn paint_octagonal_atelier_table<'a>(
                     chord_col.gamma_multiply(alpha),
                 ),
             ));
-            // Single directional ember traveling across the hottest historical chord when live
-            if !is_live_chord && is_hot && work_live && time > 0.0_f64 && lit {
+            // Single directional ember traveling across the hottest historical chord ONLY when
+            // no genuine live peer chords are active.
+            if live_peer_chords.is_empty() && is_hot && work_live && time > 0.0_f64 && lit {
                 let t = ((time * 0.45_f64 + edges::phase_for(src_id)) % 1.0_f64) as f32;
                 let pt = cubic_bezier_point(ctrl, t);
                 let bead_col = src_col.lerp_to_gamma(dst_col, t);
@@ -1137,7 +1143,7 @@ fn paint_octagonal_atelier_table<'a>(
     }
 
     // Also paint live peer chords where `live_peer_target` matches another seated member
-    // (even when historical `count == 0`) and animate directional traveling embers!
+    // (even when historical `count == 0`) with a crisp directional arrowhead + traveling ember!
     for &(src_id, dst_id) in &live_peer_chords {
         let Some(&(src, _)) = seat_pos.get(src_id) else {
             continue;
@@ -1175,6 +1181,23 @@ fn paint_octagonal_atelier_table<'a>(
             ));
         }
 
+        // Crisp small directional arrowhead just outside the target seat's 12px bezel so even
+        // static screenshots immediately show live chord direction (`Solis → Veritas`).
+        if ctrl.iter().all(|pt| pt.is_finite()) {
+            let mut arrow_t = 0.78_f32;
+            for step in 1..=20 {
+                let cand_t = 0.96_f32 - (step as f32) * 0.02_f32;
+                if cubic_bezier_point(ctrl, cand_t).distance(dst) >= 13.8_f32 {
+                    arrow_t = cand_t;
+                    break;
+                }
+            }
+            let arrow_col = src_col
+                .lerp_to_gamma(dst_col, arrow_t.max(0.75_f32))
+                .gamma_multiply(if lit { 0.96_f32 } else { 0.24_f32 });
+            paint_bezier_arrowhead(&painter, ctrl, arrow_t, 6.2_f32, arrow_col);
+        }
+
         if time > 0.0_f64 && lit {
             let t = ((time * 0.52_f64 + edges::phase_for(src_id)) % 1.0_f64) as f32;
             let pt = cubic_bezier_point(ctrl, t);
@@ -1190,7 +1213,8 @@ fn paint_octagonal_atelier_table<'a>(
     //    - Speaking / Composing (`live_reply` or `"Composing"`): center-bound composing beam to table lantern
     //      (checked BEFORE `AddressingPeer` because provider preserves `live_peer_target` when `reply` streams)
     //    - AddressingPeer (`live_peer_target` matches a seated peer): peer chord above carries the ember (NO center beam)
-    //    - ThinkingSelf: inward amethyst breathing halo ring around the persona's own seat (NO center beam)
+    //    - ThinkingSelf: unmistakable inward amethyst breathing halo + contemplation dots around the persona's own seat
+    const SEAT_BEZEL_R: f32 = 12.0_f32;
     for &mid in &seated {
         let Some(pr) = model.persona_in_work(mid, &work.id).or_else(|| model.persona(mid)) else {
             continue;
@@ -1203,7 +1227,11 @@ fn paint_octagonal_atelier_table<'a>(
         };
         if is_speaking_or_composing(pr) {
             let pcol = p.ink(view.color(mid));
-            let beam_col = pcol.lerp_to_gamma(brass, 0.35_f32);
+            let beam_col = if dark {
+                pcol.lerp_to_gamma(brass, 0.35_f32)
+            } else {
+                pcol
+            };
             if !soft_gl {
                 painter.line_segment(
                     [seat_c, center],
@@ -1227,25 +1255,43 @@ fn paint_octagonal_atelier_table<'a>(
             } else {
                 0.5_f32
             };
-            let amethyst = p.purple.lerp_to_gamma(view.color(mid), 0.25_f32);
+            let amethyst = p.purple.lerp_to_gamma(view.color(mid), 0.14_f32);
             let ring_col = p.ink(amethyst);
             if !soft_gl {
                 painter.circle_filled(
                     seat_c,
-                    15.5_f32 + 2.2_f32 * b,
+                    SEAT_BEZEL_R + 5.2_f32 + 2.2_f32 * b,
                     ring_col.gamma_multiply(if dark {
-                        0.16_f32 + 0.08_f32 * b
+                        0.24_f32 + 0.10_f32 * b
                     } else {
-                        0.14_f32 + 0.06_f32 * b
+                        0.18_f32 + 0.08_f32 * b
                     }),
                 );
             }
-            let ring_r = 14.8_f32 - 1.4_f32 * b;
+            let ring_r = SEAT_BEZEL_R + 4.4_f32 - 1.8_f32 * b;
             painter.circle_stroke(
                 seat_c,
                 ring_r,
-                Stroke::new(1.35_f32, ring_col.gamma_multiply(0.44_f32 + 0.42_f32 * b)),
+                Stroke::new(1.85_f32, ring_col.gamma_multiply(0.76_f32 + 0.22_f32 * b)),
             );
+            let base_theta = if time > 0.0_f64 {
+                (time * 0.45_f64 + edges::phase_for(mid) * std::f64::consts::TAU) as f32
+            } else {
+                -std::f32::consts::FRAC_PI_6
+            };
+            for k in 0..3usize {
+                let theta = base_theta + (k as f32) * (std::f32::consts::TAU / 3.0_f32);
+                let (st, ct) = theta.sin_cos();
+                let dot_pt = pos2(
+                    seat_c.x + ct * (ring_r + 0.4_f32),
+                    seat_c.y + st * (ring_r + 0.4_f32),
+                );
+                painter.circle_filled(
+                    dot_pt,
+                    1.85_f32,
+                    ring_col.gamma_multiply(0.84_f32 + 0.16_f32 * b),
+                );
+            }
         }
     }
 
@@ -1350,11 +1396,14 @@ fn paint_octagonal_atelier_table<'a>(
             painter.circle_filled(bead_pt, 2.0_f32, brass.gamma_multiply(0.95_f32));
         }
 
+        let inv_pcol = view.color(inv_id);
+        let inv_pink = p.ink(inv_pcol);
         if inv_live {
+            painter.circle_filled(rim_pt, 2.2_f32, brass.gamma_multiply(0.92_f32));
             if !soft_gl {
                 painter.circle_filled(
                     inv_pt,
-                    11.5_f32 + 2.6_f32 * inv_breath,
+                    12.2_f32 + 2.4_f32 * inv_breath,
                     brass.gamma_multiply(if dark {
                         0.18_f32 + 0.14_f32 * inv_breath
                     } else {
@@ -1364,21 +1413,36 @@ fn paint_octagonal_atelier_table<'a>(
             }
             painter.circle_stroke(
                 inv_pt,
-                10.2_f32 + 1.4_f32 * inv_breath,
-                Stroke::new(1.1_f32, brass.gamma_multiply(0.45_f32 + 0.45_f32 * inv_breath)),
+                10.6_f32 + 1.2_f32 * inv_breath,
+                Stroke::new(1.25_f32, brass.gamma_multiply(0.52_f32 + 0.44_f32 * inv_breath)),
             );
         }
 
-        let inv_fill = widgets::dual_wash(p, dark, p.amber);
-        painter.circle_filled(inv_pt, 8.5_f32, inv_fill);
+        let inv_fill = if inv_live {
+            p.panel
+                .lerp_to_gamma(inv_pcol, if dark { 0.24_f32 } else { 0.14_f32 })
+                .lerp_to_gamma(p.amber, if dark { 0.14_f32 } else { 0.08_f32 })
+        } else {
+            widgets::dual_wash(p, dark, p.amber)
+        };
+        let node_r = if inv_live { 9.0_f32 } else { 8.5_f32 };
+        painter.circle_filled(inv_pt, node_r, inv_fill);
         painter.circle_stroke(
             inv_pt,
-            8.5_f32,
+            node_r,
             Stroke::new(
-                if inv_live || inv_selected { 1.4_f32 } else { 1.0_f32 },
+                if inv_live || inv_selected { 1.5_f32 } else { 1.0_f32 },
                 brass.gamma_multiply(if inv_live || inv_selected { 0.96_f32 } else { 0.82_f32 }),
             ),
         );
+        if inv_live {
+            // Crisp persona-jewel inner ring paired with the golden outer doorway bezel
+            painter.circle_stroke(
+                inv_pt,
+                7.2_f32,
+                Stroke::new(1.25_f32, inv_pink.gamma_multiply(0.92_f32)),
+            );
+        }
         let init = model
             .label(inv_id)
             .trim()
@@ -1386,15 +1450,62 @@ fn paint_octagonal_atelier_table<'a>(
             .find(|c| c.is_alphanumeric())
             .and_then(|c| c.to_uppercase().next())
             .unwrap_or('?');
+        let init_ink = if inv_live {
+            p.ink_on(inv_pcol, inv_fill)
+        } else {
+            p.ink_on(p.amber, inv_fill)
+        };
         painter.text(
             inv_pt,
             Align2::CENTER_CENTER,
             init.to_string(),
-            FontId::monospace(9.0_f32),
-            p.ink_on(p.amber, inv_fill),
+            FontId::monospace(9.2_f32),
+            init_ink,
         );
 
-        let inv_hit = Rect::from_center_size(inv_pt, Vec2::splat(20.0_f32));
+        let mut inv_hit = Rect::from_center_size(inv_pt, Vec2::splat(20.0_f32));
+        if inv_live {
+            let inv_name = short_member_name(model.label(inv_id));
+            let pill_bg = p
+                .panel
+                .lerp_to_gamma(inv_pcol, if dark { 0.16_f32 } else { 0.08_f32 })
+                .lerp_to_gamma(p.amber, if dark { 0.10_f32 } else { 0.06_f32 });
+            let inv_lbl_ink = p.ink_on(inv_pcol, pill_bg);
+            let inv_lbl_g = WidgetText::from(design::semibold(&inv_name, 9.2_f32).color(inv_lbl_ink))
+                .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+            let lsz = inv_lbl_g.size();
+            let pad_r = 12.5_f32;
+            let raw_lx = if ca >= 0.0_f32 {
+                if inv_pt.x + pad_r + lsz.x + 4.0_f32 <= rect.right() - 2.0_f32 {
+                    inv_pt.x + pad_r
+                } else {
+                    inv_pt.x - pad_r - lsz.x
+                }
+            } else if inv_pt.x - pad_r - lsz.x - 4.0_f32 >= rect.left() + 2.0_f32 {
+                inv_pt.x - pad_r - lsz.x
+            } else {
+                inv_pt.x + pad_r
+            };
+            let lx_min = rect.left() + 5.0_f32;
+            let lx_max = (rect.right() - lsz.x - 5.0_f32).max(lx_min);
+            let ly_min = rect.top() + 3.0_f32;
+            let ly_max = (rect.bottom() - lsz.y - 3.0_f32).max(ly_min);
+            let lx = raw_lx.clamp(lx_min, lx_max);
+            let ly = (inv_pt.y - lsz.y * 0.5_f32).clamp(ly_min, ly_max);
+            let lbl_pill = Rect::from_min_size(
+                pos2(lx - 4.0_f32, ly - 1.5_f32),
+                vec2(lsz.x + 8.0_f32, lsz.y + 3.0_f32),
+            );
+            painter.rect_filled(lbl_pill, CornerRadius::same(5), pill_bg.gamma_multiply(0.94_f32));
+            painter.rect_stroke(
+                lbl_pill,
+                CornerRadius::same(5),
+                Stroke::new(0.85_f32, brass.gamma_multiply(0.78_f32)),
+                StrokeKind::Inside,
+            );
+            painter.galley(pos2(lx, ly), inv_lbl_g, inv_lbl_ink);
+            inv_hit = inv_hit.union(lbl_pill);
+        }
         let iresp = ui
             .interact(
                 inv_hit,
@@ -1466,18 +1577,18 @@ fn paint_octagonal_atelier_table<'a>(
 
         // Seat bezel plate + 22px Optical Astrolabe sigil
         let seat_rect = Rect::from_center_size(seat_c, Vec2::splat(22.0_f32));
-        painter.circle_filled(seat_c, 12.0_f32, p.panel);
+        painter.circle_filled(seat_c, SEAT_BEZEL_R, p.panel);
+        let bezel_stroke_col = if is_thinking_self && !is_selected {
+            pink.lerp_to_gamma(p.ink(p.purple), 0.45_f32)
+        } else if is_selected || is_live {
+            pink
+        } else {
+            brass.lerp_to_gamma(pink, 0.55_f32).gamma_multiply(0.75_f32)
+        };
         painter.circle_stroke(
             seat_c,
-            12.0_f32,
-            Stroke::new(
-                if is_selected || is_live { 1.4_f32 } else { 0.95_f32 },
-                if is_selected || is_live {
-                    pink
-                } else {
-                    brass.lerp_to_gamma(pink, 0.55_f32).gamma_multiply(0.75_f32)
-                },
-            ),
+            SEAT_BEZEL_R,
+            Stroke::new(if is_selected || is_live { 1.4_f32 } else { 0.95_f32 }, bezel_stroke_col),
         );
         view.paint_sigil(ui, seat_rect, mid);
 

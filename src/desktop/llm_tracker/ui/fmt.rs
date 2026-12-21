@@ -151,28 +151,56 @@ pub(super) fn fmt_colab_cu_compact(cu: f64) -> String {
 }
 
 /// Format billed USD while explicitly surfacing any calls with unknown/unreported cost.
-/// Never renders `$0.00` when spend is unmeasured/unknown.
+/// Never renders `$0.00` when spend is unmeasured/unknown or positive sub-cent (`1e-9 < v < 0.0001`).
 pub(super) fn fmt_billed_usd(actual_usd: f64, unreported_cost_calls: u64) -> String {
-    if unreported_cost_calls == 0 {
+    let amt = if actual_usd > 1e-9 && actual_usd < 0.0001 {
+        "<$0.0001".to_owned()
+    } else {
         fmt_usd(actual_usd)
+    };
+    if unreported_cost_calls == 0 {
+        amt
     } else if actual_usd > 1e-9 {
-        format!("{} + {} unknown", fmt_usd(actual_usd), unreported_cost_calls)
+        format!("{amt} + {unreported_cost_calls} unknown")
     } else {
         "unknown".to_owned()
     }
 }
 
 pub(super) fn fmt_billed_usd_short(actual_usd: f64, unreported_cost_calls: u64) -> String {
-    if unreported_cost_calls == 0 {
+    let amt = if actual_usd > 1e-9 && actual_usd < 0.001 {
+        "<$0.001".to_owned()
+    } else {
         fmt_usd_short(actual_usd)
+    };
+    if unreported_cost_calls == 0 {
+        amt
     } else if actual_usd > 1e-9 {
-        format!(
-            "{} + {} unknown",
-            fmt_usd_short(actual_usd),
-            unreported_cost_calls
-        )
+        format!("{amt} + {unreported_cost_calls} unknown")
     } else {
         "unknown".to_owned()
+    }
+}
+
+/// Format actual billed spend with billing-mode-honest labels when zero direct USD spend
+/// is reported (never emitting fake `$0.00` for Colab CU, Local, Free tier, OAuth, or Cloud).
+pub(super) fn fmt_billed_or_mode(
+    actual_usd: f64,
+    unreported_cost_calls: u64,
+    mode: Option<BillingMode>,
+) -> String {
+    if unreported_cost_calls == 0 && actual_usd <= 1e-9 {
+        match mode {
+            Some(BillingMode::ColabCompute) => "Colab CU (no direct USD API)".to_owned(),
+            Some(BillingMode::LocalSelfHosted) => "Local (power only)".to_owned(),
+            Some(BillingMode::FreeApi) => "Free tier (no API charge)".to_owned(),
+            Some(BillingMode::SubscriptionOAuth) => "OAuth plan".to_owned(),
+            Some(BillingMode::CloudSelfHosted) => "Cloud instance".to_owned(),
+            Some(BillingMode::PayPerToken) => "unknown".to_owned(),
+            None => "Unbilled / plan".to_owned(),
+        }
+    } else {
+        fmt_billed_usd(actual_usd, unreported_cost_calls)
     }
 }
 
@@ -191,21 +219,27 @@ pub(super) fn fmt_tokens_with_unknown(total_tokens: u64, unreported_token_calls:
     }
 }
 
-/// Format hypothetical commercial market value honestly when token usage is unreported/unknown
-/// or zero (never emitting fake `~$0.00` for idle/0-token rows).
+/// Format hypothetical commercial market value honestly when token usage is unreported/unknown,
+/// zero-rate (`<= 1e-9`), or sub-cent (`1e-9 < v < 0.0001`) — never emitting fake `~$0.00`.
 pub(super) fn fmt_market_equiv_usd(
     market_usd: f64,
     total_tokens: u64,
     unreported_token_calls: u64,
 ) -> String {
     if unreported_token_calls == 0 {
-        if total_tokens == 0 && market_usd <= 1e-9 {
+        if market_usd <= 1e-9 {
             "—".to_owned()
+        } else if market_usd < 0.0001 {
+            "<$0.0001".to_owned()
         } else {
             format!("~{}", fmt_usd(market_usd))
         }
     } else if total_tokens > 0 && market_usd > 1e-9 {
-        format!("~{} + {} unknown", fmt_usd(market_usd), unreported_token_calls)
+        if market_usd < 0.0001 {
+            format!("<$0.0001 + {unreported_token_calls} unknown")
+        } else {
+            format!("~{} + {} unknown", fmt_usd(market_usd), unreported_token_calls)
+        }
     } else {
         "unknown".to_owned()
     }
@@ -219,17 +253,23 @@ pub(super) fn fmt_market_equiv_usd_short(
     unreported_token_calls: u64,
 ) -> String {
     if unreported_token_calls == 0 {
-        if total_tokens == 0 && market_usd <= 1e-9 {
+        if market_usd <= 1e-9 {
             "—".to_owned()
+        } else if market_usd < 0.001 {
+            "<$0.001".to_owned()
         } else {
             format!("~{}", fmt_usd_short(market_usd))
         }
     } else if total_tokens > 0 && market_usd > 1e-9 {
-        format!(
-            "~{} + {} unknown",
-            fmt_usd_short(market_usd),
-            unreported_token_calls
-        )
+        if market_usd < 0.001 {
+            format!("<$0.001 + {unreported_token_calls} unknown")
+        } else {
+            format!(
+                "~{} + {} unknown",
+                fmt_usd_short(market_usd),
+                unreported_token_calls
+            )
+        }
     } else {
         "unknown".to_owned()
     }
@@ -277,7 +317,9 @@ pub(super) fn billed_spend_tag(
     est_label: &'static str,
     fallback_label: &'static str,
 ) -> &'static str {
-    if m.has_measured_spend() && !m.has_estimated_spend() {
+    let has_measured =
+        m.has_measured_spend() || (m.measured_cost_calls > 0 && !m.has_unknown_cost());
+    if has_measured && !m.has_estimated_spend() {
         "Measured"
     } else if m.has_estimated_spend() && !m.has_measured_spend() {
         est_label
@@ -285,6 +327,45 @@ pub(super) fn billed_spend_tag(
         "Cost"
     } else {
         fallback_label
+    }
+}
+
+pub(super) fn fmt_row_billed(
+    m: &MetricBucket,
+    mode: Option<BillingMode>,
+    est_label: &'static str,
+) -> String {
+    if m.calls == 0 {
+        return "Idle · 0 calls".to_owned();
+    }
+    if m.actual_billed_usd <= 1e-9 && m.unreported_cost_calls == 0 {
+        if m.measured_cost_calls == 0 {
+            match mode {
+                Some(BillingMode::PayPerToken) => "Billed USD: unknown".to_owned(),
+                Some(BillingMode::ColabCompute) => "No direct USD API · Colab CU".to_owned(),
+                Some(BillingMode::LocalSelfHosted) => "Local (power only)".to_owned(),
+                Some(BillingMode::FreeApi) => "Free tier (no API charge)".to_owned(),
+                Some(BillingMode::SubscriptionOAuth) => "OAuth plan".to_owned(),
+                Some(BillingMode::CloudSelfHosted) => "Cloud instance".to_owned(),
+                None => "Unbilled / plan".to_owned(),
+            }
+        } else {
+            match mode {
+                Some(BillingMode::FreeApi) => "Free tier · $0".to_owned(),
+                Some(BillingMode::ColabCompute) => "No direct USD API · Colab CU".to_owned(),
+                Some(BillingMode::LocalSelfHosted) => "Local (power only)".to_owned(),
+                Some(BillingMode::SubscriptionOAuth) => "OAuth plan".to_owned(),
+                Some(BillingMode::CloudSelfHosted) => "Cloud instance".to_owned(),
+                Some(BillingMode::PayPerToken) => "Measured $0.00".to_owned(),
+                None => "No direct USD API".to_owned(),
+            }
+        }
+    } else {
+        let tag = billed_spend_tag(m, est_label, "Billed");
+        format!(
+            "{tag} {}",
+            fmt_billed_usd(m.actual_billed_usd, m.unreported_cost_calls)
+        )
     }
 }
 

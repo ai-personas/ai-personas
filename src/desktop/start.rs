@@ -485,6 +485,7 @@ pub struct App {
     saved: Vec<SavedWorkspace>,
     library_cache: Arc<std::sync::Mutex<LibrarySummaryCache>>,
     library_read: Option<mpsc::Receiver<Vec<SavedWorkspace>>>,
+    library_loaded: bool,
     library_gen: u64,
     library_totals: LibraryTotals,
     library_filter_cache: LibraryFilterCache,
@@ -1968,8 +1969,7 @@ impl App {
             .cloned();
         let explicit_new_state = requested.is_some() && existing.is_none();
         let library_cache = Arc::new(std::sync::Mutex::new(LibrarySummaryCache::new()));
-        let library_read = existing
-            .is_none()
+        let library_read = (existing.is_none() && !explicit_new_state)
             .then(|| read_library(ctx, Arc::clone(&library_cache)));
         let home_path = ai_personas::platform::home_dir();
         let home = home_path
@@ -2025,6 +2025,7 @@ impl App {
             saved: Vec::new(),
             library_cache,
             library_read,
+            library_loaded: false,
             library_gen: 0,
             library_totals: LibraryTotals::default(),
             library_filter_cache: LibraryFilterCache::default(),
@@ -2571,6 +2572,12 @@ impl App {
         });
     }
 
+    fn ensure_library_loaded(&mut self, ctx: &egui::Context) {
+        if !self.library_loaded && self.library_read.is_none() && self.saved.is_empty() {
+            self.library_read = Some(read_library(ctx, Arc::clone(&self.library_cache)));
+        }
+    }
+
     fn finish_open(
         &mut self,
         ctx: &egui::Context,
@@ -2610,8 +2617,8 @@ impl App {
             }
             Err(error) => {
                 self.error = Some(error);
-                if self.saved.is_empty() && self.library_read.is_none() {
-                    self.library_read = Some(read_library(ctx, Arc::clone(&self.library_cache)));
+                if !self.create_mode {
+                    self.ensure_library_loaded(ctx);
                 }
             }
         }
@@ -3151,6 +3158,7 @@ impl App {
 
         if go_back {
             self.create_mode = false;
+            self.ensure_library_loaded(ctx);
             self.pending_create_after_local_llm = false;
             if self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
@@ -3289,14 +3297,17 @@ impl App {
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0_f32;
-                                    let (pill_text, pill_tone) = if colab_needs_action {
-                                        ("ACTION NEEDED", theme::CORAL)
+                                    if colab_needs_action {
+                                        design::pill_tag(
+                                            ui,
+                                            "ACTION NEEDED",
+                                            theme::CORAL,
+                                            true,
+                                            true,
+                                        );
                                     } else if valid {
-                                        ("READY", theme::GREEN)
-                                    } else {
-                                        ("SETUP", p.accent)
-                                    };
-                                    design::pill_tag(ui, pill_text, pill_tone, true, true);
+                                        design::pill_tag(ui, "READY", theme::GREEN, true, true);
+                                    }
                                     // Armed route summary strip with crisp colored persona dots
                                     if !self.personas.is_empty()
                                         && (wide || ui.available_width() >= 200.0_f32)
@@ -3640,6 +3651,7 @@ impl App {
 
         if back {
             self.create_mode = false;
+            self.ensure_library_loaded(ctx);
             self.pending_create_after_local_llm = false;
             if self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
@@ -4107,7 +4119,7 @@ impl App {
             ui.add_space(1.0_f32);
         }
         // Curtain of Birth provenance strip
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0_f32;
             let (dot_r, _) =
                 ui.allocate_exact_size(egui::vec2(7.0_f32, 14.0_f32), egui::Sense::hover());
@@ -4116,7 +4128,7 @@ impl App {
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "Seeds birth private 18→12 compasses (M0) behind a locked curtain — before briefs or peers — then retire to archive.",
+                        "Seeds birth private 18→12 compasses (M0) behind a locked curtain — before briefs or peers — then retire.",
                     )
                     .size(11.5_f32)
                     .color(p.muted_subtle()),
@@ -4152,7 +4164,7 @@ impl App {
             ui,
             "02 · Connection",
             "Shared reasoning engine",
-            "One direct model connection shared by all colleagues — each private compass steers it upstream before planning.",
+            "One shared model connection for all colleagues — each private compass steers upstream before planning.",
             Some(badge),
             card_complete,
             |ui| self.setup_connection_body(ui, ctx),
@@ -4613,13 +4625,18 @@ impl App {
                     let paint_model_picker = |ui: &mut egui::Ui,
                                               model: &mut String,
                                               effort: &mut String| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0_f32;
-                            ui.label(design::semibold("Model", 12.5_f32).color(p.text));
-                            if model_missing {
-                                design::pill_tag(ui, "Required", theme::ACCENT, true, false);
-                            }
-                        });
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(model_w, 20.0_f32),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_height(20.0_f32);
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                ui.label(design::semibold("Model", 12.5_f32).color(p.text));
+                                if model_missing {
+                                    design::pill_tag(ui, "Required", theme::ACCENT, true, false);
+                                }
+                            },
+                        );
                         ui.add_space(3.0_f32);
                         ui.scope(|ui| {
                             if model_missing {
@@ -4679,7 +4696,16 @@ impl App {
                         });
                     };
                     let paint_effort_picker = |ui: &mut egui::Ui, effort: &mut String| {
-                        ui.label(design::semibold("Reasoning effort", 12.5_f32).color(p.text));
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(effort_w, 20.0_f32),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_height(20.0_f32);
+                                ui.label(
+                                    design::semibold("Reasoning effort", 12.5_f32).color(p.text),
+                                );
+                            },
+                        );
                         ui.add_space(3.0_f32);
                         egui::ComboBox::from_id_salt("new-effort")
                             .width(effort_w)
@@ -6268,8 +6294,12 @@ impl eframe::App for App {
                     self.library_gen = self.library_gen.wrapping_add(1);
                     self.library_hovered_studio = None;
                     self.library_read = None;
+                    self.library_loaded = true;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.library_read = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.library_read = None;
+                    self.library_loaded = true;
+                }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
@@ -6285,6 +6315,7 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title("Persona Studio".into()));
                 workspace.on_exit(self.gl.as_deref());
                 self.workspace = None;
+                self.library_loaded = false;
                 self.library_read = Some(read_library(ctx, Arc::clone(&self.library_cache)));
                 self.create_mode = false;
                 self.was_create_mode = false;
@@ -6300,7 +6331,14 @@ impl eframe::App for App {
             }
             return;
         }
-        if self.create_mode || self.local_llm.busy_pulling {
+        if !self.create_mode && !self.busy {
+            self.ensure_library_loaded(ctx);
+        }
+        if (self.create_mode && self.provider_route == ProviderRoute::LocalLlm)
+            || self.local_llm.busy_pulling
+            || self.local_llm.busy_stopping
+            || self.local_llm.busy_searching
+        {
             let _ = self.local_llm.poll(ctx);
         }
         if (self.create_mode && self.provider_route == ProviderRoute::ColabCli)
@@ -6348,13 +6386,14 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.llm_tracker.bind_repaint_ctx(ctx);
-        if self.llm_tracker.poll(false, self.show_global_tracker) {
-            ctx.request_repaint();
-        }
+        // `poll()` runs before `self.library(ctx)` renders on this same frame, and
+        // background tracker workers already call `request_repaint_of(ROOT)` on arrival.
+        let _ = self.llm_tracker.poll(false, self.show_global_tracker);
         let _timing = super::timings::frame(ctx, frame);
         self.library(ctx);
         if self.was_create_mode && !self.create_mode {
             self.was_create_mode = false;
+            self.ensure_library_loaded(ctx);
             self.pending_create_after_local_llm = false;
             if self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();

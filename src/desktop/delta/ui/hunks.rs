@@ -156,14 +156,44 @@ pub(super) fn paint_virtualized_hunks(
         cache.key = Some((rev_id, cache_kind, hunks.len(), query));
     }
 
-    let add_bg = p.wash(theme::GREEN);
-    let del_bg = p.wash(theme::CORAL);
-    let add_ink = p.ink_on(theme::GREEN, add_bg);
-    let del_ink = p.ink_on(theme::CORAL, del_bg);
+    let (add_bg, del_bg, add_ink, del_ink) = if p.dark {
+        let ab = p.wash(theme::GREEN);
+        let db = p.wash(theme::CORAL);
+        (
+            ab,
+            db,
+            p.ink_on(theme::GREEN, ab),
+            p.ink_on(theme::CORAL, db),
+        )
+    } else {
+        let ab = p.field.lerp_to_gamma(p.green, 0.12_f32);
+        let db = p.field.lerp_to_gamma(p.coral, 0.12_f32);
+        (ab, db, p.ink_on(p.green, ab), p.ink_on(p.coral, db))
+    };
+    let frame_border = if p.dark {
+        p.hairline
+    } else {
+        p.border_for(p.muted)
+    };
+    let gutter_rule_w = if p.dark { 0.6_f32 } else { 0.75_f32 };
+    let gap_rule_col = if p.dark {
+        p.hairline.gamma_multiply(0.75_f32)
+    } else {
+        p.border.lerp_to_gamma(p.muted, 0.65_f32)
+    };
+    let gutter_div_col = if p.dark {
+        p.hairline.gamma_multiply(0.65_f32)
+    } else {
+        p.border.lerp_to_gamma(p.muted, 0.65_f32)
+    };
     let num_w = if compact { 26.0_f32 } else { 34.0_f32 };
     let gutter_total = 3.0_f32 + num_w * 2.0_f32 + 16.0_f32;
 
-    let scroll_h = (max_h - 6.0_f32).max(60.0_f32);
+    let scroll_h = if max_h.is_finite() {
+        (max_h - 6.0_f32).max(60.0_f32)
+    } else {
+        60.0_f32
+    };
     let avail_w = ui.available_width().max(140.0_f32);
     let scroll_id = ui.id().with(&id_salt);
     let width_cache_id = scroll_id.with((
@@ -193,7 +223,7 @@ pub(super) fn paint_virtualized_hunks(
 
     egui::Frame::new()
         .fill(p.field)
-        .stroke(Stroke::new(0.85_f32, p.hairline))
+        .stroke(Stroke::new(0.85_f32, frame_border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(0, 3))
         .show(ui, |ui| {
@@ -245,17 +275,17 @@ pub(super) fn paint_virtualized_hunks(
                             HunkVirtualRow::Gap { skipped } => {
                                 let gap_bg = p.field.lerp_to_gamma(p.plinth, 0.68_f32);
                                 let gap_ink = p.ink_on(p.muted, gap_bg);
-                                let rule_col = p.hairline.gamma_multiply(0.75_f32);
+                                let rule_col = gap_rule_col;
                                 painter.rect_filled(row_rect, CornerRadius::ZERO, gap_bg);
                                 painter.hline(
                                     row_rect.x_range(),
                                     row_rect.top() + 0.5_f32,
-                                    Stroke::new(0.6_f32, rule_col),
+                                    Stroke::new(gutter_rule_w, rule_col),
                                 );
                                 painter.hline(
                                     row_rect.x_range(),
                                     row_rect.bottom() - 0.5_f32,
-                                    Stroke::new(0.6_f32, rule_col),
+                                    Stroke::new(gutter_rule_w, rule_col),
                                 );
 
                                 // Gutter continuation mark (`⋮`) and divider
@@ -278,7 +308,7 @@ pub(super) fn paint_virtualized_hunks(
                                 );
                                 painter.line_segment(
                                     [pos2(div_x, row_rect.top()), pos2(div_x, row_rect.bottom())],
-                                    Stroke::new(0.6_f32, rule_col),
+                                    Stroke::new(gutter_rule_w, rule_col),
                                 );
 
                                 // Editorial separator label (`··· N unchanged lines ···`) with subtle flanking hairline
@@ -305,9 +335,14 @@ pub(super) fn paint_virtualized_hunks(
                                 let rule_end =
                                     (row_rect.right() - 10.0_f32).min(code_x + viewport_w);
                                 if rule_end > rule_start + 12.0_f32 {
+                                    let flank_col = if p.dark {
+                                        rule_col.gamma_multiply(0.8_f32)
+                                    } else {
+                                        rule_col
+                                    };
                                     painter.line_segment(
                                         [pos2(rule_start, cy), pos2(rule_end, cy)],
-                                        Stroke::new(0.6_f32, rule_col.gamma_multiply(0.8_f32)),
+                                        Stroke::new(gutter_rule_w, flank_col),
                                     );
                                 }
                                 continue;
@@ -372,7 +407,7 @@ pub(super) fn paint_virtualized_hunks(
                         let div_x = row_rect.left() + 3.0_f32 + num_w * 2.0_f32 + 1.5_f32;
                         painter.line_segment(
                             [pos2(div_x, row_rect.top()), pos2(div_x, row_rect.bottom())],
-                            Stroke::new(0.6_f32, p.hairline.gamma_multiply(0.65_f32)),
+                            Stroke::new(gutter_rule_w, gutter_div_col),
                         );
 
                         // Sign (+ / − / space)

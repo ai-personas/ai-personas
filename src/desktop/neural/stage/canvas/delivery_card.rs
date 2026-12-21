@@ -330,6 +330,9 @@ fn paint_scroll_bottom_fade_cue(
     p: theme::Palette,
     dark: bool,
 ) {
+    if !scroll_rect.is_finite() || !scroll_rect.is_positive() {
+        return;
+    }
     let fade_h = 24.0_f32.min((scroll_rect.height() * 0.25_f32).max(16.0_f32));
     if scroll_rect.height() < fade_h + 12.0_f32 || scroll_rect.width() < 40.0_f32 {
         return;
@@ -1257,14 +1260,107 @@ fn find_reacting_live_peer<'a>(
         }
     }
     // 2. Fallback on the newest exchange in this work when a colleague is actively composing
+    //    outward speech (`Speaking`) or untargeted peer dialogue — skip `SteppingIn` invitees,
+    //    skip `ThinkingSelf`, and skip any speaker whose explicit `live_peer_target` targets a
+    //    different persona than `entry.actor`. Prefer `is_speaking_composing`.
     if is_newest_in_work {
+        let mut fallback_peer: Option<&'a PersonaNow> = None;
         for &(sw, pr) in live_speakers {
-            if sw.id == entry.work && pr.id != entry.actor {
+            if sw.id != entry.work || pr.id == entry.actor {
+                continue;
+            }
+            let is_stepping_in = sw.invited_members.iter().any(|id| id == &pr.id)
+                || pr
+                    .tool
+                    .as_deref()
+                    .is_some_and(|t| t.contains("peer.respond") || t.contains("invitation"))
+                || pr.active_phase_detail.as_deref().is_some_and(|d| {
+                    d.eq_ignore_ascii_case("Considering invitation")
+                        || d.to_ascii_lowercase().contains("invitation")
+                });
+            if is_stepping_in {
+                continue;
+            }
+            let is_speaking_composing = pr
+                .live_reply
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || matches!(
+                    pr.active_phase_detail.as_deref(),
+                    Some("Composing" | "Streaming response")
+                );
+            if is_speaking_composing {
                 return Some(pr);
             }
+            let explicit_peer_target = pr
+                .live_peer_target
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("user") && *t != "*");
+            if let Some(target) = explicit_peer_target {
+                let matches_author = target.eq_ignore_ascii_case(&entry.actor)
+                    || (!author_label.is_empty() && target.eq_ignore_ascii_case(&author_label));
+                if !matches_author {
+                    continue;
+                }
+            }
+            let has_peer_dialogue = explicit_peer_target.is_some()
+                || pr.live_kind == Some(LivePreviewKind::PeerMessage)
+                || pr.active_phase_detail.as_deref() == Some("To Peer")
+                || pr
+                    .live_peer_text
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if has_peer_dialogue && fallback_peer.is_none() {
+                fallback_peer = Some(pr);
+            }
         }
+        return fallback_peer;
     }
     None
+}
+
+fn paint_dashed_rounded_rect_border(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    stroke: Stroke,
+    dash_len: f32,
+    gap_len: f32,
+) {
+    if !rect.is_finite() || !rect.is_positive() {
+        return;
+    }
+    let r = radius
+        .min(rect.width() * 0.5_f32)
+        .min(rect.height() * 0.5_f32)
+        .max(0.0_f32);
+    let x0 = rect.left() + 0.5_f32;
+    let x1 = rect.right() - 0.5_f32;
+    let y0 = rect.top() + 0.5_f32;
+    let y1 = rect.bottom() - 0.5_f32;
+    if x1 <= x0 + 2.0_f32 || y1 <= y0 + 2.0_f32 {
+        return;
+    }
+    const ARC_STEPS: usize = 4;
+    let corners: [(egui::Pos2, f32); 4] = [
+        (pos2(x1 - r, y0 + r), -std::f32::consts::FRAC_PI_2),
+        (pos2(x1 - r, y1 - r), 0.0_f32),
+        (pos2(x0 + r, y1 - r), std::f32::consts::FRAC_PI_2),
+        (pos2(x0 + r, y0 + r), std::f32::consts::PI),
+    ];
+    let mut pts: Vec<egui::Pos2> = Vec::with_capacity(4 * (ARC_STEPS + 1) + 1);
+    for (c, start_a) in corners {
+        for step in 0..=ARC_STEPS {
+            let a = start_a + std::f32::consts::FRAC_PI_2 * (step as f32 / ARC_STEPS as f32);
+            let (sa, ca) = a.sin_cos();
+            pts.push(pos2(c.x + ca * r, c.y + sa * r));
+        }
+    }
+    if let Some(&first) = pts.first() {
+        pts.push(first);
+    }
+    painter.extend(Shape::dashed_line(&pts, stroke, dash_len, gap_len));
 }
 
 /// Paint a posture-aware breathing live presence card at the top of Col 3
@@ -1303,32 +1399,37 @@ fn paint_live_composing_table_card<'a>(
             d.eq_ignore_ascii_case("Considering invitation")
                 || d.to_ascii_lowercase().contains("invitation")
         });
-    let addressed_peer_label: Option<String> = speaker
+    let addressed_peer: Option<(String, Color32)> = speaker
         .live_peer_target
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("user") && *t != "*")
         .map(|tgt| {
             if view.model.persona(tgt).is_some() {
-                view.model.label(tgt).to_owned()
+                (view.model.label(tgt).to_owned(), view.color(tgt))
+            } else if let Some(other) = view
+                .model
+                .personas
+                .iter()
+                .find(|other| other.id != speaker.id && other.label.eq_ignore_ascii_case(tgt))
+            {
+                (other.label.clone(), view.color(&other.id))
             } else {
-                view.model
-                    .personas
-                    .iter()
-                    .find(|other| other.id != speaker.id && other.label.eq_ignore_ascii_case(tgt))
-                    .map_or_else(|| view.model.label(tgt).to_owned(), |other| other.label.clone())
+                (view.model.label(tgt).to_owned(), view.color(tgt))
             }
         });
-    let is_speaking_composing = speaker
-        .live_reply
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || matches!(
-            speaker.active_phase_detail.as_deref(),
-            Some("Composing" | "Streaming response")
-        );
-    let is_addressing_peer = !is_speaking_composing
-        && (addressed_peer_label.is_some()
+    let is_speaking_composing = !is_stepping_in
+        && (speaker
+            .live_reply
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || matches!(
+                speaker.active_phase_detail.as_deref(),
+                Some("Composing" | "Streaming response")
+            ));
+    let is_addressing_peer = !is_stepping_in
+        && !is_speaking_composing
+        && (addressed_peer.is_some()
             || speaker.active_phase_detail.as_deref() == Some("To Peer")
             || speaker.live_kind == Some(LivePreviewKind::PeerMessage)
             || speaker
@@ -1336,7 +1437,8 @@ fn paint_live_composing_table_card<'a>(
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty()));
 
-    let amethyst = p.purple.lerp_to_gamma(speaker_col, 0.25_f32);
+    let amethyst = p.purple.lerp_to_gamma(speaker_col, 0.22_f32);
+    let target_peer_col = addressed_peer.as_ref().map(|(_, col)| *col);
     let (posture_subtitle, posture_tone, tooltip_verb, whisper_fallback): (
         String,
         Color32,
@@ -1351,21 +1453,22 @@ fn paint_live_composing_table_card<'a>(
         )
     } else if is_speaking_composing {
         (
-            "Composing at the table…".to_owned(),
-            p.amber.lerp_to_gamma(speaker_col, 0.28_f32),
-            "is composing in".to_owned(),
-            "Gathering thoughts…",
+            "Speaking at the table…".to_owned(),
+            speaker_col,
+            "is speaking in".to_owned(),
+            "Speaking at the table…",
         )
     } else if is_addressing_peer {
-        let sub = match addressed_peer_label.as_deref() {
-            Some(peer_lbl) => format!("Addressing {peer_lbl}…"),
+        let sub = match addressed_peer.as_ref() {
+            Some((peer_lbl, _)) => format!("Addressing {peer_lbl}…"),
             None => "Addressing a peer…".to_owned(),
         };
-        let verb = match addressed_peer_label.as_deref() {
-            Some(peer_lbl) => format!("is addressing {peer_lbl} in"),
+        let verb = match addressed_peer.as_ref() {
+            Some((peer_lbl, _)) => format!("is addressing {peer_lbl} in"),
             None => "is addressing a peer in".to_owned(),
         };
-        (sub, speaker_col, verb, "Framing a reply…")
+        let dual_tone = target_peer_col.map_or(speaker_col, |tc| speaker_col.lerp_to_gamma(tc, 0.55_f32));
+        (sub, dual_tone, verb, "Framing a reply…")
     } else {
         (
             "Contemplating at the table…".to_owned(),
@@ -1375,17 +1478,44 @@ fn paint_live_composing_table_card<'a>(
         )
     };
 
-    let fill = p
-        .panel
-        .lerp_to_gamma(posture_tone, if dark { 0.085_f32 } else { 0.048_f32 })
-        .lerp_to_gamma(speaker_col, if dark { 0.045_f32 } else { 0.025_f32 });
+    let fill = if is_speaking_composing {
+        p.panel
+            .lerp_to_gamma(speaker_col, if dark { 0.12_f32 } else { 0.068_f32 })
+    } else if is_addressing_peer {
+        let peer_accent = target_peer_col.unwrap_or(speaker_col);
+        p.panel
+            .lerp_to_gamma(speaker_col, if dark { 0.065_f32 } else { 0.036_f32 })
+            .lerp_to_gamma(peer_accent, if dark { 0.065_f32 } else { 0.036_f32 })
+    } else {
+        p.panel
+            .lerp_to_gamma(posture_tone, if dark { 0.095_f32 } else { 0.052_f32 })
+            .lerp_to_gamma(speaker_col, if dark { 0.038_f32 } else { 0.022_f32 })
+    };
     let actor_ink = p.ink_on(speaker_col, fill);
     let posture_ink = p.ink_on(posture_tone, fill);
-    let border_col = actor_ink.lerp_to_gamma(posture_ink, 0.45_f32);
-    let border = Stroke::new(
-        if selected { 1.35_f32 } else { 1.0_f32 },
-        border_col.gamma_multiply(0.55_f32 + 0.35_f32 * breath),
-    );
+    let target_ink = target_peer_col.map(|tc| p.ink_on(tc, fill));
+    let border_col = if is_speaking_composing {
+        actor_ink
+    } else if is_addressing_peer {
+        target_ink.unwrap_or(actor_ink)
+    } else if is_stepping_in {
+        p.ink_on(p.amber, fill)
+    } else {
+        posture_ink
+    };
+    let frame_border = if is_stepping_in {
+        Stroke::NONE
+    } else {
+        let border_alpha = if dark {
+            0.58_f32 + 0.34_f32 * breath
+        } else {
+            0.74_f32 + 0.24_f32 * breath
+        };
+        Stroke::new(
+            if selected { 1.4_f32 } else { 1.05_f32 },
+            border_col.gamma_multiply(border_alpha),
+        )
+    };
     let pad_l = 13i8;
     let pad_r = 10i8;
     let pad_y = if compact { 6i8 } else { 8i8 };
@@ -1393,7 +1523,7 @@ fn paint_live_composing_table_card<'a>(
 
     let frame_resp = egui::Frame::new()
         .fill(fill)
-        .stroke(border)
+        .stroke(frame_border)
         .corner_radius(CornerRadius::same(9))
         .shadow(widgets::folio_shadow(dark))
         .inner_margin(Margin {
@@ -1414,14 +1544,21 @@ fn paint_live_composing_table_card<'a>(
 
                 let (dot_r, _) = ui.allocate_exact_size(vec2(8.0_f32, 16.0_f32), Sense::hover());
                 let dc = dot_r.center();
+                let dot_col = if is_speaking_composing {
+                    actor_ink
+                } else if is_addressing_peer {
+                    target_ink.unwrap_or(posture_ink)
+                } else {
+                    posture_ink
+                };
                 if !design::is_software_gl() {
                     ui.painter().circle_filled(
                         dc,
                         3.6_f32 + 1.4_f32 * breath,
-                        posture_ink.gamma_multiply(0.24_f32 * breath),
+                        dot_col.gamma_multiply(0.24_f32 * breath),
                     );
                 }
-                ui.painter().circle_filled(dc, 2.5_f32, posture_ink);
+                ui.painter().circle_filled(dc, 2.5_f32, dot_col);
 
                 let hdr_max_w = ui.available_width().max(24.0_f32);
                 let mut hdr_job = egui::text::LayoutJob::default();
@@ -1447,15 +1584,63 @@ fn paint_live_composing_table_card<'a>(
                         ..Default::default()
                     },
                 );
-                hdr_job.append(
-                    &posture_subtitle,
-                    0.0_f32,
-                    egui::TextFormat {
-                        font_id: FontId::new(11.2_f32, theme::font_italic()),
-                        color: posture_ink,
-                        ..Default::default()
-                    },
-                );
+                if is_addressing_peer {
+                    if let Some((ref peer_lbl, _)) = addressed_peer {
+                        let peer_ink = target_ink.unwrap_or(posture_ink);
+                        let verb_col = p.muted.lerp_to_gamma(actor_ink, 0.35_f32);
+                        hdr_job.append(
+                            "Addressing ",
+                            0.0_f32,
+                            egui::TextFormat {
+                                font_id: FontId::new(11.2_f32, theme::font_italic()),
+                                color: verb_col,
+                                ..Default::default()
+                            },
+                        );
+                        hdr_job.append(
+                            peer_lbl,
+                            0.0_f32,
+                            egui::TextFormat {
+                                font_id: FontId::new(11.3_f32, theme::font_semibold()),
+                                color: peer_ink,
+                                ..Default::default()
+                            },
+                        );
+                        hdr_job.append(
+                            "…",
+                            0.0_f32,
+                            egui::TextFormat {
+                                font_id: FontId::new(11.2_f32, theme::font_italic()),
+                                color: peer_ink,
+                                ..Default::default()
+                            },
+                        );
+                    } else {
+                        hdr_job.append(
+                            &posture_subtitle,
+                            0.0_f32,
+                            egui::TextFormat {
+                                font_id: FontId::new(11.2_f32, theme::font_italic()),
+                                color: posture_ink,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                } else {
+                    hdr_job.append(
+                        &posture_subtitle,
+                        0.0_f32,
+                        egui::TextFormat {
+                            font_id: FontId::new(11.2_f32, theme::font_italic()),
+                            color: if is_speaking_composing {
+                                actor_ink
+                            } else {
+                                posture_ink
+                            },
+                            ..Default::default()
+                        },
+                    );
+                }
                 let hdr_g = ui.painter().layout_job(hdr_job);
                 let (hdr_r, _) = ui.allocate_exact_size(
                     vec2(hdr_g.size().x.min(hdr_max_w), hdr_g.size().y),
@@ -1509,21 +1694,59 @@ fn paint_live_composing_table_card<'a>(
         });
 
     let card_rect = frame_resp.response.rect;
-    // Breathing 2.5px posture-tinted left spine
-    let spine_col = if is_stepping_in || (!is_addressing_peer && !is_speaking_composing) {
-        posture_ink
+    if is_stepping_in {
+        // Dashed golden doorway border matching the Octagonal Table threshold
+        paint_dashed_rounded_rect_border(
+            ui.painter(),
+            card_rect,
+            9.0_f32,
+            Stroke::new(
+                if selected { 1.45_f32 } else { 1.15_f32 },
+                border_col.gamma_multiply(0.70_f32 + 0.28_f32 * breath),
+            ),
+            5.0_f32,
+            3.5_f32,
+        );
+    }
+
+    // Breathing 2.5px posture-tinted left spine (dual-hue speaker→target split for AddressingPeer)
+    let spine_alpha = 0.58_f32 + 0.40_f32 * breath;
+    if is_addressing_peer {
+        if let Some(peer_ink) = target_ink {
+            let mid_y = card_rect.center().y;
+            let top_spine = Rect::from_min_max(
+                pos2(card_rect.left() + 2.0_f32, card_rect.top() + 6.0_f32),
+                pos2(card_rect.left() + 4.5_f32, mid_y),
+            );
+            let bot_spine = Rect::from_min_max(
+                pos2(card_rect.left() + 2.0_f32, mid_y),
+                pos2(card_rect.left() + 4.5_f32, card_rect.bottom() - 6.0_f32),
+            );
+            ui.painter()
+                .rect_filled(top_spine, CornerRadius::same(1), actor_ink.gamma_multiply(spine_alpha));
+            ui.painter()
+                .rect_filled(bot_spine, CornerRadius::same(1), peer_ink.gamma_multiply(spine_alpha));
+        } else {
+            let spine_rect = Rect::from_min_max(
+                pos2(card_rect.left() + 2.0_f32, card_rect.top() + 6.0_f32),
+                pos2(card_rect.left() + 4.5_f32, card_rect.bottom() - 6.0_f32),
+            );
+            ui.painter()
+                .rect_filled(spine_rect, CornerRadius::same(1), actor_ink.gamma_multiply(spine_alpha));
+        }
     } else {
-        actor_ink
-    };
-    let spine_rect = Rect::from_min_max(
-        pos2(card_rect.left() + 2.0_f32, card_rect.top() + 6.0_f32),
-        pos2(card_rect.left() + 4.5_f32, card_rect.bottom() - 6.0_f32),
-    );
-    ui.painter().rect_filled(
-        spine_rect,
-        CornerRadius::same(1),
-        spine_col.gamma_multiply(0.55_f32 + 0.42_f32 * breath),
-    );
+        let spine_col = if is_speaking_composing {
+            actor_ink
+        } else {
+            posture_ink
+        };
+        let spine_rect = Rect::from_min_max(
+            pos2(card_rect.left() + 2.0_f32, card_rect.top() + 6.0_f32),
+            pos2(card_rect.left() + 4.5_f32, card_rect.bottom() - 6.0_f32),
+        );
+        ui.painter()
+            .rect_filled(spine_rect, CornerRadius::same(1), spine_col.gamma_multiply(spine_alpha));
+    }
 
     let resp = stage_hover_text(
         frame_resp

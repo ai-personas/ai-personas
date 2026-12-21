@@ -1234,7 +1234,7 @@ fn show_expanded_body(
                 let vp = scroll_out.inner_rect;
                 let hidden_below = scroll_out.state.offset.y + vp.height()
                     < scroll_out.content_size.y - 1.5_f32;
-                if hidden_below && vp.height() >= 28.0_f32 {
+                if hidden_below && vp.is_finite() && vp.is_positive() && vp.height() >= 28.0_f32 {
                     let fade_h = 16.0_f32.min(vp.height() * 0.25_f32);
                     let fade_r = Rect::from_min_max(
                         pos2(vp.left(), vp.bottom() - fade_h),

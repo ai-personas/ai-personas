@@ -88,11 +88,19 @@ fn paint_line_left(
     color: Color32,
     mono: bool,
 ) -> f32 {
-    if max_w < 6.0_f32 || text.is_empty() {
+    if !max_w.is_finite() || max_w < 6.0_f32 || text.is_empty() {
         return 0.0_f32;
     }
     let char_w = font.size * if mono { 0.60_f32 } else { 0.52_f32 };
-    let max_chars = (max_w / char_w).floor().max(1.0_f32) as usize;
+    if !char_w.is_finite() || char_w <= 0.0_f32 {
+        return 0.0_f32;
+    }
+    let ratio = max_w / char_w;
+    let max_chars = if ratio.is_finite() {
+        ratio.floor().max(1.0_f32) as usize
+    } else {
+        1
+    };
     let clipped = truncate_chars_cow(text, max_chars);
     let g = painter.layout_no_wrap(clipped.into_owned(), font, color);
     let gsz = g.size();
@@ -111,11 +119,19 @@ fn paint_line_right(
     color: Color32,
     mono: bool,
 ) -> f32 {
-    if max_w < 6.0_f32 || text.is_empty() {
+    if !max_w.is_finite() || max_w < 6.0_f32 || text.is_empty() {
         return 0.0_f32;
     }
     let char_w = font.size * if mono { 0.60_f32 } else { 0.52_f32 };
-    let max_chars = (max_w / char_w).floor().max(1.0_f32) as usize;
+    if !char_w.is_finite() || char_w <= 0.0_f32 {
+        return 0.0_f32;
+    }
+    let ratio = max_w / char_w;
+    let max_chars = if ratio.is_finite() {
+        ratio.floor().max(1.0_f32) as usize
+    } else {
+        1
+    };
     let clipped = truncate_chars_cow(text, max_chars);
     let g = painter.layout_no_wrap(clipped.into_owned(), font, color);
     let gsz = g.size();
@@ -164,7 +180,11 @@ pub(super) fn paint_delta_mini_thumb_opts(
     dark: bool,
     show_corner_stat: bool,
 ) {
-    if rect.width() < 4.0_f32 || rect.height() < 4.0_f32 || !ui.is_rect_visible(rect) {
+    if !rect.is_finite()
+        || rect.width() < 4.0_f32
+        || rect.height() < 4.0_f32
+        || !ui.is_rect_visible(rect)
+    {
         return;
     }
 
@@ -299,6 +319,9 @@ pub(super) fn paint_monogram_mini_thumb(
     p: theme::Palette,
     dark: bool,
 ) {
+    if !rect.is_finite() || rect.width() < 4.0_f32 || rect.height() < 4.0_f32 {
+        return;
+    }
     paint_micro_delta_plaque(painter, rect, rev, None, p, dark);
 }
 
@@ -364,7 +387,15 @@ fn paint_image_mini_thumb(
     painter.image(tex.id(), fit, UV_FULL, Color32::WHITE);
 
     if let Some([x0, y0, x1, y1]) = img.changed_bbox_norm {
-        if fit.width() >= 40.0_f32 && fit.height() >= 26.0_f32 && x1 > x0 && y1 > y0 {
+        if fit.width() >= 40.0_f32
+            && fit.height() >= 26.0_f32
+            && x0.is_finite()
+            && y0.is_finite()
+            && x1.is_finite()
+            && y1.is_finite()
+            && x1 > x0
+            && y1 > y0
+        {
             let bx0 = fit.left() + fit.width() * x0.clamp(0.0_f32, 1.0_f32);
             let by0 = fit.top() + fit.height() * y0.clamp(0.0_f32, 1.0_f32);
             let bx1 = fit.left() + fit.width() * x1.clamp(0.0_f32, 1.0_f32);
@@ -382,7 +413,7 @@ fn paint_image_mini_thumb(
 
     // Suppress corner Δ pill when w < 54px so it never obscures small images.
     if show_corner_stat && rect.width() >= 54.0_f32 && rect.height() >= 24.0_f32 {
-        if let Some(pct) = img.changed_pct {
+        if let Some(pct) = img.changed_pct.filter(|v| v.is_finite()) {
             let badge_txt = if rect.width() >= 76.0_f32 && rect.height() >= 34.0_f32 {
                 if pct >= 10.0_f32 {
                     format!("Δ {pct:.0}%")
@@ -639,7 +670,7 @@ fn compact_delta_stat(
                 }
             }
             DeltaVisual::Image(img) => {
-                if let Some(pct) = img.changed_pct {
+                if let Some(pct) = img.changed_pct.filter(|v| v.is_finite()) {
                     let s = if pct >= 10.0_f32 {
                         format!("Δ{pct:.0}%")
                     } else {
@@ -784,7 +815,12 @@ fn paint_micro_delta_plaque(
         } else if let Some(fb) = fallback {
             painter.layout_no_wrap(fb.clone(), FontId::monospace(stat_sz), stat_ink)
         } else {
-            let max_c = (content.width() / (stat_sz * 0.60_f32)).floor().max(2.0_f32) as usize;
+            let raw_c = content.width() / (stat_sz * 0.60_f32);
+            let max_c = if raw_c.is_finite() {
+                raw_c.floor().max(2.0_f32) as usize
+            } else {
+                2
+            };
             let clipped = truncate_chars_cow(primary, max_c);
             painter.layout_no_wrap(clipped.into_owned(), FontId::monospace(stat_sz), stat_ink)
         };
@@ -980,15 +1016,29 @@ fn paint_markdown_outline_card(
         } else {
             0.0_f32
         };
-        let avail = (content_w - gap).max(2.0_f32);
+        let avail = if content_w.is_finite() {
+            (content_w - gap).max(2.0_f32)
+        } else {
+            2.0_f32
+        };
+        let min_seg = 3.0_f32.min(avail);
         let add_w = if d.added_lines > 0 {
-            ((d.added_lines as f32 / total_lines as f32) * avail)
-                .clamp(3.0_f32, avail)
+            let raw = (d.added_lines as f32 / total_lines as f32) * avail;
+            if raw.is_finite() {
+                raw.clamp(min_seg, avail)
+            } else {
+                min_seg
+            }
         } else {
             0.0_f32
         };
         let del_w = if d.removed_lines > 0 {
-            (avail - add_w).max(3.0_f32).min(avail)
+            let raw = avail - add_w;
+            if raw.is_finite() {
+                raw.clamp(min_seg, avail)
+            } else {
+                min_seg
+            }
         } else {
             0.0_f32
         };
@@ -1166,7 +1216,12 @@ fn paint_notebook_card(
         rows[..count].iter().enumerate()
     {
         let cy = inner.top() + top_pad + (i as f32 + 0.5_f32) * actual_pitch;
-        let pill_h = (actual_pitch - 1.8_f32).clamp(8.5_f32, 11.5_f32);
+        let raw_pill_h = actual_pitch - 1.8_f32;
+        let pill_h = if raw_pill_h.is_finite() {
+            raw_pill_h.clamp(8.5_f32, 11.5_f32)
+        } else {
+            8.5_f32
+        };
 
         // 1.5px change-kind status tick at left edge.
         let tick = Rect::from_min_size(

@@ -709,6 +709,67 @@ fn show_radial_instrument_cluster(
     }
 }
 
+fn fmt_bytes_tight(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= TIB {
+        let t = b / TIB;
+        if t >= 100.0 {
+            format!("{t:.0}T")
+        } else {
+            format!("{t:.1}T")
+        }
+    } else if b >= GIB {
+        let g = b / GIB;
+        if g >= 100.0 {
+            format!("{g:.0}G")
+        } else if g >= 10.0 {
+            format!("{g:.1}G")
+        } else {
+            format!("{g:.2}G")
+        }
+    } else if b >= MIB {
+        let m = b / MIB;
+        if m >= 999.95 {
+            format!("{m:.0}M")
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if b >= KIB {
+        let k = b / KIB;
+        if k >= 999.95 {
+            format!("{k:.0}K")
+        } else {
+            format!("{k:.1}K")
+        }
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn fmt_raw_bytes_hero_compact(m: &MetricBucket) -> Option<String> {
+    if !m.has_raw_bytes() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(4);
+    if m.prompt_bytes > 0 {
+        parts.push(format!("{} pr", fmt_bytes_tight(m.prompt_bytes)));
+    }
+    if m.request_bytes > 0 {
+        parts.push(format!("{} req", fmt_bytes_tight(m.request_bytes)));
+    }
+    if m.schema_bytes > 0 {
+        parts.push(format!("{} sch", fmt_bytes_tight(m.schema_bytes)));
+    }
+    if m.stream_bytes > 0 {
+        parts.push(format!("{} str", fmt_bytes_tight(m.stream_bytes)));
+    }
+    (!parts.is_empty()).then(|| format!("Wire: {}", parts.join(" · ")))
+}
+
 fn paint_token_observatory_instrument(
     ui: &mut Ui,
     ctrl: &mut TrackerController,
@@ -835,17 +896,20 @@ fn paint_token_observatory_instrument(
                 ui.label(meta_job);
             });
         });
-        if let Some(raw_bytes) = fmt_raw_bytes_summary(t) {
+        if let (Some(compact_bytes), Some(raw_bytes)) =
+            (fmt_raw_bytes_hero_compact(t), fmt_raw_bytes_summary(t))
+        {
             ui.add(
                 egui::Label::new(
-                    RichText::new(format!("Bytes: {raw_bytes}"))
+                    RichText::new(compact_bytes)
                         .monospace()
                         .size(10.5)
                         .color(p.muted),
                 )
-                .wrap(),
+                .truncate()
+                .show_tooltip_when_elided(false),
             )
-            .on_hover_text(format!("Raw bytes observed: {raw_bytes}"));
+            .on_hover_text(format!("Bytes: {raw_bytes}"));
         }
         ui.add_space(3.0);
 

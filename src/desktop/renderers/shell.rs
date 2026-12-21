@@ -589,7 +589,13 @@ impl ViewerShell {
         }
 
         // Keyboard shortcuts: Ctrl/Cmd+F to open Find, Esc to close Find when no popup is open.
-        let allow_find_shortcut = caps.searchable
+        let unoccluded = ui.ctx().memory(|m| m.top_modal_layer().is_none())
+            && !ui.ctx().data(|d| {
+                d.get_temp::<bool>(egui::Id::new("studio_tool_sheet_occluded"))
+                    .unwrap_or(false)
+            });
+        let allow_find_shortcut = unoccluded
+            && caps.searchable
             && (matches!(self.profile, RenderProfile::FullDesk)
                 || self.find_open
                 || ui.ui_contains_pointer());
@@ -601,7 +607,8 @@ impl ViewerShell {
             self.find_open = true;
             self.find_just_opened = true;
         }
-        if self.find_open
+        if unoccluded
+            && self.find_open
             && !egui::Popup::is_any_open(ui.ctx())
             && ui
                 .ctx()

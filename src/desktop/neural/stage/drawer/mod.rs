@@ -450,6 +450,9 @@ fn paint_vertical_scroll_fade_mesh(
     panel_bg: Color32,
     fade_to_bottom: bool,
 ) {
+    if !rect.is_finite() || !rect.is_positive() {
+        return;
+    }
     let h = rect.height();
     let w = rect.width();
     if h <= 0.5_f32 || w <= 0.5_f32 {
@@ -524,7 +527,11 @@ pub(super) fn drawer_scroll_body_resettable(
     const BOTTOM_STRIP_H: f32 = 26.0_f32;
 
     let avail = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-    if avail.height() <= 1.0_f32 || avail.width() <= 1.0_f32 {
+    if !avail.is_finite()
+        || !avail.is_positive()
+        || avail.height() <= 1.0_f32
+        || avail.width() <= 1.0_f32
+    {
         return;
     }
     let body_w = avail.width();
@@ -550,6 +557,9 @@ pub(super) fn drawer_scroll_body_resettable(
             ui.set_max_width(body_w);
             ui.visuals_mut().clip_rect_margin = 0.0_f32;
             let outer_r = ui.max_rect().intersect(ui.clip_rect());
+            if !outer_r.is_positive() || !outer_r.is_finite() {
+                return;
+            }
             ui.set_clip_rect(outer_r);
 
             let actual_h = outer_r.height();
@@ -1411,7 +1421,7 @@ fn heading_with_link(
                 let border = if hot {
                     Stroke::new(0.85_f32, p.border)
                 } else {
-                    Stroke::new(0.75_f32, p.hairline)
+                    Stroke::new(0.75_f32, if dark { p.hairline } else { p.border })
                 };
                 ui.painter().rect(
                     rect,
@@ -1560,8 +1570,10 @@ fn heading_with_link(
                                 } else {
                                     ink.gamma_multiply(0.42_f32)
                                 }
-                            } else {
+                            } else if dark {
                                 p.hairline
+                            } else {
+                                p.border
                             };
                             let painter = ui.painter().with_clip_rect(pr.intersect(ui.clip_rect()));
                             painter.rect(
@@ -1887,20 +1899,17 @@ fn delta_pill_button(
     let p = theme::palette(ui);
     let dark = palette_is_dark(p);
     let (fill, border, ink) = if !enabled {
-        (Color32::TRANSPARENT, p.hairline, p.muted_subtle())
-    } else if active {
+        (
+            Color32::TRANSPARENT,
+            if dark { p.hairline } else { p.border },
+            p.muted_subtle(),
+        )
+    } else if active || !dark {
         let f = dual_wash(p, dark, tone);
         (f, dual_border(p, dark, tone), p.ink_on(tone, f))
     } else {
-        let f = p
-            .panel
-            .lerp_to_gamma(tone, if dark { 0.08_f32 } else { 0.05_f32 });
-        let b = if dark {
-            p.border
-        } else {
-            p.border.lerp_to_gamma(tone, 0.25_f32)
-        };
-        (f, b, p.ink_on(tone, f))
+        let f = p.panel.lerp_to_gamma(tone, 0.08_f32);
+        (f, p.border, p.ink_on(tone, f))
     };
     let label_rt = if active {
         design::semibold(label, 10.5_f32).color(ink)
@@ -2128,11 +2137,12 @@ fn find_revision_for_artifact<'a>(
 
 fn hairline_divider(ui: &mut Ui) {
     let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0_f32), Sense::hover());
     let y = rect.center().y;
     ui.painter().line_segment(
         [pos2(rect.left(), y), pos2(rect.right(), y)],
-        Stroke::new(0.75_f32, p.hairline),
+        Stroke::new(0.75_f32, if dark { p.hairline } else { p.border }),
     );
 }
 
@@ -3285,8 +3295,10 @@ fn request(
                             };
                             let border = if active {
                                 dual_border(p, dark, tone)
-                            } else {
+                            } else if dark {
                                 p.hairline
+                            } else {
+                                p.border
                             };
                             let btn = egui::Button::new(if active {
                                 design::semibold(disp.label(), 10.8_f32).color(ink)

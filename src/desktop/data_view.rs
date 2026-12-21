@@ -3860,6 +3860,10 @@ impl TableView {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
+                    let card_inner_left = ui.max_rect().left();
+                    let card_inner_right = ui.max_rect().right();
+                    let prev_clip_margin = ui.visuals().clip_rect_margin;
+                    ui.visuals_mut().clip_rect_margin = 0.0_f32;
                     let prev_scroll = ui.spacing().scroll;
                     let prev_inactive_fg = ui.visuals().widgets.inactive.fg_stroke.color;
                     let prev_hovered_fg = ui.visuals().widgets.hovered.fg_stroke.color;
@@ -3893,7 +3897,11 @@ impl TableView {
                             ui.set_min_width(row_w);
                             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
-                            let hclip = ui.clip_rect();
+                            let hclip = ui.clip_rect().intersect(egui::Rect::from_min_max(
+                                egui::pos2(card_inner_left, ui.clip_rect().top()),
+                                egui::pos2(card_inner_right, ui.clip_rect().bottom()),
+                            ));
+                            ui.set_clip_rect(hclip);
                             let vis_left = hclip.left() - 1.0_f32;
                             let vis_right = hclip.right() + 1.0_f32;
 
@@ -4079,7 +4087,11 @@ impl TableView {
                             vscroll.show_rows(ui, row_h, page_len, |ui, row_range| {
                                 ui.set_min_width(row_w);
                                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                                let body_clip = ui.clip_rect();
+                                let body_clip = ui.clip_rect().intersect(egui::Rect::from_min_max(
+                                    egui::pos2(card_inner_left, ui.clip_rect().top()),
+                                    egui::pos2(card_inner_right, ui.clip_rect().bottom()),
+                                ));
+                                ui.set_clip_rect(body_clip);
                                 let row_vis_left = body_clip.left() - 1.0_f32;
                                 let row_vis_right = body_clip.right() + 1.0_f32;
                                 let mut dash_galley: Option<Arc<egui::Galley>> = None;
@@ -4796,6 +4808,7 @@ impl TableView {
                             });
                         });
 
+                    ui.visuals_mut().clip_rect_margin = prev_clip_margin;
                     if needs_hscroll {
                         ui.spacing_mut().scroll = prev_scroll;
                         ui.visuals_mut().widgets.inactive.fg_stroke.color = prev_inactive_fg;
@@ -4827,84 +4840,212 @@ impl TableView {
 
                     // Paint right-edge fade scrim + `+N cols ›` visual cue over clipped right edge.
                     if can_scroll_right && vp_rect.width() >= 80.0_f32 {
-                        let fade_w = 28.0_f32.min(vp_rect.width() * 0.25_f32);
+                        struct RightOverflowBadge {
+                            rect: egui::Rect,
+                            fill: Color32,
+                            fg: Color32,
+                            border: Color32,
+                            galley: Arc<egui::Galley>,
+                        }
+
+                        let body_fade_w = 38.0_f32.min(vp_rect.width() * 0.25_f32);
                         let hdr_bot = (vp_rect.top() + header_h).min(vp_rect.bottom());
-                        let scrim_painter = ui.painter().with_clip_rect(vp_rect);
+                        let hdr_scrim_bot = (hdr_bot - 1.0_f32).max(vp_rect.top());
+                        // Flush to the card's right inner border (`inner_margin(1)` sits 1pt inside
+                        // the 1pt `StrokeKind::Inside` frame border).
+                        let fade_right = vp_rect.right().max(card_inner_right);
+                        let card_border_inner_right = fade_right + 1.0_f32;
+                        let scrim_clip = egui::Rect::from_min_max(
+                            vp_rect.min,
+                            egui::pos2(card_border_inner_right, vp_rect.bottom()),
+                        )
+                        .intersect(ui.clip_rect());
+                        let scrim_painter = ui.painter().with_clip_rect(scrim_clip);
 
                         let paint_hfade = |r: egui::Rect, solid: Color32| {
-                            if r.width() <= 0.0_f32 || r.height() <= 0.0_f32 {
+                            if !r.is_finite() || r.width() <= 0.0_f32 || r.height() <= 0.0_f32 {
                                 return;
                             }
-                            let right_col = Color32::from_rgba_unmultiplied(
-                                solid.r(),
-                                solid.g(),
-                                solid.b(),
-                                if dark { 236 } else { 232 },
-                            );
+                            let (cr, cg, cb) = (solid.r(), solid.g(), solid.b());
+                            // Smooth 4-stop ease-in curve: feathered onset, rapid dissolve, 100% solid seal.
+                            const STOPS: [(f32, u8); 4] = [
+                                (0.00_f32, 0),
+                                (0.36_f32, 64),
+                                (0.72_f32, 204),
+                                (1.00_f32, 255),
+                            ];
+                            let w = r.width();
                             let mut mesh = egui::Mesh::default();
-                            mesh.colored_vertex(r.left_top(), Color32::TRANSPARENT);
-                            mesh.colored_vertex(r.right_top(), right_col);
-                            mesh.colored_vertex(r.right_bottom(), right_col);
-                            mesh.colored_vertex(r.left_bottom(), Color32::TRANSPARENT);
-                            mesh.add_triangle(0, 1, 2);
-                            mesh.add_triangle(0, 2, 3);
+                            mesh.reserve_vertices(8);
+                            mesh.reserve_triangles(6);
+                            for (idx, &(t, alpha)) in STOPS.iter().enumerate() {
+                                let x = r.left() + w * t;
+                                let col = if alpha == 0 {
+                                    Color32::TRANSPARENT
+                                } else if alpha == 255 {
+                                    Color32::from_rgb(cr, cg, cb)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(cr, cg, cb, alpha)
+                                };
+                                mesh.colored_vertex(egui::pos2(x, r.top()), col);
+                                mesh.colored_vertex(egui::pos2(x, r.bottom()), col);
+                                if idx > 0 {
+                                    let prev = ((idx - 1) * 2) as u32;
+                                    let curr = (idx * 2) as u32;
+                                    mesh.add_triangle(prev, curr, curr + 1);
+                                    mesh.add_triangle(prev, curr + 1, prev + 1);
+                                }
+                            }
                             scrim_painter.add(egui::Shape::mesh(mesh));
                         };
 
-                        paint_hfade(
-                            egui::Rect::from_min_max(
-                                egui::pos2(vp_rect.right() - fade_w, vp_rect.top()),
-                                egui::pos2(vp_rect.right(), hdr_bot),
-                            ),
-                            p.header,
-                        );
-                        paint_hfade(
-                            egui::Rect::from_min_max(
-                                egui::pos2(vp_rect.right() - fade_w, hdr_bot),
-                                egui::pos2(vp_rect.right(), vp_rect.bottom()),
-                            ),
-                            p.panel,
-                        );
-
-                        if hidden_right_cols > 0 && vp_rect.width() >= 140.0_f32 {
+                        // Compute `+N cols ›` geometry before painting the header scrim so header
+                        // text dissolves cleanly ahead of the badge rather than colliding with it.
+                        let badge_layout = if hidden_right_cols > 0 && vp_rect.width() >= 140.0_f32
+                        {
                             let badge_text = if hidden_right_cols == 1 {
                                 "+1 col ›".to_owned()
                             } else {
                                 format!("+{hidden_right_cols} cols ›")
                             };
-                            let badge_fill = p
+                            let fill = p
                                 .panel
                                 .lerp_to_gamma(p.accent, if dark { 0.22_f32 } else { 0.14_f32 });
-                            let badge_fg = p.ink_on(p.accent, badge_fill);
-                            let badge_border = p.accent.gamma_multiply(0.55_f32);
+                            let fg = p.ink_on(p.accent, fill);
+                            let border = p.accent.gamma_multiply(0.55_f32);
                             let galley = scrim_painter.layout_no_wrap(
                                 badge_text,
                                 FontId::new(10.5_f32, theme::font_mono_bold()),
-                                badge_fg,
+                                fg,
                             );
                             let bw = galley.size().x + 10.0_f32;
                             let bh = 18.0_f32;
-                            let badge_rect = egui::Rect::from_min_size(
+                            let rect = egui::Rect::from_min_size(
                                 egui::pos2(
-                                    vp_rect.right() - bw - 6.0_f32,
+                                    fade_right - bw - 6.0_f32,
                                     vp_rect.top() + (header_h - bh) * 0.5_f32,
                                 ),
                                 egui::vec2(bw, bh),
                             );
+                            Some(RightOverflowBadge {
+                                rect,
+                                fill,
+                                fg,
+                                border,
+                                galley,
+                            })
+                        } else {
+                            None
+                        };
+
+                        // Header scrim: solid `p.header` backing behind the badge flush to the
+                        // card's right inner border, preceded by a 20px transparent → `p.header`
+                        // gradient so scrolled header labels dissolve smoothly before `+N cols ›`.
+                        if let Some(badge) = &badge_layout {
+                            let solid_left = (badge.rect.left() - 4.0_f32).max(vp_rect.left());
+                            let grad_left = (solid_left - 20.0_f32).max(vp_rect.left());
+                            paint_hfade(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(grad_left, vp_rect.top()),
+                                    egui::pos2(solid_left, hdr_scrim_bot),
+                                ),
+                                p.header,
+                            );
+                            if solid_left < card_border_inner_right && hdr_scrim_bot > vp_rect.top()
+                            {
+                                scrim_painter.rect_filled(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(solid_left, vp_rect.top()),
+                                        egui::pos2(card_border_inner_right, hdr_scrim_bot),
+                                    ),
+                                    CornerRadius {
+                                        nw: 0,
+                                        ne: 5,
+                                        sw: 0,
+                                        se: 0,
+                                    },
+                                    p.header,
+                                );
+                            }
+                        } else {
+                            let hdr_cap_w = 4.0_f32.min(body_fade_w * 0.25_f32);
+                            let hdr_fade_left = (fade_right - body_fade_w).max(vp_rect.left());
+                            let hdr_cap_left = (fade_right - hdr_cap_w).max(hdr_fade_left);
+                            paint_hfade(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(hdr_fade_left, vp_rect.top()),
+                                    egui::pos2(hdr_cap_left, hdr_scrim_bot),
+                                ),
+                                p.header,
+                            );
+                            if hdr_cap_left < card_border_inner_right
+                                && hdr_scrim_bot > vp_rect.top()
+                            {
+                                scrim_painter.rect_filled(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(hdr_cap_left, vp_rect.top()),
+                                        egui::pos2(card_border_inner_right, hdr_scrim_bot),
+                                    ),
+                                    CornerRadius {
+                                        nw: 0,
+                                        ne: 5,
+                                        sw: 0,
+                                        se: 0,
+                                    },
+                                    p.header,
+                                );
+                            }
+                        }
+                        if hdr_bot > vp_rect.top() + 0.5_f32 {
+                            scrim_painter.line_segment(
+                                [
+                                    egui::pos2(fade_right, hdr_bot - 0.5_f32),
+                                    egui::pos2(card_border_inner_right, hdr_bot - 0.5_f32),
+                                ],
+                                Stroke::new(1.0_f32, p.border),
+                            );
+                        }
+
+                        // Body right-edge fade: widened to 38px (clamped to 25% of viewport) with
+                        // alpha ramping to 255 + solid `p.panel` trailing cap flush to the card's
+                        // right inner border so clipped body text dissolves completely.
+                        let body_cap_w = 2.0_f32.min(body_fade_w * 0.25_f32);
+                        let body_fade_left = (fade_right - body_fade_w).max(vp_rect.left());
+                        let body_cap_left = (fade_right - body_cap_w).max(body_fade_left);
+                        paint_hfade(
+                            egui::Rect::from_min_max(
+                                egui::pos2(body_fade_left, hdr_bot),
+                                egui::pos2(body_cap_left, vp_rect.bottom()),
+                            ),
+                            p.panel,
+                        );
+                        if body_cap_left < card_border_inner_right && vp_rect.bottom() > hdr_bot {
+                            scrim_painter.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(body_cap_left, hdr_bot),
+                                    egui::pos2(card_border_inner_right, vp_rect.bottom()),
+                                ),
+                                CornerRadius::ZERO,
+                                p.panel,
+                            );
+                        }
+
+                        if let Some(badge) = badge_layout {
                             scrim_painter.rect(
-                                badge_rect,
+                                badge.rect,
                                 CornerRadius::same(4),
-                                badge_fill,
-                                Stroke::new(0.85_f32, badge_border),
+                                badge.fill,
+                                Stroke::new(0.85_f32, badge.border),
                                 egui::StrokeKind::Inside,
                             );
+                            let galley_h = badge.galley.size().y;
                             scrim_painter.galley(
                                 egui::pos2(
-                                    badge_rect.left() + 5.0_f32,
-                                    badge_rect.center().y - galley.size().y * 0.5_f32,
+                                    badge.rect.left() + 5.0_f32,
+                                    badge.rect.center().y - galley_h * 0.5_f32,
                                 ),
-                                galley,
-                                badge_fg,
+                                badge.galley,
+                                badge.fg,
                             );
                         }
                     }

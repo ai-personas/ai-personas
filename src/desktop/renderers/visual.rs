@@ -1194,7 +1194,7 @@ impl FileRenderer for SvgVectorRenderer {
             tex_name: next_texture_name("svg-view"),
             pending: Some(color_image),
             texture: None,
-            canvas: ImageCanvasState::with_backdrop(ImageBackdrop::Checker),
+            canvas: ImageCanvasState::with_backdrop(default_svg_backdrop(&pixmap)),
             source_dims: (pw, ph),
             chips,
             copy_payload,
@@ -1207,6 +1207,67 @@ impl FileRenderer for SvgVectorRenderer {
             truncation_notice,
         }))
     }
+}
+
+fn default_svg_backdrop(pixmap: &resvg::tiny_skia::Pixmap) -> ImageBackdrop {
+    const MAX_SAMPLES: usize = 16_384;
+    let w = pixmap.width() as usize;
+    let h = pixmap.height() as usize;
+    let data = pixmap.data();
+    let total_px = w.saturating_mul(h);
+    if total_px == 0 || data.len() < total_px.saturating_mul(4) {
+        return ImageBackdrop::Checker;
+    }
+
+    let step = if total_px <= MAX_SAMPLES {
+        1
+    } else {
+        ((total_px as f64 / MAX_SAMPLES as f64).sqrt().ceil() as usize).max(1)
+    };
+    let start_x = (step / 2).min(w - 1);
+    let start_y = (step / 2).min(h - 1);
+
+    let mut visible_px: u64 = 0;
+    let mut transparent_px: u64 = 0;
+    let mut light_px: u64 = 0;
+    let mut dark_px: u64 = 0;
+    let mut luma_sum: f64 = 0.0;
+
+    let row_bytes = w * 4;
+    for y in (start_y..h).step_by(step) {
+        let row = &data[y * row_bytes..(y + 1) * row_bytes];
+        for px in row.chunks_exact(4).skip(start_x).step_by(step) {
+            let a = px[3];
+            if a < 24 {
+                transparent_px += 1;
+                continue;
+            }
+            visible_px += 1;
+            let inv_a = 1.0_f64 / f64::from(a);
+            let r = (f64::from(px[0]) * inv_a).min(1.0);
+            let g = (f64::from(px[1]) * inv_a).min(1.0);
+            let b = (f64::from(px[2]) * inv_a).min(1.0);
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            luma_sum += luma;
+            if luma >= 0.78 {
+                light_px += 1;
+            } else if luma <= 0.45 {
+                dark_px += 1;
+            }
+        }
+    }
+
+    if visible_px == 0 {
+        return ImageBackdrop::Checker;
+    }
+    if transparent_px > 0 && light_px * 100 >= visible_px * 85 && dark_px * 100 <= visible_px * 5 {
+        return ImageBackdrop::Dark;
+    }
+    let mean_luma = luma_sum / (visible_px as f64);
+    if transparent_px == 0 && mean_luma < 0.35 {
+        return ImageBackdrop::Dark;
+    }
+    ImageBackdrop::Paper
 }
 
 struct PendingSvgReraster {

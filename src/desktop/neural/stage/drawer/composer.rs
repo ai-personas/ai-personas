@@ -259,7 +259,7 @@ fn composer_recipient_chip(
     let border = if selected {
         Stroke::new(1.0_f32, dual_border(p, dark, tone))
     } else {
-        Stroke::new(0.75_f32, p.hairline)
+        Stroke::new(0.75_f32, if dark { p.hairline } else { p.border })
     };
     let ink = if selected {
         p.ink_on(tone, fill)
@@ -716,7 +716,7 @@ pub(super) fn room_composer_ex(
                         pos2(div_r.left(), div_r.center().y),
                         pos2(div_r.right(), div_r.center().y),
                     ],
-                    Stroke::new(0.75_f32, p.hairline),
+                    Stroke::new(0.75_f32, if dark { p.hairline } else { p.border }),
                 );
                 ui.add_space(4.0_f32);
                 ui.horizontal(|ui| {
@@ -1148,9 +1148,11 @@ fn paint_agreement_consensus_bar(
             x += seg_w + gap;
         }
         if unsigned > 0 && x < inner.right() - 2.0_f32 {
-            let hatch_col = p
-                .hairline
-                .gamma_multiply(if dark { 0.95_f32 } else { 0.85_f32 });
+            let hatch_col = if dark {
+                p.hairline.gamma_multiply(0.95_f32)
+            } else {
+                p.muted.gamma_multiply(0.70_f32)
+            };
             let mut hx = x + 3.0_f32;
             let dy = inner.height();
             while hx < inner.right() - 1.0_f32 {

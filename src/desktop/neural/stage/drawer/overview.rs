@@ -1055,7 +1055,14 @@ fn paint_overview_body(
                             pos2(rail_rect.center().x, cy - 4.0_f32),
                             pos2(rail_rect.center().x, cy + 4.0_f32),
                         ],
-                        Stroke::new(0.8_f32, p.hairline),
+                        Stroke::new(
+                            0.8_f32,
+                            if dark {
+                                p.hairline
+                            } else {
+                                p.muted.gamma_multiply(0.65_f32)
+                            },
+                        ),
                     );
                     let x_for = |val: f32| -> f32 {
                         let t = (val.clamp(-1.0_f32, 1.0_f32) + 1.0_f32) * 0.5_f32;

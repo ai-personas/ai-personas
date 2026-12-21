@@ -1271,20 +1271,27 @@ fn paint_specimen_radar_emblem(
     let bezel_color = if dark {
         p.border
     } else {
-        p.border.lerp_to_gamma(p.muted, 0.34_f32)
+        p.border.lerp_to_gamma(p.muted, 0.58_f32)
     };
     painter.circle_stroke(center, bezel_r, Stroke::new(1.0_f32, bezel_color));
     painter.circle_stroke(
         center,
         radius * 0.14_f32,
-        Stroke::new(0.6_f32, p.border.gamma_multiply(0.45_f32)),
+        Stroke::new(
+            0.6_f32,
+            if dark {
+                p.border.gamma_multiply(0.45_f32)
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.48_f32)
+            },
+        ),
     );
 
     // 12 faint radial spokes
     let spoke_stroke = if dark {
         Stroke::new(0.55_f32, p.border.gamma_multiply(0.50_f32))
     } else {
-        Stroke::new(0.65_f32, p.muted.gamma_multiply(0.24_f32))
+        Stroke::new(0.65_f32, p.muted.gamma_multiply(0.66_f32))
     };
     for i in 0..n {
         let dir = dir_for(i);
@@ -1324,7 +1331,7 @@ fn paint_specimen_radar_emblem(
     if show_e1 && e1_pts.iter().filter(|p| p.is_some()).count() >= 2 {
         let e1_stroke = Stroke::new(
             1.1_f32,
-            ink.gamma_multiply(if dark { 0.50_f32 } else { 0.46_f32 }),
+            ink.gamma_multiply(if dark { 0.50_f32 } else { 0.68_f32 }),
         );
         for i in 0..n {
             let next = (i + 1) % n;
@@ -1337,7 +1344,10 @@ fn paint_specimen_radar_emblem(
             painter.circle_stroke(
                 *pt,
                 1.5_f32,
-                Stroke::new(0.95_f32, ink.gamma_multiply(0.58_f32)),
+                Stroke::new(
+                    0.95_f32,
+                    ink.gamma_multiply(if dark { 0.58_f32 } else { 0.72_f32 }),
+                ),
             );
         }
     }
@@ -1423,7 +1433,10 @@ fn paint_specimen_radar_emblem(
         let tip = center + dir_for(h_idx) * radius;
         painter.line_segment(
             [center, tip],
-            Stroke::new(1.0_f32, p.muted.gamma_multiply(0.55_f32)),
+            Stroke::new(
+                1.0_f32,
+                p.muted.gamma_multiply(if dark { 0.55_f32 } else { 0.66_f32 }),
+            ),
         );
     }
 
@@ -2027,7 +2040,10 @@ fn paint_reversal_arc_glyph(
             egui::pos2(cx, rect.top() + 0.8_f32),
             egui::pos2(cx, rect.bottom() - 0.8_f32),
         ],
-        Stroke::new(0.9_f32, p.muted.gamma_multiply(0.62_f32)),
+        Stroke::new(
+            0.9_f32,
+            p.muted.gamma_multiply(if p.dark { 0.62_f32 } else { 0.66_f32 }),
+        ),
     );
     let (start, ctrl, end) = if neg_to_pos {
         (
@@ -2325,7 +2341,14 @@ fn chart(
     painter.rect_stroke(
         rect,
         6.0_f32,
-        Stroke::new(0.75_f32, p.border.gamma_multiply(0.60_f32)),
+        Stroke::new(
+            0.75_f32,
+            if dark {
+                p.border.gamma_multiply(0.60_f32)
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.55_f32)
+            },
+        ),
         egui::StrokeKind::Inside,
     );
 
@@ -2401,7 +2424,14 @@ fn chart(
                     egui::pos2(plot_left - 2.0_f32, gy),
                     egui::pos2(right + 2.0_f32, gy),
                 ],
-                Stroke::new(0.75_f32, p.hairline),
+                Stroke::new(
+                    0.75_f32,
+                    if dark {
+                        p.hairline
+                    } else {
+                        p.border.lerp_to_gamma(p.muted, 0.48_f32)
+                    },
+                ),
             );
         }
     }
@@ -2448,7 +2478,14 @@ fn chart(
         // Baseline meridian tick for every discrete trait column
         painter.line_segment(
             [egui::pos2(xi, y_zero - 2.0_f32), egui::pos2(xi, y_zero + 2.0_f32)],
-            Stroke::new(0.8_f32, p.border.gamma_multiply(0.75_f32)),
+            Stroke::new(
+                0.8_f32,
+                if dark {
+                    p.border.gamma_multiply(0.75_f32)
+                } else {
+                    p.border.lerp_to_gamma(p.muted, 0.55_f32)
+                },
+            ),
         );
 
         let v1_opt = if show_e1_baseline {
@@ -2487,7 +2524,7 @@ fn chart(
                 } else if dark {
                     0.68_f32
                 } else {
-                    0.62_f32
+                    0.72_f32
                 };
                 painter.line_segment(
                     [p_zero, p_n],

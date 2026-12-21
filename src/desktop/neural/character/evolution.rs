@@ -128,8 +128,10 @@ pub(in crate::desktop::neural) fn paint_six_rung_staircase(
                 };
                 let border_col = if rung.evidenced {
                     p.border_for(marker_col)
-                } else {
+                } else if dark {
                     p.hairline
+                } else {
+                    p.border.lerp_to_gamma(p.muted, 0.58_f32)
                 };
                 painter.rect(
                     tread_rect,
@@ -139,7 +141,13 @@ pub(in crate::desktop::neural) fn paint_six_rung_staircase(
                     egui::StrokeKind::Inside,
                 );
                 // Top tier color rail
-                let rail_alpha = if rung.evidenced { 0.92_f32 } else { 0.42_f32 };
+                let rail_alpha = if rung.evidenced {
+                    0.92_f32
+                } else if dark {
+                    0.42_f32
+                } else {
+                    0.66_f32
+                };
                 painter.line_segment(
                     [
                         egui::pos2(tread_rect.left() + 4.0_f32, tread_rect.top() + 1.5_f32),
@@ -242,7 +250,7 @@ pub(in crate::desktop::neural) fn paint_six_rung_staircase(
                     egui::pos2(fw_rect.left(), fw_rect.center().y),
                     egui::pos2(fw_rect.right(), fw_rect.center().y),
                 ],
-                Stroke::new(1.25_f32, firewall_col.gamma_multiply(if dark { 0.65_f32 } else { 0.55_f32 })),
+                Stroke::new(1.25_f32, firewall_col.gamma_multiply(if dark { 0.65_f32 } else { 0.72_f32 })),
             );
             ui.add_space(2.0_f32);
             ui.label(
@@ -388,10 +396,11 @@ fn paint_causal_evolution_arc(
         }
     });
     let mut clicked_tab = None;
+    let wire_alpha = if dark { 0.55_f32 } else { 0.72_f32 };
     let wire_col = if epoch > 1 {
-        p.ink(TEAL).gamma_multiply(0.55_f32)
+        p.ink(TEAL).gamma_multiply(wire_alpha)
     } else {
-        p.muted.gamma_multiply(0.55_f32)
+        p.muted.gamma_multiply(wire_alpha)
     };
 
     for (idx, (step, title_text, full_title, detail, badge_count, tab_target, accent)) in
@@ -603,6 +612,7 @@ impl App {
         let mut current_epoch_rolled_back = false;
         let mut current_epoch_is_rollback = false;
         let mut current_epoch_restored_from: Option<u64> = None;
+        let mut e1_adoption_numerical: Option<String> = None;
         for rec in self.records("adoptions") {
             let body = super::adoption_body(rec);
             if body["owner"].as_str() != Some(self.persona.as_str()) {
@@ -611,6 +621,14 @@ impl App {
             let Some(ep) = body["epoch"].as_u64() else {
                 continue;
             };
+            if ep == 1 && e1_adoption_numerical.is_none() {
+                e1_adoption_numerical = body["numerical_digest"]
+                    .as_str()
+                    .or_else(|| body["numerical"].as_str())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+            }
             let is_rolled_back = body["status"].as_str() == Some("rolled_back")
                 || body["superseded_by_adoption"]
                     .as_str()
@@ -655,10 +673,19 @@ impl App {
         let mut metadata_rewrap_only = false;
         let mut latest_switch_created: Option<i64> = None;
         let mut latest_switch_invocation: Option<String> = None;
+        let mut e1_event_numerical: Option<String> = None;
         for ev in self.events.iter().rev() {
             if ev["kind"] == "model_changed" && ev["actor"] == self.persona {
                 let b = &ev["body"];
                 let ev_ep = b["epoch"].as_u64();
+                if ev_ep == Some(1) && e1_event_numerical.is_none() {
+                    e1_event_numerical = b["numerical"]
+                        .as_str()
+                        .or_else(|| b["numerical_digest"].as_str())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned);
+                }
                 if b["choice"]["kind"] == "rollback" {
                     if let Some(ep) = ev_ep {
                         if ep > 1 {
@@ -695,12 +722,30 @@ impl App {
                         metadata_rewrap_only = true;
                     }
                 }
+            } else if e1_event_numerical.is_none()
+                && ev["kind"] == "import"
+                && ev["target"] == self.persona
+                && ev["body"]["origin"] == "imported_compass"
+                && ev["body"]["epoch"].as_u64() == Some(1)
+            {
+                e1_event_numerical = ev["body"]["numerical_digest"]
+                    .as_str()
+                    .or_else(|| ev["body"]["numerical"].as_str())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
             }
         }
         let e1_numerical: Option<String> = character
             .epoch1
             .as_ref()
-            .and_then(|e1| e1.numerical_digest(contract).ok());
+            .and_then(|e1| e1.numerical_digest(contract).ok())
+            .or(e1_event_numerical)
+            .or(e1_adoption_numerical)
+            .or_else(|| {
+                (epoch > 1 && character.model.predecessor.is_none())
+                    .then(|| character.numerical.clone())
+            });
         if !weights_moved {
             if let Some(prev) = &character.previous {
                 if let Ok(prev_num) = prev.numerical_digest(contract) {
@@ -1019,6 +1064,10 @@ impl App {
             } else if skipped_rolled_back_follow_ups > 0 {
                 "Not yet evidenced — prior follow-up evidence belonged to a rolled-back epoch and is excluded."
                     .to_owned()
+            } else if current_epoch_restored_epoch1 {
+                format!(
+                    "Not yet evidenced — Epoch {epoch} rolled back to Epoch 1 weights; no revised post-Epoch-1 package is active to satisfy Rung 5."
+                )
             } else if epoch > 1 && (!weights_moved || current_matches_epoch1) {
                 format!(
                     "Not yet evidenced — Epoch {epoch} did not move canonical numerical weights relative to Epoch 1 (metadata-only rewrap cannot satisfy Rung 5)."
@@ -1038,6 +1087,10 @@ impl App {
             } else if skipped_rolled_back_follow_ups > 0 {
                 "Not yet evidenced — prior transfer evidence belonged to a rolled-back epoch and is excluded."
                     .to_owned()
+            } else if current_epoch_restored_epoch1 {
+                format!(
+                    "Not yet evidenced — Epoch {epoch} rolled back to Epoch 1 weights; no revised post-Epoch-1 package is active to satisfy Rung 6."
+                )
             } else if epoch > 1 && (!weights_moved || current_matches_epoch1) {
                 format!(
                     "Not yet evidenced — Epoch {epoch} did not move canonical numerical weights relative to Epoch 1 (metadata-only rewrap cannot satisfy Rung 6)."
@@ -1144,12 +1197,47 @@ impl App {
                             .filter(|q| q["body"]["owner"] == self.persona)
                             .cloned()
                             .collect();
-                        if let Some(q) = questions.first() {
+                        let rollback_dev_ids: BTreeSet<String> = self
+                            .records("adoptions")
+                            .iter()
+                            .filter_map(|rec| {
+                                let b = super::adoption_body(rec);
+                                if b["owner"].as_str() != Some(self.persona.as_str()) {
+                                    return None;
+                                }
+                                let is_rb = b["transition"].as_str() == Some("rollback")
+                                    || b["status"].as_str() == Some("rolled_back")
+                                    || b["superseded_by_adoption"]
+                                        .as_str()
+                                        .is_some_and(|v| !v.trim().is_empty());
+                                if !is_rb {
+                                    return None;
+                                }
+                                b["development"]
+                                    .as_str()
+                                    .and_then(|d| d.strip_prefix("development:"))
+                                    .and_then(|rest| rest.split('@').next())
+                                    .filter(|id| !id.is_empty())
+                                    .map(str::to_owned)
+                            })
+                            .collect();
+                        let question_has_rollback = |q: &Value| {
+                            q["body"]["rollbacks"]
+                                .as_array()
+                                .is_some_and(|arr| !arr.is_empty())
+                                || rollback_dev_ids.contains(s(&q["reference"], "id"))
+                        };
+                        let featured_question = questions
+                            .iter()
+                            .find(|q| question_has_rollback(q))
+                            .or_else(|| questions.first());
+                        if let Some(q) = featured_question {
                             let body = &q["body"];
                             let detail = &body["interpretation"];
                             let q_text = s(detail, "question");
                             let disp = detail["disposition"].as_str().unwrap_or("investigating");
                             let disp_hue = disposition_color(disp, p);
+                            let has_rollbacks = question_has_rollback(q);
                             let q_id = s(&q["reference"], "id");
                             let q_ref = format!("development:{q_id}@{}", q["reference"]["revision"]);
                             card(ui)
@@ -1160,6 +1248,13 @@ impl App {
                                         ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                                         eyebrow(ui, "Active investigation question");
                                         theme::badge(ui, &title(disp), disp_hue);
+                                        if has_rollbacks {
+                                            theme::badge(
+                                                ui,
+                                                "Rollback Cord",
+                                                ROLLBACK_CORAL_CRIMSON,
+                                            );
+                                        }
                                         if questions.len() > 1 {
                                             ui.small(format!("+{} more", questions.len() - 1));
                                         }
