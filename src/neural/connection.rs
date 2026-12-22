@@ -10,6 +10,11 @@ use std::path::{Path, PathBuf};
 const DEFAULT_OPENAI_MODEL: &str = "gpt-5.4";
 const DEFAULT_OPENROUTER_MODEL: &str = "openai/gpt-5.4";
 const DEFAULT_CODEX_EFFORT: &str = "medium";
+const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-5";
+const DEFAULT_LOCAL_LLM_ENDPOINT: &str = "http://127.0.0.1:18080/v1";
+const DEFAULT_COLAB_ENDPOINT: &str = "http://127.0.0.1:18081/v1";
+const DEFAULT_COLAB_FALLBACK_MODEL: &str = "Qwen/Qwen2.5-7B-Instruct";
 
 pub(super) enum Route {
     Codex(AuthRoute),
@@ -120,6 +125,8 @@ fn default_cloud_model(mode: AccessMode) -> Option<&'static str> {
     match mode {
         AccessMode::ChatgptOAuth | AccessMode::PlatformApiKey => Some(DEFAULT_OPENAI_MODEL),
         AccessMode::OpenRouterApiKey => Some(DEFAULT_OPENROUTER_MODEL),
+        AccessMode::GeminiApiKey => Some(DEFAULT_GEMINI_MODEL),
+        AccessMode::AnthropicApiKey => Some(DEFAULT_ANTHROPIC_MODEL),
         _ => None,
     }
 }
@@ -710,4 +717,324 @@ fn bind_locked(
         }
         Ok(result)
     })
+}
+
+fn find_executable_on_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{binary}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn discover_codex_route() -> Option<AuthRoute> {
+    let host_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| host_home.join(".codex"));
+    if !codex_home.join("auth.json").is_file() {
+        return None;
+    }
+    let codex_executable = find_executable_on_path("codex").or_else(|| {
+        let candidates = [
+            host_home.join(".local/bin/codex"),
+            host_home.join(".npm-global/bin/codex"),
+            PathBuf::from("/usr/local/bin/codex"),
+            PathBuf::from("/opt/homebrew/bin/codex"),
+        ];
+        candidates.into_iter().find(|p| p.is_file())
+    })?;
+    Some(AuthRoute {
+        codex_executable,
+        host_home,
+        codex_home,
+    })
+}
+
+fn candidate_key_files(filename: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        paths.push(config_home.join("ai-personas/keys").join(filename));
+    }
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from) {
+        paths.push(state_home.join("ai-personas/keys").join(filename));
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        paths.push(home.join(".config/ai-personas/keys").join(filename));
+        paths.push(home.join(".local/state/ai-personas/keys").join(filename));
+    }
+    paths
+}
+
+fn find_valid_key_file(mode: AccessMode, filename: &str) -> Option<PathBuf> {
+    for path in candidate_key_files(filename) {
+        if path.is_file() && platform_key::read_key_for_mode(mode, &path).is_ok() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn env_var_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn build_env_direct_settings(
+    mode: AccessMode,
+    env_name: &str,
+    model: &str,
+    effort: &str,
+) -> Result<crate::provider::DirectSettings> {
+    let value = env_var_nonempty(env_name)
+        .ok_or_else(|| failure(format!("Environment variable {env_name} is not set")))?;
+    let key_ref = crate::provider::SecretReference {
+        env: env_name.to_owned(),
+    };
+    let settings = crate::provider::DirectSettings {
+        mode,
+        model: model.to_owned(),
+        effort: effort.to_owned(),
+        max_output_tokens: (mode == AccessMode::AnthropicApiKey)
+            .then_some(platform_key::DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
+        endpoint_url: None,
+        credentials: CredentialReference::ApiKey {
+            key_env: key_ref.clone(),
+            account_env: key_ref.clone(),
+        },
+        evidence: crate::provider::CapabilityEvidence {
+            mode,
+            model: model.to_owned(),
+            efforts: Default::default(),
+            account_env: crate::provider::AccountBindingReference::Environment(key_ref),
+            account_sha256: crate::store::sha256_bytes(value.as_bytes()),
+            transport_profile: mode.profile().to_owned(),
+            catalog_evidence_sha256: None,
+            structured_output_evidence_sha256: None,
+        },
+    };
+    settings.validate()?;
+    Ok(settings)
+}
+
+pub(super) struct DiscoveredSubscription {
+    pub(super) source: &'static str,
+    pub(super) route: Route,
+    pub(super) model_override: Option<String>,
+}
+
+pub(super) fn discover_logged_in_subscription() -> Option<DiscoveredSubscription> {
+    let colab_status =
+        crate::colab_cli::runtime::probe_colab_server_blocking(DEFAULT_COLAB_ENDPOINT);
+    if colab_status.healthy || colab_status.busy_but_alive {
+        let live_model = colab_status
+            .active_model
+            .or_else(|| colab_status.served_models.into_iter().next())
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty());
+        let st = colab_status.managed_state;
+        return Some(DiscoveredSubscription {
+            source: "colab_live_bridge",
+            model_override: live_model.clone(),
+            route: Route::ColabCli {
+                endpoint_base: DEFAULT_COLAB_ENDPOINT.to_owned(),
+                accelerator: st.as_ref().map(|s| s.accelerator).unwrap_or_default(),
+                high_mem: st.as_ref().is_some_and(|s| s.high_mem),
+                engine: st.as_ref().map(|s| s.engine).unwrap_or_default(),
+                auth_mode: crate::colab_cli::accelerators::ColabAuthMode::OAuth2,
+                session_name: st.as_ref().map(|s| s.colab_session_name.clone()),
+                colab_binary: None,
+                hf_repo: st
+                    .as_ref()
+                    .map(|s| s.hf_repo.clone())
+                    .filter(|r| !r.is_empty()),
+                hf_file: st.and_then(|s| s.hf_file),
+                auto_stop_on_exit: false,
+                allow_low_tier_fallback: false,
+                model: live_model,
+            },
+        });
+    }
+
+    if matches!(
+        crate::colab_cli::cli_bridge::probe_auth(
+            None,
+            crate::colab_cli::accelerators::ColabAuthMode::OAuth2,
+        ),
+        crate::colab_cli::cli_bridge::ColabAuthStatus::SignedIn { .. }
+    ) {
+        return Some(DiscoveredSubscription {
+            source: "colab_oauth2",
+            model_override: Some(DEFAULT_COLAB_FALLBACK_MODEL.to_owned()),
+            route: Route::ColabCli {
+                endpoint_base: DEFAULT_COLAB_ENDPOINT.to_owned(),
+                accelerator: Default::default(),
+                high_mem: false,
+                engine: Default::default(),
+                auth_mode: crate::colab_cli::accelerators::ColabAuthMode::OAuth2,
+                session_name: Some(crate::colab_cli::DEFAULT_COLAB_SESSION_NAME.to_owned()),
+                colab_binary: None,
+                hf_repo: None,
+                hf_file: None,
+                auto_stop_on_exit: false,
+                allow_low_tier_fallback: false,
+                model: Some(DEFAULT_COLAB_FALLBACK_MODEL.to_owned()),
+            },
+        });
+    }
+
+    let local_status = crate::local_llm::runtime::probe_server_blocking(DEFAULT_LOCAL_LLM_ENDPOINT);
+    if local_status.healthy {
+        let live_model = local_status
+            .active_model
+            .or_else(|| local_status.served_models.into_iter().next())
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty());
+        let st = local_status.state;
+        return Some(DiscoveredSubscription {
+            source: "local_llm_live",
+            model_override: live_model.clone(),
+            route: Route::LocalLlm {
+                config: crate::local_llm::WorkspaceLocalLlmConfig {
+                    endpoint_base: DEFAULT_LOCAL_LLM_ENDPOINT.to_owned(),
+                    hf_repo: st
+                        .as_ref()
+                        .map(|s| s.hf_repo.clone())
+                        .filter(|r| !r.is_empty()),
+                    hf_file: st.map(|s| s.hf_file).filter(|f| !f.is_empty()),
+                },
+                model: live_model,
+            },
+        });
+    }
+
+    if let Some(auth_route) = discover_codex_route() {
+        return Some(DiscoveredSubscription {
+            source: "codex_oauth",
+            model_override: Some(DEFAULT_OPENAI_MODEL.to_owned()),
+            route: Route::Codex(auth_route),
+        });
+    }
+
+    for fname in ["openai.key", "platform.key"] {
+        if let Some(path) = find_valid_key_file(AccessMode::PlatformApiKey, fname) {
+            return Some(DiscoveredSubscription {
+                source: "openai_key_file",
+                model_override: Some(DEFAULT_OPENAI_MODEL.to_owned()),
+                route: Route::PlatformKeyFile(path),
+            });
+        }
+    }
+    if env_var_nonempty("OPENAI_API_KEY").is_some() {
+        if let Ok(settings) = build_env_direct_settings(
+            AccessMode::PlatformApiKey,
+            "OPENAI_API_KEY",
+            DEFAULT_OPENAI_MODEL,
+            "default",
+        ) {
+            return Some(DiscoveredSubscription {
+                source: "openai_api_key_env",
+                model_override: Some(settings.model.clone()),
+                route: Route::ProviderConfig(settings),
+            });
+        }
+    }
+
+    if let Some(path) = find_valid_key_file(AccessMode::OpenRouterApiKey, "openrouter.key") {
+        return Some(DiscoveredSubscription {
+            source: "openrouter_key_file",
+            model_override: Some(DEFAULT_OPENROUTER_MODEL.to_owned()),
+            route: Route::OpenRouterKeyFile(path),
+        });
+    }
+    if env_var_nonempty("OPENROUTER_API_KEY").is_some() {
+        if let Ok(settings) = build_env_direct_settings(
+            AccessMode::OpenRouterApiKey,
+            "OPENROUTER_API_KEY",
+            DEFAULT_OPENROUTER_MODEL,
+            "default",
+        ) {
+            return Some(DiscoveredSubscription {
+                source: "openrouter_api_key_env",
+                model_override: Some(settings.model.clone()),
+                route: Route::ProviderConfig(settings),
+            });
+        }
+    }
+
+    for env_name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+        if env_var_nonempty(env_name).is_some() {
+            if let Ok(settings) = build_env_direct_settings(
+                AccessMode::GeminiApiKey,
+                env_name,
+                DEFAULT_GEMINI_MODEL,
+                "default",
+            ) {
+                return Some(DiscoveredSubscription {
+                    source: "gemini_api_key_env",
+                    model_override: Some(settings.model.clone()),
+                    route: Route::ProviderConfig(settings),
+                });
+            }
+        }
+    }
+
+    if env_var_nonempty("ANTHROPIC_API_KEY").is_some() {
+        if let Ok(settings) = build_env_direct_settings(
+            AccessMode::AnthropicApiKey,
+            "ANTHROPIC_API_KEY",
+            DEFAULT_ANTHROPIC_MODEL,
+            "default",
+        ) {
+            return Some(DiscoveredSubscription {
+                source: "anthropic_api_key_env",
+                model_override: Some(settings.model.clone()),
+                route: Route::ProviderConfig(settings),
+            });
+        }
+    }
+
+    None
+}
+
+pub fn auto_bind_logged_in_subscription(root: &Path) -> Result<Option<Value>> {
+    let Some(discovered) = discover_logged_in_subscription() else {
+        return Ok(None);
+    };
+    let mut store = Store::open(root)?;
+    let lock = RunnerLock::acquire(&store.root)?;
+    let overrides = discovered
+        .model_override
+        .map(|m| super::cli::ConnectionModelOverride {
+            personas: Vec::new(),
+            model: Some(m),
+            effort: None,
+            reason: format!("auto_bind:{source}", source = discovered.source),
+        });
+    let mut result = bind_locked(
+        &mut store,
+        &lock,
+        "auto_connect",
+        discovered.route,
+        overrides.as_ref(),
+    )?;
+    result["auto_bound_source"] = json!(discovered.source);
+    Ok(Some(result))
 }

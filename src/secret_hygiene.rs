@@ -451,6 +451,23 @@ pub fn is_secret_env_key(key: &str) -> bool {
         "_PAT",
         "_JWT",
     ];
+    if upper.ends_with("_SESSION")
+        && (upper.starts_with("DBUS_SESSION_")
+            || upper.starts_with("XDG_SESSION_")
+            || matches!(
+                upper.as_str(),
+                "DESKTOP_SESSION"
+                    | "GDMSESSION"
+                    | "GDM_SESSION"
+                    | "GNOME_SESSION"
+                    | "KDE_SESSION"
+                    | "TMUX_SESSION"
+                    | "SCREEN_SESSION"
+                    | "ZELLIJ_SESSION"
+            ))
+    {
+        return false;
+    }
     SECRET_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix))
 }
 

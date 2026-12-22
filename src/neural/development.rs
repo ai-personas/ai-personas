@@ -4,7 +4,7 @@ use super::{
     adoption::{self, AdoptionStatus},
     context::Snapshot,
     experience, failure, id,
-    protocol::{DecisionV4, PersonalMaintenance},
+    protocol::{DecisionV5, PersonalMaintenance},
     store, tray, Result,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -374,7 +374,7 @@ pub(in crate::neural) fn examination_source(
     }
 }
 
-pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &DecisionV4) -> Result<()> {
+pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &DecisionV5) -> Result<()> {
     if snapshot.model.is_none() {
         return Ok(());
     }
@@ -1108,8 +1108,8 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
                      AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work
                        AND ended.seq>accepted.seq AND ended.seq<=e.seq
                        AND ((ended.actor=?3 AND ended.kind IN ('participation_left','invitation_response'))
-                         OR (ended.target=?3 AND ended.kind IN ('invitation','persona_retired'))
-                         OR ended.kind='activity_dissolved'))))))
+                        OR (ended.target=?3 AND ended.kind IN ('invitation','persona_retired'))
+                        OR ended.kind='activity_dissolved'))))))
                AND (
                  e.kind IN ('user_message','user_acceptance','requirements_amended','asset_feedback')
                  OR (e.kind='package_review' AND e.actor<>?3)

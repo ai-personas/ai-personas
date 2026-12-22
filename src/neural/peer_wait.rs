@@ -331,6 +331,8 @@ fn is_unconditional_external_wait_event(kind: &str) -> bool {
             | "activity_reopened"
             | "human_request_progress"
             | "human_role_changed"
+            | "delegated_consultation"
+            | "delegated_task_completed"
             | "tool_result"
             | "uncertain_effect"
             | "recovered_invocation"
@@ -957,7 +959,16 @@ pub(super) fn validate_with_ops_at(
             &snapshot.actor,
             on_events,
             &mut cycle_cache,
-        )?;
+        )?
+        || operations.iter().any(|op| op.tool == "workcell.dispatch")
+        || db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM delegated_tasks WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation'))",
+                rusqlite::params![snapshot.work, snapshot.actor],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
 
     let mut cached_hp_arrival: Option<bool> = None;
     let mut cached_events_arrival: Option<bool> = None;

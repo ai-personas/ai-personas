@@ -9,9 +9,9 @@ use std::sync::OnceLock;
 /// `version -> invocation -> work -> operations -> maintenance -> next_model -> next_context -> continuation -> reply -> reply_to`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DecisionV4 {
-    /// Must be 4 (ModelPackage uses version 1).
-    #[schemars(range(min = 4, max = 4))]
+pub struct DecisionV5 {
+    /// Must be 5 (ModelPackage uses version 1).
+    #[schemars(range(min = 5, max = 5))]
     pub version: u8,
     /// Copy the current snapshot's top-level invocation.
     pub invocation: String,
@@ -30,9 +30,9 @@ pub struct DecisionV4 {
     pub reply_to: Option<String>,
 }
 
-/// Canonical prompt/cloud DecisionV4 schema.
+/// Canonical prompt/cloud DecisionV5 schema.
 pub(super) fn decision_schema(active: bool) -> super::Result<Value> {
-    let mut schema = serde_json::to_value(schemars::schema_for!(DecisionV4))?;
+    let mut schema = serde_json::to_value(schemars::schema_for!(DecisionV5))?;
     if let Some(obj) = schema.as_object_mut() {
         obj.remove("$schema");
         obj.remove("title");
@@ -440,6 +440,52 @@ fn apply_hot_tool_regex_constraints(name: &str, inp: &mut Value) {
         "web.browse" | "web.fetch" => {
             set_string_pattern(inp, "url", STATIC_HTTP_URL_PATTERN);
         }
+        "workcell.dispatch" => {
+            if let Some(props) = inp.get_mut("properties") {
+                if let Some(p) = props.get_mut("surface") {
+                    *p = json!({
+                        "type": "string",
+                        "enum": [
+                            "gemini_web_tasks",
+                            "gemini_web_chat",
+                            "antigravity",
+                            "codex",
+                            "claude",
+                            "browser_envelope"
+                        ]
+                    });
+                }
+                if let Some(p) = props.get_mut("mode") {
+                    *p = json!({
+                        "anyOf": [
+                            {"type": "null"},
+                            {"type": "string", "enum": ["task", "planning", "chat"]}
+                        ]
+                    });
+                }
+                if let Some(p) = props.get_mut("model") {
+                    *p = json!({
+                        "anyOf": [
+                            {"type": "null"},
+                            {"type": "string", "pattern": "^[A-Za-z0-9._:/-]{1,96}$"}
+                        ]
+                    });
+                }
+            }
+            set_nullable_string_pattern(inp, "parent_task_id", "^wc_[0-9a-f]{8,32}$");
+            set_string_min_length(inp, "brief", 1);
+        }
+        "workcell.answer_consultation" => {
+            set_string_pattern(inp, "consultation_id", "^cons_[0-9a-f]{8,32}$");
+            set_string_min_length(inp, "reply", 1);
+        }
+        "workcell.cancel" => {
+            set_string_pattern(inp, "task_id", "^wc_[0-9a-f]{8,32}$");
+            set_string_min_length(inp, "reason", 1);
+        }
+        "workcell.status" => {
+            set_nullable_string_pattern(inp, "task_id", "^wc_[0-9a-f]{8,32}$");
+        }
         _ => {}
     }
 }
@@ -560,6 +606,10 @@ const ACTIVE_HOT_TYPED_TOOLS: &[&str] = &[
     "web.fetch",
     "tools.search",
     "tools.describe",
+    "workcell.dispatch",
+    "workcell.answer_consultation",
+    "workcell.cancel",
+    "workcell.status",
 ];
 
 /// Compact social/fellowship typed tool subset for Evening Tea (`ACTIVE_SOCIAL_SCHEMA`),
@@ -632,6 +682,7 @@ pub(super) const RECOVERY_ACCEPTED_TYPED_TOOLS: &[&str] = &[
     "asset.find",
     "workspace.list",
     "workspace.open",
+    "workcell.answer_consultation",
 ];
 
 /// Lean 3-tool subset for unaccepted context recovery turns (`RECOVERY_UNACCEPTED_SCHEMA`).
@@ -659,7 +710,7 @@ static ACTIVE_SOCIAL_SCHEMA: OnceLock<Value> = OnceLock::new();
 static RECOVERY_UNACCEPTED_SCHEMA: OnceLock<Value> = OnceLock::new();
 static RECOVERY_ACCEPTED_SCHEMA: OnceLock<Value> = OnceLock::new();
 
-/// Return one of the 100%-static `OnceLock`-cached DecisionV4 wire schemas for
+/// Return one of the 100%-static `OnceLock`-cached DecisionV5 wire schemas for
 /// `AccessMode::LocalLlm` / `AccessMode::ColabCli`, routing accepted Evening Tea
 /// social rooms to the compact `ACTIVE_SOCIAL_SCHEMA`.
 pub fn local_llm_decision_schema_for_mode(
@@ -674,7 +725,7 @@ pub fn local_llm_decision_schema_for_mode(
     local_llm_decision_schema(ctx)
 }
 
-/// Return one of 6 100%-static `OnceLock`-cached DecisionV4 wire schemas for
+/// Return one of 6 100%-static `OnceLock`-cached DecisionV5 wire schemas for
 /// `AccessMode::LocalLlm`:
 /// - `birth_init_schema` (`!ctx.active && !ctx.has_birth_candidate`)
 /// - `birth_adopt_schema` (`!ctx.active && ctx.has_birth_candidate`)
@@ -719,7 +770,7 @@ pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext) -> Value {
     }
 }
 
-/// Stamp the exact per-call `invocation` constant onto a DecisionV4 wire schema
+/// Stamp the exact per-call `invocation` constant onto a DecisionV5 wire schema
 /// (on root `properties.invocation` and any root `oneOf`/`anyOf` branches).
 /// Replaces the entire property object with `{"const": invocation}` (removing
 /// `"minLength"` / `"type"`) so `chat_completions::normalize_schema_for_cache`
@@ -955,7 +1006,10 @@ fn static_wait_continuation_schema(include_peer_waits: bool) -> Value {
         "on_events": {
             "type": "array",
             "maxItems": 6,
-            "items": {"type": "string", "minLength": 1}
+            "items": {
+                "type": "string",
+                "pattern": "^(user_message|peer_message|message|reply|room_update|coordination|delivery|result_delivery|package_review|result_review|outcome_changed|agreement_proposed|agreement_response|agreement|handoff_offered|handoff_resolved|responsibility_accepted|participation_left|tool_result|user_acceptance|requirements_amended|human_request_progress|asset_feedback|request_return|request_status|delegated_consultation|delegated_task_completed|delegated_task_progress|delegated_task_claimed|human_request:[A-Za-z0-9._-]+@[0-9]+|\\$[A-Za-z0-9._-]+)$"
+            }
         }
     });
     if include_peer_waits {
@@ -1099,7 +1153,7 @@ fn build_decision_envelope(
     defs: serde_json::Map<String, Value>,
 ) -> Value {
     let mut properties = serde_json::Map::new();
-    properties.insert("version".into(), json!({"const": 4}));
+    properties.insert("version".into(), json!({"const": 5}));
     properties.insert("invocation".into(), json!({"type": "string", "minLength": 1}));
     properties.insert("work".into(), work);
     properties.insert("operations".into(), operations);
@@ -1746,7 +1800,7 @@ fn build_recovery_schema(accepted: bool) -> Value {
 
 /// Preserve duplicate-key rejection and identify the failing decision field.
 /// Live adoption and recovery must interpret the same retained bytes identically.
-pub fn parse_decision(bytes: &[u8]) -> super::Result<DecisionV4> {
+pub fn parse_decision(bytes: &[u8]) -> super::Result<DecisionV5> {
     let value = crate::files::parse_json_unique(bytes)
         .map_err(|error| super::failure(format!("invalid JSON: {error:?}")))?;
     serde_path_to_error::deserialize(value).map_err(|error| {

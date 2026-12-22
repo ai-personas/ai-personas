@@ -117,7 +117,7 @@ impl CommandRunSummary {
     }
 }
 
-/// Grounded summary of an accepted `DecisionV4` turn (`invocations WHERE state='accepted'`).
+/// Grounded summary of an accepted `DecisionV5` turn (`invocations WHERE state='accepted'`).
 #[derive(Clone, Debug)]
 pub struct TurnResponseSummary {
     pub invocation_id: String,

@@ -1002,15 +1002,41 @@ impl<'a> Staged<'a> {
             // Linux provides atomic no-replace rename without a transient hard link.
             // Unsupported filesystems fail closed. Other Unix platforms use linkat.
             #[cfg(target_os = "linux")]
+            let mut used_linkat_fallback = false;
+            #[cfg(target_os = "linux")]
             // SAFETY: live descriptors and NUL-terminated single-component names.
-            let result = unsafe {
-                libc::renameat2(
-                    self.directory.as_raw_fd(),
-                    self.name.as_ptr(),
-                    self.directory.as_raw_fd(),
-                    target.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                )
+            let result = {
+                let r = unsafe {
+                    libc::renameat2(
+                        self.directory.as_raw_fd(),
+                        self.name.as_ptr(),
+                        self.directory.as_raw_fd(),
+                        target.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
+                if r != 0 {
+                    let err = io::Error::last_os_error();
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+                    ) {
+                        used_linkat_fallback = true;
+                        unsafe {
+                            libc::linkat(
+                                self.directory.as_raw_fd(),
+                                self.name.as_ptr(),
+                                self.directory.as_raw_fd(),
+                                target.as_ptr(),
+                                0,
+                            )
+                        }
+                    } else {
+                        r
+                    }
+                } else {
+                    r
+                }
             };
             #[cfg(not(target_os = "linux"))]
             // SAFETY: live descriptors and NUL-terminated single-component names.
@@ -1028,6 +1054,13 @@ impl<'a> Staged<'a> {
                     return Ok(false);
                 }
                 return Err(AuthError::Vault);
+            }
+            #[cfg(target_os = "linux")]
+            if used_linkat_fallback {
+                if unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) } != 0
+                {
+                    return Err(AuthError::CommitUncertain);
+                }
             }
             #[cfg(not(target_os = "linux"))]
             {

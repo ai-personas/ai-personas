@@ -108,7 +108,7 @@ fn inspect(path: &Path) -> Result<()> {
         db.query_row("SELECT value FROM metadata WHERE key='format'", [], |r| {
             r.get(0)
         })?;
-    if integrity != "ok" || format != "neural-runtime-v2" {
+    if integrity != "ok" || format != "neural-runtime-v3" {
         return Err(failure("Archive integrity or workspace format differs"));
     }
     let missing: bool = db.query_row(
@@ -505,7 +505,7 @@ pub fn backup_with_options(store: &Store, path: &Path, allow_secrets: bool) -> R
     Ok(json!({
         "archive": path.to_string_lossy(),
         "sha256": sha256,
-        "format": "neural-runtime-v2",
+        "format": "neural-runtime-v3",
         "execution_started": false,
         "export_border": &export_border,
         "included_in_archive": &export_border.included,
@@ -899,7 +899,7 @@ pub(super) fn restore(
             "archive_sha256": sha256,
             "operator": operator,
             "restored_at": super::now(),
-            "source_format": "neural-runtime-v2",
+            "source_format": "neural-runtime-v3",
             "execution_started": false,
             "rebuilt_asset_index_entries": summary.rebuilt_asset_index_entries,
             "reconciled_dispatched_invocations": summary.reconciled_dispatched_invocations,
@@ -942,7 +942,7 @@ pub(super) fn restore(
     let mut result = json!({
         "workspace": root.to_string_lossy(),
         "archive_sha256": sha256,
-        "format": "neural-runtime-v2",
+        "format": "neural-runtime-v3",
         "execution_started": false,
         "provider_files_and_shared_directory": "existing local configuration references",
         "source_activity_after_snapshot": "unknown",
