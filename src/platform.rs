@@ -407,6 +407,7 @@ pub fn executable_candidates(dir: &Path, name: &str) -> Vec<PathBuf> {
                 dir.join(format!("{name}.exe")),
                 dir.join(format!("{name}.cmd")),
                 dir.join(format!("{name}.bat")),
+                dir.join(format!("{name}.com")),
                 dir.join(name),
             ]
         }
