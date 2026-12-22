@@ -120,6 +120,8 @@ impl Filter {
                     | "requester_message"
                     | "requester_review"
                     | "request_reply"
+                    | "delegated_consultation"
+                    | "delegated_task_completed"
             ),
             Self::WithYou => {
                 recipient(event) == "user"
