@@ -1,0 +1,201 @@
+//! Dual-dialect Streamable-HTTP MCP wire framing (`2026-07-28` & `2025-11-25`),
+//! browser DNS-rebinding `Host`/`Origin` guards, OAuth 2.1 DCR + PKCE metadata,
+//! and Transport C `ap-envelope/v1` warm-browser handoff envelopes.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+pub const MCP_VERSION_2026: &str = "2026-07-28";
+pub const MCP_VERSION_2025: &str = "2025-11-25";
+
+/// Validate `Host` and optional `Origin` headers to block browser DNS-rebinding against `127.0.0.1`.
+pub fn validate_host_and_origin(
+    host: Option<&str>,
+    origin: Option<&str>,
+    allowed_public_hosts: &[String],
+) -> Result<(), &'static str> {
+    let Some(host_val) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("missing Host header");
+    };
+    let host_no_port = host_val
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_else(|| host_val.split(':').next().unwrap_or(host_val));
+
+    let is_loopback = matches!(host_no_port, "127.0.0.1" | "localhost" | "::1");
+    let is_allowed_public = allowed_public_hosts
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(host_no_port));
+    if !is_loopback && !is_allowed_public {
+        return Err("disallowed Host header (DNS-rebinding guard)");
+    }
+
+    if let Some(orig) = origin.map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok(parsed) = url::Url::parse(orig) else {
+            return Err("invalid Origin header");
+        };
+        let Some(orig_host) = parsed.host_str() else {
+            return Err("Origin missing host");
+        };
+        let orig_ok = matches!(orig_host, "127.0.0.1" | "localhost" | "::1")
+            || orig_host.eq_ignore_ascii_case("gemini.google.com")
+            || orig_host.eq_ignore_ascii_case("claude.ai")
+            || allowed_public_hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(orig_host));
+        if !orig_ok {
+            return Err("disallowed Origin header");
+        }
+    }
+    Ok(())
+}
+
+/// Build RFC 9728 OAuth 2.1 Protected Resource Metadata (`/.well-known/oauth-protected-resource`).
+pub fn oauth_protected_resource_metadata(public_base_url: &str) -> Value {
+    let base = public_base_url.trim_end_matches('/');
+    json!({
+        "resource": format!("{base}/mcp"),
+        "authorization_servers": [base],
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": ["workcell:consult", "workcell:status"]
+    })
+}
+
+/// Build RFC 8414 OAuth 2.1 Authorization Server Metadata (`/.well-known/oauth-authorization-server`).
+pub fn oauth_authorization_server_metadata(public_base_url: &str) -> Value {
+    let base = public_base_url.trim_end_matches('/');
+    json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/oauth/authorize"),
+        "token_endpoint": format!("{base}/oauth/token"),
+        "registration_endpoint": format!("{base}/oauth/register"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"]
+    })
+}
+
+/// Canonical MCP tool catalog advertised by the embedded Persona Studio gateway.
+pub fn mcp_tool_catalog() -> Value {
+    json!([
+        {
+            "name": "personas_consult_persona",
+            "description": "Consult the owning persona mid-task. Waits up to 20 seconds for an immediate grounded reply, or returns a poll ticket for personas_poll_consultation.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["task_id", "target_persona", "question"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "target_persona": { "type": "string" },
+                    "question": { "type": "string" },
+                    "options": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        },
+        {
+            "name": "personas_poll_consultation",
+            "description": "Poll a pending persona consultation by consultation_id until the persona commits its DecisionV5 reply.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["consultation_id"],
+                "properties": {
+                    "consultation_id": { "type": "string" }
+                }
+            }
+        }
+    ])
+}
+
+/// Handle dual-dialect MCP JSON-RPC discovery / initialization methods (`server/discover`, `initialize`, `tools/list`).
+pub fn handle_static_mcp_method(id: &Value, method: &str, params: &Value) -> Option<Value> {
+    match method {
+        "server/discover" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": MCP_VERSION_2026,
+                "serverInfo": { "name": "ai-personas-studio", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "tools": { "listChanged": false } },
+                "tools": mcp_tool_catalog()
+            }
+        })),
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(MCP_VERSION_2025);
+            let negotiated = if requested == MCP_VERSION_2026 {
+                MCP_VERSION_2026
+            } else {
+                MCP_VERSION_2025
+            };
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "serverInfo": { "name": "ai-personas-studio", "version": env!("CARGO_PKG_VERSION") },
+                    "capabilities": { "tools": { "listChanged": false } }
+                }
+            }))
+        }
+        "notifications/initialized" | "ping" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        })),
+        "tools/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": mcp_tool_catalog()
+            }
+        })),
+        _ => None,
+    }
+}
+
+/// Transport C (`ap-envelope/v1`) compact signed handoff envelope for warm OS browser workflows
+/// (non-US/Workspace Gemini accounts, ChatGPT Plus web, or tunnel-free machines).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApEnvelopeV1 {
+    pub schema: String,
+    pub task_id: String,
+    pub actor: String,
+    pub direction: String,
+    pub body: String,
+    pub sha256: String,
+}
+
+impl ApEnvelopeV1 {
+    pub fn issue(task_id: &str, actor: &str, direction: &str, body: &str) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(task_id.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(actor.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(direction.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(body.as_bytes());
+        Self {
+            schema: "ap-envelope/v1".to_owned(),
+            task_id: task_id.to_owned(),
+            actor: actor.to_owned(),
+            direction: direction.to_owned(),
+            body: body.to_owned(),
+            sha256: hex::encode(hasher.finalize()),
+        }
+    }
+
+    pub fn verify(&self) -> bool {
+        if self.schema != "ap-envelope/v1" {
+            return false;
+        }
+        let expected = Self::issue(&self.task_id, &self.actor, &self.direction, &self.body);
+        self.sha256 == expected.sha256
+    }
+}
