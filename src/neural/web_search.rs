@@ -209,9 +209,12 @@ fn allowed_worker_env_key(key: &str, profile: WorkerEnvProfile) -> bool {
             | "TMP"
             | "HTTP_PROXY"
             | "HTTPS_PROXY"
+            | "ALL_PROXY"
             | "NO_PROXY"
             | "SSL_CERT_FILE"
             | "SSL_CERT_DIR"
+            | "REQUESTS_CA_BUNDLE"
+            | "CURL_CA_BUNDLE"
             | "SYSTEMROOT"
             | "WINDIR"
             | "PROGRAMFILES"
@@ -234,7 +237,10 @@ fn allowed_worker_env_key(key: &str, profile: WorkerEnvProfile) -> bool {
         ),
         WorkerEnvProfile::WebBrowse => matches!(
             upper.as_str(),
-            "PLAYWRIGHT_BROWSERS_PATH" | "PERSONAS_CHROME_NO_SANDBOX" | "PERSONAS_BROWSER_PATH"
+            "PLAYWRIGHT_BROWSERS_PATH"
+                | "PERSONAS_CHROME_NO_SANDBOX"
+                | "PERSONAS_BROWSER_PATH"
+                | "PERSONAS_IGNORE_HTTPS_ERRORS"
         ),
     }
 }
