@@ -428,6 +428,8 @@ pub struct App {
     colab_launch_prior_started_unix: Option<u64>,
     colab_sync_last_checked: Option<Instant>,
     colab_sync_in_flight: bool,
+    pub(in crate::desktop::neural) fabric: crate::desktop::fabric::StudioFabricState,
+    auto_bind_attempted: bool,
     last_synced_colab_session: Option<(u64, String, String)>,
     last_synced_colab_started_unix: Option<u64>,
     last_synced_colab_endpoint_id: Option<String>,
@@ -623,6 +625,17 @@ impl App {
             colab_launch_prior_started_unix: None,
             colab_sync_last_checked: None,
             colab_sync_in_flight: false,
+            fabric: {
+                let mut f = crate::desktop::fabric::StudioFabricState::default();
+                f.set_workspace_root(root.clone());
+                if let Ok(ep) = ai_personas::neural::mcp_gateway::ensure_workspace_mcp_gateway(&root) {
+                    f.set_mcp_gateway(ep.port, ep.lease_token);
+                    f.set_mcp_gateway_live(true);
+                }
+                f.refresh_async();
+                f
+            },
+            auto_bind_attempted: false,
             last_synced_colab_session: None,
             last_synced_colab_started_unix: None,
             last_synced_colab_endpoint_id: None,
@@ -2021,6 +2034,7 @@ impl App {
             any_snapshot_applied: bool,
         }
 
+        let cursor_before = self.cursor;
         let records_gen_before = self.stage.model.records_generation;
         let mut pending = PendingStatus::default();
         let mut nudge_workers = false;
@@ -2102,6 +2116,11 @@ impl App {
             if pending.any_snapshot_applied {
                 pending.any_snapshot_applied = false;
                 app.finalize_snapshot_selection();
+                if app.cursor != cursor_before
+                    || app.stage.model.records_generation != records_gen_before
+                {
+                    app.fabric.refresh_workcell_async();
+                }
             }
         };
 
@@ -2137,6 +2156,13 @@ impl App {
                                         .older_events
                                         .push(std::mem::take(&mut snapshot.older_events));
                                 }
+                                let has_live_workcell_wake = !snapshot.is_backfill_only
+                                    && snapshot.events.iter().any(|ev| {
+                                        matches!(
+                                            ev.get("kind").and_then(Value::as_str),
+                                            Some("delegated_consultation" | "delegated_task_completed")
+                                        )
+                                    });
                                 if !snapshot.events.is_empty() {
                                     pending
                                         .newer_events
@@ -2149,6 +2175,21 @@ impl App {
                                 }
                                 self.apply_snapshot_state(snapshot);
                                 pending.any_snapshot_applied = true;
+                                if has_live_workcell_wake {
+                                    let global_paused = self.records("controls").iter().any(|c| {
+                                        c["state"] != "running"
+                                            && matches!(s(c, "scope"), "global" | "admission")
+                                    });
+                                    if !self.closing
+                                        && !global_paused
+                                        && !self.running
+                                        && !self.runner_observed()
+                                        && !self.busy
+                                    {
+                                        self.spawn_follow(ctx, None);
+                                        self.notice = "Delegated workcell event arrived — workspace runner started.".into();
+                                    }
+                                }
                             }
                             pending.streams = Some(fresh.streams);
                         }
@@ -2829,6 +2870,36 @@ impl eframe::App for App {
         self.drain(ctx);
         self.poll(ctx);
         self.poll_colab_boot_and_sync(ctx);
+        if self.fabric.poll() {
+            ctx.request_repaint();
+        }
+        if !self.auto_bind_attempted
+            && !self.snapshot.status.is_null()
+            && !self.running
+            && !self.runner_observed()
+            && !self.busy
+        {
+            let has_active_wire = self.records("personas").iter().any(|p| {
+                let mode = p["body"]["provider"]["mode"].as_str().unwrap_or("").trim();
+                let model = p["body"]["provider"]["model"].as_str().unwrap_or("").trim();
+                !mode.is_empty()
+                    && !model.is_empty()
+                    && !model.eq_ignore_ascii_case("unconfigured")
+                    && !model.starts_with('<')
+            });
+            self.auto_bind_attempted = true;
+            if !has_active_wire {
+                let root = self.root.clone();
+                let ctx_c = ctx.clone();
+                std::thread::spawn(move || {
+                    if let Ok(Some(_)) =
+                        ai_personas::neural::auto_bind_logged_in_subscription(&root)
+                    {
+                        ctx_c.request_repaint();
+                    }
+                });
+            }
+        }
         if DeferredWorker::is_live(&self.delta_service) {
             self.delta_service.begin_frame();
             self.delta_service.poll_results();
