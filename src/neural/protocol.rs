@@ -9,9 +9,9 @@ use std::sync::OnceLock;
 /// `version -> invocation -> work -> operations -> maintenance -> next_model -> next_context -> continuation -> reply -> reply_to`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DecisionV4 {
-    /// Must be 4 (ModelPackage uses version 1).
-    #[schemars(range(min = 4, max = 4))]
+pub struct DecisionV5 {
+    /// Must be 5 (ModelPackage uses version 1).
+    #[schemars(range(min = 5, max = 5))]
     pub version: u8,
     /// Copy the current snapshot's top-level invocation.
     pub invocation: String,
@@ -30,9 +30,9 @@ pub struct DecisionV4 {
     pub reply_to: Option<String>,
 }
 
-/// Canonical prompt/cloud DecisionV4 schema.
+/// Canonical prompt/cloud DecisionV5 schema.
 pub(super) fn decision_schema(active: bool) -> super::Result<Value> {
-    let mut schema = serde_json::to_value(schemars::schema_for!(DecisionV4))?;
+    let mut schema = serde_json::to_value(schemars::schema_for!(DecisionV5))?;
     if let Some(obj) = schema.as_object_mut() {
         obj.remove("$schema");
         obj.remove("title");
@@ -659,7 +659,7 @@ static ACTIVE_SOCIAL_SCHEMA: OnceLock<Value> = OnceLock::new();
 static RECOVERY_UNACCEPTED_SCHEMA: OnceLock<Value> = OnceLock::new();
 static RECOVERY_ACCEPTED_SCHEMA: OnceLock<Value> = OnceLock::new();
 
-/// Return one of the 100%-static `OnceLock`-cached DecisionV4 wire schemas for
+/// Return one of the 100%-static `OnceLock`-cached DecisionV5 wire schemas for
 /// `AccessMode::LocalLlm` / `AccessMode::ColabCli`, routing accepted Evening Tea
 /// social rooms to the compact `ACTIVE_SOCIAL_SCHEMA`.
 pub fn local_llm_decision_schema_for_mode(
@@ -674,7 +674,7 @@ pub fn local_llm_decision_schema_for_mode(
     local_llm_decision_schema(ctx)
 }
 
-/// Return one of 6 100%-static `OnceLock`-cached DecisionV4 wire schemas for
+/// Return one of 6 100%-static `OnceLock`-cached DecisionV5 wire schemas for
 /// `AccessMode::LocalLlm`:
 /// - `birth_init_schema` (`!ctx.active && !ctx.has_birth_candidate`)
 /// - `birth_adopt_schema` (`!ctx.active && ctx.has_birth_candidate`)
@@ -719,7 +719,7 @@ pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext) -> Value {
     }
 }
 
-/// Stamp the exact per-call `invocation` constant onto a DecisionV4 wire schema
+/// Stamp the exact per-call `invocation` constant onto a DecisionV5 wire schema
 /// (on root `properties.invocation` and any root `oneOf`/`anyOf` branches).
 /// Replaces the entire property object with `{"const": invocation}` (removing
 /// `"minLength"` / `"type"`) so `chat_completions::normalize_schema_for_cache`
@@ -1099,7 +1099,7 @@ fn build_decision_envelope(
     defs: serde_json::Map<String, Value>,
 ) -> Value {
     let mut properties = serde_json::Map::new();
-    properties.insert("version".into(), json!({"const": 4}));
+    properties.insert("version".into(), json!({"const": 5}));
     properties.insert("invocation".into(), json!({"type": "string", "minLength": 1}));
     properties.insert("work".into(), work);
     properties.insert("operations".into(), operations);
@@ -1746,7 +1746,7 @@ fn build_recovery_schema(accepted: bool) -> Value {
 
 /// Preserve duplicate-key rejection and identify the failing decision field.
 /// Live adoption and recovery must interpret the same retained bytes identically.
-pub fn parse_decision(bytes: &[u8]) -> super::Result<DecisionV4> {
+pub fn parse_decision(bytes: &[u8]) -> super::Result<DecisionV5> {
     let value = crate::files::parse_json_unique(bytes)
         .map_err(|error| super::failure(format!("invalid JSON: {error:?}")))?;
     serde_path_to_error::deserialize(value).map_err(|error| {
