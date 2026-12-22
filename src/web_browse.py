@@ -1130,15 +1130,97 @@ def with_sandbox_fallback_args(args):
     out = list(args)
     if "--no-sandbox" not in out:
         out.append("--no-sandbox")
+    if "--disable-setuid-sandbox" not in out:
+        out.append("--disable-setuid-sandbox")
     if "--disable-dev-shm-usage" not in out:
         out.append("--disable-dev-shm-usage")
     return out
 
 
+def _is_container_or_restricted_sandbox():
+    try:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            return True
+    except Exception:
+        pass
+    if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+        return True
+    for proc_flag, blocked_val in (
+        ("/proc/sys/kernel/unprivileged_userns_clone", "0"),
+        ("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "1"),
+    ):
+        try:
+            with open(proc_flag, "r", encoding="utf-8") as fh:
+                if fh.read(16).strip() == blocked_val:
+                    return True
+        except Exception:
+            pass
+    try:
+        with open("/proc/1/cgroup", "r", encoding="utf-8", errors="ignore") as fh:
+            cg = fh.read(4096).lower()
+            if any(
+                tok in cg
+                for tok in (
+                    "docker",
+                    "kubepods",
+                    "containerd",
+                    "runc",
+                    "crio",
+                    "podman",
+                    "lxc",
+                    "sandbox",
+                    "workload.slice",
+                )
+            ):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _env_ca_bundle_file():
+    for var in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
+        val = (os.environ.get(var) or "").strip()
+        if val and os.path.isfile(val):
+            return val
+    return None
+
+
+def _env_ssl_context():
+    cafile = _env_ca_bundle_file()
+    if cafile:
+        try:
+            return ssl.create_default_context(cafile=cafile)
+        except Exception:
+            pass
+    return ssl.create_default_context()
+
+
 def chrome_sandbox_args():
-    if os.environ.get("PERSONAS_CHROME_NO_SANDBOX") == "1":
-        return ["--no-sandbox"]
+    explicit = (os.environ.get("PERSONAS_CHROME_NO_SANDBOX") or "").strip()
+    if explicit == "0":
+        return []
+    if explicit == "1" or _is_container_or_restricted_sandbox():
+        return ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
     return []
+
+
+def _env_playwright_proxy():
+    server = ""
+    for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            server = val
+            break
+    if not server:
+        return None
+    if "://" not in server:
+        server = "http://" + server
+    proxy_cfg = {"server": server}
+    bypass = (os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "").strip()
+    if bypass:
+        proxy_cfg["bypass"] = bypass
+    return proxy_cfg
 
 
 def find_system_browser():
@@ -1608,7 +1690,7 @@ class _PinnedHTTPHandler(urllib.request.HTTPHandler):
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
     def __init__(self, pinned_host, pinned_ips, context=None):
-        super().__init__(context=context or ssl.create_default_context())
+        super().__init__(context=context or _env_ssl_context())
         self._pinned_host = pinned_host
         self._pinned_ips = tuple(pinned_ips)
 
@@ -1996,6 +2078,16 @@ def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, dead
         "locale": "en-US",
         "service_workers": "block",  # Per Playwright docs: prevents SW bypassing context.route() SSRF guard
     }
+    ignore_https_env = (os.environ.get("PERSONAS_IGNORE_HTTPS_ERRORS") or "").strip()
+    if ignore_https_env == "1" or (
+        ignore_https_env != "0"
+        and _is_container_or_restricted_sandbox()
+        and _env_ca_bundle_file() is not None
+    ):
+        context_kwargs["ignore_https_errors"] = True
+    pw_proxy = _env_playwright_proxy()
+    if pw_proxy:
+        context_kwargs["proxy"] = pw_proxy
     try:
         context = browser.new_context(**context_kwargs)
     except TypeError:
