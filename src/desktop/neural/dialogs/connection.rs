@@ -1111,7 +1111,10 @@ impl Form {
                 Some(Choice::Codex)
             }
             WorkspaceRouteKind::Uniform(
-                AccessMode::AnthropicApiKey | AccessMode::OpenCodeApiKey,
+                AccessMode::AnthropicApiKey
+                    | AccessMode::OpenCodeApiKey
+                    | AccessMode::GeminiApiKey
+                    | AccessMode::RemoteEndpoint,
             )
             | WorkspaceRouteKind::Mixed
             | WorkspaceRouteKind::Unknown
