@@ -18,9 +18,8 @@ fn provider_http_client() -> Result<&'static reqwest::Client> {
     if let Some(client) = PROVIDER_HTTP_CLIENT.get() {
         return Ok(client);
     }
-    let client = reqwest::Client::builder()
+    let client = ai_personas::http_fetch::client_builder_for_remote_https(reqwest::Client::builder())
         .https_only(true)
-        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()

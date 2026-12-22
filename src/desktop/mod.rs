@@ -84,13 +84,12 @@ pub fn run() -> eframe::Result {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Persona Studio")
-        .with_icon(
-            eframe::icon_data::from_png_bytes(include_bytes!("art/studio-mark.png"))
-                .expect("embedded Studio icon"),
-        )
         .with_inner_size(inherited_inner_size.unwrap_or([1440.0_f32, 900.0_f32]))
         .with_min_inner_size([780.0_f32, 560.0_f32])
         .with_app_id("org.ai-personas.desktop");
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("art/studio-mark.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     if inherited_maximized {
         viewport = viewport.with_maximized(true);
     }

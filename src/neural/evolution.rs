@@ -77,24 +77,34 @@ impl Drop for EvolutionWorktree {
 /// Online consistent snapshot of an active WAL `neural.sqlite` database using
 /// `rusqlite::backup::Backup` followed by `PRAGMA quick_check`. Never uses `fs::copy`.
 pub fn snapshot_wal_database(src_db_path: &Path, dst_db_path: &Path) -> Result<(), String> {
-    let src = Connection::open_with_flags(src_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("open source WAL db failed: {e}"))?;
-    let mut dst = Connection::open(dst_db_path)
-        .map_err(|e| format!("open destination shadow db failed: {e}"))?;
-    {
-        let backup = Backup::new(&src, &mut dst)
-            .map_err(|e| format!("rusqlite Backup::new failed: {e}"))?;
-        backup
-            .step(-1)
-            .map_err(|e| format!("rusqlite Backup::step(-1) failed: {e}"))?;
+    let result = (|| -> Result<(), String> {
+        let src = Connection::open_with_flags(src_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("open source WAL db failed: {e}"))?;
+        let _ = src.busy_timeout(std::time::Duration::from_secs(10));
+        let mut dst = Connection::open(dst_db_path)
+            .map_err(|e| format!("open destination shadow db failed: {e}"))?;
+        let _ = dst.busy_timeout(std::time::Duration::from_secs(10));
+        {
+            let backup = Backup::new(&src, &mut dst)
+                .map_err(|e| format!("rusqlite Backup::new failed: {e}"))?;
+            backup
+                .step(-1)
+                .map_err(|e| format!("rusqlite Backup::step(-1) failed: {e}"))?;
+        }
+        let check: String = dst
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(|e| format!("shadow db PRAGMA quick_check failed: {e}"))?;
+        if check != "ok" {
+            return Err(format!("shadow db integrity check failed: {check}"));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(dst_db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", dst_db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", dst_db_path.display()));
     }
-    let check: String = dst
-        .query_row("PRAGMA quick_check", [], |r| r.get(0))
-        .map_err(|e| format!("shadow db PRAGMA quick_check failed: {e}"))?;
-    if check != "ok" {
-        return Err(format!("shadow db integrity check failed: {check}"));
-    }
-    Ok(())
+    result
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -110,7 +120,15 @@ pub struct ForgeVerifyReport {
 /// Deterministic `ai-personas forge-verify --shadow-db <path>` verification gate.
 pub fn forge_verify_shadow_db(shadow_db_path: &Path) -> Result<ForgeVerifyReport, String> {
     let db = Connection::open_with_flags(shadow_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .or_else(|_| {
+            let uri = format!("file:{}?immutable=1", shadow_db_path.display());
+            Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            )
+        })
         .map_err(|e| format!("failed to open shadow db {}: {e}", shadow_db_path.display()))?;
+    let _ = db.busy_timeout(std::time::Duration::from_secs(5));
     let quick_check: String = db
         .query_row("PRAGMA quick_check", [], |r| r.get(0))
         .map_err(|e| format!("PRAGMA quick_check failed: {e}"))?;
@@ -166,6 +184,7 @@ pub fn forge_verify_shadow_db(shadow_db_path: &Path) -> Result<ForgeVerifyReport
         )
         .map_err(|e| format!("active invocations query failed: {e}"))?;
 
+    // Verify DecisionV5 schema generation succeeds deterministically.
     let schema = protocol::decision_schema(true).map_err(|e| e.to_string())?;
     let decision_v5_schema_ok = schema
         .pointer("/properties/version")
@@ -266,4 +285,122 @@ pub fn rollback_binary(current_bin: &Path) -> Result<(), String> {
     std::fs::rename(&prev_bin, current_bin)
         .map_err(|e| format!("failed to restore previous binary: {e}"))?;
     Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CanaryVerifyReport {
+    pub forge: ForgeVerifyReport,
+    pub feature_contract_digest: String,
+    pub input_axes: usize,
+    pub output_axes: usize,
+    pub appraisal_eval_ok: bool,
+    pub model_numerical_digest: String,
+    pub bootstrap_phase: crate::neural::bootstrap::BootstrapPhase,
+    pub ephemeral_mcp_port: u16,
+    pub require_awake: bool,
+}
+
+struct TempShadowDirGuard(PathBuf);
+impl Drop for TempShadowDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn verify_numerical_appraisal_continuity() -> Result<(String, usize, usize, String), String> {
+    use crate::persona_model::{Appraisal, FeatureContract, FeatureValue, ModelPackage, Parameter, Tensor};
+    let contract = FeatureContract::standard();
+    contract.validate()?;
+    let inputs = contract.inputs.len();
+    let outputs = contract.outputs.len();
+    if inputs != 18 || outputs != 12 {
+        return Err(format!("expected 18->12 FeatureContract, got {inputs}->{outputs}"));
+    }
+    let contract_digest = contract.digest()?;
+    let model = ModelPackage {
+        version: 1,
+        persona: "canary-sentinel".to_owned(),
+        contract: contract_digest.clone(),
+        predecessor: None,
+        hidden_units: 1,
+        parameters: vec![Parameter {
+            tensor: Tensor::Direct,
+            row: 0,
+            column: 0,
+            value: 0.5,
+        }],
+        intent: "deterministic canary appraisal continuity check".to_owned(),
+        evidence: vec![],
+    };
+    let mut features = BTreeMap::new();
+    if let Some(first_axis) = contract.inputs.first() {
+        features.insert(
+            first_axis.id.clone(),
+            FeatureValue {
+                value: Some(0.5),
+                evidence: vec!["canary:check:1".to_owned()],
+                interpretation: "deterministic canary input".to_owned(),
+            },
+        );
+    }
+    let eval = model.evaluate(
+        &contract,
+        &Appraisal {
+            features,
+            reconsideration: None,
+        },
+    )?;
+    if eval.outputs.len() != outputs {
+        return Err("canary evaluation output dimension mismatch".to_owned());
+    }
+    let numerical_digest = model.numerical_digest(&contract)?;
+    Ok((contract_digest, inputs, outputs, numerical_digest))
+}
+
+/// Full self-recursive canary verification (`ai-personas canary-verify --sqlite <path> [--require-awake]`):
+/// 1. Online WAL snapshot via `rusqlite::backup::Backup` + `PRAGMA quick_check`.
+/// 2. `neural-runtime-v3` + `DecisionV5` schema + 18-to-12 `FeatureContract` numerical appraisal continuity.
+/// 3. Ephemeral 5-phase `PersonaBootstrapFsm` boot on port `0` confirming `PersonaAwake`.
+pub async fn canary_verify_shadow_db_async(
+    sqlite_path: &Path,
+    require_awake: bool,
+) -> Result<CanaryVerifyReport, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let shadow_dir = std::env::temp_dir().join(format!("ai-personas-canary-{stamp}"));
+    std::fs::create_dir_all(&shadow_dir)
+        .map_err(|e| format!("failed to create canary temp dir: {e}"))?;
+    let _guard = TempShadowDirGuard(shadow_dir.clone());
+    let shadow_db = shadow_dir.join("neural.sqlite");
+
+    snapshot_wal_database(sqlite_path, &shadow_db)?;
+    let forge = forge_verify_shadow_db(&shadow_db)?;
+    let (feature_contract_digest, input_axes, output_axes, model_numerical_digest) =
+        verify_numerical_appraisal_continuity()?;
+
+    let mut cfg = crate::neural::bootstrap::AtomicBootstrapConfig::for_workspace(&shadow_dir, 0);
+    cfg.probe_timeout_ms = 150;
+    cfg.probe_workcells = false;
+    let runtime = crate::neural::bootstrap::PersonaBootstrapFsm::new(cfg).run().await?;
+    let phase = runtime.report.phase;
+    let port = runtime.gateway.port();
+    runtime.gateway.shutdown();
+
+    if require_awake && phase != crate::neural::bootstrap::BootstrapPhase::PersonaAwake {
+        return Err(format!("canary bootstrap did not reach PersonaAwake: {phase:?}"));
+    }
+
+    Ok(CanaryVerifyReport {
+        forge,
+        feature_contract_digest,
+        input_axes,
+        output_axes,
+        appraisal_eval_ok: true,
+        model_numerical_digest,
+        bootstrap_phase: phase,
+        ephemeral_mcp_port: port,
+        require_awake,
+    })
 }

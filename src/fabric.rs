@@ -208,6 +208,119 @@ impl PoolSurfaceKind {
             _ => None,
         }
     }
+
+    /// Deterministic privacy classification derived from the vendor surface kind.
+    pub fn privacy_tier(self) -> PrivacyTier {
+        match self {
+            Self::GeminiWebTasks
+            | Self::Antigravity
+            | Self::ClaudeSubscription
+            | Self::ChatgptCodexResponses => PrivacyTier::ConsumerPlan,
+            Self::GeminiApiCredits
+            | Self::PlatformApi
+            | Self::AnthropicApiKey
+            | Self::OpenRouterApi => PrivacyTier::PaidApiZeroRetention,
+            Self::LocalLlm | Self::ColabCu | Self::RemoteEndpoint => PrivacyTier::SelfHostedPrivate,
+        }
+    }
+}
+
+/// Data-retention and privacy tier for a quota pool surface or declarative manifest.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyTier {
+    ConsumerPlan,
+    PaidApiZeroRetention,
+    SelfHostedPrivate,
+}
+
+impl PrivacyTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ConsumerPlan => "consumer_plan",
+            Self::PaidApiZeroRetention => "paid_api_zero_retention",
+            Self::SelfHostedPrivate => "self_hosted_private",
+        }
+    }
+
+    pub fn is_confidential_safe(self) -> bool {
+        !matches!(self, Self::ConsumerPlan)
+    }
+
+    pub fn from_surface_slug(surface: &str) -> Option<Self> {
+        PoolSurfaceKind::from_slug(surface).map(PoolSurfaceKind::privacy_tier)
+    }
+}
+
+impl FromStr for PrivacyTier {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "consumer_plan" | "consumerplan" => Ok(Self::ConsumerPlan),
+            "paid_api_zero_retention" | "paidapizeroretention" => Ok(Self::PaidApiZeroRetention),
+            "self_hosted_private" | "selfhostedprivate" => Ok(Self::SelfHostedPrivate),
+            other => Err(format!(
+                "invalid privacy_tier '{other}': expected consumer_plan, paid_api_zero_retention, or self_hosted_private"
+            )),
+        }
+    }
+}
+
+/// Workload modality and tool capability requirement for elastic organ selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModalityAndToolNeed {
+    FastPersonaAppraisal,
+    DeepFrontierReasoning,
+    RepoAgenticExecution,
+    CloudBrowserAndCanvas,
+    PrivateConfidential,
+}
+
+/// Request envelope for the Multi-Bucket Elastic Organ & Privacy Router.
+#[derive(Clone, Debug)]
+pub struct OrganRoutingRequest {
+    pub needs: Vec<ModalityAndToolNeed>,
+    pub confidential_workspace: bool,
+    pub require_direct_wire: bool,
+    pub require_structured_schema: bool,
+    pub min_context_tokens: u64,
+    pub min_headroom: f64,
+    pub max_queue_depth: Option<u32>,
+    pub allow_expired_cooldown: bool,
+}
+
+impl Default for OrganRoutingRequest {
+    fn default() -> Self {
+        Self {
+            needs: Vec::new(),
+            confidential_workspace: false,
+            require_direct_wire: false,
+            require_structured_schema: false,
+            min_context_tokens: 0,
+            min_headroom: 0.01,
+            max_queue_depth: None,
+            allow_expired_cooldown: true,
+        }
+    }
+}
+
+impl OrganRoutingRequest {
+    pub fn is_confidential(&self) -> bool {
+        self.confidential_workspace
+            || self.needs.contains(&ModalityAndToolNeed::PrivateConfidential)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ScoredOrgan {
+    pub pool_id: QuotaPoolId,
+    pub surface: Option<PoolSurfaceKind>,
+    pub privacy_tier: Option<PrivacyTier>,
+    pub role: ConstitutionalRole,
+    pub utility: f64,
 }
 
 /// Strictly separates bridge disconnects (502) from 429 rate limits and window exhaustion.
@@ -439,11 +552,14 @@ pub fn rank_pools(
                 if req.require_structured_schema
                     && matches!(cap.structured_output_mode, StructuredOutputMode::JsonObjectOnly)
                 {
+                    // Still allowed as fallback if no native schema candidate exists,
+                    // unless strictly gated; we penalize slightly rather than deadlocking unknown models.
                     true
                 } else {
                     true
                 }
             } else {
+                // Missing observations do not gate inference.
                 true
             }
         })
@@ -709,17 +825,36 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Default machine-wide fabric registry path: `~/.local/share/ai-personas/fabric.sqlite`.
+/// Default machine-wide fabric registry path: `~/.local/share/ai-personas/fabric.sqlite`
+/// (with `AI_PERSONAS_FABRIC_DB`, `XDG_DATA_HOME`, `LOCALAPPDATA` on Windows, `platform::home_dir()`, and `temp_dir()` fallbacks).
 pub fn default_fabric_registry_path() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("AI_PERSONAS_FABRIC_DB") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("ai-personas/fabric.sqlite"));
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                return Some(p.join("ai-personas/fabric.sqlite"));
+            }
         }
     }
-    std::env::var_os("HOME")
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .map(|h| h.join(".local/share/ai-personas/fabric.sqlite"))
+        .filter(|p| p.is_absolute())
+    {
+        return Some(local_app_data.join("ai-personas/fabric.sqlite"));
+    }
+    if let Some(home) = crate::platform::home_dir() {
+        return Some(home.join(".local/share/ai-personas/fabric.sqlite"));
+    }
+    Some(std::env::temp_dir().join("ai-personas/fabric.sqlite"))
 }
 
 /// Machine-wide SQLite registry (`fabric.sqlite`) sharing enrolled subscriptions,
@@ -738,16 +873,21 @@ impl FabricRegistry {
 
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
+            crate::platform::create_private_dir_all(parent)
                 .map_err(|e| format!("failed to create fabric dir {}: {e}", parent.display()))?;
         }
         let db = Connection::open(path)
             .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         db.busy_timeout(std::time::Duration::from_secs(10))
             .map_err(|e| format!("busy_timeout failed: {e}"))?;
+        let _: Option<String> = db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).ok();
         db.execute_batch(
             "PRAGMA trusted_schema = OFF;
-             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS fabric_metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -993,5 +1133,678 @@ impl FabricRegistry {
             )
             .map_err(|e| format!("upsert_probed_capability failed: {e}"))?;
         Ok(())
+    }
+
+    /// Load declarative provider manifests from `dir` (or `default_declarative_manifests_dir()`)
+    /// and upsert them into `enrolled_pools` in `fabric.sqlite`.
+    pub fn sync_declarative_manifests(&self, dir: Option<&Path>) -> Result<usize, String> {
+        let manifests = load_declarative_manifests(dir)?;
+        let now = now_unix_secs();
+        for manifest in &manifests {
+            let pool = manifest.to_enrolled_pool(now);
+            self.upsert_pool(&pool)?;
+        }
+        Ok(manifests.len())
+    }
+}
+
+fn modality_affinity_multiplier(
+    surface: Option<PoolSurfaceKind>,
+    role: ConstitutionalRole,
+    cap: Option<&ProbedCapability>,
+    needs: &[ModalityAndToolNeed],
+    is_confidential: bool,
+) -> f64 {
+    let mut mult = 1.0;
+    for need in needs {
+        match need {
+            ModalityAndToolNeed::FastPersonaAppraisal => {
+                if role == ConstitutionalRole::DirectWire {
+                    mult *= 1.15;
+                }
+            }
+            ModalityAndToolNeed::DeepFrontierReasoning => {
+                if cap.is_some_and(|c| c.supports_thinking) {
+                    mult *= 1.25;
+                }
+                if matches!(
+                    surface,
+                    Some(
+                        PoolSurfaceKind::AnthropicApiKey
+                            | PoolSurfaceKind::GeminiApiCredits
+                            | PoolSurfaceKind::ClaudeSubscription
+                            | PoolSurfaceKind::OpenRouterApi
+                            | PoolSurfaceKind::ChatgptCodexResponses
+                    )
+                ) {
+                    mult *= 1.10;
+                }
+            }
+            ModalityAndToolNeed::RepoAgenticExecution => {
+                if matches!(
+                    surface,
+                    Some(
+                        PoolSurfaceKind::Antigravity
+                            | PoolSurfaceKind::ClaudeSubscription
+                            | PoolSurfaceKind::ChatgptCodexResponses
+                            | PoolSurfaceKind::AnthropicApiKey
+                            | PoolSurfaceKind::GeminiApiCredits
+                    )
+                ) {
+                    mult *= 1.20;
+                }
+            }
+            ModalityAndToolNeed::CloudBrowserAndCanvas => {
+                if matches!(
+                    surface,
+                    Some(PoolSurfaceKind::GeminiWebTasks | PoolSurfaceKind::Antigravity)
+                ) {
+                    mult *= 1.30;
+                } else {
+                    mult *= 0.85;
+                }
+            }
+            ModalityAndToolNeed::PrivateConfidential => {
+                if is_confidential
+                    && surface.map(PoolSurfaceKind::privacy_tier)
+                        == Some(PrivacyTier::SelfHostedPrivate)
+                {
+                    mult *= 1.05;
+                }
+            }
+        }
+    }
+    mult
+}
+
+/// Filter candidates by privacy tier, health/cooldown state, concurrency headroom, and
+/// modality/context gates, returning eligible pools ranked by descending utility.
+pub fn rank_pools_for_needs(
+    candidates: &[PoolCandidate],
+    req: &OrganRoutingRequest,
+    weights: UtilityWeights,
+    now_unix: u64,
+) -> Vec<ScoredOrgan> {
+    let is_confidential = req.is_confidential();
+    let min_headroom = req.min_headroom.clamp(0.0, 1.0);
+
+    let mut scored: Vec<ScoredOrgan> = candidates
+        .iter()
+        .filter(|c| c.pool.enabled)
+        .filter(|c| !req.require_direct_wire || c.pool.role == ConstitutionalRole::DirectWire)
+        .filter(|c| {
+            if req.allow_expired_cooldown {
+                c.window.health.is_routable_at(now_unix)
+            } else {
+                matches!(c.window.health, PoolHealthState::Healthy)
+            }
+        })
+        .filter(|c| c.window.headroom >= min_headroom)
+        .filter(|c| req.max_queue_depth.is_none_or(|max_q| c.window.queue_depth <= max_q))
+        .filter(|c| {
+            if !is_confidential {
+                return true;
+            }
+            let tier = PoolSurfaceKind::from_slug(&c.pool.surface)
+                .map(PoolSurfaceKind::privacy_tier);
+            matches!(
+                tier,
+                Some(PrivacyTier::PaidApiZeroRetention | PrivacyTier::SelfHostedPrivate)
+            ) && c.is_confidential_safe
+        })
+        .filter(|c| {
+            if req.min_context_tokens == 0 {
+                return true;
+            }
+            if let Some(cap) = &c.capability {
+                if let Some(ctx) = cap.context_window {
+                    return ctx >= req.min_context_tokens;
+                }
+            }
+            true
+        })
+        .map(|c| {
+            let surface = PoolSurfaceKind::from_slug(&c.pool.surface);
+            let privacy_tier = surface.map(PoolSurfaceKind::privacy_tier);
+            let mut u = compute_pool_utility(&c.window, weights);
+            u *= modality_affinity_multiplier(
+                surface,
+                c.pool.role,
+                c.capability.as_ref(),
+                &req.needs,
+                is_confidential,
+            );
+            if req.require_structured_schema {
+                if let Some(cap) = &c.capability {
+                    if cap.structured_output_mode == StructuredOutputMode::JsonObjectOnly {
+                        u *= 0.85;
+                    }
+                }
+            }
+            ScoredOrgan {
+                pool_id: c.pool.pool_id.clone(),
+                surface,
+                privacy_tier,
+                role: c.pool.role,
+                utility: u,
+            }
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.utility
+            .partial_cmp(&a.utility)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.pool_id.cmp(&b.pool_id))
+    });
+    scored
+}
+
+pub fn select_best_pool_for_needs(
+    candidates: &[PoolCandidate],
+    req: &OrganRoutingRequest,
+    weights: UtilityWeights,
+    now_unix: u64,
+) -> Option<ScoredOrgan> {
+    rank_pools_for_needs(candidates, req, weights, now_unix)
+        .into_iter()
+        .next()
+}
+
+pub fn select_best_organ(
+    candidates: &[PoolCandidate],
+    req: &OrganRoutingRequest,
+    now_unix: u64,
+) -> Option<ScoredOrgan> {
+    select_best_pool_for_needs(candidates, req, UtilityWeights::default(), now_unix)
+}
+
+/// Failover broker persisting HTTP 429 rate-limit cooldowns into `fabric.sqlite`
+/// and immediately selecting the next highest-utility healthy organ.
+pub struct FabricFailoverBroker<'a> {
+    pub registry: &'a FabricRegistry,
+}
+
+impl<'a> FabricFailoverBroker<'a> {
+    pub fn new(registry: &'a FabricRegistry) -> Self {
+        Self { registry }
+    }
+
+    pub fn record_429_and_select_next(
+        &self,
+        failed_pool_id: &QuotaPoolId,
+        retry_after_secs: u64,
+        candidates: &[PoolCandidate],
+        req: &OrganRoutingRequest,
+        now_unix: u64,
+    ) -> Result<Option<ScoredOrgan>, String> {
+        let retry_after_unix = now_unix.saturating_add(retry_after_secs);
+        let mut failed_window = candidates
+            .iter()
+            .find(|c| &c.pool.pool_id == failed_pool_id)
+            .map(|c| c.window.clone())
+            .unwrap_or_else(|| QuotaWindow {
+                pool_id: failed_pool_id.clone(),
+                window_name: "primary".to_owned(),
+                headroom: 0.0,
+                remaining_units: None,
+                total_units: None,
+                reset_at_unix: Some(retry_after_unix),
+                server_clock_skew_secs: 0,
+                health: PoolHealthState::RateLimited { retry_after_unix },
+                queue_depth: 0,
+                ewma_latency_ms: default_ewma_ms(),
+                marginal_usd: 0.0,
+                updated_unix: now_unix,
+            });
+        failed_window.health = PoolHealthState::RateLimited { retry_after_unix };
+        failed_window.reset_at_unix = Some(retry_after_unix);
+        failed_window.updated_unix = now_unix;
+        self.registry.upsert_quota_window(&failed_window)?;
+
+        let remaining: Vec<PoolCandidate> = candidates
+            .iter()
+            .filter(|c| &c.pool.pool_id != failed_pool_id)
+            .cloned()
+            .collect();
+        Ok(select_best_organ(&remaining, req, now_unix))
+    }
+}
+
+pub fn sync_colab_cu_to_fabric_registry_in(
+    registry: &FabricRegistry,
+    account: &str,
+    balance_cu: f64,
+    burn_rate_hourly: Option<f64>,
+    healthy: bool,
+    now_unix: u64,
+) -> Result<QuotaPoolId, String> {
+    let surface = PoolSurfaceKind::ColabCu;
+    let pool_id = QuotaPoolId::new(surface.vendor_slug(), surface.surface_slug(), account);
+    let account_hint = if account.trim().is_empty() {
+        "default".to_owned()
+    } else {
+        account.trim().to_owned()
+    };
+    let clean_balance = if balance_cu.is_finite() { balance_cu.max(0.0) } else { 0.0 };
+    let headroom = if clean_balance <= 0.0 {
+        0.0
+    } else if let Some(rate) = burn_rate_hourly.filter(|r| r.is_finite() && *r > 0.0) {
+        ((clean_balance / rate) / 10.0).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let health = if !healthy {
+        PoolHealthState::Disconnected {
+            since_unix: now_unix,
+            reason: "colab_cu health check failed".to_owned(),
+        }
+    } else if clean_balance <= 0.0 {
+        PoolHealthState::Exhausted {
+            reset_at_unix: now_unix.saturating_add(3600),
+        }
+    } else {
+        PoolHealthState::Healthy
+    };
+    let pool = EnrolledPool {
+        pool_id: pool_id.clone(),
+        vendor: surface.vendor_slug().to_owned(),
+        surface: surface.surface_slug().to_owned(),
+        role: surface.constitutional_role(),
+        label: format!("Colab CU ({account_hint})"),
+        account_hint,
+        endpoint: None,
+        default_model: None,
+        plan_slug: None,
+        monthly_list_usd: None,
+        included_units: None,
+        enabled: true,
+        updated_unix: now_unix,
+    };
+    let window = QuotaWindow {
+        pool_id: pool_id.clone(),
+        window_name: surface.surface_slug().to_owned(),
+        headroom,
+        remaining_units: Some(clean_balance),
+        total_units: None,
+        reset_at_unix: None,
+        server_clock_skew_secs: 0,
+        health,
+        queue_depth: 0,
+        ewma_latency_ms: default_ewma_ms(),
+        marginal_usd: 0.0,
+        updated_unix: now_unix,
+    };
+    registry.upsert_pool(&pool)?;
+    registry.upsert_quota_window(&window)?;
+    Ok(pool_id)
+}
+
+pub fn sync_colab_cu_to_fabric_registry(
+    account: &str,
+    balance_cu: f64,
+    burn_rate_hourly: Option<f64>,
+    healthy: bool,
+) -> Result<QuotaPoolId, String> {
+    let registry = FabricRegistry::open_default()?;
+    sync_colab_cu_to_fabric_registry_in(
+        &registry,
+        account,
+        balance_cu,
+        burn_rate_hourly,
+        healthy,
+        now_unix_secs(),
+    )
+}
+
+fn default_max_concurrency() -> u32 {
+    1
+}
+
+fn default_manifest_enabled() -> bool {
+    true
+}
+
+/// Declarative provider manifest loaded from `*.toml` or `*.json` files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderManifest {
+    pub manifest_id: String,
+    pub vendor: String,
+    pub surface: String,
+    pub label: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    pub privacy_tier: PrivacyTier,
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: u32,
+    #[serde(default)]
+    pub supported_needs: Vec<String>,
+    #[serde(default = "default_manifest_enabled")]
+    pub enabled: bool,
+}
+
+impl ProviderManifest {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.manifest_id.trim().is_empty()
+            || self.vendor.trim().is_empty()
+            || self.surface.trim().is_empty()
+            || self.label.trim().is_empty()
+            || self.endpoint.trim().is_empty()
+        {
+            return Err("manifest required string fields must not be empty".to_owned());
+        }
+        if self.max_concurrency == 0 {
+            return Err(format!(
+                "manifest '{}': max_concurrency must be >= 1",
+                self.manifest_id
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn pool_id(&self) -> QuotaPoolId {
+        QuotaPoolId::new(&self.vendor, &self.surface, &self.manifest_id)
+    }
+
+    pub fn to_enrolled_pool(&self, updated_unix: u64) -> EnrolledPool {
+        let vendor = sanitize_segment(&self.vendor);
+        let surface = sanitize_segment(&self.surface);
+        let role = PoolSurfaceKind::from_slug(&self.surface)
+            .map(PoolSurfaceKind::constitutional_role)
+            .unwrap_or(ConstitutionalRole::DirectWire);
+        EnrolledPool {
+            pool_id: self.pool_id(),
+            vendor,
+            surface,
+            role,
+            label: self.label.clone(),
+            account_hint: format!("manifest:{}", self.manifest_id),
+            endpoint: Some(self.endpoint.clone()).filter(|s| !s.trim().is_empty()),
+            default_model: self.models.first().cloned(),
+            plan_slug: Some(self.privacy_tier.as_str().to_owned()),
+            monthly_list_usd: None,
+            included_units: Some(f64::from(self.max_concurrency)),
+            enabled: self.enabled,
+            updated_unix,
+        }
+    }
+}
+
+pub fn default_declarative_manifests_dir() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("AI_PERSONAS_MANIFESTS_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                return Some(p.join("ai-personas/manifests"));
+            }
+        }
+    }
+    crate::platform::home_dir().map(|home| home.join(".ai-personas/manifests"))
+}
+
+pub fn load_declarative_manifests(dir: Option<&Path>) -> Result<Vec<ProviderManifest>, String> {
+    let target = match dir {
+        Some(p) => p.to_path_buf(),
+        None => match default_declarative_manifests_dir() {
+            Some(p) => p,
+            None => return Ok(Vec::new()),
+        },
+    };
+    if !target.exists() {
+        return Ok(Vec::new());
+    }
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&target)
+        .map_err(|e| format!("failed to read manifests dir {}: {e}", target.display()))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("toml") || ext.eq_ignore_ascii_case("json")
+                    })
+        })
+        .collect();
+    paths.sort();
+
+    let mut manifests = Vec::with_capacity(paths.len());
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for path in paths {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read manifest {}: {e}", path.display()))?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let manifest = if ext == "json" {
+            serde_json::from_str::<ProviderManifest>(&raw)
+                .map_err(|e| format!("invalid JSON manifest {}: {e}", path.display()))?
+        } else {
+            parse_manifest_toml(&raw, &path.display().to_string())?
+        };
+        manifest.validate()?;
+        if !seen_ids.insert(manifest.manifest_id.clone()) {
+            return Err(format!(
+                "duplicate manifest_id '{}' found in {}",
+                manifest.manifest_id,
+                path.display()
+            ));
+        }
+        manifests.push(manifest);
+    }
+    Ok(manifests)
+}
+
+fn parse_manifest_toml(raw: &str, source_label: &str) -> Result<ProviderManifest, String> {
+    let mut kv: BTreeMap<String, String> = BTreeMap::new();
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line_no = i + 1;
+        let line = strip_toml_comment(lines[i]).trim();
+        i += 1;
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!("{source_label}:{line_no}: expected 'key = value'"));
+        };
+        let key = k.trim().to_owned();
+        let mut val = v.trim().to_owned();
+        if val.starts_with('[') && !val.ends_with(']') {
+            while i < lines.len() && !val.ends_with(']') {
+                let cont = strip_toml_comment(lines[i]).trim();
+                i += 1;
+                if !cont.is_empty() {
+                    val.push(' ');
+                    val.push_str(cont);
+                }
+            }
+        }
+        kv.insert(key, val);
+    }
+    let req_str = |key: &str| -> Result<String, String> {
+        let v = kv
+            .get(key)
+            .ok_or_else(|| format!("{source_label}: missing required key '{key}'"))?;
+        parse_toml_string(v).map_err(|e| format!("{source_label}: key '{key}': {e}"))
+    };
+    let models = match kv.get("models") {
+        Some(v) => parse_toml_string_array(v)?,
+        None => Vec::new(),
+    };
+    let supported_needs = match kv.get("supported_needs") {
+        Some(v) => parse_toml_string_array(v)?,
+        None => Vec::new(),
+    };
+    let privacy_tier = PrivacyTier::from_str(&req_str("privacy_tier")?)?;
+    let max_concurrency = match kv.get("max_concurrency") {
+        Some(v) => v
+            .trim()
+            .replace('_', "")
+            .parse::<u32>()
+            .map_err(|e| format!("{source_label}: {e}"))?,
+        None => 1,
+    };
+    let enabled = match kv.get("enabled") {
+        Some(v) => v.trim() != "false",
+        None => true,
+    };
+    Ok(ProviderManifest {
+        manifest_id: req_str("manifest_id")?,
+        vendor: req_str("vendor")?,
+        surface: req_str("surface")?,
+        label: req_str("label")?,
+        endpoint: req_str("endpoint")?,
+        models,
+        privacy_tier,
+        max_concurrency,
+        supported_needs,
+        enabled,
+    })
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_q = false;
+    for (idx, ch) in line.char_indices() {
+        if ch == '"' {
+            in_q = !in_q;
+        } else if !in_q && ch == '#' {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn parse_toml_string(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+        return Ok(inner.to_owned());
+    }
+    if let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        return Ok(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
+    }
+    Err(format!("expected quoted string, got '{s}'"))
+}
+
+fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, String> {
+    let s = raw.trim();
+    let Some(inner) = s.strip_prefix('[').and_then(|t| t.strip_suffix(']')) else {
+        return Err(format!("expected array '[...]', got '{s}'"));
+    };
+    let mut items = Vec::new();
+    for part in inner.split(',') {
+        let t = part.trim();
+        if !t.is_empty() {
+            items.push(parse_toml_string(t)?);
+        }
+    }
+    Ok(items)
+}
+
+#[cfg(test)]
+mod wave2_fabric_tests {
+    use super::*;
+
+    #[test]
+    fn syncs_declarative_manifests_and_enforces_confidential_privacy_tier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mdir = tmp.path().join("manifests");
+        std::fs::create_dir_all(&mdir).unwrap();
+        std::fs::write(
+            mdir.join("vllm.toml"),
+            r#"
+[manifest]
+manifest_id = "vast-h100"
+vendor = "compute"
+surface = "remote"
+label = "Vast H100 vLLM"
+endpoint = "https://gpu.internal/v1"
+models = ["qwen3-32b"]
+privacy_tier = "self_hosted_private"
+max_concurrency = 4
+enabled = true
+"#,
+        )
+        .unwrap();
+
+        let reg = FabricRegistry::open(&tmp.path().join("fabric.sqlite")).unwrap();
+        assert_eq!(reg.sync_declarative_manifests(Some(&mdir)).unwrap(), 1);
+        let pools = reg.list_pools().unwrap();
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].default_model.as_deref(), Some("qwen3-32b"));
+
+        let consumer_pool = EnrolledPool {
+            pool_id: QuotaPoolId::new("google", "gemini_web_tasks", "acct1"),
+            vendor: "google".into(),
+            surface: "gemini_web_tasks".into(),
+            role: ConstitutionalRole::DelegatedWorkcell,
+            label: "Gemini Web".into(),
+            account_hint: "acct1".into(),
+            endpoint: None,
+            default_model: None,
+            plan_slug: None,
+            monthly_list_usd: None,
+            included_units: None,
+            enabled: true,
+            updated_unix: 100,
+        };
+        let c1 = PoolCandidate {
+            window: QuotaWindow {
+                pool_id: consumer_pool.pool_id.clone(),
+                window_name: "primary".into(),
+                headroom: 1.0,
+                remaining_units: None,
+                total_units: None,
+                reset_at_unix: None,
+                server_clock_skew_secs: 0,
+                health: PoolHealthState::Healthy,
+                queue_depth: 0,
+                ewma_latency_ms: 100.0,
+                marginal_usd: 0.0,
+                updated_unix: 100,
+            },
+            pool: consumer_pool,
+            capability: None,
+            is_confidential_safe: true,
+        };
+        let c2 = PoolCandidate {
+            window: QuotaWindow {
+                pool_id: pools[0].pool_id.clone(),
+                window_name: "primary".into(),
+                headroom: 0.8,
+                remaining_units: None,
+                total_units: None,
+                reset_at_unix: None,
+                server_clock_skew_secs: 0,
+                health: PoolHealthState::Healthy,
+                queue_depth: 0,
+                ewma_latency_ms: 300.0,
+                marginal_usd: 0.0,
+                updated_unix: 100,
+            },
+            pool: pools[0].clone(),
+            capability: None,
+            is_confidential_safe: true,
+        };
+        let req = OrganRoutingRequest {
+            confidential_workspace: true,
+            ..Default::default()
+        };
+        let picked = select_best_organ(&[c1, c2.clone()], &req, 200).unwrap();
+        assert_eq!(picked.pool_id, c2.pool.pool_id);
+        assert_eq!(picked.privacy_tier, Some(PrivacyTier::SelfHostedPrivate));
     }
 }

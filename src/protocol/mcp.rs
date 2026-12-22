@@ -23,7 +23,9 @@ pub fn validate_host_and_origin(
         .and_then(|s| s.split(']').next())
         .unwrap_or_else(|| host_val.split(':').next().unwrap_or(host_val));
 
-    let is_loopback = matches!(host_no_port, "127.0.0.1" | "localhost" | "::1");
+    let is_loopback = host_no_port == "127.0.0.1"
+        || host_no_port == "::1"
+        || host_no_port.eq_ignore_ascii_case("localhost");
     let is_allowed_public = allowed_public_hosts
         .iter()
         .any(|h| h.eq_ignore_ascii_case(host_no_port));
@@ -38,12 +40,18 @@ pub fn validate_host_and_origin(
         let Some(orig_host) = parsed.host_str() else {
             return Err("Origin missing host");
         };
-        let orig_ok = matches!(orig_host, "127.0.0.1" | "localhost" | "::1")
-            || orig_host.eq_ignore_ascii_case("gemini.google.com")
-            || orig_host.eq_ignore_ascii_case("claude.ai")
+        let orig_host_bare = orig_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(orig_host);
+        let orig_ok = orig_host_bare == "127.0.0.1"
+            || orig_host_bare == "::1"
+            || orig_host_bare.eq_ignore_ascii_case("localhost")
+            || orig_host_bare.eq_ignore_ascii_case("gemini.google.com")
+            || orig_host_bare.eq_ignore_ascii_case("claude.ai")
             || allowed_public_hosts
                 .iter()
-                .any(|h| h.eq_ignore_ascii_case(orig_host));
+                .any(|h| h.eq_ignore_ascii_case(orig_host_bare));
         if !orig_ok {
             return Err("disallowed Origin header");
         }
@@ -77,9 +85,23 @@ pub fn oauth_authorization_server_metadata(public_base_url: &str) -> Value {
     })
 }
 
-/// Canonical MCP tool catalog advertised by the embedded Persona Studio gateway.
+pub const MCP_DISCOVERY_TTL_MS: u64 = 300_000;
+pub const MCP_DISCOVERY_CACHE_SCOPE: &str = "private";
+
+/// Canonical 5-tool MCP 2026-07-28 manifest advertised by the embedded Persona Studio gateway.
 pub fn mcp_tool_catalog() -> Value {
     json!([
+        {
+            "name": "personas_claim_delegated_task",
+            "description": "Claim a queued or running delegated task using the caller's ap_lease_* Bearer token and return its full brief, workspace context summary, and expected deliverables.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "task_id": { "type": "string" }
+                }
+            }
+        },
         {
             "name": "personas_consult_persona",
             "description": "Consult the owning persona mid-task. Waits up to 20 seconds for an immediate grounded reply, or returns a poll ticket for personas_poll_consultation.",
@@ -106,6 +128,38 @@ pub fn mcp_tool_catalog() -> Value {
                     "consultation_id": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "personas_report_progress",
+            "description": "Append a milestone progress event for an active delegated task in neural.sqlite.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["task_id", "milestone"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "milestone": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "personas_complete_task",
+            "description": "Complete a delegated task by storing its result and artifacts in CAS objects, marking delegated_tasks.status = 'completed', and emitting a completion event.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["task_id", "summary", "artifacts"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "artifacts": {
+                        "type": "array",
+                        "items": {
+                            "anyOf": [{ "type": "string" }, { "type": "object" }]
+                        }
+                    }
+                }
+            }
         }
     ])
 }
@@ -118,8 +172,10 @@ pub fn handle_static_mcp_method(id: &Value, method: &str, params: &Value) -> Opt
             "id": id,
             "result": {
                 "protocolVersion": MCP_VERSION_2026,
+                "ttlMs": MCP_DISCOVERY_TTL_MS,
+                "cacheScope": MCP_DISCOVERY_CACHE_SCOPE,
                 "serverInfo": { "name": "ai-personas-studio", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": { "tools": { "listChanged": false } },
+                "capabilities": { "tools": { "listChanged": true } },
                 "tools": mcp_tool_catalog()
             }
         })),
@@ -139,7 +195,7 @@ pub fn handle_static_mcp_method(id: &Value, method: &str, params: &Value) -> Opt
                 "result": {
                     "protocolVersion": negotiated,
                     "serverInfo": { "name": "ai-personas-studio", "version": env!("CARGO_PKG_VERSION") },
-                    "capabilities": { "tools": { "listChanged": false } }
+                    "capabilities": { "tools": { "listChanged": true } }
                 }
             }))
         }
@@ -152,6 +208,8 @@ pub fn handle_static_mcp_method(id: &Value, method: &str, params: &Value) -> Opt
             "jsonrpc": "2.0",
             "id": id,
             "result": {
+                "ttlMs": MCP_DISCOVERY_TTL_MS,
+                "cacheScope": MCP_DISCOVERY_CACHE_SCOPE,
                 "tools": mcp_tool_catalog()
             }
         })),
@@ -161,7 +219,7 @@ pub fn handle_static_mcp_method(id: &Value, method: &str, params: &Value) -> Opt
 
 /// Transport C (`ap-envelope/v1`) compact signed handoff envelope for warm OS browser workflows
 /// (non-US/Workspace Gemini accounts, ChatGPT Plus web, or tunnel-free machines).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApEnvelopeV1 {
     pub schema: String,
     pub task_id: String,
