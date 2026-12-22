@@ -2586,7 +2586,7 @@ async fn download_file_resumable(
     let part = PathBuf::from(format!("{}.part", dest.display()));
     let etag_path = PathBuf::from(format!("{}.etag", dest.display()));
 
-    let client = reqwest::Client::builder()
+    let client = crate::http_fetch::client_builder_with_env_tls(reqwest::Client::builder())
         .https_only(true)
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(120))
