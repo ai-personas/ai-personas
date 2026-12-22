@@ -275,18 +275,37 @@ pub fn google_colab_plan_details(plan_slug: &str) -> (String, Option<f64>, Optio
             ("Colab Pro+".to_owned(), Some(49.99), Some(500.0))
         }
         "ai_pro" | "google_ai_pro" | "gemini_pro" | "google_one_ai_pro" => (
-            "Google AI Pro (Colab Pro)".to_owned(),
+            "Google AI Pro (Colab Pro · 200 CCU)".to_owned(),
             Some(19.99),
-            Some(100.0),
+            Some(200.0),
         ),
-        "ai_ultra" | "google_ai_ultra" | "gemini_ultra" | "google_one_ai_ultra" => (
-            "Google AI Ultra (Colab Pro+)".to_owned(),
-            Some(249.99),
-            Some(500.0),
+        "ai_ultra_5x" | "google_ai_ultra_5x" => (
+            "Google AI Ultra 5x (1,000 CCU)".to_owned(),
+            Some(124.99),
+            Some(1000.0),
+        ),
+        "ai_ultra" | "ai_ultra_20x" | "google_ai_ultra" | "gemini_ultra" | "google_one_ai_ultra" => (
+            "Google AI Ultra 20x (2,000 CCU)".to_owned(),
+            Some(199.99),
+            Some(2000.0),
         ),
         "enterprise" | "colab_enterprise" => ("Colab Enterprise".to_owned(), None, None),
         "" | "colab_cli" | "live" | "auto" => ("Google Colab CLI".to_owned(), None, None),
         other => (format!("Google Colab ({other})"), None, None),
+    }
+}
+
+
+/// Published monthly Google Developer Program / AI Studio API credits (USD) by Google AI tier (Dec 2026).
+#[allow(dead_code)]
+pub fn google_ai_gdp_monthly_credits_usd(plan_slug: &str) -> Option<f64> {
+    match plan_slug.trim().to_ascii_lowercase().as_str() {
+        "ai_pro" | "google_ai_pro" | "gemini_pro" | "google_one_ai_pro" => Some(10.0),
+        "ai_ultra_5x" | "google_ai_ultra_5x" => Some(40.0),
+        "ai_ultra" | "ai_ultra_20x" | "google_ai_ultra" | "gemini_ultra" | "google_one_ai_ultra" => {
+            Some(100.0)
+        }
+        _ => None,
     }
 }
 
