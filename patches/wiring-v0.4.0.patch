@@ -1033,7 +1033,7 @@ index 498b1de..f9658d0 100644
 -    let mut status = json!({"format":"neural-runtime-v2","personas":list(db,"persona")?,
 +    let mut status = json!({"format":"neural-runtime-v3","personas":list(db,"persona")?,
          "adoptions":list(db,"adoption")?,
-         "lane_c_reconciliations":list(db,"lane_c_reconciliations")?,
+         "lane_c_reconciliations":list(db,"lane_c_reconciliation")?,
          "configuration_changes":list(db,"configuration_change")?,
 diff --git a/src/neural/tray.rs b/src/neural/tray.rs
 index 80ef86f..2fb74e7 100644
