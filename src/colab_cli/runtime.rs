@@ -5493,6 +5493,9 @@ fn spawn_kernel_proxy(
         .map_err(|e| format!("Failed cloning bridge log handle: {e}"))?;
 
     let mut cmd = Command::new(colab_python);
+    if cli_bridge::is_ws_exec_fallback_active() {
+        cmd.env("AI_PERSONAS_COLAB_HTTPS_RPC", "1");
+    }
     cmd.arg(proxy_script)
         .arg("--listen-host")
         .arg("127.0.0.1")
@@ -6543,11 +6546,21 @@ fn is_broadly_available_fast_accelerator(accel: ColabAccelerator) -> bool {
 ///
 /// Returns `None` when the primary is not 503-prone or no reliable companion is viable
 /// (caller then executes the single direct request with `COLAB_CLI_ASSIGN_RETRIES=1`).
+fn should_race_primary_on_503(accel: ColabAccelerator) -> bool {
+    matches!(
+        accel,
+        ColabAccelerator::A100
+            | ColabAccelerator::H100
+            | ColabAccelerator::G4
+            | ColabAccelerator::L4
+    )
+}
+
 fn build_primary_503_race_wave(
     primary: (ColabAccelerator, bool),
     viable_fallbacks: &[(ColabAccelerator, bool)],
 ) -> Option<Vec<(ColabAccelerator, bool)>> {
-    if !is_503_prone_accelerator(primary.0) {
+    if !should_race_primary_on_503(primary.0) {
         return None;
     }
     let reliable: Vec<(ColabAccelerator, bool)> = viable_fallbacks
@@ -11840,7 +11853,7 @@ where
 
     // Remote `ollama serve` does not enforce Bearer tokens; route Ollama through the
     // authenticated local `kernel_proxy.py` bridge so Bearer auth is always enforced.
-    let has_ssh = if preserved_bridge_info.is_some() {
+    let has_ssh = if preserved_bridge_info.is_some() || cli_bridge::is_ws_exec_fallback_active() {
         false
     } else if is_ssh_blacklisted_for_endpoint(colab_endpoint_id.as_deref()) {
         emit_progress(
