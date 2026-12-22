@@ -3549,6 +3549,15 @@ fn is_colab_allowed_env_key(key: &str) -> bool {
                 | "GCLOUD_PROJECT"
                 | "PYTHON_KEYRING_BACKEND"
                 | "COLAB_RELEASE_TAG"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
+                | "SSL_CERT_FILE"
+                | "SSL_CERT_DIR"
+                | "REQUESTS_CA_BUNDLE"
+                | "CURL_CA_BUNDLE"
+                | "NO_GCE_CHECK"
         )
 }
 
@@ -3580,6 +3589,14 @@ fn apply_noninteractive_env_with_ws_timeout(cmd: &mut Command, default_ws_timeou
         .env_remove("FORCE_COLOR")
         .env_remove("CLICOLOR_FORCE");
     apply_headless_linux_keyring_env(cmd);
+    // Prevent 12-second hangs polling 169.254.169.254 on non-GCP hosts when ADC is unconfigured.
+    let has_gac = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    let has_no_gce = std::env::var_os("NO_GCE_CHECK")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if !has_gac && !has_no_gce {
+        cmd.env("NO_GCE_CHECK", "true");
+    }
     let has_explicit_req_timeout = cmd.get_envs().any(|(k, v)| {
         k.to_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("COLAB_CLI_REQUEST_TIMEOUT"))
@@ -4815,6 +4832,22 @@ fn classify_colab_error_with_ctx(ctx: ColabErrorContext<'_>) -> String {
         let detail = summarize_cli_error(stderr, stdout, exit_code);
         return format!(
             "Google Colab rejected the request (HTTP 400) while trying to {action} ({detail}).{accel_hint}"
+        );
+    }
+
+    let is_ws_proxy_blocked = lower.contains("ai_personas_ws_proxy_blocked")
+        || lower.contains("websocket_upgrade_blocked_by_proxy")
+        || (lower.contains("handshake status 502") && lower.contains("protocol error"))
+        || (lower.contains("handshake status 400") && lower.contains("websocket"))
+        || lower.contains("handshake status 501")
+        || (lower.contains("websocketbadstatusexception")
+            && (lower.contains("502 bad gateway")
+                || lower.contains("400 bad request")
+                || lower.contains("501 not implemented")));
+    if is_ws_proxy_blocked {
+        let detail = summarize_cli_error(stderr, stdout, exit_code);
+        return format!(
+            "Network/egress proxy blocked the Jupyter WebSocket upgrade (`Upgrade: websocket`) while trying to {action} ({detail}). Standard HTTPS to Google Colab succeeded, but kernel execution requires outbound `wss://` WebSocket upgrades — run from a network or proxy that allows WebSocket upgrades, or configure `HTTPS_PROXY` to a WebSocket-capable proxy."
         );
     }
 
