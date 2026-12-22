@@ -2862,6 +2862,47 @@ async fn run(cli: Cli) -> CliResult<()> {
             }
             FabricCommand::Probe { mcp_port } => {
                 let colab = ai_personas::colab_cli::runtime::load_live_colab_state();
+                let colab_auth_mode = colab
+                    .as_ref()
+                    .map(|st| st.auth_mode)
+                    .unwrap_or(ai_personas::colab_cli::ColabAuthMode::OAuth2);
+                let colab_bin = colab
+                    .as_ref()
+                    .map(|st| st.colab_binary.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let colab_cu_probe = tokio::task::spawn_blocking(move || {
+                    let bin_path = ai_personas::colab_cli::find_colab_binary(colab_bin.as_deref());
+                    let bin_arg = bin_path
+                        .as_deref()
+                        .and_then(|p| p.to_str())
+                        .or(colab_bin.as_deref());
+                    let auth = ai_personas::colab_cli::probe_auth(bin_arg, colab_auth_mode);
+                    if !auth.is_signed_in() {
+                        return None;
+                    }
+                    let account = auth.email().unwrap_or("default").to_owned();
+                    ai_personas::colab_cli::cli_bridge::probe_usage(bin_arg, colab_auth_mode)
+                        .ok()
+                        .map(|u| (account, u))
+                })
+                .await
+                .ok()
+                .flatten();
+                let synced_colab_pool = colab_cu_probe.as_ref().and_then(|(account, usage)| {
+                    let burn = (usage.consumption_rate_hourly > 0.0)
+                        .then_some(usage.consumption_rate_hourly);
+                    ai_personas::fabric::sync_colab_cu_to_fabric_registry_in(
+                        &reg,
+                        account,
+                        usage.balance_compute_units,
+                        burn,
+                        true,
+                        usage.probed_unix,
+                    )
+                    .ok()
+                    .map(|id| id.to_string())
+                });
                 let acp_agents = ai_personas::protocol::acp::scan_installed_acp_agents();
                 let tunnel = ai_personas::neural::tunnel_manager::detect_tunnel_backends();
                 let keys: Vec<serde_json::Value> = [
@@ -2883,6 +2924,8 @@ async fn run(cli: Cli) -> CliResult<()> {
                 let pairing = ai_personas::protocol::acp::build_loopback_mcp_config(mcp_port, "<lease-token>");
                 let report = serde_json::json!({
                     "colab_active": colab.is_some(),
+                    "colab_cu_pool_id": synced_colab_pool,
+                    "colab_cu_usage": colab_cu_probe.as_ref().map(|(_, u)| u),
                     "acp_agents": acp_agents,
                     "detected_credit_keys": keys,
                     "tunnel": tunnel,
@@ -2932,12 +2975,19 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
                 public_base_url,
                 allowed_host,
             } => {
+                if !workspace.join("neural.sqlite").is_file() {
+                    let _ = ai_personas::neural::store::Store::create(&workspace, |_| Ok(()))
+                        .map_err(|e| e.to_string())?;
+                }
                 let handle = ai_personas::neural::mcp_gateway::spawn_mcp_gateway(
                     port,
                     ai_personas::neural::mcp_gateway::McpGatewayConfig {
                         workspace_root: workspace,
                         public_base_url,
                         allowed_public_hosts: allowed_host,
+                        bootstrap_bearer_token: std::env::var("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty()),
                     },
                 )
                 .await?;
@@ -2975,8 +3025,12 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
                 runtime.gateway.shutdown();
             }
             FabricCommand::Tasks { workspace } => {
-                let store = ai_personas::neural::store::Store::open(&workspace)
-                    .map_err(|e| e.to_string())?;
+                let store = if workspace.join("neural.sqlite").is_file() {
+                    ai_personas::neural::store::Store::open(&workspace)
+                } else {
+                    ai_personas::neural::store::Store::create(&workspace, |_| Ok(()))
+                }
+                .map_err(|e| e.to_string())?;
                 let workcell_view =
                     ai_personas::neural::workcell::list_tasks_and_consultations(&store.db, None)
                         .map_err(|e| e.to_string())?;
@@ -3001,8 +3055,12 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
                 lease_token,
                 envelope_json,
             } => {
-                let mut store = ai_personas::neural::store::Store::open(&workspace)
-                    .map_err(|e| e.to_string())?;
+                let mut store = if workspace.join("neural.sqlite").is_file() {
+                    ai_personas::neural::store::Store::open(&workspace)
+                } else {
+                    ai_personas::neural::store::Store::create(&workspace, |_| Ok(()))
+                }
+                .map_err(|e| e.to_string())?;
                 let receipt = ai_personas::neural::web_handoff::ingest_inbound_envelope(
                     &mut store,
                     &envelope_json,
@@ -3213,6 +3271,14 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
                 .await
                 .map_err(|e| format!("colab usage probe failed: {e}"))?
                 .map_err(|e| e.to_string())?;
+                let burn_rate = (usage.consumption_rate_hourly > 0.0)
+                    .then_some(usage.consumption_rate_hourly);
+                let _ = ai_personas::fabric::sync_colab_cu_to_fabric_registry(
+                    "default",
+                    usage.balance_compute_units,
+                    burn_rate,
+                    true,
+                );
                 let estimated_hours_remaining = if usage.consumption_rate_hourly > 0.0 {
                     Some(usage.balance_compute_units / usage.consumption_rate_hourly)
                 } else {
@@ -3809,21 +3875,39 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned)
                 });
-                let auth = tokio::task::spawn_blocking(move || {
+                let (auth, cu_usage) = tokio::task::spawn_blocking(move || {
                     let bin_path = colab_cli::find_colab_binary(effective_bin.as_deref());
                     let bin_arg = bin_path
                         .as_deref()
                         .and_then(|p| p.to_str())
                         .or(effective_bin.as_deref());
-                    colab_cli::probe_auth(bin_arg, effective_auth_mode)
+                    let auth = colab_cli::probe_auth(bin_arg, effective_auth_mode);
+                    let usage = if auth.is_signed_in() {
+                        colab_cli::cli_bridge::probe_usage(bin_arg, effective_auth_mode).ok()
+                    } else {
+                        None
+                    };
+                    (auth, usage)
                 })
                 .await
                 .map_err(|e| format!("colab auth probe failed: {e}"))?;
+                if let Some(ref usage) = cu_usage {
+                    let account = auth.email().unwrap_or("default");
+                    let burn_rate = (usage.consumption_rate_hourly > 0.0)
+                        .then_some(usage.consumption_rate_hourly);
+                    let _ = ai_personas::fabric::sync_colab_cu_to_fabric_registry(
+                        account,
+                        usage.balance_compute_units,
+                        burn_rate,
+                        true,
+                    );
+                }
                 if json {
                     return emit(&serde_json::json!({
                         "endpoint": endpoint,
                         "server": status,
                         "auth": auth,
+                        "usage": cu_usage,
                     }));
                 }
                 println!("{}", format_colab_status_human(&status, &auth));
