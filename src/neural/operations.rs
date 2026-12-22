@@ -4128,6 +4128,54 @@ fn internal(
                 "correspond":"work.respond","history":"work.requests"});
             Ok(result)
         }
+        "workcell.dispatch" => {
+            super::workcell::assert_not_blind_twin_assessment(
+                super::workcell::is_blind_twin_assessment_invocation(db, call)?,
+            )?;
+            let x: super::workcell::WorkcellDispatchInput = decode(input)?;
+            let workspace_root = super::workcell::workspace_root_from_conn(db);
+            super::workcell::dispatch_task_conn_with_root_deferred(
+                db,
+                work,
+                actor,
+                call,
+                &x,
+                workspace_root.as_deref(),
+                true,
+            )
+        }
+        "workcell.answer_consultation" => {
+            super::workcell::assert_not_blind_twin_assessment(
+                super::workcell::is_blind_twin_assessment_invocation(db, call)?,
+            )?;
+            let x: super::workcell::WorkcellAnswerConsultationInput = decode(input)?;
+            let out =
+                super::workcell::answer_consultation_conn(db, &x.consultation_id, call, &x.reply)?;
+            if let Some(root) = super::workcell::workspace_root_from_conn(db) {
+                super::workcell::stage_consultation_notification(call, root);
+            }
+            Ok(out)
+        }
+        "workcell.cancel" => {
+            super::workcell::assert_not_blind_twin_assessment(
+                super::workcell::is_blind_twin_assessment_invocation(db, call)?,
+            )?;
+            let x: super::workcell::WorkcellCancelInput = decode(input)?;
+            super::workcell::cancel_task_conn(db, work, actor, &x)
+        }
+        "workcell.status" => {
+            super::workcell::assert_not_blind_twin_assessment(
+                super::workcell::is_blind_twin_assessment_invocation(db, call)?,
+            )?;
+            let x: super::workcell::WorkcellStatusReadInput = decode(input)?;
+            let mut out = super::workcell::list_tasks_and_consultations(db, Some(work))?;
+            if let Some(tid) = x.task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(arr) = out.get_mut("tasks").and_then(Value::as_array_mut) {
+                    arr.retain(|t| t.get("task_id").and_then(Value::as_str) == Some(tid));
+                }
+            }
+            Ok(out)
+        }
         _ => Err(failure("not an internal tool")),
     }
 }
@@ -4918,7 +4966,7 @@ fn check_duplicate_user_reply(
     db: &Connection,
     snapshot: &Snapshot,
     part: &Participation,
-    decision: &DecisionV4,
+    decision: &DecisionV5,
     work_body: &Value,
     is_social: bool,
 ) -> Result<()> {
@@ -5176,10 +5224,10 @@ fn check_duplicate_user_reply(
 
 /// Read both authorities inside the same transaction that records their effects.
 /// Reopening an already adopted call returns its original choice.
-pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
+pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
     // Phase 1 (`BEGIN DEFERRED` read snapshot — zero SQLite write lock):
     // deserialize the retained snapshot, verify completion + provider_outputs
-    // (zstd decompression + SHA-256 + JSON verification), and parse DecisionV4.
+    // (zstd decompression + SHA-256 + JSON verification), and parse DecisionV5.
     let (
         work,
         actor,
@@ -5304,7 +5352,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
     })();
 
     // Phase 2 (`BEGIN IMMEDIATE`): re-verify invocation row atomically and commit effects.
-    store.transaction(|db| {
+    let tx_result = store.transaction(|db| {
         let (work_tx, actor_tx, state_tx, source_tx, response_tx, receipt_tx): (
             String,
             String,
@@ -5372,7 +5420,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                     SELECT 1 FROM events e
                     WHERE e.work = ?1
                       AND e.seq > ?2
-                      AND e.kind IN ('user_message', 'requirements_amended', 'user_acceptance', 'explicit_resume')
+                      AND e.kind IN ('user_message', 'requirements_amended', 'user_acceptance', 'explicit_resume', 'delegated_consultation', 'delegated_task_completed')
                       AND (
                         e.target = ?3
                         OR (
@@ -5393,8 +5441,27 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                     "A new operator event arrived while you were deciding to stop; observe it before stopping".into(),
                 )));
             }
+            let dispatching_workcell = decision
+                .operations
+                .iter()
+                .any(|op| op.tool == "workcell.dispatch");
+            let active_delegated_task: bool = db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM delegated_tasks
+                    WHERE work = ?1
+                      AND actor = ?2
+                      AND status IN ('queued', 'running', 'waiting_consultation')
+                )",
+                params![snapshot.work, snapshot.actor],
+                |r| r.get(0),
+            )?;
+            if dispatching_workcell || active_delegated_task {
+                return Err(failure(
+                    "Cannot choose continuation=stop while you own active delegated workcell tasks (`queued`/`running`/`waiting_consultation`) or are calling `workcell.dispatch`. Use `continuation=wait` (with `on_events: ['delegated_consultation', 'delegated_task_completed']`) or `continuation=ready` so consultations and task completions wake you.",
+                ));
+            }
         }
-        if decision.version!=4{return Err(failure("DecisionV4.version must be 4 and next_context must explicitly contain references, tools and working_note; ModelPackage.version is separately 1"));}
+        if decision.version!=5{return Err(failure("DecisionV5.version must be 5 and next_context must explicitly contain references, tools and working_note; ModelPackage.version is separately 1"));}
         if decision.work.reason.trim().is_empty(){return Err(failure("work judgment needs a reason"));}
         check_references(db,&decision.work.evidence)?;
         match &decision.continuation {Continuation::Ready{purpose} if purpose.trim().is_empty()=>return Err(failure("ready needs a purpose")),Continuation::Wait{reason,..}|Continuation::Stop{reason} if reason.trim().is_empty()=>return Err(failure("waiting/stopping needs a reason")),_=>{}}
@@ -5891,7 +5958,21 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         }
         db.execute("UPDATE invocations SET state='accepted',updated=?2 WHERE id=?1",params![snapshot.invocation,adopt_now])?;
         Ok(retained)
-    })
+    });
+    match tx_result {
+        Ok(retained) => {
+            super::workcell::flush_staged_consultation_notifications(call);
+            let _ = store.transaction(|db| {
+                super::workcell::flush_staged_workcell_effects(db, call);
+                Ok(())
+            });
+            Ok(retained)
+        }
+        Err(err) => {
+            super::workcell::discard_staged_workcell_effects(call);
+            Err(err)
+        }
+    }
 }
 
 pub(super) fn check_observed_reply(
