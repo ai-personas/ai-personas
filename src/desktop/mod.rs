@@ -1,3 +1,5 @@
+#[allow(dead_code)]
+pub mod fabric;
 pub(crate) mod fmt;
 pub(crate) mod sqlite_ro;
 pub(crate) mod file_picker;
