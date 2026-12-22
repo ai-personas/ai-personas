@@ -1179,7 +1179,7 @@ def _is_container_or_restricted_sandbox():
 
 
 def _env_ca_bundle_file():
-    for var in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+    for var in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
         val = (os.environ.get(var) or "").strip()
         if val and os.path.isfile(val):
             return val
