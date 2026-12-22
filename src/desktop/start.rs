@@ -2234,7 +2234,7 @@ impl App {
                         r.get(0)
                     })
                     .map_err(|e| e.to_string())?;
-                if format != "neural-runtime-v2" {
+                if format != "neural-runtime-v3" {
                     return Err("unsupported neural runtime format".into());
                 }
                 Ok(root)
