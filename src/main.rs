@@ -252,6 +252,32 @@ enum ColabCommand {
 }
 
 #[derive(Subcommand)]
+enum FabricCommand {
+    /// Enroll a subscription, API key, local GPU, or remote GPU quota pool into fabric.sqlite.
+    Enroll {
+        /// Surface slug: gemini, colab, antigravity, gemini_tasks, chatgpt, anthropic, claude, openrouter, platform, local, remote.
+        surface: String,
+        /// Human-readable label for this pool (e.g. "Google AI Ultra 20x").
+        #[arg(long)]
+        label: Option<String>,
+        /// Account identifier or email hint used to hash-isolate independent quota buckets.
+        #[arg(long, default_value = "default")]
+        account: String,
+        /// Optional endpoint URL (required for remote GPU endpoints; https:// or ssh -L loopback http://).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Optional default model ID.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional plan tier slug (e.g. ai_ultra_20x, ai_pro, plus, pro, max).
+        #[arg(long)]
+        plan: Option<String>,
+    },
+    /// Show all enrolled quota pools in the machine-wide fabric.sqlite registry.
+    Status,
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Detect hardware, browse/rank Hugging Face GGUF models by tok/s, pull and run a local LLM server.
     LocalLlm {
@@ -278,6 +304,20 @@ enum Command {
         /// Compare another package belonging to the same continuing persona.
         #[arg(long, requires = "package")]
         compare: Option<PathBuf>,
+    },
+    /// Manage machine-wide multi-pool subscriptions, direct wires, and delegated workcells.
+    Fabric {
+        /// Output structured JSON instead of formatted human-readable output.
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        command: FabricCommand,
+    },
+    /// Deterministically verify a shadow WAL-backed `neural.sqlite` database for self-evolution canary gating.
+    ForgeVerify {
+        /// Path to the shadow `neural.sqlite` snapshot created via `rusqlite::backup::Backup`.
+        #[arg(long)]
+        shadow_db: PathBuf,
     },
     /// Emit the canonical Ten Studio Box Labels deployment manifest (optionally inspecting --state-root read-only).
     Manifest,
@@ -2313,6 +2353,7 @@ fn cli_wants_json(cli: &Cli) -> bool {
         &cli.command,
         Command::LocalLlm { json: true, .. }
             | Command::Colab { json: true, .. }
+            | Command::Fabric { json: true, .. }
     )
 }
 
@@ -2663,6 +2704,79 @@ async fn run(cli: Cli) -> CliResult<()> {
                 return Ok(());
             }
         }
+    }
+    if let Command::ForgeVerify { shadow_db } = cli.command {
+        let report = ai_personas::neural::evolution::forge_verify_shadow_db(&shadow_db)?;
+        emit(&report)?;
+        return Ok(());
+    }
+    if let Command::Fabric { json, command } = cli.command {
+        let reg = ai_personas::fabric::FabricRegistry::open_default()?;
+        match command {
+            FabricCommand::Enroll {
+                surface,
+                label,
+                account,
+                endpoint,
+                model,
+                plan,
+            } => {
+                let kind = ai_personas::fabric::PoolSurfaceKind::from_slug(&surface).ok_or_else(
+                    || format!("unknown fabric surface '{surface}'"),
+                )?;
+                let endpoint = match endpoint {
+                    Some(raw) if kind == ai_personas::fabric::PoolSurfaceKind::RemoteEndpoint => {
+                        Some(ai_personas::provider::capability_probe::normalize_remote_endpoint_base(&raw)?)
+                    }
+                    other => other,
+                };
+                let pool_id = ai_personas::fabric::QuotaPoolId::new(
+                    kind.vendor_slug(),
+                    kind.surface_slug(),
+                    &account,
+                );
+                let pool = ai_personas::fabric::EnrolledPool {
+                    pool_id: pool_id.clone(),
+                    vendor: kind.vendor_slug().to_owned(),
+                    surface: kind.surface_slug().to_owned(),
+                    role: kind.constitutional_role(),
+                    label: label.unwrap_or_else(|| format!("{} ({})", kind.vendor_slug(), kind.surface_slug())),
+                    account_hint: account,
+                    endpoint,
+                    default_model: model,
+                    plan_slug: plan,
+                    monthly_list_usd: None,
+                    included_units: None,
+                    enabled: true,
+                    updated_unix: ai_personas::fabric::now_unix_secs(),
+                };
+                reg.upsert_pool(&pool)?;
+                if json {
+                    emit(&pool)?;
+                } else {
+                    println!("Enrolled pool {} [{}] ({})", pool.pool_id, pool.role.as_str(), pool.label);
+                }
+            }
+            FabricCommand::Status => {
+                let pools = reg.list_pools()?;
+                if json {
+                    emit(&pools)?;
+                } else if pools.is_empty() {
+                    println!("No pools enrolled in {}.", reg.path.display());
+                } else {
+                    for p in &pools {
+                        println!(
+                            "{}  [{}]  {}  enabled={}",
+                            p.pool_id,
+                            p.role.as_str(),
+                            p.label,
+                            p.enabled
+                        );
+                    }
+                }
+            }
+        }
+        return Ok(());
     }
     if let Command::Colab { json, command } = cli.command {
         use ai_personas::{
@@ -3552,6 +3666,6 @@ async fn run(cli: Cli) -> CliResult<()> {
             }
             return emit(&inspected);
         }
-        Command::LocalLlm { .. } | Command::Colab { .. } | Command::Neural { .. } => unreachable!(),
+        Command::LocalLlm { .. } | Command::Colab { .. } | Command::Fabric { .. } | Command::ForgeVerify { .. } | Command::Neural { .. } => unreachable!(),
     }
 }
