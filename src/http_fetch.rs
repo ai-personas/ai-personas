@@ -117,3 +117,89 @@ pub(crate) async fn resolve_and_validate(url: &Url) -> Result<Vec<SocketAddr>, &
     }
     Ok(addresses)
 }
+
+/// Candidate CA certificate bundle paths from environment variables and standard
+/// OS locations so HTTPS clients work behind corporate/sandbox TLS-intercepting proxies.
+pub fn env_ca_bundle_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    for var in [
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let path = std::path::PathBuf::from(trimmed);
+                if path.is_file() && !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        for fallback in [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/ca-bundle.pem",
+        ] {
+            let path = std::path::PathBuf::from(fallback);
+            if path.is_file() && !paths.contains(&path) {
+                paths.push(path);
+                break;
+            }
+        }
+    }
+    paths
+}
+
+fn load_env_root_certificates() -> Vec<reqwest::Certificate> {
+    let mut certs = Vec::new();
+    for path in env_ca_bundle_paths() {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if let Ok(bundle) = reqwest::Certificate::from_pem_bundle(&bytes) {
+            certs.extend(bundle);
+        } else if let Ok(single) = reqwest::Certificate::from_pem(&bytes) {
+            certs.push(single);
+        }
+    }
+    certs
+}
+
+/// Cached extra root certificates loaded once from environment/system CA bundles.
+pub fn env_extra_root_certificates() -> &'static [reqwest::Certificate] {
+    static CERTS: std::sync::OnceLock<Vec<reqwest::Certificate>> = std::sync::OnceLock::new();
+    CERTS.get_or_init(load_env_root_certificates).as_slice()
+}
+
+/// Attach environment and system root CA certificates to a `reqwest::ClientBuilder`.
+pub fn client_builder_with_env_tls(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    for cert in env_extra_root_certificates() {
+        builder = builder.add_root_certificate(cert.clone());
+    }
+    builder
+}
+
+/// Returns true when an outbound HTTPS proxy is explicitly configured in the environment.
+pub fn has_env_https_proxy() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|var| std::env::var(var).ok().is_some_and(|v| !v.trim().is_empty()))
+}
+
+/// Configure a remote HTTPS `reqwest::ClientBuilder` to trust environment/system CAs
+/// and respect `HTTPS_PROXY`/`ALL_PROXY` when explicitly configured (falling back to
+/// `.no_proxy()` when no proxy env var is set).
+pub fn client_builder_for_remote_https(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let builder = client_builder_with_env_tls(builder);
+    if has_env_https_proxy() {
+        builder
+    } else {
+        builder.no_proxy()
+    }
+}

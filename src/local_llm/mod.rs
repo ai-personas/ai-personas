@@ -90,11 +90,8 @@ pub fn data_dir() -> Option<PathBuf> {
         std::env::var_os("XDG_DATA_HOME")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|s| !s.is_empty())
-                    .map(|h| PathBuf::from(h).join(".local").join("share"))
-            })
+            .filter(|p| p.is_absolute())
+            .or_else(|| crate::platform::home_dir().map(|h| h.join(".local").join("share")))
             .map(|b| b.join("ai-personas").join("local-llm"))
     }
 }
@@ -113,19 +110,24 @@ pub fn state_dir() -> Option<PathBuf> {
         std::env::var_os("XDG_STATE_HOME")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|s| !s.is_empty())
-                    .map(|h| PathBuf::from(h).join(".local").join("state"))
-            })
+            .filter(|p| p.is_absolute())
+            .or_else(|| crate::platform::home_dir().map(|h| h.join(".local").join("state")))
             .map(|b| b.join("ai-personas").join("local-llm"))
     }
 }
 
 pub fn bin_dir() -> Option<PathBuf> {
-    data_dir().map(|d| d.join("bin"))
+    std::env::var_os("AI_PERSONAS_BIN_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| data_dir().map(|d| d.join("bin")))
 }
 
 pub fn models_dir() -> Option<PathBuf> {
-    data_dir().map(|d| d.join("models"))
+    std::env::var_os("AI_PERSONAS_MODELS_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| data_dir().map(|d| d.join("models")))
 }

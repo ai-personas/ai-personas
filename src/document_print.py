@@ -19,7 +19,8 @@ try:
         from weasyprint import HTML
         from weasyprint.text.fonts import FontConfiguration
         from weasyprint.urls import URLFetcher, URLFetcherResponse
-    if int(weasyprint.__version__.split(".")[0]) < 70:
+    _wp_major = "".join(ch for ch in weasyprint.__version__.split(".", 1)[0] if ch.isdigit())
+    if not _wp_major or int(_wp_major) < 70:
         sys.exit(69)
 except (ImportError, OSError):
     sys.exit(69)

@@ -103,7 +103,7 @@ pub(super) fn open_atlas_db(root: &Path) -> Result<Connection, String> {
             |row| row.get(0),
         )
         .map_err(|e| e.to_string())?;
-    if format != "neural-runtime-v2" {
+    if format != "neural-runtime-v3" {
         return Err("Unsupported workspace format".into());
     }
     Ok(db)

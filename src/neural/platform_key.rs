@@ -1,6 +1,8 @@
 //! An operator-selected private API key file (OpenAI or OpenRouter).
 //! Secrets never enter the SQLite store, the workspace environment, or persona requests.
 use super::{failure, Result};
+
+pub(super) const DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS: u64 = 8192;
 use crate::provider::{
     self, AccessMode, CredentialReference, CredentialSource, Failure, Secret, SecretReference,
 };
@@ -24,6 +26,20 @@ fn mode_constants(mode: AccessMode) -> Result<(&'static str, &'static str, &'sta
             "open_router",
             "studio-openrouter-key",
             "OpenRouter",
+        )),
+        AccessMode::AnthropicApiKey => Ok((
+            "PERSONAS_ANTHROPIC_API_KEY",
+            "PERSONAS_ANTHROPIC_BINDING",
+            "anthropic",
+            "studio-anthropic-key",
+            "Anthropic",
+        )),
+        AccessMode::GeminiApiKey => Ok((
+            "PERSONAS_GEMINI_API_KEY",
+            "PERSONAS_GEMINI_BINDING",
+            "gemini",
+            "studio-gemini-key",
+            "Gemini",
         )),
         _ => Err(failure("Unsupported API key provider mode")),
     }
@@ -148,12 +164,13 @@ impl FileSource {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if !meta.is_file()
-                || meta.uid() != unsafe { libc::geteuid() }
-                || meta.mode() & 0o077 != 0
-            {
+            let euid = unsafe { libc::geteuid() };
+            let owner_private = meta.uid() == euid && (meta.mode() & 0o077 == 0);
+            let container_ro_secret = (meta.uid() == 0 || meta.uid() == euid)
+                && (meta.mode() & 0o222 == 0);
+            if !meta.is_file() || (!owner_private && !container_ro_secret) {
                 return Err(failure(
-                    "Choose a private key file owned by your account (permissions 0600)",
+                    "Choose a private key file owned by your account (permissions 0600) or a read-only container secret mount",
                 ));
             }
         }
@@ -233,7 +250,7 @@ pub(super) fn settings_for_mode(
         env: binding_name.into(),
     };
     let settings = provider::DirectSettings {
-        max_output_tokens: None,
+        max_output_tokens: (mode == AccessMode::AnthropicApiKey).then_some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
         endpoint_url: None,
         mode,
         model: model.into(),

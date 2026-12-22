@@ -37,5 +37,84 @@ fn main() -> eframe::Result {
     if std::env::var_os("LP_NUM_THREADS").is_none() {
         std::env::set_var("LP_NUM_THREADS", "2");
     }
+    #[cfg(target_os = "linux")]
+    configure_linux_graphics_env();
     desktop::run()
+}
+
+#[cfg(target_os = "linux")]
+fn has_accessible_dri_device() -> bool {
+    let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if (name_str.starts_with("renderD") || name_str.starts_with("card"))
+            && std::fs::OpenOptions::new().read(true).open(entry.path()).is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn detect_active_x11_display() -> Option<String> {
+    use std::os::unix::net::UnixStream;
+    let entries = std::fs::read_dir("/tmp/.X11-unix").ok()?;
+    let mut nums: Vec<u32> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_str()?;
+            let n = s.strip_prefix('X')?.parse::<u32>().ok()?;
+            UnixStream::connect(e.path()).ok()?;
+            Some(n)
+        })
+        .collect();
+    nums.sort_unstable();
+    nums.first().map(|n| format!(":{n}"))
+}
+
+#[cfg(target_os = "linux")]
+fn has_active_wayland_display() -> bool {
+    let Ok(wl) = std::env::var("WAYLAND_DISPLAY") else {
+        return false;
+    };
+    let trimmed = wl.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let sock_path = if std::path::Path::new(trimmed).is_absolute() {
+        std::path::PathBuf::from(trimmed)
+    } else if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+        std::path::PathBuf::from(rt).join(trimmed)
+    } else {
+        return true;
+    };
+    std::os::unix::net::UnixStream::connect(sock_path).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_graphics_env() {
+    if std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none() && !has_accessible_dri_device() {
+        std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+    }
+    let has_display = std::env::var("DISPLAY")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_wayland = has_active_wayland_display();
+    if !has_display && !has_wayland {
+        if let Some(display) = detect_active_x11_display() {
+            std::env::set_var("DISPLAY", display);
+        } else {
+            eprintln!(
+                "Persona Studio requires a graphical display (DISPLAY or WAYLAND_DISPLAY). On a headless Linux host, run under Xvfb (e.g. `xvfb-run -a personas-desktop`)."
+            );
+            std::process::exit(1);
+        }
+    }
 }
