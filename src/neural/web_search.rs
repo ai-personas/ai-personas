@@ -215,6 +215,7 @@ fn allowed_worker_env_key(key: &str, profile: WorkerEnvProfile) -> bool {
             | "SSL_CERT_DIR"
             | "REQUESTS_CA_BUNDLE"
             | "CURL_CA_BUNDLE"
+            | "NODE_EXTRA_CA_CERTS"
             | "SYSTEMROOT"
             | "WINDIR"
             | "PROGRAMFILES"
