@@ -2247,9 +2247,8 @@ impl ReqwestTransport {
     }
 
     pub fn new() -> Result<Self, ProviderError> {
-        let client = reqwest::Client::builder()
+        let client = crate::http_fetch::client_builder_for_remote_https(reqwest::Client::builder())
             .https_only(true)
-            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
@@ -2303,7 +2302,20 @@ impl ReqwestTransport {
         authorization.set_sensitive(true);
         let method = reqwest::Method::from_bytes(profile.method.as_bytes())
             .map_err(|_| Failure::Configuration)?;
-        let (active_client, target_url) = if is_chat_completions_mode(request.mode) {
+        let (active_client, target_url) = if request.mode == AccessMode::RemoteEndpoint {
+            let url = match request.endpoint_override.as_deref() {
+                Some(override_url) => {
+                    if override_url.trim().is_empty() {
+                        return Err(Failure::Configuration);
+                    }
+                    let base = crate::provider::capability_probe::normalize_remote_endpoint_base(override_url)
+                        .map_err(|_| Failure::Configuration)?;
+                    crate::local_llm::chat_completions_url_from_base(&base)
+                }
+                None => profile.url.to_owned(),
+            };
+            (&self.client, url)
+        } else if is_chat_completions_mode(request.mode) {
             let url = match request.endpoint_override.as_deref() {
                 Some(override_url) => {
                     if override_url.trim().is_empty() {
