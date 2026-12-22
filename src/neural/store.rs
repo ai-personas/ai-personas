@@ -203,9 +203,13 @@ impl Store {
             } else {
                 db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?
             };
-            if !journal_mode.eq_ignore_ascii_case("wal") {
+            if !journal_mode.eq_ignore_ascii_case("wal")
+                && !journal_mode.eq_ignore_ascii_case("delete")
+                && !journal_mode.eq_ignore_ascii_case("persist")
+                && !journal_mode.eq_ignore_ascii_case("truncate")
+            {
                 return Err(failure(format!(
-                    "SQLite WAL journal mode is required, but database reported '{journal_mode}'"
+                    "SQLite journal mode is unsupported on this filesystem (reported '{journal_mode}')"
                 )));
             }
             let _ = db.execute_batch("PRAGMA optimize;");
@@ -268,11 +272,32 @@ impl Store {
 /// The first read pins a single version for every receipt and model in the view.
 /// Dropping the connection releases the read transaction.
 pub fn open_inspection(root: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags(root.join("neural.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(std::time::Duration::from_secs(5))?;
-    db.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON; PRAGMA query_only = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384; PRAGMA mmap_size = 268435456; BEGIN DEFERRED;")?;
-    let format: String = db.query_row("SELECT value FROM metadata WHERE key='format'", [], |row| row.get(0))?;
-    if format != "neural-runtime-v3" { return Err(failure("Unsupported workspace format")); }
+    let db_path = root.join("neural.sqlite");
+    let try_open = |immutable: bool| -> rusqlite::Result<Connection> {
+        let db = if immutable {
+            let uri = format!("file:{}?immutable=1", db_path.display());
+            Connection::open_with_flags(
+                uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            )?
+        } else {
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        };
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch(
+            "PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON; PRAGMA query_only = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384; BEGIN DEFERRED;",
+        )?;
+        Ok(db)
+    };
+    let db = match try_open(false) {
+        Ok(conn) => conn,
+        Err(_) => try_open(true)?,
+    };
+    let format: String =
+        db.query_row("SELECT value FROM metadata WHERE key='format'", [], |row| row.get(0))?;
+    if format != "neural-runtime-v3" {
+        return Err(failure("Unsupported workspace format"));
+    }
     Ok(db)
 }
 
