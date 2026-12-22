@@ -18,4 +18,4 @@
 ## 3. Out-of-Tree Worktree Forge & Canary Gate
 
 - `EvolutionWorktree` isolates candidate self-patches in `git worktree` branches (`evolve/<id>-<slug>`) guarded by `ForgeCircuitBreaker` (`MAX_FORGE_PRS_PER_DAY = 3`, `MAX_FAILED_RETRIES_PER_FINGERPRINT_24H = 1`).
-- `ai-personas canary-verify --sqlite <path> --require-awake` performs an online `rusqlite::backup::Backup` WAL snapshot, verifies `PRAGMA quick_check == "ok"`, `neural-runtime-v3` tables, `DecisionV5` schema, `18 -> 12` numerical appraisal evaluation, and boots an ephemeral `PersonaBootstrapFsm` on port `0` to `PersonaAwake`.
+- `ai-personas canary-verify --sqlite <path> [--require-awake]` (and `ai-personas fabric bootstrap --workspace <path> [--mcp-port <u16>] [--prewarm-browser]`) performs an online `rusqlite::backup::Backup` WAL snapshot, verifies `PRAGMA quick_check == "ok"`, `neural-runtime-v3` tables, `DecisionV5` schema, `18 -> 12` numerical appraisal evaluation, and boots an ephemeral `PersonaBootstrapFsm` on port `0` to `PersonaAwake`.
