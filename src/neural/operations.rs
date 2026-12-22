@@ -4129,18 +4129,30 @@ fn internal(
             Ok(result)
         }
         "workcell.dispatch" => {
+            super::workcell::assert_not_blind_twin_assessment(
+                super::workcell::is_blind_twin_assessment_invocation(db, call)?,
+            )?;
             let x: super::workcell::WorkcellDispatchInput = decode(input)?;
             super::workcell::dispatch_task_conn(db, work, actor, call, &x)
         }
         "workcell.answer_consultation" => {
+            super::workcell::assert_not_blind_twin_assessment(
+                super::workcell::is_blind_twin_assessment_invocation(db, call)?,
+            )?;
             let x: super::workcell::WorkcellAnswerConsultationInput = decode(input)?;
             super::workcell::answer_consultation_conn(db, &x.consultation_id, call, &x.reply)
         }
         "workcell.cancel" => {
+            super::workcell::assert_not_blind_twin_assessment(
+                super::workcell::is_blind_twin_assessment_invocation(db, call)?,
+            )?;
             let x: super::workcell::WorkcellCancelInput = decode(input)?;
             super::workcell::cancel_task_conn(db, work, actor, &x)
         }
         "workcell.status" => {
+            super::workcell::assert_not_blind_twin_assessment(
+                super::workcell::is_blind_twin_assessment_invocation(db, call)?,
+            )?;
             let x: super::workcell::WorkcellStatusReadInput = decode(input)?;
             let mut out = super::workcell::list_tasks_and_consultations(db, Some(work))?;
             if let Some(tid) = x.task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
