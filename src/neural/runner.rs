@@ -9218,6 +9218,7 @@ async fn drive(
     }
     let mut tree = from_activity.map(super::activity_tree::Tree::new);
     let root = store.root.clone();
+    let _ = super::mcp_gateway::ensure_workspace_mcp_gateway(&root);
     let (wakeup, _wakeup_guard) = register_workspace_wakeup(root.clone());
     let (finish_tx, finish_rx) = tokio::sync::watch::channel(false);
     let mut busy = std::collections::BTreeMap::new();
@@ -9688,7 +9689,7 @@ async fn drive(
                                 let mut stmt = db.prepare_cached(
                                     "SELECT target, seq FROM events
                                      WHERE work = ?1
-                                       AND kind IN ('user_message','explicit_resume','human_request_progress','requirements_amended','user_acceptance','activity_reopened','human_role_changed')
+                                       AND kind IN ('user_message','explicit_resume','human_request_progress','requirements_amended','user_acceptance','activity_reopened','human_role_changed','delegated_consultation','delegated_task_completed')
                                        AND seq > ?2
                                        AND +invocation IS NULL",
                                 )?;
@@ -9715,7 +9716,7 @@ async fn drive(
                                 let mut stmt = db.prepare_cached(
                                     "SELECT work, target, seq FROM events
                                      WHERE invocation IS NULL
-                                       AND kind IN ('user_message','explicit_resume','human_request_progress','requirements_amended','user_acceptance','activity_reopened','human_role_changed')
+                                       AND kind IN ('user_message','explicit_resume','human_request_progress','requirements_amended','user_acceptance','activity_reopened','human_role_changed','delegated_consultation','delegated_task_completed')
                                        AND seq > ?1",
                                 )?;
                                 let mut rows = stmt.query([min_c])?;
