@@ -5256,7 +5256,7 @@ fn paint_phase_vector_glyph(painter: &egui::Painter, rect: Rect, phase: MindPhas
     }
 }
 
-/// Adaptive inline 3-stage DecisionV4 phase stepper for Row 1 of a Living Mind Card.
+/// Adaptive inline 3-stage DecisionV5 phase stepper for Row 1 of a Living Mind Card.
 /// Renders `Decide — Compose — Act` when width permits, stepping down smoothly
 /// to glowing linked phase dots + active label pill when tighter.
 #[allow(clippy::too_many_arguments)]
