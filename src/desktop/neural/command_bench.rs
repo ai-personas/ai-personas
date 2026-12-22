@@ -1274,7 +1274,7 @@ impl Bench {
                     ui.set_min_height(132.0_f32);
                     ui.label(design::caption(kicker, p.ink_on(tone, p.panel)));
                     ui.add_space(3.0_f32);
-                    ui.label(design::safe_display(title, 22.0_f32, p.text));
+                    ui.label(design::display(title, 22.0_f32).color(p.text));
                     ui.add_space(4.0_f32);
                     ui.add(
                         egui::Label::new(RichText::new(desc).size(12.0_f32).color(p.muted)).wrap(),

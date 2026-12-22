@@ -2118,7 +2118,7 @@ fn paint_diff_bottom_fade(ui: &Ui, vp: egui::Rect, bg: Color32) {
     if !vp.is_finite() || !vp.is_positive() || vp.height() < 28.0_f32 || vp.width() <= 24.0_f32 {
         return;
     }
-    let fade_h = 16.0_f32.min(vp.height() * 0.25_f32);
+    let fade_h = 24.0_f32.min(vp.height() * 0.25_f32);
     if !fade_h.is_finite() || fade_h <= 1.0_f32 {
         return;
     }
@@ -2135,9 +2135,9 @@ fn paint_diff_bottom_fade(ui: &Ui, vp: egui::Rect, bg: Color32) {
     }
     let stops: [(f32, u8); 5] = [
         (0.0_f32, 0),
-        (0.50_f32, 68),
-        (0.82_f32, 192),
-        (0.92_f32, 255),
+        (0.42_f32, 76),
+        (0.72_f32, 198),
+        (0.84_f32, 255),
         (1.0_f32, 255),
     ];
     let mut mesh = egui::Mesh::default();
@@ -2552,12 +2552,13 @@ fn show_comparison_content(
                     egui::vec2(avail_w, diff_h),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
+                        ui.visuals_mut().clip_rect_margin = 0.0_f32;
                         ui.set_min_size(egui::vec2(avail_w, diff_h));
                         ui.set_max_height(diff_h);
                         panel.view.ui(ui);
                     },
                 );
-                let vp = diff_resp.response.rect.shrink(1.0_f32);
+                let vp = diff_resp.response.rect.shrink(2.0_f32);
                 let row_h = (ui
                     .text_style_height(&egui::TextStyle::Monospace)
                     .max(17.0_f32)

@@ -2496,10 +2496,16 @@ fn paint_latest_change_card(
                             _ => None,
                         });
                         match (size_part.is_empty(), line_part) {
-                            (false, Some(lp)) => format!("{size_part} · {lp} · Click to inspect"),
-                            (false, None) => format!("{size_part} · Click to inspect diff"),
-                            (true, Some(lp)) => format!("{lp} · Click to inspect"),
-                            (true, None) => "Click to inspect diff".to_owned(),
+                            (false, Some(lp)) => format!("{size_part} · {lp}"),
+                            (false, None) => size_part,
+                            (true, Some(lp)) => lp,
+                            (true, None) => match rev.change_kind {
+                                ChangeKind::Created => "Created file".to_owned(),
+                                ChangeKind::PathRecreated => "Recreated file".to_owned(),
+                                ChangeKind::Retired => "Retired file".to_owned(),
+                                ChangeKind::MetadataOnly => "Updated metadata".to_owned(),
+                                ChangeKind::Modified => "Updated file".to_owned(),
+                            },
                         }
                     } else {
                         headline.clone()
@@ -3264,15 +3270,17 @@ fn show_mode_live_and_changes(
                                     },
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                        ui.spacing_mut().button_padding = vec2(4.0_f32, 0.0_f32);
                                         let collapse_btn = ui
                                             .add(
                                                 egui::Button::new(
-                                                    design::semibold("»", 11.5_f32).color(p.muted),
+                                                    design::semibold("»", 10.5_f32).color(p.muted),
                                                 )
+                                                .small()
                                                 .fill(p.field)
                                                 .stroke(Stroke::new(0.75_f32, p.hairline))
                                                 .corner_radius(CornerRadius::same(5))
-                                                .min_size(vec2(22.0_f32, 20.0_f32)),
+                                                .min_size(vec2(20.0_f32, sub_hdr_h)),
                                             )
                                             .on_hover_cursor(CursorIcon::PointingHand)
                                             .on_hover_text(

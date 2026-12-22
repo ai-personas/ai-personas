@@ -1,10 +1,9 @@
 //! Human messages use the same attributed, idempotent write as the operator CLI.
 use super::{
-    design, excerpt, input_files::Picker, operator_call, persona_color, s, theme, App, Command,
-    Update,
+    design, excerpt, input_files::Picker, operator_call, s, theme, App, Command, Update,
 };
 use ai_personas::neural::input_files::{CapturedFile, InputFiles};
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, Color32, RichText, Ui};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -179,6 +178,7 @@ pub(super) struct SubmissionResult {
 struct Recipient {
     id: String,
     name: String,
+    color: Color32,
     is_stopped: bool,
     state: Option<super::dialogs::RecipientState>,
 }
@@ -313,7 +313,7 @@ impl Draft {
         let recipient_tone = if is_broadcast {
             p.accent
         } else {
-            persona_color(&person.id)
+            person.color
         };
         let room_shared = multi_peer && destination.delivery.is_none();
         ui.push_id(
@@ -716,6 +716,7 @@ impl App {
                 Some(Recipient {
                     id: id.to_owned(),
                     name: self.label(id).to_owned(),
+                    color: self.color(id),
                     is_stopped: body["continuation"]["kind"] == "stop",
                     state: super::dialogs::RecipientState::read(row, open_activity),
                 })
@@ -769,6 +770,7 @@ impl App {
         let broadcast_recipient = Recipient {
             id: "*".to_owned(),
             name: "Everyone".to_owned(),
+            color: p.accent,
             is_stopped: !members.is_empty() && members.iter().all(|m| m.is_stopped),
             state: None,
         };
@@ -830,7 +832,7 @@ impl App {
                                     ui,
                                     sig_rect,
                                     &person.name,
-                                    persona_color(&person.id),
+                                    person.color,
                                     spec,
                                 );
                             }
@@ -840,7 +842,7 @@ impl App {
                         ui.add(
                             egui::Label::new(
                                 design::semibold(&person.name, 13.0_f32)
-                                    .color(p.ink(persona_color(&person.id))),
+                                    .color(p.ink(person.color)),
                             )
                             .truncate(),
                         )
@@ -935,7 +937,7 @@ impl App {
                         for person in &members {
                             let to = Destination::conversation(&person.id);
                             let is_sel = activity.selected == to;
-                            let hue = persona_color(&person.id);
+                            let hue = person.color;
                             let draft_status =
                                 activity.drafts.get(&to).and_then(Draft::status);
                             let fill = if is_sel { p.wash(hue) } else { p.field };
@@ -1074,7 +1076,7 @@ impl App {
                                                     ui,
                                                     sig_r,
                                                     &person.name,
-                                                    persona_color(&person.id),
+                                                    person.color,
                                                     spec,
                                                 );
                                             }
@@ -1255,7 +1257,7 @@ impl App {
         let selected_tone = members
             .iter()
             .find(|pr| pr.id == activity.selected.person)
-            .map(|pr| persona_color(&pr.id))
+            .map(|pr| pr.color)
             .or(Some(p.accent));
         design::specimen_card_chrome(ui.painter(), dock_rect, 9.0_f32, selected_tone, p, p.dark);
         let sent = frame_resp.inner;

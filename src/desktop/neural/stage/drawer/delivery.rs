@@ -439,21 +439,15 @@ pub(super) fn delivery(
                 ui.add_space(6.0_f32);
                 hairline_divider(ui);
                 ui.add_space(4.0_f32);
-                egui::ScrollArea::vertical()
-                    .id_salt(("delivery-quick-peek-cap", reference, &peek_art.reference))
-                    .max_height(164.0_f32)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        paint_quick_peek_card(
-                            ui,
-                            view,
-                            state,
-                            ledger,
-                            delta_service,
-                            delta_view,
-                            peek_art,
-                        );
-                    });
+                paint_quick_peek_card(
+                    ui,
+                    view,
+                    state,
+                    ledger,
+                    delta_service,
+                    delta_view,
+                    peek_art,
+                );
             }
         });
     }

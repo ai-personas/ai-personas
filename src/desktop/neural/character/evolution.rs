@@ -36,7 +36,20 @@ impl SixRungProof {
 
     pub(in crate::desktop::neural) fn stage_summary(&self, epoch: u64) -> String {
         match self.highest_evidenced_index() {
-            Some(i) => format!("Gate {} · {}", self.rungs[i].number, self.rungs[i].title),
+            Some(i) => {
+                let evidenced_count = self.rungs.iter().filter(|r| r.evidenced).count();
+                if evidenced_count == i + 1 {
+                    format!("R{} · {}", self.rungs[i].number, self.rungs[i].title)
+                } else {
+                    let ids: Vec<String> = self
+                        .rungs
+                        .iter()
+                        .filter(|r| r.evidenced)
+                        .map(|r| format!("R{}", r.number))
+                        .collect();
+                    format!("{} ({evidenced_count}/6)", ids.join(", "))
+                }
+            }
             None if epoch > 1 => format!("E{epoch} · unproven gates"),
             None if epoch == 1 => "E1 · no weight change yet".to_owned(),
             None => "Unactivated".to_owned(),
@@ -610,6 +623,8 @@ fn scroll_or_inline_with_fade<R>(
         if let Some(h) = max_height {
             area = area.max_height(h);
         }
+        let prev_clip_margin = ui.visuals().clip_rect_margin;
+        ui.visuals_mut().clip_rect_margin = 0.0_f32;
         let scroll_out = area.show(ui, |ui| {
             ui.set_max_width(width.min(ui.available_width()));
             let inner = egui::Frame::new()
@@ -624,6 +639,7 @@ fn scroll_or_inline_with_fade<R>(
             ui.add_space(24.0_f32);
             inner
         });
+        ui.visuals_mut().clip_rect_margin = prev_clip_margin;
         let vp = scroll_out.inner_rect;
         let clip = ui.clip_rect().intersect(vp);
         let overflows_bottom =
@@ -634,11 +650,11 @@ fn scroll_or_inline_with_fade<R>(
             && clip.is_finite()
             && clip.is_positive()
         {
-            let fade_h = 36.0_f32.min(clip.height() * 0.35_f32);
+            let fade_h = 40.0_f32.min(clip.height() * 0.35_f32);
             if fade_h.is_finite() && fade_h > 1.0_f32 {
                 let y0 = clip.bottom() - fade_h;
-                let y1 = clip.bottom() - fade_h * 0.45_f32;
-                let y2 = (clip.bottom() - 5.0_f32.min(fade_h * 0.25_f32)).max(y1);
+                let y1 = clip.bottom() - fade_h * 0.48_f32;
+                let y2 = (clip.bottom() - 10.0_f32.min(fade_h * 0.30_f32)).max(y1);
                 let y3 = clip.bottom();
                 let mut mesh = egui::Mesh::default();
                 let c0 =
@@ -1498,9 +1514,12 @@ impl App {
                                             });
                                         let (diff_lbl, diff_tone) =
                                             match b["numerical_change"].as_bool() {
-                                                Some(true) => ("Weights moved", TEAL),
+                                                Some(true) => (
+                                                    "Out Δ input-dependent · weights moved",
+                                                    TEAL,
+                                                ),
                                                 Some(false) => {
-                                                    ("Metadata rewrap · weights unchanged", p.amber)
+                                                    ("Out Δ 0 · metadata rewrap", p.amber)
                                                 }
                                                 None => ("Output diff input-dependent", p.muted),
                                             };

@@ -1277,12 +1277,23 @@ pub(super) fn paint_mind_card_with_delta(
                                 .ceil();
 
                                 let r_gap = 4.5_f32;
-                                let circumplex_reserve =
-                                    if person.vad.is_some() { 20.0_f32 + r_gap } else { 0.0_f32 };
                                 let time_exact_w = time_str.as_ref().map_or(0.0_f32, |(s, _)| {
                                     measure_mono_text_w(ui, s, 9.5_f32) + 2.0_f32
                                 });
                                 let time_reserve = time_exact_w;
+                                let vad_header_w = if person
+                                    .vad
+                                    .is_some_and(|vad| vad.iter().all(|v| v.is_finite()))
+                                {
+                                    20.0_f32 + if time_reserve > 0.0_f32 { r_gap } else { 0.0_f32 }
+                                } else {
+                                    0.0_f32
+                                };
+                                let show_header_circumplex = vad_header_w > 0.0_f32
+                                    && inner_w - left_fixed - full_name_w - time_reserve
+                                        >= vad_header_w;
+                                let circumplex_reserve =
+                                    if show_header_circumplex { vad_header_w } else { 0.0_f32 };
                                 let tp_exact_w = tp.as_ref().map_or(0.0_f32, |s| {
                                     let rt = if live_bps > 0.0_f32 {
                                         design::mono_bold(s, 9.5_f32)
@@ -1390,13 +1401,21 @@ pub(super) fn paint_mind_card_with_delta(
                                             ui.spacing_mut().item_spacing.x = r_gap;
                                             let mut budget = rem_w;
 
-                                            // Priority 1: Compact 20×20 V×A Circumplex micro-dot
-                                            if let Some(vad) = person.vad {
-                                                if budget >= 20.0_f32 {
-                                                    paint_circumplex_micro_dot(
-                                                        ui, vad, hue, p, dark,
-                                                    );
-                                                    budget = (budget - 20.0_f32 - r_gap).max(0.0_f32);
+                                            if show_header_circumplex {
+                                                if let Some(vad) = person.vad {
+                                                    let min_budget_for_vad = 20.0_f32
+                                                        + if time_exact_w > 0.0_f32 {
+                                                            r_gap + time_exact_w
+                                                        } else {
+                                                            0.0_f32
+                                                        };
+                                                    if budget >= min_budget_for_vad {
+                                                        paint_circumplex_micro_dot(
+                                                            ui, vad, hue, p, dark,
+                                                        );
+                                                        budget = (budget - 20.0_f32 - r_gap)
+                                                            .max(0.0_f32);
+                                                    }
                                                 }
                                             }
 

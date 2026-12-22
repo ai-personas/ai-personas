@@ -233,7 +233,7 @@ impl Dialog {
                     .map(persona_color)
                     .unwrap_or(PURPLE),
                 default_w: 580.0_f32,
-                default_h: 660.0_f32,
+                default_h: 748.0_f32,
             },
             Self::ActivityState { reopen, .. } => ModalChrome {
                 window_id: "studio-activity-state",
@@ -719,6 +719,10 @@ impl App {
             &draft,
             Dialog::Settings(form) if form.has_colab_action_required()
         );
+        let persona_studio_held = matches!(draft, Dialog::Persona { .. })
+            && self.records("controls").iter().any(|c| {
+                matches!(s(c, "scope"), "global" | "admission") && c["state"] != "running"
+            });
         let footer_reserve = 64.0_f32
             + if show_invitation_address_bar {
                 64.0_f32
@@ -729,7 +733,8 @@ impl App {
             }
             + if self.submitting_dialog { 32.0_f32 } else { 0.0_f32 }
             + if self.error.is_some() { 64.0_f32 } else { 0.0_f32 }
-            + if settings_colab_action { 58.0_f32 } else { 0.0_f32 };
+            + if settings_colab_action { 58.0_f32 } else { 0.0_f32 }
+            + if persona_studio_held { 58.0_f32 } else { 0.0_f32 };
         let header_reserve = if is_settings { 104.0_f32 } else { 66.0_f32 };
         let scroll_max_h = (max_content_h - header_reserve - footer_reserve).max(72.0_f32);
 
@@ -1260,18 +1265,6 @@ impl App {
                                 }
                             }
                             ui.add_space(6.0_f32);
-                            let studio_held = self.records("controls").iter().any(|c| {
-                                matches!(s(c, "scope"), "global" | "admission")
-                                    && c["state"] != "running"
-                            });
-                            if studio_held {
-                                modal_notice(
-                                    ui,
-                                    theme::ACCENT,
-                                    "Studio scheduling is paused — creating this persona records their E0 seed behind the curtain without waking the runner until you resume.",
-                                );
-                                ui.add_space(4.0_f32);
-                            }
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
@@ -1296,6 +1289,12 @@ impl App {
                             };
                             footer.shortcut_hint = Some("to submit");
                             footer.shortcut_submit = shortcut_submit;
+                            if persona_studio_held {
+                                footer.invitation_detail = Some(
+                                    "Studio scheduling is paused — creating this persona records their E0 seed behind the curtain without waking the runner until you resume.",
+                                );
+                                footer.invitation_detail_held = true;
+                            }
                         }
                         Dialog::ActivityState {
                             work,

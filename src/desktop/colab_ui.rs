@@ -4645,9 +4645,12 @@ impl ColabPanel {
                     let mut auth_mode_local = self.auth_mode;
                     let paint_auth_mode_group =
                         |ui: &mut Ui, auth_mode: &mut ColabAuthMode, auth_mode_changed: &mut bool| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            let paint_label = |ui: &mut Ui| {
                                 ui.label(RichText::new("Auth:").size(11.0_f32).color(p.muted));
+                            };
+                            let paint_tabs = |ui: &mut Ui,
+                                              auth_mode: &mut ColabAuthMode,
+                                              auth_mode_changed: &mut bool| {
                                 let prev_mode = *auth_mode;
                                 ui.add_enabled_ui(
                                     can_edit
@@ -4669,6 +4672,18 @@ impl ColabPanel {
                                 );
                                 if *auth_mode != prev_mode {
                                     *auth_mode_changed = true;
+                                }
+                            };
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                if ui.layout().prefer_right_to_left() {
+                                    // Inside `egui::Sides` right closure (RTL), paint rightmost
+                                    // control first so screen order is `Auth: [OAuth2 | ADC]`.
+                                    paint_tabs(ui, auth_mode, auth_mode_changed);
+                                    paint_label(ui);
+                                } else {
+                                    paint_label(ui);
+                                    paint_tabs(ui, auth_mode, auth_mode_changed);
                                 }
                             });
                         };

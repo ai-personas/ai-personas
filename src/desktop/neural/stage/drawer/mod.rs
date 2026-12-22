@@ -3403,9 +3403,6 @@ fn request(
             } else {
                 mono_badge(ui, "Unclaimed", p.amber);
             }
-            if let Some(rev) = n.request_revision.filter(|&r| r > 0) {
-                mono_badge(ui, &format!("v{rev}"), p.muted);
-            }
         });
 
         let instructions = n

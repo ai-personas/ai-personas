@@ -1326,10 +1326,13 @@ impl App {
         };
 
         if split {
+            let prev_clip_margin = ui.visuals().clip_rect_margin;
+            ui.visuals_mut().clip_rect_margin = 0.0_f32;
             let scroll_out = egui::ScrollArea::vertical()
                 .id_salt(scroll_id)
                 .max_height((avail_h - 34.0_f32).max(200.0_f32))
                 .show(ui, render_body);
+            ui.visuals_mut().clip_rect_margin = prev_clip_margin;
             let overflows_bottom = scroll_out.state.offset.y
                 + scroll_out.inner_rect.height()
                 + 2.0_f32

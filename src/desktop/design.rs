@@ -2653,160 +2653,244 @@ pub fn segmented_tabs<T: PartialEq + Copy>(
     let p = theme::palette(ui);
     let rail_fill = if p.dark { p.plinth } else { p.header };
     let mut changed = false;
+    let pad_x = 10.0_f32;
+    let pad_y = 4.5_f32;
+    let spacing_x = 3.0_f32;
+    let spacing_y = 3.0_f32;
+
+    struct MeasuredTab<'a, T> {
+        value: T,
+        label: &'a str,
+        active: bool,
+        label_galley: Arc<egui::Galley>,
+        count_galley: Option<Arc<egui::Galley>>,
+        total_w: f32,
+        total_h: f32,
+    }
+
+    let mut measured = Vec::with_capacity(items.len());
+    for &(value, label, count) in items {
+        let active = *current == value;
+        let count_text = count.map(|n| n.to_string());
+        let label_rich = if active {
+            semibold(label, 13.0_f32)
+        } else {
+            medium(label, 13.0_f32)
+        };
+        let label_galley = egui::WidgetText::from(label_rich).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+        let count_galley = count_text.as_deref().map(|txt| {
+            egui::WidgetText::from(RichText::new(txt).monospace().size(10.5_f32)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            )
+        });
+        let count_w = count_galley
+            .as_ref()
+            .map_or(0.0_f32, |g| g.size().x + 14.0_f32);
+        let total_w = (pad_x * 2.0_f32 + label_galley.size().x + count_w).ceil();
+        let total_h = (label_galley.size().y + pad_y * 2.0_f32)
+            .max(26.0_f32)
+            .ceil();
+        measured.push(MeasuredTab {
+            value,
+            label,
+            active,
+            label_galley,
+            count_galley,
+            total_w,
+            total_h,
+        });
+    }
+
+    let paint_tab = |ui: &mut Ui, tab: MeasuredTab<'_, T>, current: &mut T, changed: &mut bool| {
+        let MeasuredTab {
+            value,
+            label,
+            active,
+            label_galley,
+            count_galley,
+            total_w,
+            total_h,
+        } = tab;
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let hovered = resp.hovered();
+        let focused = resp.has_focus();
+        let (fill, stroke, text_col) = if active {
+            if let Some(accent_tone) = tone {
+                let f = p.wash(accent_tone);
+                let ink = p.ink_on(accent_tone, f);
+                (f, Stroke::new(1.0_f32, p.border_for(accent_tone)), ink)
+            } else {
+                (p.panel, Stroke::new(1.0_f32, p.border), p.text)
+            }
+        } else if hovered {
+            (p.hover.gamma_multiply(0.78_f32), Stroke::NONE, p.text)
+        } else {
+            (Color32::TRANSPARENT, Stroke::NONE, p.muted)
+        };
+        let painter = ui.painter();
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, 5.0_f32, fill);
+        }
+        let final_stroke = if focused {
+            Stroke::new(1.2_f32, tone.map(|t| p.ink(t)).unwrap_or(p.accent))
+        } else {
+            stroke
+        };
+        if final_stroke != Stroke::NONE {
+            painter.rect_stroke(rect, 5.0_f32, final_stroke, egui::StrokeKind::Inside);
+        }
+        if active && tone.is_none() && rect.width() > 10.0_f32 {
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left() + 4.0_f32, rect.top() + 1.0_f32),
+                    egui::pos2(rect.right() - 4.0_f32, rect.top() + 1.0_f32),
+                ],
+                Stroke::new(1.0_f32, p.specular),
+            );
+        }
+        let label_x = rect.left() + pad_x;
+        let label_w = label_galley.size().x;
+        let label_h = label_galley.size().y;
+        painter.galley(
+            egui::pos2(label_x, rect.center().y - label_h * 0.5_f32),
+            label_galley,
+            text_col,
+        );
+        if let Some(cg) = count_galley {
+            let badge_w = cg.size().x + 9.0_f32;
+            let badge_h = (cg.size().y + 3.0_f32).min(rect.height() - 6.0_f32);
+            let badge_rect = Rect::from_center_size(
+                egui::pos2(
+                    label_x + label_w + 5.0_f32 + badge_w * 0.5_f32,
+                    rect.center().y,
+                ),
+                egui::vec2(badge_w, badge_h),
+            );
+            let (badge_fill, badge_ink) = if active {
+                let bf = if let Some(accent_tone) = tone {
+                    p.panel
+                        .lerp_to_gamma(accent_tone, if p.dark { 0.28_f32 } else { 0.18_f32 })
+                } else {
+                    p.header
+                };
+                let bi = if let Some(accent_tone) = tone {
+                    p.ink_on(accent_tone, bf)
+                } else {
+                    p.text
+                };
+                (bf, bi)
+            } else {
+                (p.field, p.muted)
+            };
+            painter.rect_filled(badge_rect, 4.0_f32, badge_fill);
+            let cg_sz = cg.size();
+            painter.galley(
+                egui::pos2(
+                    badge_rect.center().x - cg_sz.x * 0.5_f32,
+                    badge_rect.center().y - cg_sz.y * 0.5_f32,
+                ),
+                cg,
+                badge_ink,
+            );
+        }
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                active,
+                label,
+            )
+        });
+        if resp.clicked() && !active {
+            *current = value;
+            *changed = true;
+        }
+    };
+
+    let frame = egui::Frame::new()
+        .fill(rail_fill)
+        .stroke(Stroke::new(1.0_f32, p.hairline))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::same(3));
+
     ui.push_id(id, |ui| {
-        egui::Frame::new()
-            .fill(rail_fill)
-            .stroke(Stroke::new(1.0_f32, p.hairline))
-            .corner_radius(7)
-            .inner_margin(egui::Margin::same(3))
-            .show(ui, |ui| {
+        if ui.layout().prefer_right_to_left() {
+            // Inside RTL containers (e.g. `egui::Sides` right closure or `right_to_left` bars),
+            // reserve the exact wrapped rail size flush-right first, then paint tabs in LTR order.
+            let frame_pad = frame.total_margin().sum();
+            let interact_h = ui.spacing().interact_size.y;
+            let max_content_w = if ui.is_sizing_pass() {
+                f32::INFINITY
+            } else {
+                (ui.available_width() - frame_pad.x).max(0.0_f32)
+            };
+            let mut row_counts: Vec<usize> = Vec::new();
+            let mut row_count = 0usize;
+            let mut row_w = 0.0_f32;
+            let mut row_h = 0.0_f32;
+            let mut content_w = 0.0_f32;
+            let mut content_h = 0.0_f32;
+            for tab in &measured {
+                if row_count > 0 && row_w + spacing_x + tab.total_w > max_content_w {
+                    row_counts.push(row_count);
+                    content_w = content_w.max(row_w);
+                    content_h += row_h.max(interact_h) + spacing_y;
+                    row_count = 1;
+                    row_w = tab.total_w;
+                    row_h = tab.total_h;
+                } else {
+                    if row_count > 0 {
+                        row_w += spacing_x;
+                    }
+                    row_count += 1;
+                    row_w += tab.total_w;
+                    row_h = row_h.max(tab.total_h);
+                }
+            }
+            if row_count > 0 {
+                row_counts.push(row_count);
+                content_w = content_w.max(row_w);
+                content_h += row_h.max(interact_h);
+            }
+            let outer_size = egui::vec2(content_w + frame_pad.x, content_h + frame_pad.y);
+            ui.allocate_ui_with_layout(
+                outer_size,
+                egui::Layout::top_down(Align::Min),
+                |ui| {
+                    frame.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(spacing_x, spacing_y);
+                        let mut iter = measured.into_iter();
+                        for count in row_counts {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(spacing_x, spacing_y);
+                                for tab in iter.by_ref().take(count) {
+                                    paint_tab(ui, tab, current, &mut changed);
+                                }
+                            });
+                        }
+                    });
+                },
+            );
+        } else {
+            frame.show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(3.0_f32, 3.0_f32);
-                    for &(value, label, count) in items {
-                        let active = *current == value;
-                        let count_text = count.map(|n| n.to_string());
-                        let label_rich = if active {
-                            semibold(label, 13.0_f32)
-                        } else {
-                            medium(label, 13.0_f32)
-                        };
-                        let label_galley = egui::WidgetText::from(label_rich).into_galley(
-                            ui,
-                            Some(egui::TextWrapMode::Extend),
-                            f32::INFINITY,
-                            egui::FontSelection::Default,
-                        );
-                        let count_galley = count_text.as_deref().map(|txt| {
-                            egui::WidgetText::from(RichText::new(txt).monospace().size(10.5_f32))
-                                .into_galley(
-                                    ui,
-                                    Some(egui::TextWrapMode::Extend),
-                                    f32::INFINITY,
-                                    egui::FontSelection::Default,
-                                )
-                        });
-                        let pad_x = 10.0_f32;
-                        let pad_y = 4.5_f32;
-                        let count_w = count_galley
-                            .as_ref()
-                            .map_or(0.0_f32, |g| g.size().x + 14.0_f32);
-                        let total_w = (pad_x * 2.0_f32 + label_galley.size().x + count_w).ceil();
-                        let total_h = (label_galley.size().y + pad_y * 2.0_f32)
-                            .max(26.0_f32)
-                            .ceil();
-                        let (rect, resp) = ui
-                            .allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::click());
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let hovered = resp.hovered();
-                        let focused = resp.has_focus();
-                        let (fill, stroke, text_col) = if active {
-                            if let Some(accent_tone) = tone {
-                                let f = p.wash(accent_tone);
-                                let ink = p.ink_on(accent_tone, f);
-                                (f, Stroke::new(1.0_f32, p.border_for(accent_tone)), ink)
-                            } else {
-                                (p.panel, Stroke::new(1.0_f32, p.border), p.text)
-                            }
-                        } else if hovered {
-                            (
-                                p.hover.gamma_multiply(0.78_f32),
-                                Stroke::NONE,
-                                p.text,
-                            )
-                        } else {
-                            (Color32::TRANSPARENT, Stroke::NONE, p.muted)
-                        };
-                        let painter = ui.painter();
-                        if fill != Color32::TRANSPARENT {
-                            painter.rect_filled(rect, 5.0_f32, fill);
-                        }
-                        let final_stroke = if focused {
-                            Stroke::new(
-                                1.2_f32,
-                                tone.map(|t| p.ink(t)).unwrap_or(p.accent),
-                            )
-                        } else {
-                            stroke
-                        };
-                        if final_stroke != Stroke::NONE {
-                            painter.rect_stroke(
-                                rect,
-                                5.0_f32,
-                                final_stroke,
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        if active && tone.is_none() && rect.width() > 10.0_f32 {
-                            painter.line_segment(
-                                [
-                                    egui::pos2(rect.left() + 4.0_f32, rect.top() + 1.0_f32),
-                                    egui::pos2(rect.right() - 4.0_f32, rect.top() + 1.0_f32),
-                                ],
-                                Stroke::new(1.0_f32, p.specular),
-                            );
-                        }
-                        let label_x = rect.left() + pad_x;
-                        let label_w = label_galley.size().x;
-                        let label_h = label_galley.size().y;
-                        painter.galley(
-                            egui::pos2(label_x, rect.center().y - label_h * 0.5_f32),
-                            label_galley,
-                            text_col,
-                        );
-                        if let Some(cg) = count_galley {
-                            let badge_w = cg.size().x + 9.0_f32;
-                            let badge_h = (cg.size().y + 3.0_f32).min(rect.height() - 6.0_f32);
-                            let badge_rect = Rect::from_center_size(
-                                egui::pos2(
-                                    label_x + label_w + 5.0_f32 + badge_w * 0.5_f32,
-                                    rect.center().y,
-                                ),
-                                egui::vec2(badge_w, badge_h),
-                            );
-                            let (badge_fill, badge_ink) = if active {
-                                let bf = if let Some(accent_tone) = tone {
-                                    p.panel.lerp_to_gamma(
-                                        accent_tone,
-                                        if p.dark { 0.28_f32 } else { 0.18_f32 },
-                                    )
-                                } else {
-                                    p.header
-                                };
-                                let bi = if let Some(accent_tone) = tone {
-                                    p.ink_on(accent_tone, bf)
-                                } else {
-                                    p.text
-                                };
-                                (bf, bi)
-                            } else {
-                                (p.field, p.muted)
-                            };
-                            painter.rect_filled(badge_rect, 4.0_f32, badge_fill);
-                            let cg_sz = cg.size();
-                            painter.galley(
-                                egui::pos2(
-                                    badge_rect.center().x - cg_sz.x * 0.5_f32,
-                                    badge_rect.center().y - cg_sz.y * 0.5_f32,
-                                ),
-                                cg,
-                                badge_ink,
-                            );
-                        }
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::WidgetType::SelectableLabel,
-                                ui.is_enabled(),
-                                active,
-                                label,
-                            )
-                        });
-                        if resp.clicked() && !active {
-                            *current = value;
-                            changed = true;
-                        }
+                    ui.spacing_mut().item_spacing = egui::vec2(spacing_x, spacing_y);
+                    for tab in measured {
+                        paint_tab(ui, tab, current, &mut changed);
                     }
                 });
             });
+        }
     });
     changed
 }

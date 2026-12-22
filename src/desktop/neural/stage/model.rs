@@ -1263,9 +1263,12 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
     let cut: String = plain.chars().take(max).collect();
     let cut = cut
         .rsplit_once(' ')
-        .filter(|(a, _)| a.len() > max / 2)
+        .filter(|(a, _)| a.chars().count() > max / 2)
         .map_or(cut.as_str(), |(a, _)| a);
-    format!("{}…", cut.trim_end_matches([',', ';', ':', '.', ' ']))
+    format!(
+        "{}…",
+        cut.trim_end_matches([',', ';', ':', '.', '…', '—', '–', '-', ' '])
+    )
 }
 
 /// Returns `true` when `text` is an internal runtime bookkeeping, control, or
@@ -1496,14 +1499,17 @@ fn clip_paragraphs(text: &str, max: usize) -> String {
                 .rsplit_once(' ')
                 .filter(|(a, _)| a.chars().count() > room / 2)
                 .map_or(cut.as_str(), |(a, _)| a);
-            out.push_str(cut.trim_end_matches([',', ';', ':', '.', ' ']));
+            out.push_str(cut.trim_end_matches([',', ';', ':', '.', '…', '—', '–', '-', ' ']));
             truncated = true;
             break;
         }
     }
     let trimmed = out.trim_end();
     if truncated {
-        format!("{trimmed}…")
+        format!(
+            "{}…",
+            trimmed.trim_end_matches([',', ';', ':', '.', '…', '—', '–', '-', ' '])
+        )
     } else {
         trimmed.to_owned()
     }
@@ -1577,7 +1583,10 @@ fn truncate_inline(text: &str, max: usize) -> String {
         count += 1;
     }
     if truncated {
-        format!("{}…", out.trim_end())
+        format!(
+            "{}…",
+            out.trim_end_matches([',', ';', ':', '.', '…', ' '])
+        )
     } else {
         out
     }

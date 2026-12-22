@@ -1618,9 +1618,9 @@ fn paint_octagonal_atelier_table<'a>(
         } else {
             seat_c.x - lsz.x * 0.5_f32
         };
-        let raw_ly = if sa < -0.5_f32 {
+        let raw_ly = if sa < -0.55_f32 {
             seat_c.y - 18.5_f32 - lsz.y
-        } else if sa > 0.5_f32 {
+        } else if sa > 0.55_f32 {
             seat_c.y + 18.5_f32
         } else {
             seat_c.y - lsz.y * 0.5_f32

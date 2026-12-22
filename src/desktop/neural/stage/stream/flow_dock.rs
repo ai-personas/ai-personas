@@ -85,7 +85,7 @@ pub(super) fn work_status_tone(status: &str, p: theme::Palette) -> Color32 {
         "partial" => p.amber,
         "blocked" => CORAL,
         "individual_sufficient" | "slice ready" => p.accent,
-        "shared_sufficient" | "shared sufficient" => theme::GREEN,
+        "shared_sufficient" | "shared sufficient" | "shared ready" => theme::GREEN,
         _ if lower.contains("ready") || lower.contains("done") || lower.contains("complete") => {
             theme::GREEN
         }
@@ -1800,7 +1800,7 @@ fn paint_flow_payload_well(
     p: theme::Palette,
     dark: bool,
 ) {
-    let well_fill = if dark { p.plinth } else { p.field };
+    let well_fill = p.field;
     let (rect, _) = ui.allocate_exact_size(vec2(well_w, well_h), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;

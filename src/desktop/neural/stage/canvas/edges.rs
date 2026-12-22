@@ -521,7 +521,7 @@ fn shape_dual_dot_pill(
             8.8_f32,
             5.0_f32,
             2.5_f32,
-            3.0_f32,
+            4.5_f32,
         ),
         // Tight: `●A↔●B·N`
         (
@@ -530,7 +530,7 @@ fn shape_dual_dot_pill(
             8.4_f32,
             4.0_f32,
             2.0_f32,
-            2.0_f32,
+            3.0_f32,
         ),
         // Ultra-compact: `●↔●·N`
         (
@@ -539,7 +539,7 @@ fn shape_dual_dot_pill(
             8.2_f32,
             3.5_f32,
             1.8_f32,
-            1.8_f32,
+            2.5_f32,
         ),
     ];
 

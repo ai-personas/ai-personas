@@ -393,7 +393,7 @@ pub(crate) fn truncate_head(head: String, next: Option<char>, limit: usize) -> S
         split.map_or(head.as_str(), |byte_pos| &head[..byte_pos])
     };
     let trimmed = slice.trim_end_matches(|c: char| {
-        c.is_whitespace() || matches!(c, ',' | ';' | ':' | '—' | '–' | '-' | '(')
+        c.is_whitespace() || matches!(c, '.' | '…' | ',' | ';' | ':' | '—' | '–' | '-' | '(')
     });
     let mut out = if trimmed.is_empty() {
         head.trim_end().to_owned()

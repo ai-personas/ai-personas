@@ -1523,11 +1523,12 @@ fn paint_non_active_personas_card(
                 .inner_margin(egui::Margin {
                     left: 9,
                     right: 7,
-                    top: 3,
-                    bottom: 3,
+                    top: 2,
+                    bottom: 2,
                 })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.spacing_mut().interact_size.y = 16.0_f32;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0_f32;
                         ui.add(
@@ -1566,7 +1567,6 @@ fn paint_non_active_personas_card(
             if shared_raw != shared_excerpt {
                 note_resp.on_hover_text(shared_raw);
             }
-            ui.add_space(4.0_f32);
         }
 
         let mut shown = 0usize;
@@ -1611,12 +1611,21 @@ fn paint_non_active_personas_card(
                     NowState::Canceled => "Canceled",
                     _ => "Idle",
                 });
+            let (clean_reason, _) = sanitize_diagnostic_text(reason);
+            let reason_src = if clean_reason.is_empty() {
+                reason
+            } else {
+                clean_reason.as_str()
+            };
+            let reason_excerpt = document::excerpt(reason_src, 96);
             let inner = ui.horizontal(|ui| {
                 let (sigil_rect, _) =
                     ui.allocate_exact_size(vec2(22.0_f32, 22.0_f32), Sense::hover());
                 view.paint_sigil(ui, sigil_rect, &person.id);
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width().max(80.0_f32));
+                    ui.spacing_mut().item_spacing.y = 2.0_f32;
+                    ui.spacing_mut().interact_size.y = 20.0_f32;
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
                         ui.add(
@@ -1637,18 +1646,11 @@ fn paint_non_active_personas_card(
                             status_pill(ui, person.state.label(), tone, false);
                         }
                     });
-                    let (clean_reason, _) = sanitize_diagnostic_text(reason);
-                    let reason_src = if clean_reason.is_empty() {
-                        reason
-                    } else {
-                        clean_reason.as_str()
-                    };
-                    let reason_excerpt = document::excerpt(reason_src, 96);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(reason_excerpt).size(11.5_f32).color(p.muted),
+                            RichText::new(&reason_excerpt).size(11.5_f32).color(p.muted),
                         )
-                        .wrap()
+                        .truncate()
                         .selectable(false),
                     );
                 });
@@ -1661,8 +1663,19 @@ fn paint_non_active_personas_card(
                     Sense::click(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if let Some(tip) = person.state.tooltip() {
-                resp = resp.on_hover_text(tip);
+            let state_tip = person.state.tooltip();
+            let has_reason_tip = !reason_src.is_empty()
+                && !reason_src.eq_ignore_ascii_case(person.state.label());
+            if state_tip.is_some() || has_reason_tip {
+                resp = resp.on_hover_ui(|ui| {
+                    ui.label(format!("{} · {}", person.label, person.state.label()));
+                    if has_reason_tip {
+                        ui.weak(document::excerpt(reason_src, 220));
+                    }
+                    if let Some(tip) = state_tip {
+                        ui.weak(tip);
+                    }
+                });
             }
             if resp.hovered() {
                 ui.painter().rect_stroke(

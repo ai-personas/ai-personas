@@ -2000,19 +2000,73 @@ impl Form {
                 |ui| {
                     ui.set_min_size(egui::vec2(body_w, body_h));
                     ui.set_max_size(egui::vec2(body_w, body_h));
+                    let prev_scroll = ui.spacing().scroll;
+                    {
+                        let sc = &mut ui.spacing_mut().scroll;
+                        sc.floating = true;
+                        sc.bar_width = sc.bar_width.max(6.0_f32);
+                        sc.floating_width = sc.floating_width.max(4.0_f32);
+                        sc.floating_allocated_width = sc.floating_allocated_width.max(8.0_f32);
+                        sc.dormant_background_opacity =
+                            sc.dormant_background_opacity.max(0.18_f32);
+                        sc.active_background_opacity = sc.active_background_opacity.max(0.32_f32);
+                        sc.dormant_handle_opacity = sc.dormant_handle_opacity.max(0.36_f32);
+                        sc.active_handle_opacity = sc.active_handle_opacity.max(0.55_f32);
+                        sc.interact_handle_opacity = sc.interact_handle_opacity.max(0.78_f32);
+                    }
                     let mut area = egui::ScrollArea::vertical()
                         .id_salt(active_scroll_identity)
                         .max_height(body_h)
                         .min_scrolled_height(body_h.min(64.0_f32))
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
                         .auto_shrink([false, false]);
                     if body_fresh {
                         area = area.vertical_scroll_offset(0.0_f32);
                     }
-                    area.show(ui, |ui| {
+                    let prev_clip_margin = ui.visuals().clip_rect_margin;
+                    ui.visuals_mut().clip_rect_margin = 0.0_f32;
+                    let scroll_out = area.show(ui, |ui| {
+                        ui.spacing_mut().scroll = prev_scroll;
+                        ui.visuals_mut().clip_rect_margin = prev_clip_margin;
                         ui.set_min_width(ui.available_width());
                         outcome_opt = Some(self.show_body(ui, ctx, app));
-                        ui.add_space(8.0_f32);
+                        ui.add_space(16.0_f32);
                     });
+                    ui.visuals_mut().clip_rect_margin = prev_clip_margin;
+                    ui.spacing_mut().scroll = prev_scroll;
+
+                    let overflows_bottom = scroll_out.content_size.y
+                        > scroll_out.inner_rect.height() + 2.0_f32
+                        && scroll_out.state.offset.y + scroll_out.inner_rect.height()
+                            < scroll_out.content_size.y - 2.0_f32;
+                    let vp = scroll_out.inner_rect;
+                    if overflows_bottom && vp.is_finite() && vp.is_positive() {
+                        let clip = ui.clip_rect().intersect(vp);
+                        if clip.is_finite() && clip.is_positive() {
+                            let fade_h = 24.0_f32.min(clip.height() * 0.4_f32);
+                            let fade_rect = egui::Rect::from_min_max(
+                                egui::pos2(clip.left(), clip.bottom() - fade_h),
+                                clip.right_bottom(),
+                            );
+                            if fade_rect.is_finite() && fade_rect.is_positive() {
+                                let bg = p.panel;
+                                let top_c =
+                                    Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0);
+                                let bot_c =
+                                    Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 255);
+                                let mut mesh = egui::Mesh::default();
+                                mesh.colored_vertex(fade_rect.left_top(), top_c);
+                                mesh.colored_vertex(fade_rect.right_top(), top_c);
+                                mesh.colored_vertex(fade_rect.right_bottom(), bot_c);
+                                mesh.colored_vertex(fade_rect.left_bottom(), bot_c);
+                                mesh.add_triangle(0, 1, 2);
+                                mesh.add_triangle(0, 2, 3);
+                                ui.painter().with_clip_rect(clip).add(mesh);
+                            }
+                        }
+                    }
                 },
             );
 

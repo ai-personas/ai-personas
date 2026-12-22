@@ -1072,7 +1072,7 @@ impl App {
                                                         self.label(owner),
                                                         theme::BODY_TEXT,
                                                     )
-                                                    .color(p.ink(persona_color(owner))),
+                                                    .color(p.ink(self.color(owner))),
                                                 )
                                                 .on_hover_text(format!("Open {}", self.label(owner)))
                                                 .clicked();
@@ -1246,7 +1246,7 @@ impl App {
                                                     self.label(requester),
                                                     theme::BODY_TEXT,
                                                 )
-                                                .color(p.ink(persona_color(requester))),
+                                                .color(p.ink(self.color(requester))),
                                             )
                                             .on_hover_text(format!("Open {}", self.label(requester)))
                                             .clicked();
@@ -1330,7 +1330,7 @@ impl App {
                 let b = &r["body"];
                 let person = s(b, "persona");
                 let c = &b["continuation"];
-                let hue = persona_color(person);
+                let hue = self.color(person);
                 let ink = p.ink(hue);
                 let name = self.label(person);
                 let state_text = self.persona_state_in(person, &self.work);

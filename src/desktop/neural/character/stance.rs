@@ -629,21 +629,29 @@ fn paint_stance_causal_strip(
                     .stance
                     .leading_drives
                     .first()
-                    .map(|r| clean_stance_axis(r))
-                    .filter(|s| !s.is_empty());
+                    .map(|r| (stance_axis_id(r), clean_stance_axis(r)))
+                    .filter(|(_, s)| !s.is_empty());
                 let first_restraint = latest
                     .stance
                     .restrained_axes
                     .first()
-                    .map(|r| clean_stance_axis(r))
-                    .filter(|s| !s.is_empty());
+                    .map(|r| (stance_axis_id(r), clean_stance_axis(r)))
+                    .filter(|(_, s)| !s.is_empty());
+                let compact_axis = |axis_id: &str, clean: &str| -> String {
+                    let short = widgets::short_axis_label(axis_id);
+                    if short != "Axis" {
+                        short.to_owned()
+                    } else {
+                        title(clean)
+                    }
+                };
                 let clean_reason = document::excerpt(&latest.judgment_reason, 180);
                 let clean_effect = document::excerpt(&latest.stance.discretionary_effect, 180);
                 let ops_summary = decision_operations_summary(&latest.decision);
-                let primary = if let Some(d) = first_drive {
-                    format!("↑ {}", title(&d))
-                } else if let Some(r) = first_restraint {
-                    format!("↓ {}", title(&r))
+                let primary = if let Some((id, clean)) = first_drive {
+                    format!("↑ {}", compact_axis(&id, &clean))
+                } else if let Some((id, clean)) = first_restraint {
+                    format!("↓ {}", compact_axis(&id, &clean))
                 } else if !clean_reason.is_empty() {
                     excerpt(&clean_reason, 28)
                 } else if !clean_effect.is_empty() {
@@ -748,7 +756,7 @@ fn paint_stance_causal_strip(
             clickable: compass_axis_id.is_some(),
         },
         StageSpec {
-            eyebrow: "4. STANCE / ACTION",
+            eyebrow: "4. STANCE",
             tag: stance_tag,
             primary: stance_primary,
             raw_hue: stance_raw_hue,
@@ -1948,6 +1956,8 @@ impl App {
                                 ui.style_mut()
                                     .text_styles
                                     .insert(egui::TextStyle::Body, FontId::proportional(13.0_f32));
+                                let prev_clip_margin = ui.visuals().clip_rect_margin;
+                                ui.visuals_mut().clip_rect_margin = 0.0_f32;
                                 let scroll_out = egui::ScrollArea::vertical()
                                     .id_salt(("authored-intent-scroll", &self.persona))
                                     .max_height(150.0_f32)
@@ -1957,6 +1967,7 @@ impl App {
                                     .show(ui, |ui| {
                                         document::message_markdown(ui, &character.model.intent);
                                     });
+                                ui.visuals_mut().clip_rect_margin = prev_clip_margin;
                                 let overflows_bottom = scroll_out.state.offset.y
                                     + scroll_out.inner_rect.height()
                                     + 2.0_f32

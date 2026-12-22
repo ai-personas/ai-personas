@@ -1870,6 +1870,8 @@ impl App {
         if let Some(target_y) = pending_scroll_y {
             scroll = scroll.vertical_scroll_offset(target_y);
         }
+        let prev_clip_margin = ui.visuals().clip_rect_margin;
+        ui.visuals_mut().clip_rect_margin = 0.0_f32;
         let scroll_out = scroll.show(ui, |ui| -> usize {
                 let content_w = (ui.available_width() - 6.0_f32).max(240.0_f32);
                 ui.set_width(content_w);
@@ -2430,6 +2432,7 @@ impl App {
                 ui.add_space(14.0_f32);
                 visible_count
             });
+        ui.visuals_mut().clip_rect_margin = prev_clip_margin;
         let remaining_scroll = scroll_out.content_size.y
             - (scroll_out.state.offset.y + scroll_out.inner_rect.height());
         let has_more = self.inbox.selected.is_empty()
@@ -2442,24 +2445,43 @@ impl App {
         }
         if has_more {
             let p = theme::palette(ui);
-            // Crisp bottom scroll fade right inside the scroll viewport so overflowing cards dissolve cleanly
-            let vp = scroll_out.inner_rect;
-            let fade_h = 16.0_f32.min(vp.height() * 0.25_f32);
-            let fade_rect = egui::Rect::from_min_max(
-                egui::pos2(vp.left(), vp.bottom() - fade_h),
-                vp.max,
-            );
-            let mut mesh = egui::Mesh::default();
-            let top_c = Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 0);
-            let bot_c =
-                Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 235);
-            mesh.colored_vertex(fade_rect.left_top(), top_c);
-            mesh.colored_vertex(fade_rect.right_top(), top_c);
-            mesh.colored_vertex(fade_rect.right_bottom(), bot_c);
-            mesh.colored_vertex(fade_rect.left_bottom(), bot_c);
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(0, 2, 3);
-            ui.painter().with_clip_rect(vp).add(mesh);
+            // Smooth 4-stop 28px ease-in fade ramping to 100% opaque `p.canvas` inside the scroll viewport
+            let vp = scroll_out.inner_rect.intersect(ui.clip_rect());
+            if vp.is_finite() && vp.is_positive() {
+                let fade_h = 28.0_f32.min(vp.height() * 0.35_f32);
+                if fade_h > 0.5_f32 && vp.width() > 0.5_f32 {
+                    let fade_top = vp.bottom() - fade_h;
+                    let (r, g, b) = (p.canvas.r(), p.canvas.g(), p.canvas.b());
+                    const STOPS: [(f32, u8); 4] = [
+                        (0.00_f32, 0),
+                        (0.38_f32, 64),
+                        (0.74_f32, 204),
+                        (1.00_f32, 255),
+                    ];
+                    let mut mesh = egui::Mesh::default();
+                    mesh.reserve_vertices(8);
+                    mesh.reserve_triangles(6);
+                    for (idx, &(t, alpha)) in STOPS.iter().enumerate() {
+                        let y = fade_top + fade_h * t;
+                        let col = if alpha == 0 {
+                            Color32::TRANSPARENT
+                        } else if alpha == 255 {
+                            Color32::from_rgb(r, g, b)
+                        } else {
+                            Color32::from_rgba_unmultiplied(r, g, b, alpha)
+                        };
+                        mesh.colored_vertex(egui::pos2(vp.left(), y), col);
+                        mesh.colored_vertex(egui::pos2(vp.right(), y), col);
+                        if idx > 0 {
+                            let prev = ((idx - 1) * 2) as u32;
+                            let curr = (idx * 2) as u32;
+                            mesh.add_triangle(prev, prev + 1, curr + 1);
+                            mesh.add_triangle(prev, curr + 1, curr);
+                        }
+                    }
+                    ui.painter().with_clip_rect(vp).add(egui::Shape::mesh(mesh));
+                }
+            }
 
             ui.add_space(2.0_f32);
             design::divider_h(ui);
@@ -2641,7 +2663,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                     if let (Some(pid), Some(ref pname)) = (persona_id, &persona_name) {
-                        let hue = persona_color(pid);
+                        let hue = self.color(pid);
                         let paint_person_tip = |ui: &mut Ui| {
                             ui.label(format!("Open {pname} profile ({pid})"));
                             if let Some(ep) = persona_epoch {
@@ -2943,7 +2965,7 @@ impl App {
         };
         let owner = s(b, "owner");
         let owner_label = self.label(owner).to_owned();
-        let owner_hue = persona_color(owner);
+        let owner_hue = self.color(owner);
         let owner_epoch = self.inbox_persona_epoch(owner);
         let work = s(b, "work");
         let work_title = (!work.is_empty()).then(|| self.work_name(work));
@@ -3367,7 +3389,7 @@ impl App {
         let active = matches!(state, "open" | "in_progress");
         let requester = s(body, "requester");
         let requester_name = self.label(requester).to_owned();
-        let requester_hue = persona_color(requester);
+        let requester_hue = self.color(requester);
         let requester_epoch = self.inbox_persona_epoch(requester);
         let requester_paused = !requester.is_empty()
             && self.inbox.triage_cache.paused_personas.contains(requester);

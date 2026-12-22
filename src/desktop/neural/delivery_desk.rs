@@ -4525,6 +4525,8 @@ impl App {
                                                 } else {
                                                     colors.field
                                                 };
+                                                let stroke_w =
+                                                    if selected { 1.25_f32 } else { 0.75_f32 };
                                                 let margin = if compact_pane {
                                                     egui::Margin::symmetric(8, 5)
                                                 } else {
@@ -4539,12 +4541,18 @@ impl App {
                                                     (margin.left + margin.right) as f32;
                                                 let vert_margin =
                                                     (margin.top + margin.bottom) as f32;
-                                                let inner_target_h =
-                                                    (card_h - vert_margin).max(1.0_f32);
+                                                let inner_target_w = (avail_w
+                                                    - horiz_margin
+                                                    - 2.0_f32 * stroke_w)
+                                                    .max(1.0_f32);
+                                                let inner_target_h = (card_h
+                                                    - vert_margin
+                                                    - 2.0_f32 * stroke_w)
+                                                    .max(1.0_f32);
                                                 egui::Frame::new()
                                                     .fill(fill)
                                                     .stroke(Stroke::new(
-                                                        if selected { 1.25_f32 } else { 0.75_f32 },
+                                                        stroke_w,
                                                         if selected {
                                                             colors.accent
                                                         } else {
@@ -4554,9 +4562,7 @@ impl App {
                                                     .corner_radius(6)
                                                     .inner_margin(margin)
                                                     .show(ui, |ui| {
-                                                        ui.set_width(
-                                                            (avail_w - horiz_margin).max(1.0_f32),
-                                                        );
+                                                        ui.set_width(inner_target_w);
                                                         ui.set_min_height(inner_target_h);
                                                         ui.set_max_height(inner_target_h);
                                                         ui.spacing_mut().item_spacing.y = 2.0_f32;
@@ -4963,6 +4969,8 @@ impl App {
 
                 let scroll_max_h =
                     (inner_top + inner_h - ui.cursor().top() - footer_h).max(48.0_f32);
+                let prev_clip_margin = ui.visuals().clip_rect_margin;
+                ui.visuals_mut().clip_rect_margin = 0.0_f32;
                 let scroll_out = egui::ScrollArea::vertical()
                     .id_salt((id_tag, &p.reference))
                     .max_height(scroll_max_h)
@@ -5351,6 +5359,7 @@ impl App {
                             }
                         }
                     });
+                ui.visuals_mut().clip_rect_margin = prev_clip_margin;
 
                 // Guarded 24px 2-stop bottom fade when content overflows inside ScrollArea
                 let overflows_bottom =

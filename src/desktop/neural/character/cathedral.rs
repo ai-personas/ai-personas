@@ -1100,13 +1100,18 @@ impl App {
                                             .clamp(corridor_hi, corridor_lo);
                                         let needed = (target_mid - 0.25_f32 * avg_y) / 0.75_f32;
                                         let lift = -(32.0_f32 + lane * 8.0_f32);
+                                        let end_y = a.y.min(b.y);
+                                        let ctrl_min =
+                                            ((corridor_hi - 0.25_f32 * end_y) / 0.75_f32)
+                                                .min(corridor_hi);
+                                        let floor_y = needed.clamp(ctrl_min, corridor_hi);
                                         (
                                             (a.y + lift)
                                                 .min(needed)
-                                                .clamp(corridor_hi, corridor_lo),
+                                                .clamp(floor_y, corridor_lo),
                                             (b.y + lift)
                                                 .min(needed)
-                                                .clamp(corridor_hi, corridor_lo),
+                                                .clamp(floor_y, corridor_lo),
                                         )
                                     } else {
                                         let corridor_lo = arch_y_max;

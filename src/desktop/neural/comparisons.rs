@@ -2802,7 +2802,17 @@ impl App {
                                                 })
                                             {
                                                 ui.add_space(4.0_f32);
-                                                document::message_markdown(ui, text);
+                                                ui.scope(|ui| {
+                                                    ui.style_mut().text_styles.insert(
+                                                        egui::TextStyle::Body,
+                                                        egui::FontId::proportional(12.5_f32),
+                                                    );
+                                                    ui.style_mut().text_styles.insert(
+                                                        egui::TextStyle::Monospace,
+                                                        egui::FontId::monospace(11.0_f32),
+                                                    );
+                                                    document::message_markdown(ui, text);
+                                                });
                                             }
                                             let arms = case["arms"]
                                                 .as_array()

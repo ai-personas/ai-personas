@@ -1457,7 +1457,7 @@ pub(super) fn humanize_work_status(raw: &str) -> &str {
     } else if trimmed.eq_ignore_ascii_case("individual_sufficient") {
         "Slice ready"
     } else if trimmed.eq_ignore_ascii_case("shared_sufficient") {
-        "Shared sufficient"
+        "Shared ready"
     } else {
         trimmed
     }
@@ -1841,9 +1841,10 @@ pub(crate) fn elide_filename_middle_chars(filename: &str, max_chars: usize) -> S
     }
     let (stem, ext) = split_filename_ext(filename);
     let stem_chars: Vec<char> = stem.chars().collect();
-    let ext_len = ext.chars().count();
+    let ext_bare = ext.trim_start_matches('.');
+    let ext_len = ext_bare.chars().count();
 
-    if !ext.is_empty() && max_chars >= ext_len + 4 && stem_chars.len() >= 4 {
+    if !ext_bare.is_empty() && max_chars >= ext_len + 4 && stem_chars.len() >= 4 {
         let prefix_budget = max_chars.saturating_sub(ext_len + 1).max(2);
         let raw_prefix: String = stem_chars.iter().take(prefix_budget).collect();
         // Snap prefix back to a `-`/`_` token boundary if we only lose <= 4 chars
@@ -1860,7 +1861,7 @@ pub(crate) fn elide_filename_middle_chars(filename: &str, max_chars: usize) -> S
             raw_prefix.as_str()
         };
         let prefix = trim_before_ellipsis(snapped_prefix);
-        return format!("{prefix}…{ext}");
+        return format!("{prefix}…{ext_bare}");
     }
 
     let chars: Vec<char> = filename.chars().collect();

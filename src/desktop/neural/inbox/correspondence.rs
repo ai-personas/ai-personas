@@ -572,7 +572,7 @@ impl App {
                             _ => PURPLE,
                         }
                     } else if !row_author.is_empty() {
-                        persona_color(row_author)
+                        self.color(row_author)
                     } else {
                         TEAL
                     };
@@ -672,7 +672,7 @@ impl App {
                     );
                 }
                 let who = self.label(author);
-                ui.label(design::semibold(who, 14.5_f32).color(p.ink(persona_color(author))))
+                ui.label(design::semibold(who, 14.5_f32).color(p.ink(self.color(author))))
                     .on_hover_text(author);
             }
             if let Some(time) = stamp {
