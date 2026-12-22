@@ -4918,7 +4918,7 @@ fn check_duplicate_user_reply(
     db: &Connection,
     snapshot: &Snapshot,
     part: &Participation,
-    decision: &DecisionV4,
+    decision: &DecisionV5,
     work_body: &Value,
     is_social: bool,
 ) -> Result<()> {
@@ -5176,10 +5176,10 @@ fn check_duplicate_user_reply(
 
 /// Read both authorities inside the same transaction that records their effects.
 /// Reopening an already adopted call returns its original choice.
-pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
+pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
     // Phase 1 (`BEGIN DEFERRED` read snapshot — zero SQLite write lock):
     // deserialize the retained snapshot, verify completion + provider_outputs
-    // (zstd decompression + SHA-256 + JSON verification), and parse DecisionV4.
+    // (zstd decompression + SHA-256 + JSON verification), and parse DecisionV5.
     let (
         work,
         actor,
@@ -5394,7 +5394,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                 )));
             }
         }
-        if decision.version!=4{return Err(failure("DecisionV4.version must be 4 and next_context must explicitly contain references, tools and working_note; ModelPackage.version is separately 1"));}
+        if decision.version!=5{return Err(failure("DecisionV5.version must be 5 and next_context must explicitly contain references, tools and working_note; ModelPackage.version is separately 1"));}
         if decision.work.reason.trim().is_empty(){return Err(failure("work judgment needs a reason"));}
         check_references(db,&decision.work.evidence)?;
         match &decision.continuation {Continuation::Ready{purpose} if purpose.trim().is_empty()=>return Err(failure("ready needs a purpose")),Continuation::Wait{reason,..}|Continuation::Stop{reason} if reason.trim().is_empty()=>return Err(failure("waiting/stopping needs a reason")),_=>{}}
