@@ -14,10 +14,5 @@ Clean-cut implementation of all 6 patches from the **AI Agent Subscription Archi
 5. **Patch 05 — Zero-LLM Bootstrap DAG & Studio Fabric:** `src/neural/bootstrap.rs`, `src/desktop/fabric.rs`
 6. **Patch 06 — Self-Evolution & Forge Verify:** `src/neural/evolution.rs`
 
-## Pushed Wiring Diff (`patches/wiring-v0.4.0.patch`)
-All 1,213 lines of wiring edits across the 35 modified existing files (`Cargo.toml`, `Cargo.lock`, `src/lib.rs`, `src/main.rs`, `src/provider.rs`, `src/neural/{mod,store,protocol,operations,context,archive,character,development,manifest,tray}.rs`, `src/desktop/...`) are included in `patches/wiring-v0.4.0.patch`.
-
-To apply the wiring changes on top of this branch locally:
-```bash
-git apply patches/wiring-v0.4.0.patch
-```
+## Directly Committed Wiring Edits (All 35 Modified Existing Files)
+All 35 existing files (`Cargo.toml`, `Cargo.lock`, `src/lib.rs`, `src/main.rs`, `src/provider.rs`, `src/provider/public_reply.rs`, `src/neural/{mod,store,protocol,operations,context,archive,character,development,manifest,tray}.rs`, and all 19 updated `src/desktop/...` files) are now edited and committed directly on `feat/subscription-workcell-fabric` — ready to check out and compile with zero local patch steps.
