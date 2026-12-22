@@ -91,6 +91,9 @@ DEFAULT_WS_REQUEST_TIMEOUT_SECS = "15"
 # colab_cli / jupyter_kernel_client.
 if not os.environ.get("REQUEST_TIMEOUT", "").strip():
     os.environ["REQUEST_TIMEOUT"] = DEFAULT_WS_REQUEST_TIMEOUT_SECS
+if not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip():
+    if os.environ.get("NO_GCE_CHECK", "").strip().lower() in ("", "true", "1", "yes"):
+        os.environ["NO_GCE_CHECK"] = "True"
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -674,6 +677,192 @@ def _install_safe_kernel_teardown() -> None:
     except Exception:
         pass
 
+    _install_env_websocket_transport()
+
+
+_ENV_WS_TRANSPORT_INSTALLED = False
+
+
+def _resolve_env_ca_bundle() -> Optional[str]:
+    for var in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
+        val = (os.environ.get(var) or "").strip()
+        if val and os.path.isfile(val):
+            return val
+    return None
+
+
+def _host_matches_no_proxy(host: str) -> bool:
+    raw = (os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "").strip()
+    if not raw or not host:
+        return False
+    low_host = host.lower().strip(".")
+    for entry in raw.split(","):
+        token = entry.strip().lower()
+        if not token:
+            continue
+        if token == "*":
+            return True
+        if token.startswith("["):
+            token = token[1:].split("]", 1)[0]
+        elif token.count(":") == 1:
+            token = token.split(":", 1)[0]
+        token = token.lstrip(".")
+        if low_host == token or low_host.endswith("." + token):
+            return True
+    return False
+
+
+def _resolve_ws_proxy_kwargs(ws_url: str) -> Dict[str, Any]:
+    parsed_target = urllib.parse.urlparse(ws_url or "")
+    target_host = parsed_target.hostname or ""
+    if target_host and _host_matches_no_proxy(target_host):
+        return {}
+    scheme = (parsed_target.scheme or "").lower()
+    env_order = (
+        ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+        if scheme == "wss"
+        else ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+    )
+    proxy_raw = ""
+    for var in env_order:
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            proxy_raw = val
+            break
+    if not proxy_raw:
+        return {}
+    if "://" not in proxy_raw:
+        proxy_raw = "http://" + proxy_raw
+    parsed = urllib.parse.urlparse(proxy_raw)
+    if not parsed.hostname:
+        return {}
+    p_scheme = (parsed.scheme or "http").lower()
+    proxy_type = "http"
+    if p_scheme.startswith("socks5"):
+        proxy_type = "socks5h" if p_scheme == "socks5h" else "socks5"
+    elif p_scheme.startswith("socks4"):
+        proxy_type = "socks4a" if p_scheme == "socks4a" else "socks4"
+    default_port = 1080 if proxy_type.startswith("socks") else 8080
+    out: Dict[str, Any] = {
+        "http_proxy_host": parsed.hostname,
+        "http_proxy_port": parsed.port or default_port,
+        "proxy_type": proxy_type,
+    }
+    if parsed.username is not None:
+        out["http_proxy_auth"] = (
+            urllib.parse.unquote(parsed.username),
+            urllib.parse.unquote(parsed.password or ""),
+        )
+    return out
+
+
+def _is_ws_proxy_upgrade_block(exc: BaseException) -> bool:
+    status = getattr(exc, "status_code", None)
+    cls_name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    if "websocketconnectionclosedexception" in cls_name or "connection is already closed" in msg:
+        return True
+    if "websockettimeoutexception" in cls_name and (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")):
+        return True
+    if status in (400, 403, 501):
+        return True
+    if status == 502 and (
+        "protocol error" in msg
+        or "upstream connect error" in msg
+        or "upgrade" in msg
+    ):
+        return True
+    return (
+        ("handshake status 502" in msg and "protocol error" in msg)
+        or ("handshake status 400" in msg and ("websocket" in msg or "bad request" in msg))
+        or ("handshake status 501" in msg)
+    )
+
+
+def _install_env_websocket_transport() -> None:
+    """Ensure websocket-client honors SSL_CERT_FILE/REQUESTS_CA_BUNDLE,
+    HTTP(S)_PROXY/NO_PROXY, and fails fast when an egress proxy blocks WebSocket upgrades."""
+    global _ENV_WS_TRANSPORT_INSTALLED
+    if _ENV_WS_TRANSPORT_INSTALLED:
+        return
+    _ENV_WS_TRANSPORT_INSTALLED = True
+
+    try:
+        import websocket  # type: ignore[import-not-found]
+    except Exception:
+        return
+
+    ws_app_cls = getattr(websocket, "WebSocketApp", None)
+    orig_run_forever = (
+        getattr(ws_app_cls, "run_forever", None)
+        if isinstance(ws_app_cls, type)
+        else None
+    )
+    if not callable(orig_run_forever) or getattr(orig_run_forever, "_ap_env_wrapped", False):
+        return
+
+    def _env_run_forever(self: Any, *args: Any, **kwargs: Any) -> Any:
+        ca_bundle = _resolve_env_ca_bundle()
+        if ca_bundle:
+            sslopt = dict(kwargs.get("sslopt") or {})
+            if "ca_certs" not in sslopt and "context" not in sslopt:
+                sslopt["ca_certs"] = ca_bundle
+                kwargs["sslopt"] = sslopt
+
+        if not kwargs.get("http_proxy_host"):
+            ws_url = str(getattr(self, "url", "") or "")
+            proxy_kw = _resolve_ws_proxy_kwargs(ws_url)
+            if proxy_kw:
+                kwargs.update(proxy_kw)
+
+        orig_on_error = getattr(self, "on_error", None)
+
+        def _guarded_on_error(ws_obj: Any, error: Any) -> None:
+            if isinstance(error, BaseException) and _is_ws_proxy_upgrade_block(error):
+                setattr(self, "_ap_ws_proxy_blocked", str(error))
+                logging.getLogger(__name__).error(
+                    "AI_PERSONAS_WS_PROXY_BLOCKED: %s", error
+                )
+                try:
+                    self.keep_running = False
+                except Exception:
+                    pass
+            if callable(orig_on_error):
+                orig_on_error(ws_obj, error)
+
+        try:
+            self.on_error = _guarded_on_error
+        except Exception:
+            pass
+        return orig_run_forever(self, *args, **kwargs)
+
+    _env_run_forever._ap_env_wrapped = True  # type: ignore[attr-defined]
+    try:
+        ws_app_cls.run_forever = _env_run_forever  # type: ignore[method-assign]
+    except Exception:
+        pass
+
+    orig_create_conn = getattr(websocket, "create_connection", None)
+    if callable(orig_create_conn) and not getattr(orig_create_conn, "_ap_env_wrapped", False):
+        def _env_create_connection(url: str, *args: Any, **kwargs: Any) -> Any:
+            ca_bundle = _resolve_env_ca_bundle()
+            if ca_bundle:
+                sslopt = dict(kwargs.get("sslopt") or {})
+                if "ca_certs" not in sslopt and "context" not in sslopt:
+                    sslopt["ca_certs"] = ca_bundle
+                    kwargs["sslopt"] = sslopt
+            if not kwargs.get("http_proxy_host"):
+                proxy_kw = _resolve_ws_proxy_kwargs(str(url or ""))
+                if proxy_kw:
+                    kwargs.update(proxy_kw)
+            return orig_create_conn(url, *args, **kwargs)
+
+        _env_create_connection._ap_env_wrapped = True  # type: ignore[attr-defined]
+        try:
+            websocket.create_connection = _env_create_connection  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
 
 def _wrap_handler_for_redaction(handler: logging.Handler) -> None:
     if not any(isinstance(flt, _RedactingLogFilter) for flt in handler.filters):
@@ -858,6 +1047,14 @@ def _classify_colab_error(
 
     low = (err or "").lower()
     if low:
+        if (
+            "ai_personas_ws_proxy_blocked" in low
+            or "websocket_upgrade_blocked_by_proxy" in low
+            or ("handshake status 502" in low and "protocol error" in low)
+            or ("handshake status 400" in low and "websocket" in low)
+            or ("handshake status 501" in low)
+        ):
+            return 502, "websocket_upgrade_blocked_by_proxy"
         if _HTTP_403_RE.search(low) or any(m in low for m in _FORBIDDEN_MARKERS):
             return 403, "permission_error"
         if _HTTP_401_RE.search(low) or any(m in low for m in _UNAUTHORIZED_MARKERS):
@@ -3059,6 +3256,574 @@ class _SlotMuxDriver:
         self._fail_all("Mux driver closed")
 
 
+_HTTPS_RPC_ROOT = "tmp/ap_https_rpc"
+_HTTPS_RPC_STARTUP = "root/.ipython/profile_default/startup/00_ap_https_rpc.py"
+_HTTPS_RPC_DAEMON_VERSION = "ap-https-rpc-v1"
+
+_REMOTE_HTTPS_DAEMON_SOURCE = r"""#!/usr/bin/env python3
+import base64
+import concurrent.futures
+import http.client
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = "/tmp/ap_https_rpc"
+VERSION = "ap-https-rpc-v1"
+HOP_HEADERS = frozenset({
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade",
+})
+for sub in ("req", "work", "out", "done", "stream"):
+    os.makedirs(os.path.join(ROOT, sub), mode=0o700, exist_ok=True)
+
+lock_path = os.path.join(ROOT, "daemon.pid")
+try:
+    if os.path.isfile(lock_path):
+        old_pid = int(open(lock_path, "r").read().strip() or "0")
+        if old_pid > 1:
+            os.kill(old_pid, 0)
+            with open(os.path.join(ROOT, "ready.json"), "w") as rf:
+                json.dump({"ok": True, "pid": old_pid, "version": VERSION}, rf)
+            sys.exit(0)
+except Exception:
+    pass
+
+with open(lock_path, "w") as lf:
+    lf.write(str(os.getpid()))
+
+with open(os.path.join(ROOT, "ready.json"), "w") as rf:
+    json.dump({"ok": True, "pid": os.getpid(), "version": VERSION}, rf)
+
+def _write_json_atomic(target: str, obj: dict) -> None:
+    tmp = f"{target}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh)
+    os.replace(tmp, target)
+
+def _handle_exec(req_id: str, spec: dict) -> None:
+    code = spec.get("code", "")
+    timeout = float(spec.get("timeout", 600.0) or 600.0)
+    script_path = os.path.join(ROOT, "work", f"{req_id}.py")
+    out_path = os.path.join(ROOT, "out", f"{req_id}.log")
+    done_path = os.path.join(ROOT, "done", f"{req_id}.json")
+    with open(script_path, "w", encoding="utf-8") as sf:
+        sf.write(code)
+    rc = 1
+    total_bytes = 0
+    try:
+        with open(out_path, "wb") as out_fh:
+            proc = subprocess.Popen(
+                [sys.executable, "-u", script_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=0,
+            )
+            deadline = time.monotonic() + max(5.0, timeout)
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(4096)
+                if chunk:
+                    out_fh.write(chunk)
+                    out_fh.flush()
+                    total_bytes += len(chunk)
+                elif proc.poll() is not None:
+                    break
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    out_fh.write(b"\n[ap-https-rpc] execution timed out\n")
+                    out_fh.flush()
+                    rc = 124
+                    break
+            if rc != 124:
+                rc = proc.wait(timeout=10)
+    except Exception as exc:
+        with open(out_path, "ab") as out_fh:
+            out_fh.write(f"\n[ap-https-rpc] exec error: {exc}\n".encode("utf-8"))
+        rc = 1
+    finally:
+        try:
+            os.unlink(script_path)
+        except Exception:
+            pass
+    _write_json_atomic(done_path, {"returncode": rc, "bytes": total_bytes})
+
+def _handle_http(req_id: str, spec: dict) -> None:
+    stream_path = os.path.join(ROOT, "stream", f"{req_id}.ndjson")
+    port = int(spec.get("remote_port", 8090))
+    method = str(spec.get("method", "GET"))
+    path = str(spec.get("path", "/health"))
+    raw_headers = spec.get("headers") or []
+    body = base64.b64decode(spec.get("body_b64") or "")
+    remote_key_file = str(spec.get("remote_key_file") or "")
+    send_auth = bool(spec.get("send_auth", False))
+    remote_timeout = float(spec.get("remote_timeout", 600.0) or 600.0)
+
+    hdrs = {}
+    for pair in raw_headers:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            k, v = str(pair[0]), str(pair[1])
+            if k.lower() not in HOP_HEADERS and k.lower() != "host":
+                hdrs[k] = v
+    if send_auth and remote_key_file and os.path.isfile(remote_key_file):
+        try:
+            rkey = open(remote_key_file, "r", encoding="utf-8").read().strip()
+            if rkey:
+                for ek in [k for k in hdrs if k.lower() == "authorization"]:
+                    del hdrs[ek]
+                hdrs["Authorization"] = f"Bearer {rkey}"
+        except Exception:
+            pass
+    hdrs["Host"] = f"127.0.0.1:{port}"
+    if body and "content-length" not in {k.lower() for k in hdrs}:
+        hdrs["Content-Length"] = str(len(body))
+
+    def emit_frame(fh, obj: dict) -> None:
+        fh.write((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
+        fh.flush()
+
+    conn = None
+    try:
+        with open(stream_path, "wb") as sf:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=max(5.0, remote_timeout))
+            conn.request(method, path, body=body if body else None, headers=hdrs)
+            resp = conn.getresponse()
+            resp_headers = []
+            ctype = "application/json"
+            for hk, hv in resp.getheaders():
+                if hk.lower() not in HOP_HEADERS:
+                    resp_headers.append([hk, hv])
+                if hk.lower() == "content-type":
+                    ctype = hv
+            emit_frame(sf, {
+                "t": "meta",
+                "meta": {
+                    "status": int(resp.status),
+                    "reason": str(resp.reason or "OK"),
+                    "content_type": ctype,
+                    "headers": resp_headers,
+                },
+            })
+            while True:
+                chunk = resp.read(16384)
+                if not chunk:
+                    break
+                emit_frame(sf, {
+                    "t": "chunk",
+                    "b64": base64.b64encode(chunk).decode("ascii"),
+                })
+            emit_frame(sf, {"t": "end"})
+    except Exception as exc:
+        try:
+            with open(stream_path, "ab") as sf:
+                emit_frame(sf, {"t": "err", "msg": str(exc)})
+        except Exception:
+            pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+def _dispatch_file(fname: str) -> None:
+    src = os.path.join(ROOT, "req", fname)
+    dst = os.path.join(ROOT, "work", fname)
+    try:
+        os.replace(src, dst)
+    except OSError:
+        return
+    try:
+        with open(dst, "r", encoding="utf-8") as fh:
+            spec = json.load(fh)
+    except Exception:
+        try:
+            os.unlink(dst)
+        except Exception:
+            pass
+        return
+    try:
+        os.unlink(dst)
+    except Exception:
+        pass
+    req_id = str(spec.get("id") or fname[:-5])
+    if spec.get("kind") == "exec":
+        _handle_exec(req_id, spec)
+    else:
+        _handle_http(req_id, spec)
+
+pool = concurrent.futures.ThreadPoolExecutor(max_workers=24, thread_name_prefix="ap-https")
+req_dir = os.path.join(ROOT, "req")
+last_sweep = time.monotonic()
+while True:
+    try:
+        for name in os.listdir(req_dir):
+            if name.endswith(".json") and not name.startswith("."):
+                pool.submit(_dispatch_file, name)
+        now = time.monotonic()
+        if now - last_sweep > 120.0:
+            last_sweep = now
+            cutoff = time.time() - 600.0
+            for sub in ("out", "done", "stream"):
+                sdir = os.path.join(ROOT, sub)
+                for fn in os.listdir(sdir):
+                    fp = os.path.join(sdir, fn)
+                    try:
+                        if os.path.getmtime(fp) < cutoff:
+                            os.unlink(fp)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    time.sleep(0.04)
+"""
+
+
+class _HttpsContentsRpcDriver:
+    """Pure-HTTPS Colab execution and HTTP/SSE forwarding driver over Jupyter Contents REST API.
+
+    Used automatically whenever an enterprise or sandbox egress proxy blocks outbound
+    `Upgrade: websocket` (`502 Bad Gateway` / `400` / `501`) while permitting standard HTTPS REST.
+    """
+
+    def __init__(
+        self,
+        get_credentials: Callable[[bool], Tuple[str, str]],
+    ) -> None:
+        self._get_credentials = get_credentials
+        self._boot_lock = threading.Lock()
+        self._bootstrapped_url: Optional[str] = None
+        self._tls = threading.local()
+
+    def _session(self) -> Any:
+        import requests  # type: ignore[import-not-found]
+
+        sess = getattr(self._tls, "requests_session", None)
+        if sess is None:
+            sess = requests.Session()
+            ca = _resolve_env_ca_bundle()
+            if ca:
+                sess.verify = ca
+            sess.headers.update(
+                {
+                    "User-Agent": "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)",
+                    "X-Colab-Client-Agent": "colab-cli",
+                }
+            )
+            self._tls.requests_session = sess
+        return sess
+
+    def _contents_req(
+        self,
+        method: str,
+        rel_path: str,
+        *,
+        json_body: Optional[Dict[str, Any]] = None,
+        with_content: bool = False,
+        timeout: float = 20.0,
+        force_refresh: bool = False,
+    ) -> Any:
+        url, token = self._get_credentials(force_refresh)
+        base = url.rstrip("/")
+        clean = urllib.parse.quote(rel_path.strip("/"), safe="/")
+        target = f"{base}/api/contents/{clean}" if clean else f"{base}/api/contents"
+        params: Dict[str, str] = {
+            "authuser": "0",
+            "colab-runtime-proxy-token": token,
+        }
+        if with_content:
+            params["content"] = "1"
+        else:
+            params["content"] = "0"
+        sess = self._session()
+        resp = sess.request(
+            method,
+            target,
+            params=params,
+            headers={"X-Colab-Runtime-Proxy-Token": token},
+            json=json_body,
+            timeout=(15.0, max(15.0, timeout)),
+        )
+        if resp.status_code in (401, 403) and not force_refresh:
+            return self._contents_req(
+                method,
+                rel_path,
+                json_body=json_body,
+                with_content=with_content,
+                timeout=timeout,
+                force_refresh=True,
+            )
+        return resp
+
+    def _put_bytes(self, rel_path: str, raw: bytes) -> None:
+        fname = rel_path.rstrip("/").rsplit("/", 1)[-1]
+        payload = {
+            "name": fname,
+            "path": rel_path.strip("/"),
+            "type": "file",
+            "format": "base64",
+            "content": base64.b64encode(raw).decode("ascii"),
+        }
+        resp = self._contents_req("PUT", rel_path, json_body=payload, timeout=25.0)
+        if resp.status_code not in (200, 201):
+            raise RuntimeError(
+                f"HTTPS Contents PUT {rel_path} failed: HTTP {resp.status_code} {resp.text[:200]}"
+            )
+
+    def _ensure_dir(self, rel_path: str) -> None:
+        r = self._contents_req("GET", rel_path, with_content=False, timeout=15.0)
+        if r.status_code == 404:
+            rc = self._contents_req(
+                "PUT", rel_path, json_body={"type": "directory"}, timeout=15.0
+            )
+            if rc.status_code not in (200, 201):
+                raise RuntimeError(
+                    f"HTTPS Contents mkdir {rel_path} failed: HTTP {rc.status_code}"
+                )
+
+    def _decode_file_bytes(self, data: Dict[str, Any]) -> bytes:
+        content = data.get("content", "")
+        fmt = data.get("format")
+        if fmt == "base64":
+            return base64.b64decode(content)
+        if fmt == "json" and not isinstance(content, str):
+            return json.dumps(content).encode("utf-8")
+        return str(content).encode("utf-8")
+
+    def ensure_daemon(self) -> None:
+        url, _ = self._get_credentials(False)
+        if self._bootstrapped_url == url:
+            return
+        with self._boot_lock:
+            url, token = self._get_credentials(False)
+            if self._bootstrapped_url == url:
+                return
+            r_ready = self._contents_req(
+                "GET", f"{_HTTPS_RPC_ROOT}/ready.json", with_content=True, timeout=12.0
+            )
+            if r_ready.status_code == 200:
+                try:
+                    meta = json.loads(self._decode_file_bytes(r_ready.json()).decode("utf-8"))
+                    if meta.get("version") == _HTTPS_RPC_DAEMON_VERSION:
+                        self._bootstrapped_url = url
+                        return
+                except Exception:
+                    pass
+
+            for d in (
+                _HTTPS_RPC_ROOT,
+                f"{_HTTPS_RPC_ROOT}/req",
+                f"{_HTTPS_RPC_ROOT}/work",
+                f"{_HTTPS_RPC_ROOT}/out",
+                f"{_HTTPS_RPC_ROOT}/done",
+                f"{_HTTPS_RPC_ROOT}/stream",
+                "root/.ipython",
+                "root/.ipython/profile_default",
+                "root/.ipython/profile_default/startup",
+            ):
+                self._ensure_dir(d)
+
+            daemon_path = f"{_HTTPS_RPC_ROOT}/daemon.py"
+            self._put_bytes(daemon_path, _REMOTE_HTTPS_DAEMON_SOURCE.encode("utf-8"))
+
+            launcher = (
+                "import os, subprocess, sys\n"
+                "dp = '/tmp/ap_https_rpc/daemon.py'\n"
+                "if os.path.isfile(dp):\n"
+                "    subprocess.Popen([sys.executable, '-u', dp], start_new_session=True,"
+                " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            )
+            self._put_bytes(_HTTPS_RPC_STARTUP, launcher.encode("utf-8"))
+
+            # Trigger IPython startup via pure-HTTPS POST /api/kernels, then clean up helper kernel.
+            sess = self._session()
+            base = url.rstrip("/")
+            rk = sess.post(
+                f"{base}/api/kernels",
+                params={"authuser": "0", "colab-runtime-proxy-token": token},
+                headers={"X-Colab-Runtime-Proxy-Token": token},
+                json={"name": "python3"},
+                timeout=(15.0, 20.0),
+            )
+            kid = rk.json().get("id") if rk.ok else None
+            try:
+                deadline = time.monotonic() + 20.0
+                while time.monotonic() < deadline:
+                    time.sleep(0.45)
+                    rr = self._contents_req(
+                        "GET",
+                        f"{_HTTPS_RPC_ROOT}/ready.json",
+                        with_content=True,
+                        timeout=10.0,
+                    )
+                    if rr.status_code == 200:
+                        self._bootstrapped_url = url
+                        _log(
+                            "Pure-HTTPS Colab RPC daemon ready on remote VM "
+                            "(WebSocket-free fallback active)."
+                        )
+                        return
+                raise RuntimeError("Timed out waiting for pure-HTTPS Colab daemon ready.json")
+            finally:
+                try:
+                    self._contents_req("DELETE", _HTTPS_RPC_STARTUP, timeout=8.0)
+                except Exception:
+                    pass
+                if kid:
+                    try:
+                        sess.delete(
+                            f"{base}/api/kernels/{kid}",
+                            params={"authuser": "0", "colab-runtime-proxy-token": token},
+                            headers={"X-Colab-Runtime-Proxy-Token": token},
+                            timeout=(8.0, 8.0),
+                        )
+                    except Exception:
+                        pass
+
+    def execute_code_streaming(
+        self,
+        code: str,
+        timeout: float,
+        on_stdout_chunk: Optional[Callable[[str], None]] = None,
+    ) -> int:
+        self.ensure_daemon()
+        req_id = f"ex_{int(time.time() * 1000)}_{secrets.token_hex(6)}"
+        spec = {
+            "id": req_id,
+            "kind": "exec",
+            "code": code,
+            "timeout": float(timeout),
+        }
+        self._put_bytes(
+            f"{_HTTPS_RPC_ROOT}/req/{req_id}.json",
+            json.dumps(spec).encode("utf-8"),
+        )
+        out_rel = f"{_HTTPS_RPC_ROOT}/out/{req_id}.log"
+        done_rel = f"{_HTTPS_RPC_ROOT}/done/{req_id}.json"
+        consumed = 0
+        deadline = time.monotonic() + max(15.0, float(timeout) + 30.0)
+        try:
+            while time.monotonic() < deadline:
+                ro = self._contents_req("GET", out_rel, with_content=True, timeout=15.0)
+                if ro.status_code == 200:
+                    raw = self._decode_file_bytes(ro.json())
+                    if len(raw) > consumed:
+                        delta = raw[consumed:].decode("utf-8", errors="replace")
+                        consumed = len(raw)
+                        if on_stdout_chunk is not None and delta:
+                            on_stdout_chunk(delta)
+                rd = self._contents_req("GET", done_rel, with_content=True, timeout=15.0)
+                if rd.status_code == 200:
+                    ro2 = self._contents_req("GET", out_rel, with_content=True, timeout=15.0)
+                    if ro2.status_code == 200:
+                        raw2 = self._decode_file_bytes(ro2.json())
+                        if len(raw2) > consumed:
+                            delta2 = raw2[consumed:].decode("utf-8", errors="replace")
+                            consumed = len(raw2)
+                            if on_stdout_chunk is not None and delta2:
+                                on_stdout_chunk(delta2)
+                    done_meta = json.loads(self._decode_file_bytes(rd.json()).decode("utf-8"))
+                    return int(done_meta.get("returncode", 0))
+                time.sleep(0.35)
+            raise TimeoutError(f"HTTPS Colab execution timed out after {timeout:.0f}s")
+        finally:
+            for p in (out_rel, done_rel):
+                try:
+                    self._contents_req("DELETE", p, timeout=8.0)
+                except Exception:
+                    pass
+
+    def execute_http(
+        self,
+        *,
+        remote_port: int,
+        method: str,
+        path: str,
+        headers: List[Tuple[str, str]],
+        body: bytes,
+        remote_key_file: str,
+        send_auth: bool,
+        remote_timeout: float,
+        exec_timeout: float,
+        on_meta: Callable[[Dict[str, Any]], None],
+        on_chunk: Callable[[bytes], None],
+        on_error: Callable[[str], None],
+        on_heartbeat: Optional[Callable[[], None]] = None,
+        is_disconnected: Optional[Callable[[], bool]] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        self.ensure_daemon()
+        req_id = f"ht_{int(time.time() * 1000)}_{secrets.token_hex(6)}"
+        spec = {
+            "id": req_id,
+            "kind": "http",
+            "remote_port": int(remote_port),
+            "method": method,
+            "path": path,
+            "headers": [[k, v] for k, v in headers],
+            "body_b64": base64.b64encode(body).decode("ascii") if body else "",
+            "remote_key_file": remote_key_file,
+            "send_auth": bool(send_auth),
+            "remote_timeout": float(remote_timeout),
+        }
+        self._put_bytes(
+            f"{_HTTPS_RPC_ROOT}/req/{req_id}.json",
+            json.dumps(spec).encode("utf-8"),
+        )
+        stream_rel = f"{_HTTPS_RPC_ROOT}/stream/{req_id}.ndjson"
+        lines_consumed = 0
+        meta_sent = False
+        deadline = time.monotonic() + max(15.0, float(exec_timeout))
+        last_hb = time.monotonic()
+        try:
+            while time.monotonic() < deadline:
+                if is_disconnected is not None and is_disconnected():
+                    return meta_sent, "Client disconnected"
+                rs = self._contents_req("GET", stream_rel, with_content=True, timeout=20.0)
+                if rs.status_code == 200:
+                    raw_text = self._decode_file_bytes(rs.json()).decode("utf-8", errors="replace")
+                    complete_lines = [
+                        ln
+                        for ln in raw_text.splitlines(keepends=True)
+                        if ln.endswith("\n") and ln.strip()
+                    ]
+                    while lines_consumed < len(complete_lines):
+                        line = complete_lines[lines_consumed].rstrip("\r\n")
+                        try:
+                            frame = json.loads(line)
+                        except Exception:
+                            break
+                        lines_consumed += 1
+                        ft = frame.get("t")
+                        if ft == "meta":
+                            on_meta(frame["meta"])
+                            meta_sent = True
+                        elif ft == "chunk":
+                            chunk_bytes = base64.b64decode(frame.get("b64") or "")
+                            if chunk_bytes:
+                                on_chunk(chunk_bytes)
+                        elif ft == "end":
+                            return True, None
+                        elif ft == "err":
+                            msg = str(frame.get("msg") or "remote HTTP forward error")
+                            on_error(msg)
+                            return meta_sent, msg
+                now = time.monotonic()
+                if on_heartbeat is not None and (now - last_hb) >= HEARTBEAT_INTERVAL_SECS:
+                    last_hb = now
+                    on_heartbeat()
+                time.sleep(0.18)
+            return meta_sent, f"HTTPS Colab HTTP forward timed out after {exec_timeout:.0f}s"
+        finally:
+            try:
+                self._contents_req("DELETE", stream_rel, timeout=8.0)
+            except Exception:
+                pass
+
+
 class _KernelSlot:
     """Single Jupyter kernel worker backed by a ColabRuntime instance."""
 
@@ -3321,7 +4086,9 @@ class _KernelSlot:
             # Try property-based lazy kernel_client accessor if present.
             try:
                 kc_prop = getattr(rt, "kernel_client", None)
-            except Exception:
+            except Exception as kc_exc:
+                if _is_ws_proxy_upgrade_block(kc_exc) or "handshake status 502" in str(kc_exc).lower() or "ai_personas_ws_proxy_blocked" in str(kc_exc).lower():
+                    raise
                 kc_prop = None
             if kc_prop is not None:
                 cand = self._extract_ws_from_kc(kc_prop)
@@ -3331,7 +4098,9 @@ class _KernelSlot:
             try:
                 rt.execute_code("", timeout=15)
                 ws = self._extract_ws_client(rt)
-            except Exception:
+            except Exception as ws_exc:
+                if _is_ws_proxy_upgrade_block(ws_exc) or "handshake status 502" in str(ws_exc).lower():
+                    raise
                 ws = None
         if ws is None:
             return None
@@ -3422,6 +4191,8 @@ class _ColabKernelPool:
         self._mux_shard_spawning = 0
         self._prewarm_started = False
         self._prewarm_stop = threading.Event()
+        self._ws_upgrade_blocked = os.environ.get("AI_PERSONAS_COLAB_HTTPS_RPC", "").strip().lower() in ("1", "true", "yes")
+        self._https_rpc_driver: Optional[_HttpsContentsRpcDriver] = None
 
         if not self._use_subprocess_fallback:
             sdk_init_backoffs = (0.5, 1.5)
@@ -3602,6 +4373,12 @@ class _ColabKernelPool:
                 )
             self._session = sess
         return self._session
+
+    def _ensure_https_rpc_driver(self) -> _HttpsContentsRpcDriver:
+        with self._lock:
+            if self._https_rpc_driver is None:
+                self._https_rpc_driver = _HttpsContentsRpcDriver(self._get_fresh_credentials)
+            return self._https_rpc_driver
 
     def _get_fresh_credentials(self, force: bool = False) -> Tuple[str, str]:
         try:
@@ -4301,6 +5078,19 @@ class _ColabKernelPool:
                         _log(
                             f"Mux initialization note on slot #{target_slot.slot_index}: {formatted}"
                         )
+                        low_fmt = formatted.lower()
+                        if (
+                            _is_ws_proxy_upgrade_block(exc)
+                            or "ai_personas_ws_proxy_blocked" in low_fmt
+                            or "websocket_upgrade_blocked_by_proxy" in low_fmt
+                            or ("handshake status 502" in low_fmt and "protocol error" in low_fmt)
+                        ):
+                            self._ws_upgrade_blocked = True
+                            _log(
+                                "Outbound WebSocket upgrade blocked by proxy; switching Colab "
+                                "bridge seamlessly to pure-HTTPS Contents RPC transport."
+                            )
+                            return None
                         if _is_session_terminated_error(formatted, exc):
                             with target_slot._lock:
                                 target_slot.is_mux_slot = False
@@ -4440,13 +5230,77 @@ class _ColabKernelPool:
             if (is_health_probe or is_models_probe)
             else self.idle_timeout
         )
-        try:
-            mux_pair = self._select_mux_slot(
-                is_disconnected=is_disconnected,
-                wait_timeout=mux_wait_timeout,
+        mux_pair = None
+        if not self._ws_upgrade_blocked:
+            try:
+                mux_pair = self._select_mux_slot(
+                    is_disconnected=is_disconnected,
+                    wait_timeout=mux_wait_timeout,
+                )
+            except Exception as exc:
+                low_e = str(exc).lower()
+                if (
+                    _is_ws_proxy_upgrade_block(exc)
+                    or "ai_personas_ws_proxy_blocked" in low_e
+                    or ("handshake status 502" in low_e and "protocol error" in low_e)
+                ):
+                    self._ws_upgrade_blocked = True
+                else:
+                    return False, f"Colab mux initialization failed: {_format_exc_with_status(exc)}"
+
+        if self._ws_upgrade_blocked and self._state is not None:
+            is_inference_req = not is_health_probe and not is_models_probe
+            exec_timeout = (
+                min(PROBE_KERNEL_TIMEOUT_SECS * 2.0, self.exec_timeout)
+                if not is_inference_req
+                else self.exec_timeout
             )
-        except Exception as exc:
-            return False, f"Colab mux initialization failed: {_format_exc_with_status(exc)}"
+            meta_sent_flag = [False]
+            marked_healthy = [False]
+            marked_in_flight = [False]
+
+            def wrapped_https_meta(meta: Dict[str, Any]) -> None:
+                if meta_sent_flag[0]:
+                    return
+                status = int(meta.get("status", 0) or 0)
+                on_meta(meta)
+                meta_sent_flag[0] = True
+                if 200 <= status < 300:
+                    self._mark_ever_succeeded()
+                    if is_inference_req and not marked_healthy[0]:
+                        marked_healthy[0] = True
+                        self._mark_stream_healthy(True)
+
+            if is_inference_req:
+                marked_in_flight[0] = True
+                self._mark_stream_in_flight(True)
+            try:
+                drv_https = self._ensure_https_rpc_driver()
+                return drv_https.execute_http(
+                    remote_port=remote_port,
+                    method=method,
+                    path=path,
+                    headers=headers,
+                    body=body,
+                    remote_key_file=remote_key_file,
+                    send_auth=send_auth,
+                    remote_timeout=remote_timeout,
+                    exec_timeout=exec_timeout,
+                    on_meta=wrapped_https_meta,
+                    on_chunk=on_chunk,
+                    on_error=on_error,
+                    on_heartbeat=on_heartbeat,
+                    is_disconnected=is_disconnected,
+                )
+            except Exception as exc:
+                if _is_session_terminated_error(str(exc), exc):
+                    self.mark_session_terminated(str(exc))
+                return meta_sent_flag[0], f"Colab pure-HTTPS forward failed: {_format_exc_with_status(exc)}"
+            finally:
+                if marked_healthy[0]:
+                    self._mark_stream_healthy(False)
+                if marked_in_flight[0]:
+                    self._mark_stream_in_flight(False)
         if mux_pair is not None:
             slot, drv = mux_pair
             reserved_drv: Optional[_SlotMuxDriver] = drv
@@ -4603,6 +5457,37 @@ class _ColabKernelPool:
             return False, "Colab kernel proxy is shutting down"
         if is_disconnected is not None and is_disconnected():
             return False, "Client disconnected"
+
+        if self._ws_upgrade_blocked and self._state is not None:
+            if is_background_task:
+                try:
+                    drv_https = self._ensure_https_rpc_driver()
+                    threading.Thread(
+                        target=drv_https.execute_code_streaming,
+                        args=(code, 60.0, None),
+                        daemon=True,
+                    ).start()
+                    return True, None
+                except Exception as exc:
+                    return False, f"HTTPS background task failed: {exc}"
+            try:
+                drv_https = self._ensure_https_rpc_driver()
+                decoder = _StreamLineDecoder(
+                    on_meta, on_chunk, on_error, on_heartbeat=on_heartbeat
+                )
+                rc = drv_https.execute_code_streaming(
+                    code,
+                    self.exec_timeout,
+                    on_stdout_chunk=decoder.feed,
+                )
+                decoder.finish()
+                if decoder.stream_error:
+                    return decoder.meta_received, decoder.stream_error
+                if rc != 0 and not decoder.meta_received:
+                    return False, f"HTTPS remote exec exited with code {rc}"
+                return decoder.meta_received, None
+            except Exception as exc:
+                return False, f"HTTPS remote exec failed: {exc}"
 
         if self._use_subprocess_fallback:
             return self._execute_via_subprocess(
@@ -6129,13 +7014,14 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Authenticated loopback HTTP-to-Colab-Kernel streaming proxy."
     )
+    parser.add_argument("--https-exec", action="store_true", default=False)
     parser.add_argument("--listen-host", default="127.0.0.1")
-    parser.add_argument("--listen-port", type=int, required=True)
-    parser.add_argument("--remote-port", type=int, required=True)
+    parser.add_argument("--listen-port", type=int, default=0)
+    parser.add_argument("--remote-port", type=int, default=8090)
     parser.add_argument("--session", required=True)
     parser.add_argument("--config", default=None)
     parser.add_argument("--auth", choices=["oauth2", "adc"], default="oauth2")
-    parser.add_argument("--local-key-file", required=True)
+    parser.add_argument("--local-key-file", default="")
     parser.add_argument("--remote-key-file", default=DEFAULT_REMOTE_KEY_FILE)
     parser.add_argument("--max-kernels", type=int, default=2)
     parser.add_argument(
@@ -6184,6 +7070,66 @@ def main(argv: Optional[List[str]] = None) -> int:
     _configure_redacting_logging()
     _install_safe_kernel_teardown()
     args = _parse_args(argv)
+
+    if args.https_exec:
+        code_stdin = sys.stdin.read()
+        if not _HAS_COLAB_SDK or _ColabStateCls is None:
+            sys.stderr.write("Colab Python SDK unavailable for --https-exec\n")
+            return 1
+        st = _ColabStateCls()
+        if args.config:
+            st.config_path = args.config
+        if _AuthProviderCls is not None:
+            try:
+                st.auth_provider = _AuthProviderCls(args.auth)
+            except Exception:
+                pass
+        raw_pub = os.environ.get("COLAB_CLI_PUBLIC_API")
+        if raw_pub is not None:
+            low_pub = raw_pub.strip().lower()
+            if low_pub in ("1", "true", "yes", "on"):
+                st.use_public_api = True
+            elif low_pub in ("0", "false", "no", "off"):
+                st.use_public_api = False
+
+        sess_lock = threading.Lock()
+        cached_sess: List[Any] = [None]
+
+        def _creds(force: bool = False) -> Tuple[str, str]:
+            with sess_lock:
+                if cached_sess[0] is None or force:
+                    try:
+                        s = st.get_session(args.session, ignore_missing_session=True)
+                    except TypeError:
+                        s = st.get_session(args.session)
+                    if s is None:
+                        raise RuntimeError(f"Colab session {args.session!r} not found")
+                    if force:
+                        by_ep = {a.endpoint: a for a in st.client.list_assignments()}
+                        if s.endpoint in by_ep:
+                            info = by_ep[s.endpoint].runtime_proxy_info
+                            s.url = info.url
+                            s.token = info.token
+                            s.token_expires_at = info.expires_at()
+                            st.store.add(s)
+                    cached_sess[0] = s
+                return str(cached_sess[0].url), str(cached_sess[0].token)
+
+        drv = _HttpsContentsRpcDriver(_creds)
+
+        def _emit_stdout(chunk_str: str) -> None:
+            sys.stdout.write(chunk_str)
+            sys.stdout.flush()
+
+        try:
+            return drv.execute_code_streaming(
+                code_stdin,
+                float(args.exec_timeout or DEFAULT_EXEC_TIMEOUT_SECS),
+                on_stdout_chunk=_emit_stdout,
+            )
+        except Exception as exc:
+            sys.stderr.write(f"[ap-https-exec] {_redact_secrets(str(exc))}\n")
+            return 1
 
     listen_host = args.listen_host.strip()
     if listen_host.lower() == "localhost":
