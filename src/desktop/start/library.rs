@@ -78,7 +78,20 @@ impl App {
                             f32::INFINITY,
                             egui::FontSelection::Default,
                         );
-                        let pill_w = (galley.size().x + 32.0_f32).ceil();
+                        // Keep pill width invariant across Graphite Dark & Paper Light so toggling
+                        // themes never shifts the adjacent topbar buttons horizontally (0.0px delta).
+                        let ref_w = egui::WidgetText::from(
+                            RichText::new("Graphite").monospace().size(11.0_f32),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        )
+                        .size()
+                        .x;
+                        let pill_w = (ref_w.max(galley.size().x) + 32.0_f32).ceil();
                         let (pill_rect, pill_resp) = ui.allocate_exact_size(
                             egui::vec2(pill_w, 26.0_f32),
                             Sense::click(),
@@ -113,8 +126,12 @@ impl App {
                             pill_border,
                             egui::StrokeKind::Inside,
                         );
+                        // Center the [icon (10px) + 6px gap + label] group inside the invariant pill
+                        // so both "Graphite" and "Paper" sit optically balanced.
+                        let content_w = 10.0_f32 + 6.0_f32 + galley.size().x;
+                        let start_x = pill_rect.center().x - content_w * 0.5_f32;
                         // Paint crisp crescent moon (Graphite Dark) or 8-ray sun-compass (Paper Light).
-                        let glyph_c = Pos2::new(pill_rect.left() + 12.0_f32, pill_rect.center().y);
+                        let glyph_c = Pos2::new(start_x + 5.0_f32, pill_rect.center().y);
                         let glyph_col = p.ink_on(p.accent, pill_fill);
                         if dark {
                             ui.painter().circle_filled(glyph_c, 4.4_f32, glyph_col);
@@ -147,7 +164,7 @@ impl App {
                         let gh = galley.size().y;
                         ui.painter().galley(
                             Pos2::new(
-                                pill_rect.left() + 22.0_f32,
+                                start_x + 16.0_f32,
                                 pill_rect.center().y - gh * 0.5_f32,
                             ),
                             galley,

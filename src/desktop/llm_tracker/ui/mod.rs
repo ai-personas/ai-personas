@@ -296,7 +296,9 @@ pub fn paint_topbar_pill(
         .painter()
         .layout_no_wrap(text, FontId::monospace(11.0), Color32::PLACEHOLDER);
     let w = (galley.size().x + 28.0).ceil();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+    let pill_h = if global_label { 26.0_f32 } else { 24.0_f32 };
+    let pill_r = if global_label { 13 } else { 11 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, pill_h), Sense::click());
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -319,7 +321,7 @@ pub fn paint_topbar_pill(
     let dot_col = p.ink_on(if has_alert { alert_tone } else { tone }, bg);
     ui.painter().rect(
         rect,
-        CornerRadius::same(11),
+        CornerRadius::same(pill_r),
         bg,
         Stroke::new(if has_alert { 1.15_f32 } else { 0.85_f32 }, border),
         StrokeKind::Inside,
@@ -666,7 +668,7 @@ pub fn show_console(
 
     let Some(rollup) = rollup_opt else {
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(120));
+            .request_repaint_after(design::calm_animation_interval(120));
         ui.add_space(16.0);
         design::state_card(
             ui,

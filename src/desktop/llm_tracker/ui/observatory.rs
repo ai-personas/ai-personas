@@ -363,6 +363,12 @@ fn show_quota_strip(
                 };
                 ui.painter()
                     .rect_filled(rect, CornerRadius::same(3), p.plinth);
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(3),
+                    Stroke::new(0.6_f32, p.hairline),
+                    egui::StrokeKind::Inside,
+                );
                 if fill_ratio > 0.0 {
                     ui.painter().rect_filled(
                         Rect::from_min_size(
@@ -1108,23 +1114,21 @@ fn paint_token_observatory_instrument(
                 }
             }
             if t.in_flight > 0 {
-                // Atomic segment: NBSP between count and "live" plus
-                // Extend wrap so "live" never orphans onto the next line.
+                // Compact teal chip (no leading middot) so wrapping onto a second line never
+                // starts with an orphaned middot, matching the adjacent ret/fail/unc chips.
                 let lbl = if compact_outcomes {
-                    format!("· {}\u{00A0}live", compact_tokens(t.in_flight))
+                    format!("{}\u{00A0}live", compact_tokens(t.in_flight))
                 } else {
-                    format!("· {}\u{00A0}live", fmt_int(t.in_flight))
+                    format!("{}\u{00A0}live", fmt_int(t.in_flight))
                 };
-                let resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(lbl)
-                            .size(11.0)
-                            .color(p.ink_on(p.teal, p.panel)),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
+                let tip = format!(
+                    "{} live / in-flight calls — click to inspect in Calls",
+                    fmt_int(t.in_flight),
                 );
-                if compact_outcomes {
-                    resp.on_hover_text(format!("{} live", fmt_int(t.in_flight)));
+                if clickable_semantic_chip(ui, &lbl, p.teal, &tip, p) {
+                    ctrl.call_filter = CallFilter::All;
+                    ctrl.call_search.clear();
+                    ctrl.tab = TrackerTab::Calls;
                 }
             }
         });
