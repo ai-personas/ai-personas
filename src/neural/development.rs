@@ -4,7 +4,7 @@ use super::{
     adoption::{self, AdoptionStatus},
     context::Snapshot,
     experience, failure, id,
-    protocol::{DecisionV4, PersonalMaintenance},
+    protocol::{DecisionV5, PersonalMaintenance},
     store, tray, Result,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -374,7 +374,7 @@ pub(in crate::neural) fn examination_source(
     }
 }
 
-pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &DecisionV4) -> Result<()> {
+pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &DecisionV5) -> Result<()> {
     if snapshot.model.is_none() {
         return Ok(());
     }
