@@ -2878,7 +2878,7 @@ fn open_readonly(root: &Path) -> ai_personas::neural::Result<rusqlite::Connectio
         db.query_row("SELECT value FROM metadata WHERE key='format'", [], |r| {
             r.get(0)
         })?;
-    if format != "neural-runtime-v2" {
+    if format != "neural-runtime-v3" {
         return Err(ai_personas::neural::failure("Unsupported workspace format"));
     }
     Ok(db)
