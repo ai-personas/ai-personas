@@ -3557,6 +3557,7 @@ fn is_colab_allowed_env_key(key: &str) -> bool {
                 | "SSL_CERT_DIR"
                 | "REQUESTS_CA_BUNDLE"
                 | "CURL_CA_BUNDLE"
+                | "NODE_EXTRA_CA_CERTS"
                 | "NO_GCE_CHECK"
         )
 }
