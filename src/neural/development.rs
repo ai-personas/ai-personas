@@ -1108,8 +1108,8 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
                      AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work
                        AND ended.seq>accepted.seq AND ended.seq<=e.seq
                        AND ((ended.actor=?3 AND ended.kind IN ('participation_left','invitation_response'))
-                        OR (ended.target=?3 AND ended.kind IN ('invitation','persona_retired'))
-                        OR ended.kind='activity_dissolved'))))))
+                         OR (ended.target=?3 AND ended.kind IN ('invitation','persona_retired'))
+                         OR ended.kind='activity_dissolved'))))))
                AND (
                  e.kind IN ('user_message','user_acceptance','requirements_amended','asset_feedback')
                  OR (e.kind='package_review' AND e.actor<>?3)
