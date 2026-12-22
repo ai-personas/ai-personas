@@ -96,10 +96,29 @@ fn interpreter() -> Result<PathBuf, String> {
             }
         }
     }
+    for venv_var in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Some(venv_root) = env::var_os(venv_var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            let sub_dirs: &[&str] = if cfg!(windows) { &["Scripts", "bin"] } else { &["bin"] };
+            for sub in sub_dirs {
+                let dir = venv_root.join(sub);
+                for name in ["python3", "python"] {
+                    for cand in crate::platform::executable_candidates(&dir, name) {
+                        if crate::platform::is_executable_file(&cand) {
+                            return Ok(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let names: &[&str] = if cfg!(windows) {
         &["python3", "python"]
     } else {
-        &["python3"]
+        &["python3", "python"]
     };
     let path_env = env::var_os("PATH").unwrap_or_default();
     for name in names {

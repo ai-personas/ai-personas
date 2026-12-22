@@ -6543,11 +6543,21 @@ fn is_broadly_available_fast_accelerator(accel: ColabAccelerator) -> bool {
 ///
 /// Returns `None` when the primary is not 503-prone or no reliable companion is viable
 /// (caller then executes the single direct request with `COLAB_CLI_ASSIGN_RETRIES=1`).
+fn should_race_primary_on_503(accel: ColabAccelerator) -> bool {
+    matches!(
+        accel,
+        ColabAccelerator::A100
+            | ColabAccelerator::H100
+            | ColabAccelerator::G4
+            | ColabAccelerator::L4
+    )
+}
+
 fn build_primary_503_race_wave(
     primary: (ColabAccelerator, bool),
     viable_fallbacks: &[(ColabAccelerator, bool)],
 ) -> Option<Vec<(ColabAccelerator, bool)>> {
-    if !is_503_prone_accelerator(primary.0) {
+    if !should_race_primary_on_503(primary.0) {
         return None;
     }
     let reliable: Vec<(ColabAccelerator, bool)> = viable_fallbacks

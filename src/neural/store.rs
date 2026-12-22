@@ -99,7 +99,7 @@ impl Store {
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
             BEGIN IMMEDIATE;
             CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            INSERT INTO metadata VALUES('format','neural-runtime-v2');
+            INSERT INTO metadata VALUES('format','neural-runtime-v3');
             CREATE TABLE objects(digest TEXT PRIMARY KEY, media TEXT NOT NULL, bytes BLOB NOT NULL);
             CREATE TABLE heads(kind TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,digest TEXT NOT NULL REFERENCES objects(digest),PRIMARY KEY(kind,id));
             CREATE TABLE versions(kind TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,digest TEXT NOT NULL REFERENCES objects(digest),invocation TEXT,created INTEGER NOT NULL,PRIMARY KEY(kind,id,revision));
@@ -148,6 +148,15 @@ impl Store {
             CREATE TABLE object_provenance(digest TEXT NOT NULL,work TEXT NOT NULL,actor TEXT NOT NULL,kind TEXT NOT NULL,tool TEXT,visibility TEXT NOT NULL,source_event_seq INTEGER NOT NULL,PRIMARY KEY(digest,source_event_seq));
             CREATE INDEX idx_object_provenance_work_kind_seq ON object_provenance(work,kind,source_event_seq DESC,tool,actor,digest);
             CREATE TABLE deletion_tombstone(digest TEXT PRIMARY KEY,reason TEXT NOT NULL,actor TEXT NOT NULL,deleted_at INTEGER NOT NULL);
+            CREATE TABLE enrolled_pools(pool_id TEXT PRIMARY KEY,vendor TEXT NOT NULL,surface TEXT NOT NULL,role TEXT NOT NULL,label TEXT NOT NULL,account_hint TEXT NOT NULL,endpoint TEXT,default_model TEXT,plan_slug TEXT,monthly_list_usd REAL,included_units REAL,enabled INTEGER NOT NULL DEFAULT 1,updated_unix INTEGER NOT NULL);
+            CREATE TABLE quota_windows(pool_id TEXT NOT NULL REFERENCES enrolled_pools(pool_id) ON DELETE CASCADE,window_name TEXT NOT NULL,headroom REAL NOT NULL,remaining_units REAL,total_units REAL,reset_at_unix INTEGER,server_clock_skew_secs INTEGER NOT NULL DEFAULT 0,health_json TEXT NOT NULL,queue_depth INTEGER NOT NULL DEFAULT 0,ewma_latency_ms REAL NOT NULL DEFAULT 1500.0,marginal_usd REAL NOT NULL DEFAULT 0.0,updated_unix INTEGER NOT NULL,PRIMARY KEY(pool_id,window_name));
+            CREATE TABLE probed_capabilities(wire_profile_id TEXT NOT NULL,endpoint_sha256 TEXT NOT NULL,model_id TEXT NOT NULL,structured_output_mode TEXT NOT NULL,context_window INTEGER,max_output_tokens INTEGER,supports_thinking INTEGER NOT NULL DEFAULT 0,supports_vision INTEGER NOT NULL DEFAULT 0,is_llama_cpp INTEGER NOT NULL DEFAULT 0,probed_unix INTEGER NOT NULL,PRIMARY KEY(wire_profile_id,endpoint_sha256,model_id));
+            CREATE TABLE delegated_tasks(task_id TEXT PRIMARY KEY,work TEXT NOT NULL,actor TEXT NOT NULL,invocation TEXT NOT NULL REFERENCES invocations(id),outbox_id TEXT UNIQUE REFERENCES outbox(id),surface TEXT NOT NULL,status TEXT NOT NULL,brief_digest TEXT NOT NULL REFERENCES objects(digest),result_digest TEXT REFERENCES objects(digest),lease_token_hash TEXT NOT NULL,lease_expires_at INTEGER NOT NULL,pid INTEGER,proc_start_ticks INTEGER,revision INTEGER NOT NULL DEFAULT 1,created INTEGER NOT NULL,updated INTEGER NOT NULL);
+            CREATE INDEX idx_delegated_tasks_work_status ON delegated_tasks(work,status,updated DESC);
+            CREATE INDEX idx_delegated_tasks_actor_status ON delegated_tasks(actor,status);
+            CREATE TABLE delegated_consultations(consultation_id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES delegated_tasks(task_id) ON DELETE CASCADE,work TEXT NOT NULL,target_actor TEXT NOT NULL,question_digest TEXT NOT NULL REFERENCES objects(digest),question_event_seq INTEGER REFERENCES events(seq),answer_digest TEXT REFERENCES objects(digest),answer_invocation TEXT REFERENCES invocations(id),status TEXT NOT NULL,created INTEGER NOT NULL,answered_at INTEGER,expires_at INTEGER NOT NULL);
+            CREATE INDEX idx_delegated_consultations_task_status ON delegated_consultations(task_id,status,created DESC);
+            CREATE INDEX idx_delegated_consultations_target_status ON delegated_consultations(target_actor,status);
             COMMIT;")?;
         let transaction=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         initialize(&transaction)?;
@@ -185,7 +194,7 @@ impl Store {
                 db.query_row("SELECT value FROM metadata WHERE key='format'", [], |r| {
                     r.get(0)
                 })?;
-            if format != "neural-runtime-v2" {
+            if format != "neural-runtime-v3" {
                 return Err(failure("unsupported neural runtime format"));
             }
             let journal_mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
@@ -194,12 +203,15 @@ impl Store {
             } else {
                 db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?
             };
-            if !journal_mode.eq_ignore_ascii_case("wal") {
+            if !journal_mode.eq_ignore_ascii_case("wal")
+                && !journal_mode.eq_ignore_ascii_case("delete")
+                && !journal_mode.eq_ignore_ascii_case("persist")
+                && !journal_mode.eq_ignore_ascii_case("truncate")
+            {
                 return Err(failure(format!(
-                    "SQLite WAL journal mode is required, but database reported '{journal_mode}'"
+                    "SQLite journal mode is unsupported on this filesystem (reported '{journal_mode}')"
                 )));
             }
-            ensure_store_indexes(&db)?;
             let _ = db.execute_batch("PRAGMA optimize;");
             if let Some(final_key) = verified_schema_key(&db_path) {
                 let cache = VERIFIED_STORE_SCHEMAS
@@ -256,158 +268,36 @@ impl Store {
     }
 }
 
-fn ensure_store_indexes(db: &Connection) -> Result<()> {
-    let mut tables = std::collections::HashSet::<String>::new();
-    let mut indexes = std::collections::HashMap::<String, String>::new();
-    {
-        let mut stmt = db.prepare_cached(
-            "SELECT type, name, COALESCE(sql, '') FROM sqlite_master WHERE type IN ('table', 'index')",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let kind: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let sql: String = row.get(2)?;
-            if kind == "table" {
-                tables.insert(name);
-            } else {
-                indexes.insert(name, sql);
-            }
-        }
-    }
-    let mut ddl: Vec<&'static str> = Vec::new();
-    for dead_index in [
-        ("events_source_dedup", "DROP INDEX IF EXISTS events_source_dedup;"),
-        (
-            "version_kind_invocation",
-            "DROP INDEX IF EXISTS version_kind_invocation;",
-        ),
-        (
-            "idx_web_cache_stored_at",
-            "DROP INDEX IF EXISTS idx_web_cache_stored_at;",
-        ),
-    ] {
-        if indexes.contains_key(dead_index.0) {
-            ddl.push(dead_index.1);
-        }
-    }
-    if tables.contains("invocations") {
-        if indexes
-            .get("invocations_response")
-            .is_none_or(|sql| !sql.to_ascii_uppercase().contains("WHERE"))
-        {
-            if indexes.contains_key("invocations_response") {
-                ddl.push("DROP INDEX IF EXISTS invocations_response;");
-            }
-            ddl.push(
-                "CREATE INDEX IF NOT EXISTS invocations_response ON invocations(response) WHERE response IS NOT NULL;",
-            );
-        }
-        if indexes
-            .get("invocations_receipt")
-            .is_none_or(|sql| !sql.to_ascii_uppercase().contains("WHERE"))
-        {
-            if indexes.contains_key("invocations_receipt") {
-                ddl.push("DROP INDEX IF EXISTS invocations_receipt;");
-            }
-            ddl.push(
-                "CREATE INDEX IF NOT EXISTS invocations_receipt ON invocations(receipt) WHERE receipt IS NOT NULL;",
-            );
-        }
-    }
-    const COMPOSITE_INDEXES: &[(&str, &str, &str)] = &[
-        (
-            "events",
-            "event_invocation_kind",
-            "CREATE INDEX IF NOT EXISTS event_invocation_kind ON events(invocation, kind);",
-        ),
-        (
-            "events",
-            "events_work_kind_seq",
-            "CREATE INDEX IF NOT EXISTS events_work_kind_seq ON events(work, kind, seq);",
-        ),
-        (
-            "events",
-            "events_work_target_kind_seq",
-            "CREATE INDEX IF NOT EXISTS events_work_target_kind_seq ON events(work, target, kind, seq);",
-        ),
-        (
-            "events",
-            "events_work_actor_seq",
-            "CREATE INDEX IF NOT EXISTS events_work_actor_seq ON events(work, actor, seq);",
-        ),
-        (
-            "events",
-            "events_work_seq",
-            "CREATE INDEX IF NOT EXISTS events_work_seq ON events(work, seq);",
-        ),
-        (
-            "events",
-            "events_invocation_work_seq",
-            "CREATE INDEX IF NOT EXISTS events_invocation_work_seq ON events(invocation, work, seq);",
-        ),
-        (
-            "events",
-            "events_actor_seq",
-            "CREATE INDEX IF NOT EXISTS events_actor_seq ON events(actor, seq);",
-        ),
-        (
-            "events",
-            "events_target_seq",
-            "CREATE INDEX IF NOT EXISTS events_target_seq ON events(target, seq);",
-        ),
-        (
-            "invocations",
-            "invocations_work_actor_state",
-            "CREATE INDEX IF NOT EXISTS invocations_work_actor_state ON invocations(work, actor, state);",
-        ),
-        (
-            "invocations",
-            "invocations_work_state",
-            "CREATE INDEX IF NOT EXISTS invocations_work_state ON invocations(work, state);",
-        ),
-        (
-            "object_provenance",
-            "idx_object_provenance_work_kind_seq",
-            "CREATE INDEX IF NOT EXISTS idx_object_provenance_work_kind_seq ON object_provenance(work, kind, source_event_seq DESC, tool, actor, digest);",
-        ),
-        (
-            "workspace_files",
-            "idx_workspace_files_work_idle",
-            "CREATE INDEX IF NOT EXISTS idx_workspace_files_work_idle ON workspace_files(work) WHERE outbox_id IS NULL;",
-        ),
-        (
-            "versions",
-            "versions_kind_rowid",
-            "CREATE INDEX IF NOT EXISTS versions_kind_rowid ON versions(kind);",
-        ),
-    ];
-    for &(table, name, create_sql) in COMPOSITE_INDEXES {
-        if tables.contains(table) && !indexes.contains_key(name) {
-            ddl.push(create_sql);
-        }
-    }
-    if !ddl.is_empty() {
-        let mut batch = String::from("BEGIN IMMEDIATE;\n");
-        for stmt in ddl {
-            batch.push_str(stmt);
-            batch.push('\n');
-        }
-        batch.push_str("COMMIT;");
-        db.execute_batch(&batch)?;
-    }
-    Ok(())
-}
-
 /// An operator inspection needs neither a writable database nor a runner lock.
 /// The first read pins a single version for every receipt and model in the view.
 /// Dropping the connection releases the read transaction.
 pub fn open_inspection(root: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags(root.join("neural.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(std::time::Duration::from_secs(5))?;
-    db.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON; PRAGMA query_only = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384; PRAGMA mmap_size = 268435456; BEGIN DEFERRED;")?;
-    let format: String = db.query_row("SELECT value FROM metadata WHERE key='format'", [], |row| row.get(0))?;
-    if format != "neural-runtime-v2" { return Err(failure("Unsupported workspace format")); }
+    let db_path = root.join("neural.sqlite");
+    let try_open = |immutable: bool| -> rusqlite::Result<Connection> {
+        let db = if immutable {
+            let uri = format!("file:{}?immutable=1", db_path.display());
+            Connection::open_with_flags(
+                uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            )?
+        } else {
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        };
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch(
+            "PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON; PRAGMA query_only = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384; BEGIN DEFERRED;",
+        )?;
+        Ok(db)
+    };
+    let db = match try_open(false) {
+        Ok(conn) => conn,
+        Err(_) => try_open(true)?,
+    };
+    let format: String =
+        db.query_row("SELECT value FROM metadata WHERE key='format'", [], |row| row.get(0))?;
+    if format != "neural-runtime-v3" {
+        return Err(failure("Unsupported workspace format"));
+    }
     Ok(db)
 }
 
@@ -436,7 +326,7 @@ pub fn status(db: &Connection) -> Result<Value> {
     let outcomes=list(db,"outcome")?;
     let ownership=super::handoff::ownership(db,&outcomes)?;
     let (requests, unavailable) = super::human_requests::register::workspace(db)?;
-    let mut status = json!({"format":"neural-runtime-v2","personas":list(db,"persona")?,
+    let mut status = json!({"format":"neural-runtime-v3","personas":list(db,"persona")?,
         "adoptions":list(db,"adoption")?,
         "lane_c_reconciliations":list(db,"lane_c_reconciliation")?,
         "configuration_changes":list(db,"configuration_change")?,

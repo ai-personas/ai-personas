@@ -391,7 +391,7 @@ struct HttpsTransport {
 
 impl HttpsTransport {
     fn new() -> Result<Self> {
-        let client = reqwest::Client::builder()
+        let client = ai_personas::http_fetch::client_builder_with_env_tls(reqwest::Client::builder())
             .https_only(true)
             .connect_timeout(std::time::Duration::from_secs(15))
             .timeout(std::time::Duration::from_secs(30))

@@ -170,11 +170,13 @@ impl LocalModelSpec {
             .map(percent_encode_path_segment)
             .collect::<Vec<_>>()
             .join("/");
-        let url = format!("https://huggingface.co/{encoded_repo}/resolve/main/{encoded_file}");
+        let base = hf_endpoint_base()?;
+        let base_str = base.as_str().trim_end_matches('/');
+        let url = format!("{base_str}/{encoded_repo}/resolve/main/{encoded_file}");
         let parsed = url::Url::parse(&url)
             .map_err(|_| "Constructed Hugging Face download URL is invalid.".to_owned())?;
-        if parsed.scheme() != "https"
-            || parsed.host_str() != Some("huggingface.co")
+        if parsed.scheme() != base.scheme()
+            || parsed.host_str() != base.host_str()
             || parsed.query().is_some()
             || parsed.fragment().is_some()
         {
@@ -1305,9 +1307,10 @@ pub async fn search_huggingface_gguf(
     limit: usize,
 ) -> Result<Vec<LocalModelSpec>, String> {
     let q = query.trim();
+    let hf_base = hf_base_url_checked()?;
     let client = hf_client()?;
     let url = format!(
-        "https://huggingface.co/api/models?search={}&filter=gguf&sort=downloads&direction=-1&limit={}&expand[]=gguf&expand[]=gated",
+        "{hf_base}/api/models?search={}&filter=gguf&sort=downloads&direction=-1&limit={}&expand[]=gguf&expand[]=gated",
         url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>(),
         limit.clamp(1, 20)
     );
@@ -1370,11 +1373,12 @@ pub async fn search_huggingface_gguf(
 pub async fn inspect_huggingface_repo(repo_id: &str) -> Result<Vec<LocalModelSpec>, String> {
     let (repo, _) = parse_hf_selector_quant(repo_id);
     validate_hf_repo(repo)?;
+    let hf_base = hf_base_url_checked()?;
     let client = hf_client()?;
 
     // Fetch model metadata (/api/models/{repo}) for exact GGUF param count, context, chat template, and gated check.
     let meta_url = format!(
-        "https://huggingface.co/api/models/{repo}?expand[]=gguf&expand[]=gated"
+        "{hf_base}/api/models/{repo}?expand[]=gguf&expand[]=gated"
     );
     let mut meta = None::<HfGgufMeta>;
     if let Ok(resp) = add_hf_auth(client.get(&meta_url)).send().await {
@@ -1408,9 +1412,9 @@ async fn fetch_tree_entries(
 ) -> Result<Vec<Value>, String> {
     validate_hf_repo(repo_id)?;
     let url = if recursive {
-        format!("https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true")
+        format!("{}/api/models/{repo_id}/tree/main?recursive=true", hf_base_url_checked().unwrap_or_else(|_| "https://huggingface.co".to_owned()))
     } else {
-        format!("https://huggingface.co/api/models/{repo_id}/tree/main")
+        format!("{}/api/models/{repo_id}/tree/main", hf_base_url_checked().unwrap_or_else(|_| "https://huggingface.co".to_owned()))
     };
     let resp = add_hf_auth(client.get(&url))
         .send()
@@ -1774,11 +1778,51 @@ fn infer_supports_tools(repo_id: &str, chat_template: Option<&str>) -> bool {
     true
 }
 
+pub(crate) fn hf_endpoint_base() -> Result<url::Url, String> {
+    let raw = std::env::var("HF_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://huggingface.co".to_owned());
+    let parsed = url::Url::parse(&raw)
+        .map_err(|_| format!("Invalid HF_ENDPOINT URL '{raw}'."))?;
+    let is_https = parsed.scheme() == "https";
+    let is_loopback_http = parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        );
+    if (!is_https && !is_loopback_http) || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(
+            "HF_ENDPOINT must use https:// (or http:// on loopback) without query/fragment."
+                .to_owned(),
+        );
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn is_hf_offline() -> bool {
+    std::env::var("HF_HUB_OFFLINE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn hf_base_url_checked() -> Result<String, String> {
+    if is_hf_offline() {
+        return Err("HF_HUB_OFFLINE=1 is active; live Hugging Face Hub queries are disabled.".to_owned());
+    }
+    Ok(hf_endpoint_base()?.as_str().trim_end_matches('/').to_owned())
+}
+
 fn hf_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .https_only(true)
+    let base = hf_endpoint_base()?;
+    let mut builder = crate::http_fetch::client_builder_with_env_tls(reqwest::Client::builder())
         .timeout(std::time::Duration::from_secs(15))
-        .user_agent("ai-personas/local-llm-v1")
+        .user_agent("ai-personas/local-llm-v1");
+    if base.scheme() == "https" {
+        builder = builder.https_only(true);
+    }
+    builder
         .build()
         .map_err(|e| format!("Failed initializing HTTP client: {e}"))
 }
@@ -3117,7 +3161,8 @@ async fn fetch_hf_repo_json_file(
         .map(percent_encode_path_segment)
         .collect::<Vec<_>>()
         .join("/");
-    let url = format!("https://huggingface.co/{encoded_repo}/resolve/main/{encoded_file}");
+    let hf_base = hf_base_url_checked().ok()?;
+    let url = format!("{hf_base}/{encoded_repo}/resolve/main/{encoded_file}");
     let resp = add_hf_auth(client.get(&url)).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
@@ -3133,6 +3178,7 @@ pub async fn inspect_huggingface_safetensors_repo(
 ) -> Result<HfSafetensorsSpec, String> {
     let (repo, _) = parse_hf_selector_quant(repo_id);
     validate_hf_repo(repo)?;
+    let hf_base = hf_base_url_checked()?;
     let client = hf_client()?;
     let encoded_repo = repo
         .split('/')
@@ -3140,7 +3186,7 @@ pub async fn inspect_huggingface_safetensors_repo(
         .collect::<Vec<_>>()
         .join("/");
     let url = format!(
-        "https://huggingface.co/api/models/{encoded_repo}?blobs=true&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags&expand[]=siblings"
+        "{hf_base}/api/models/{encoded_repo}?blobs=true&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags&expand[]=siblings"
     );
     let resp = add_hf_auth(client.get(&url))
         .send()
@@ -3214,7 +3260,8 @@ pub async fn search_huggingface_safetensors(
 
     let client = hf_client()?;
     let url = format!(
-        "https://huggingface.co/api/models?search={}&pipeline_tag=text-generation&filter=safetensors&sort=downloads&direction=-1&limit={fetch_lim}&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags",
+        "{}/api/models?search={}&pipeline_tag=text-generation&filter=safetensors&sort=downloads&direction=-1&limit={fetch_lim}&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags",
+        hf_base_url_checked()?, 
         url::form_urlencoded::byte_serialize(search_term.as_bytes()).collect::<String>()
     );
     let resp = add_hf_auth(client.get(&url))
@@ -3277,7 +3324,7 @@ pub async fn discover_trending_huggingface_gguf(
     let fetch_lim = (max_out * 2).min(40);
     let client = hf_client()?;
     let url = format!(
-        "https://huggingface.co/api/models?pipeline_tag=text-generation&filter=gguf&sort=trendingScore&direction=-1&limit={fetch_lim}&expand[]=gguf&expand[]=gated&expand[]=downloads"
+        "{}/api/models?pipeline_tag=text-generation&filter=gguf&sort=trendingScore&direction=-1&limit={fetch_lim}&expand[]=gguf&expand[]=gated&expand[]=downloads", hf_base_url_checked()?
     );
     let resp = add_hf_auth(client.get(&url))
         .send()
@@ -3398,13 +3445,13 @@ pub async fn discover_trending_huggingface_safetensors(
     let client = hf_client()?;
 
     let url_trending = format!(
-        "https://huggingface.co/api/models?pipeline_tag=text-generation&filter=safetensors&sort=trendingScore&direction=-1&limit={primary_lim}&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags"
+        "{}/api/models?pipeline_tag=text-generation&filter=safetensors&sort=trendingScore&direction=-1&limit={primary_lim}&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags", hf_base_url_checked()?
     );
     let url_fp8 = format!(
-        "https://huggingface.co/api/models?search=FP8&pipeline_tag=text-generation&filter=safetensors&sort=trendingScore&direction=-1&limit={quant_lim}&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags"
+        "{}/api/models?search=FP8&pipeline_tag=text-generation&filter=safetensors&sort=trendingScore&direction=-1&limit={quant_lim}&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags", hf_base_url_checked()?
     );
     let url_fp4_awq = format!(
-        "https://huggingface.co/api/models?search=NVFP4&pipeline_tag=text-generation&filter=safetensors&sort=trendingScore&direction=-1&limit={quant_lim}&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags"
+        "{}/api/models?search=NVFP4&pipeline_tag=text-generation&filter=safetensors&sort=trendingScore&direction=-1&limit={quant_lim}&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags", hf_base_url_checked()?
     );
 
     let (res_trending, res_fp8, res_fp4) = future::join3(

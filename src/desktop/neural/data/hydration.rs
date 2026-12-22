@@ -81,7 +81,7 @@ impl Monitor {
                 [],
                 |row| row.get(0),
             )?;
-            if format != "neural-runtime-v2" {
+            if format != "neural-runtime-v3" {
                 return Err(neural::failure("Unsupported workspace format"));
             }
             self.connection = Some(db);

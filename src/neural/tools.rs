@@ -601,6 +601,10 @@ pub const NAMES: &[(&str,&str)] = &[
     ("human.issue_packet","Give the recipient of your existing open or taken human request a finished or revised delivery. Replace its files together with edition-specific instructions; the human's original action, claim and reports are preserved."),
     ("human.requests","Look up outside steps already requested by any persona in this activity. Lists current request editions, titles, requesters, status and human holders; set include_closed to see reported outcomes and withdrawals as well. status_unavailable_count, when present, counts other known requests whose status cannot be read; it is activity-wide, not part of the page. Select an exact revision for instructions, attachments or its latest report. Listing does not send a reminder or change anyone's wait."),
     ("human.withdraw","Withdraw your own open request for human action by its exact current revision. A request already taken by a human must be discussed with that person."),
+    ("workcell.dispatch","Delegate a bounded specialist task to an external subscription workcell surface (antigravity, gemini_web_tasks, codex, claude, browser_envelope) while keeping persona DecisionV5 authority."),
+    ("workcell.answer_consultation","Answer a pending mid-task consultation opened by a delegated specialist workcell in your own persona voice."),
+    ("workcell.cancel","Cancel an active delegated specialist workcell task with a recorded reason."),
+    ("workcell.status","Inspect delegated workcell tasks and mid-task consultations in this activity."),
 ];
 
 fn schema<T: JsonSchema>() -> Result<Value> {
@@ -727,6 +731,10 @@ fn describe_uncached(name: &str) -> Result<Value> {
         "human.request" => schema::<super::human_requests::Request>()?,
         "human.issue_packet" => schema::<super::human_requests::packet::Issue>()?,
         "human.withdraw" => schema::<super::human_requests::Withdraw>()?,
+        "workcell.dispatch" => schema::<super::workcell::WorkcellDispatchInput>()?,
+        "workcell.answer_consultation" => schema::<super::workcell::WorkcellAnswerConsultationInput>()?,
+        "workcell.cancel" => schema::<super::workcell::WorkcellCancelInput>()?,
+        "workcell.status" => schema::<super::workcell::WorkcellStatusReadInput>()?,
         _ => return Err(failure("missing tool schema")),
     };
     let mut tool = summary(name, purpose);
@@ -908,6 +916,10 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
         "human.request" => parse::<super::human_requests::Request>(value),
         "human.issue_packet" => parse::<super::human_requests::packet::Issue>(value),
         "human.withdraw" => parse::<super::human_requests::Withdraw>(value),
+        "workcell.dispatch" => parse::<super::workcell::WorkcellDispatchInput>(value),
+        "workcell.answer_consultation" => parse::<super::workcell::WorkcellAnswerConsultationInput>(value),
+        "workcell.cancel" => parse::<super::workcell::WorkcellCancelInput>(value),
+        "workcell.status" => parse::<super::workcell::WorkcellStatusReadInput>(value),
         _ => Err(failure(format!("unknown tool {name}"))),
     }
 }

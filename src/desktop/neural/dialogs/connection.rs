@@ -1111,7 +1111,10 @@ impl Form {
                 Some(Choice::Codex)
             }
             WorkspaceRouteKind::Uniform(
-                AccessMode::AnthropicApiKey | AccessMode::OpenCodeApiKey,
+                AccessMode::AnthropicApiKey
+                    | AccessMode::OpenCodeApiKey
+                    | AccessMode::GeminiApiKey
+                    | AccessMode::RemoteEndpoint,
             )
             | WorkspaceRouteKind::Mixed
             | WorkspaceRouteKind::Unknown
@@ -4939,6 +4942,19 @@ impl Form {
         ui.add_space(12.0_f32);
 
         self.show_studio_box_labels_section(ui, ctx, app, p);
+
+        ui.add_space(12.0_f32);
+        design::divider_h(ui);
+        ui.add_space(12.0_f32);
+
+        if app.fabric.entitlements.is_none()
+            && !app.fabric.probing
+            && app.fabric.last_error.is_none()
+        {
+            app.fabric.refresh_async();
+            ctx.request_repaint();
+        }
+        crate::desktop::fabric::render_fabric_summary_panel(ui, &mut app.fabric);
 
         SettingsBodyOutcome {
             immediate_command: async_cmd,

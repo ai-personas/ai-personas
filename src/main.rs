@@ -252,6 +252,89 @@ enum ColabCommand {
 }
 
 #[derive(Subcommand)]
+enum FabricCommand {
+    /// Enroll a subscription, API key, local GPU, or remote GPU quota pool into fabric.sqlite.
+    Enroll {
+        /// Surface slug: gemini, colab, antigravity, gemini_tasks, chatgpt, anthropic, claude, openrouter, platform, local, remote.
+        surface: String,
+        /// Human-readable label for this pool (e.g. "Google AI Ultra 20x").
+        #[arg(long)]
+        label: Option<String>,
+        /// Account identifier or email hint used to hash-isolate independent quota buckets.
+        #[arg(long, default_value = "default")]
+        account: String,
+        /// Optional endpoint URL (required for remote GPU endpoints; https:// or ssh -L loopback http://).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Optional default model ID.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional plan tier slug (e.g. ai_ultra_20x, ai_pro, plus, pro, max).
+        #[arg(long)]
+        plan: Option<String>,
+    },
+    /// Show all enrolled quota pools in the machine-wide fabric.sqlite registry.
+    Status,
+    /// Sync declarative provider manifests (*.toml / *.json) into fabric.sqlite.
+    SyncManifests {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Probe Colab state, ACP CLI binaries, API credit env keys, tunnel backends, and MCP pairing config.
+    Probe {
+        #[arg(long, default_value_t = 18090)]
+        mcp_port: u16,
+    },
+    /// Build a ToS-clean single-line `@AI-Personas` atomic ticket seed + signed `ap-envelope/v1` handoff.
+    Handoff {
+        #[arg(long, default_value = "gemini_tasks")]
+        surface: String,
+        #[arg(long)]
+        brief: String,
+        #[arg(long, default_value = "wc_manual01")]
+        task_id: String,
+        #[arg(long, default_value = "operator")]
+        actor: String,
+        #[arg(long)]
+        open_browser: bool,
+    },
+    /// Run the embedded loopback Streamable-HTTP MCP 2026-07-28 gateway until Ctrl-C.
+    McpServe {
+        #[arg(long, default_value_t = 18090)]
+        port: u16,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        public_base_url: Option<String>,
+        #[arg(long)]
+        allowed_host: Vec<String>,
+    },
+    /// Run the 5-phase PersonaBootstrapFsm to PersonaAwake, emit BootstrapReport, and shut down cleanly.
+    Bootstrap {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        mcp_port: u16,
+        #[arg(long)]
+        prewarm_browser: bool,
+    },
+    /// Inspect delegated workcell tasks, mid-task consultations, and homeostasis evolution proposals.
+    Tasks {
+        #[arg(long)]
+        workspace: PathBuf,
+    },
+    /// Verify a signed inbound ap-envelope/v1 JSON payload and mark its delegated task completed.
+    IngestEnvelope {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        lease_token: String,
+        #[arg(long)]
+        envelope_json: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Detect hardware, browse/rank Hugging Face GGUF models by tok/s, pull and run a local LLM server.
     LocalLlm {
@@ -278,6 +361,29 @@ enum Command {
         /// Compare another package belonging to the same continuing persona.
         #[arg(long, requires = "package")]
         compare: Option<PathBuf>,
+    },
+    /// Manage machine-wide multi-pool subscriptions, direct wires, and delegated workcells.
+    Fabric {
+        /// Output structured JSON instead of formatted human-readable output.
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        command: FabricCommand,
+    },
+    /// Deterministically verify a shadow WAL-backed `neural.sqlite` database for self-evolution canary gating.
+    ForgeVerify {
+        /// Path to the shadow `neural.sqlite` snapshot created via `rusqlite::backup::Backup`.
+        #[arg(long)]
+        shadow_db: PathBuf,
+    },
+    /// Snapshot a live WAL `neural.sqlite`, verify 18->12 appraisal continuity, and boot an ephemeral `PersonaBootstrapFsm` to `PersonaAwake`.
+    CanaryVerify {
+        /// Path to the live or shadow `neural.sqlite` database.
+        #[arg(long)]
+        sqlite: PathBuf,
+        /// Require the ephemeral `PersonaBootstrapFsm` to reach `PersonaAwake`.
+        #[arg(long)]
+        require_awake: bool,
     },
     /// Emit the canonical Ten Studio Box Labels deployment manifest (optionally inspecting --state-root read-only).
     Manifest,
@@ -2313,6 +2419,7 @@ fn cli_wants_json(cli: &Cli) -> bool {
         &cli.command,
         Command::LocalLlm { json: true, .. }
             | Command::Colab { json: true, .. }
+            | Command::Fabric { json: true, .. }
     )
 }
 
@@ -2664,6 +2771,314 @@ async fn run(cli: Cli) -> CliResult<()> {
             }
         }
     }
+    if let Command::ForgeVerify { shadow_db } = cli.command {
+        let report = ai_personas::neural::evolution::forge_verify_shadow_db(&shadow_db)?;
+        emit(&report)?;
+        return Ok(());
+    }
+    if let Command::CanaryVerify {
+        sqlite,
+        require_awake,
+    } = cli.command
+    {
+        let report =
+            ai_personas::neural::evolution::canary_verify_shadow_db_async(&sqlite, require_awake)
+                .await?;
+        emit(&report)?;
+        return Ok(());
+    }
+    if let Command::Fabric { json, command } = cli.command {
+        let reg = ai_personas::fabric::FabricRegistry::open_default()?;
+        match command {
+            FabricCommand::Enroll {
+                surface,
+                label,
+                account,
+                endpoint,
+                model,
+                plan,
+            } => {
+                let kind = ai_personas::fabric::PoolSurfaceKind::from_slug(&surface).ok_or_else(
+                    || format!("unknown fabric surface '{surface}'"),
+                )?;
+                let endpoint = match endpoint {
+                    Some(raw) if kind == ai_personas::fabric::PoolSurfaceKind::RemoteEndpoint => {
+                        Some(ai_personas::provider::capability_probe::normalize_remote_endpoint_base(&raw)?)
+                    }
+                    other => other,
+                };
+                let pool_id = ai_personas::fabric::QuotaPoolId::new(
+                    kind.vendor_slug(),
+                    kind.surface_slug(),
+                    &account,
+                );
+                let pool = ai_personas::fabric::EnrolledPool {
+                    pool_id: pool_id.clone(),
+                    vendor: kind.vendor_slug().to_owned(),
+                    surface: kind.surface_slug().to_owned(),
+                    role: kind.constitutional_role(),
+                    label: label.unwrap_or_else(|| format!("{} ({})", kind.vendor_slug(), kind.surface_slug())),
+                    account_hint: account,
+                    endpoint,
+                    default_model: model,
+                    plan_slug: plan,
+                    monthly_list_usd: None,
+                    included_units: None,
+                    enabled: true,
+                    updated_unix: ai_personas::fabric::now_unix_secs(),
+                };
+                reg.upsert_pool(&pool)?;
+                if json {
+                    emit(&pool)?;
+                } else {
+                    println!("Enrolled pool {} [{}] ({})", pool.pool_id, pool.role.as_str(), pool.label);
+                }
+            }
+            FabricCommand::Status => {
+                let pools = reg.list_pools()?;
+                if json {
+                    emit(&pools)?;
+                } else if pools.is_empty() {
+                    println!("No pools enrolled in {}.", reg.path.display());
+                } else {
+                    for p in &pools {
+                        println!(
+                            "{}  [{}]  {}  enabled={}",
+                            p.pool_id,
+                            p.role.as_str(),
+                            p.label,
+                            p.enabled
+                        );
+                    }
+                }
+            }
+            FabricCommand::SyncManifests { dir } => {
+                let count = reg.sync_declarative_manifests(dir.as_deref())?;
+                if json {
+                    emit(&serde_json::json!({ "synced_manifests": count, "pools": reg.list_pools()? }))?;
+                } else {
+                    println!("Synced {count} declarative provider manifest(s) into {}.", reg.path.display());
+                }
+            }
+            FabricCommand::Probe { mcp_port } => {
+                let colab = ai_personas::colab_cli::runtime::load_live_colab_state();
+                let colab_auth_mode = colab
+                    .as_ref()
+                    .map(|st| st.auth_mode)
+                    .unwrap_or(ai_personas::colab_cli::ColabAuthMode::OAuth2);
+                let colab_bin = colab
+                    .as_ref()
+                    .map(|st| st.colab_binary.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let colab_cu_probe = tokio::task::spawn_blocking(move || {
+                    let bin_path = ai_personas::colab_cli::find_colab_binary(colab_bin.as_deref());
+                    let bin_arg = bin_path
+                        .as_deref()
+                        .and_then(|p| p.to_str())
+                        .or(colab_bin.as_deref());
+                    let auth = ai_personas::colab_cli::probe_auth(bin_arg, colab_auth_mode);
+                    if !auth.is_signed_in() {
+                        return None;
+                    }
+                    let account = auth.email().unwrap_or("default").to_owned();
+                    ai_personas::colab_cli::cli_bridge::probe_usage(bin_arg, colab_auth_mode)
+                        .ok()
+                        .map(|u| (account, u))
+                })
+                .await
+                .ok()
+                .flatten();
+                let synced_colab_pool = colab_cu_probe.as_ref().and_then(|(account, usage)| {
+                    let burn = (usage.consumption_rate_hourly > 0.0)
+                        .then_some(usage.consumption_rate_hourly);
+                    ai_personas::fabric::sync_colab_cu_to_fabric_registry_in(
+                        &reg,
+                        account,
+                        usage.balance_compute_units,
+                        burn,
+                        true,
+                        usage.probed_unix,
+                    )
+                    .ok()
+                    .map(|id| id.to_string())
+                });
+                let acp_agents = ai_personas::protocol::acp::scan_installed_acp_agents();
+                let tunnel = ai_personas::neural::tunnel_manager::detect_tunnel_backends();
+                let keys: Vec<serde_json::Value> = [
+                    ("GEMINI_API_KEY", "google"),
+                    ("GOOGLE_API_KEY", "google"),
+                    ("OPENAI_API_KEY", "openai"),
+                    ("ANTHROPIC_API_KEY", "anthropic"),
+                    ("OPENROUTER_API_KEY", "openrouter"),
+                ]
+                .into_iter()
+                .map(|(env_var, vendor)| {
+                    serde_json::json!({
+                        "env_var": env_var,
+                        "vendor": vendor,
+                        "present": std::env::var(env_var).is_ok_and(|v| !v.trim().is_empty()),
+                    })
+                })
+                .collect();
+                let pairing = ai_personas::protocol::acp::build_loopback_mcp_config(mcp_port, "<lease-token>");
+                let report = serde_json::json!({
+                    "colab_active": colab.is_some(),
+                    "colab_cu_pool_id": synced_colab_pool,
+                    "colab_cu_usage": colab_cu_probe.as_ref().map(|(_, u)| u),
+                    "acp_agents": acp_agents,
+                    "detected_credit_keys": keys,
+                    "tunnel": tunnel,
+                    "mcp_gateway_url": format!("http://127.0.0.1:{mcp_port}/mcp"),
+                    "mcp_pairing_config": pairing,
+                    "probed_unix": ai_personas::fabric::now_unix_secs(),
+                });
+                if json {
+                    emit(&report)?;
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+                }
+            }
+            FabricCommand::Handoff {
+                surface,
+                brief,
+                task_id,
+                actor,
+                open_browser,
+            } => {
+                let target = ai_personas::neural::web_handoff::SurfaceTarget::from_surface_str(&surface)
+                    .unwrap_or(ai_personas::neural::web_handoff::SurfaceTarget::GeminiTasks);
+                let seed = ai_personas::neural::web_handoff::AtomicTicketSeed::build(
+                    &task_id, &actor, target, &brief,
+                )?;
+                let browser = if open_browser {
+                    Some(ai_personas::neural::web_handoff::warm_or_launch_surface(target)?)
+                } else {
+                    None
+                };
+                let out = serde_json::json!({
+                    "seed": seed,
+                    "browser": browser,
+                });
+                if json {
+                    emit(&out)?;
+                } else {
+                    println!("Atomic prompt:
+{}
+
+Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
+                }
+            }
+            FabricCommand::McpServe {
+                port,
+                workspace,
+                public_base_url,
+                allowed_host,
+            } => {
+                if !workspace.join("neural.sqlite").is_file() {
+                    let _ = ai_personas::neural::store::Store::create(&workspace, |_| Ok(()))
+                        .map_err(|e| e.to_string())?;
+                }
+                let handle = ai_personas::neural::mcp_gateway::spawn_mcp_gateway(
+                    port,
+                    ai_personas::neural::mcp_gateway::McpGatewayConfig {
+                        workspace_root: workspace,
+                        public_base_url,
+                        allowed_public_hosts: allowed_host,
+                        bootstrap_bearer_token: std::env::var("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty()),
+                    },
+                )
+                .await?;
+                if json {
+                    emit(&serde_json::json!({
+                        "listening": handle.local_addr.to_string(),
+                        "mcp_url": format!("http://127.0.0.1:{}/mcp", handle.port()),
+                    }))?;
+                } else {
+                    println!("MCP 2026-07-28 gateway listening on http://127.0.0.1:{}/mcp", handle.port());
+                }
+                let _ = tokio::signal::ctrl_c().await;
+                handle.shutdown();
+            }
+            FabricCommand::Bootstrap {
+                workspace,
+                mcp_port,
+                prewarm_browser,
+            } => {
+                let mut cfg = ai_personas::neural::bootstrap::AtomicBootstrapConfig::for_workspace(
+                    &workspace, mcp_port,
+                );
+                cfg.prewarm_gemini_browser = prewarm_browser;
+                let runtime = ai_personas::neural::bootstrap::PersonaBootstrapFsm::new(cfg)
+                    .run()
+                    .await?;
+                if json {
+                    emit(&runtime.report)?;
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&runtime.report).map_err(|e| e.to_string())?
+                    );
+                }
+                runtime.gateway.shutdown();
+            }
+            FabricCommand::Tasks { workspace } => {
+                let store = if workspace.join("neural.sqlite").is_file() {
+                    ai_personas::neural::store::Store::open(&workspace)
+                } else {
+                    ai_personas::neural::store::Store::create(&workspace, |_| Ok(()))
+                }
+                .map_err(|e| e.to_string())?;
+                let workcell_view =
+                    ai_personas::neural::workcell::list_tasks_and_consultations(&store.db, None)
+                        .map_err(|e| e.to_string())?;
+                let proposals =
+                    ai_personas::neural::homeostasis::list_proposals(&store.db, None)?;
+                let out = serde_json::json!({
+                    "workspace": workspace,
+                    "workcell": workcell_view,
+                    "evolution_proposals": proposals,
+                });
+                if json {
+                    emit(&out)?;
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                    );
+                }
+            }
+            FabricCommand::IngestEnvelope {
+                workspace,
+                lease_token,
+                envelope_json,
+            } => {
+                let mut store = if workspace.join("neural.sqlite").is_file() {
+                    ai_personas::neural::store::Store::open(&workspace)
+                } else {
+                    ai_personas::neural::store::Store::create(&workspace, |_| Ok(()))
+                }
+                .map_err(|e| e.to_string())?;
+                let receipt = ai_personas::neural::web_handoff::ingest_inbound_envelope(
+                    &mut store,
+                    &envelope_json,
+                    &lease_token,
+                )
+                .map_err(|e| e.to_string())?;
+                if json {
+                    emit(&receipt)?;
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
     if let Command::Colab { json, command } = cli.command {
         use ai_personas::{
             colab_cli::{
@@ -2850,12 +3265,25 @@ async fn run(cli: Cli) -> CliResult<()> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
-                let usage = tokio::task::spawn_blocking(move || {
-                    cli_bridge::probe_usage(bin_override.as_deref(), auth_mode)
+                let (auth_email, usage_res) = tokio::task::spawn_blocking(move || {
+                    let email = cli_bridge::probe_auth(bin_override.as_deref(), auth_mode)
+                        .email()
+                        .map(ToOwned::to_owned);
+                    let usage = cli_bridge::probe_usage(bin_override.as_deref(), auth_mode);
+                    (email, usage)
                 })
                 .await
-                .map_err(|e| format!("colab usage probe failed: {e}"))?
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("colab usage probe failed: {e}"))?;
+                let usage = usage_res.map_err(|e| e.to_string())?;
+                let burn_rate = (usage.consumption_rate_hourly > 0.0)
+                    .then_some(usage.consumption_rate_hourly);
+                let account_handle = auth_email.as_deref().unwrap_or("default");
+                let _ = ai_personas::fabric::sync_colab_cu_to_fabric_registry(
+                    account_handle,
+                    usage.balance_compute_units,
+                    burn_rate,
+                    true,
+                );
                 let estimated_hours_remaining = if usage.consumption_rate_hourly > 0.0 {
                     Some(usage.balance_compute_units / usage.consumption_rate_hourly)
                 } else {
@@ -3452,21 +3880,39 @@ async fn run(cli: Cli) -> CliResult<()> {
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned)
                 });
-                let auth = tokio::task::spawn_blocking(move || {
+                let (auth, cu_usage) = tokio::task::spawn_blocking(move || {
                     let bin_path = colab_cli::find_colab_binary(effective_bin.as_deref());
                     let bin_arg = bin_path
                         .as_deref()
                         .and_then(|p| p.to_str())
                         .or(effective_bin.as_deref());
-                    colab_cli::probe_auth(bin_arg, effective_auth_mode)
+                    let auth = colab_cli::probe_auth(bin_arg, effective_auth_mode);
+                    let usage = if auth.is_signed_in() {
+                        colab_cli::cli_bridge::probe_usage(bin_arg, effective_auth_mode).ok()
+                    } else {
+                        None
+                    };
+                    (auth, usage)
                 })
                 .await
                 .map_err(|e| format!("colab auth probe failed: {e}"))?;
+                if let Some(ref usage) = cu_usage {
+                    let account = auth.email().unwrap_or("default");
+                    let burn_rate = (usage.consumption_rate_hourly > 0.0)
+                        .then_some(usage.consumption_rate_hourly);
+                    let _ = ai_personas::fabric::sync_colab_cu_to_fabric_registry(
+                        account,
+                        usage.balance_compute_units,
+                        burn_rate,
+                        true,
+                    );
+                }
                 if json {
                     return emit(&serde_json::json!({
                         "endpoint": endpoint,
                         "server": status,
                         "auth": auth,
+                        "usage": cu_usage,
                     }));
                 }
                 println!("{}", format_colab_status_human(&status, &auth));
@@ -3552,6 +3998,6 @@ async fn run(cli: Cli) -> CliResult<()> {
             }
             return emit(&inspected);
         }
-        Command::LocalLlm { .. } | Command::Colab { .. } | Command::Neural { .. } => unreachable!(),
+        Command::LocalLlm { .. } | Command::Colab { .. } | Command::Fabric { .. } | Command::ForgeVerify { .. } | Command::CanaryVerify { .. } | Command::Neural { .. } => unreachable!(),
     }
 }

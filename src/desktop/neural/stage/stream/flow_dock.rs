@@ -4383,7 +4383,7 @@ fn paint_exchange_response_inspector(
                         stream_message_markdown(ui, main_body, 12.2_f32);
                     }
 
-                    // Attached Turn Response details (`work.reason`, `continuation`, DecisionV4 fields, `working_note`, `operations`)
+                    // Attached Turn Response details (`work.reason`, `continuation`, DecisionV5 fields, `working_note`, `operations`)
                     fn trim_non_empty(opt: Option<&str>) -> Option<&str> {
                         opt.map(str::trim).filter(|s| !s.is_empty())
                     }

@@ -396,7 +396,7 @@ pub(crate) fn open(root: &Path) -> neural::Result<Connection> {
         [],
         |row| row.get(0),
     )?;
-    if format != "neural-runtime-v2" {
+    if format != "neural-runtime-v3" {
         return Err(neural::failure("Unsupported workspace format"));
     }
     Ok(db)

@@ -91,6 +91,8 @@ DEFAULT_WS_REQUEST_TIMEOUT_SECS = "15"
 # colab_cli / jupyter_kernel_client.
 if not os.environ.get("REQUEST_TIMEOUT", "").strip():
     os.environ["REQUEST_TIMEOUT"] = DEFAULT_WS_REQUEST_TIMEOUT_SECS
+if not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip():
+    os.environ.setdefault("NO_GCE_CHECK", "true")
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -674,6 +676,187 @@ def _install_safe_kernel_teardown() -> None:
     except Exception:
         pass
 
+    _install_env_websocket_transport()
+
+
+_ENV_WS_TRANSPORT_INSTALLED = False
+
+
+def _resolve_env_ca_bundle() -> Optional[str]:
+    for var in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
+        val = (os.environ.get(var) or "").strip()
+        if val and os.path.isfile(val):
+            return val
+    return None
+
+
+def _host_matches_no_proxy(host: str) -> bool:
+    raw = (os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "").strip()
+    if not raw or not host:
+        return False
+    low_host = host.lower().strip(".")
+    for entry in raw.split(","):
+        token = entry.strip().lower()
+        if not token:
+            continue
+        if token == "*":
+            return True
+        if token.startswith("["):
+            token = token[1:].split("]", 1)[0]
+        elif token.count(":") == 1:
+            token = token.split(":", 1)[0]
+        token = token.lstrip(".")
+        if low_host == token or low_host.endswith("." + token):
+            return True
+    return False
+
+
+def _resolve_ws_proxy_kwargs(ws_url: str) -> Dict[str, Any]:
+    parsed_target = urllib.parse.urlparse(ws_url or "")
+    target_host = parsed_target.hostname or ""
+    if target_host and _host_matches_no_proxy(target_host):
+        return {}
+    scheme = (parsed_target.scheme or "").lower()
+    env_order = (
+        ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+        if scheme == "wss"
+        else ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+    )
+    proxy_raw = ""
+    for var in env_order:
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            proxy_raw = val
+            break
+    if not proxy_raw:
+        return {}
+    if "://" not in proxy_raw:
+        proxy_raw = "http://" + proxy_raw
+    parsed = urllib.parse.urlparse(proxy_raw)
+    if not parsed.hostname:
+        return {}
+    p_scheme = (parsed.scheme or "http").lower()
+    proxy_type = "http"
+    if p_scheme.startswith("socks5"):
+        proxy_type = "socks5h" if p_scheme == "socks5h" else "socks5"
+    elif p_scheme.startswith("socks4"):
+        proxy_type = "socks4a" if p_scheme == "socks4a" else "socks4"
+    default_port = 1080 if proxy_type.startswith("socks") else 8080
+    out: Dict[str, Any] = {
+        "http_proxy_host": parsed.hostname,
+        "http_proxy_port": parsed.port or default_port,
+        "proxy_type": proxy_type,
+    }
+    if parsed.username is not None:
+        out["http_proxy_auth"] = (
+            urllib.parse.unquote(parsed.username),
+            urllib.parse.unquote(parsed.password or ""),
+        )
+    return out
+
+
+def _is_ws_proxy_upgrade_block(exc: BaseException) -> bool:
+    status = getattr(exc, "status_code", None)
+    msg = str(exc).lower()
+    if status in (400, 403, 501):
+        return True
+    if status == 502 and (
+        "protocol error" in msg
+        or "upstream connect error" in msg
+        or "upgrade" in msg
+    ):
+        return True
+    return (
+        ("handshake status 502" in msg and "protocol error" in msg)
+        or ("handshake status 400" in msg and ("websocket" in msg or "bad request" in msg))
+        or ("handshake status 501" in msg)
+    )
+
+
+def _install_env_websocket_transport() -> None:
+    """Ensure websocket-client honors SSL_CERT_FILE/REQUESTS_CA_BUNDLE,
+    HTTP(S)_PROXY/NO_PROXY, and fails fast when an egress proxy blocks WebSocket upgrades."""
+    global _ENV_WS_TRANSPORT_INSTALLED
+    if _ENV_WS_TRANSPORT_INSTALLED:
+        return
+    _ENV_WS_TRANSPORT_INSTALLED = True
+
+    try:
+        import websocket  # type: ignore[import-not-found]
+    except Exception:
+        return
+
+    ws_app_cls = getattr(websocket, "WebSocketApp", None)
+    orig_run_forever = (
+        getattr(ws_app_cls, "run_forever", None)
+        if isinstance(ws_app_cls, type)
+        else None
+    )
+    if not callable(orig_run_forever) or getattr(orig_run_forever, "_ap_env_wrapped", False):
+        return
+
+    def _env_run_forever(self: Any, *args: Any, **kwargs: Any) -> Any:
+        ca_bundle = _resolve_env_ca_bundle()
+        if ca_bundle:
+            sslopt = dict(kwargs.get("sslopt") or {})
+            if "ca_certs" not in sslopt and "context" not in sslopt:
+                sslopt["ca_certs"] = ca_bundle
+                kwargs["sslopt"] = sslopt
+
+        if not kwargs.get("http_proxy_host"):
+            ws_url = str(getattr(self, "url", "") or "")
+            proxy_kw = _resolve_ws_proxy_kwargs(ws_url)
+            if proxy_kw:
+                kwargs.update(proxy_kw)
+
+        orig_on_error = getattr(self, "on_error", None)
+
+        def _guarded_on_error(ws_obj: Any, error: Any) -> None:
+            if isinstance(error, BaseException) and _is_ws_proxy_upgrade_block(error):
+                setattr(self, "_ap_ws_proxy_blocked", str(error))
+                logging.getLogger(__name__).error(
+                    "AI_PERSONAS_WS_PROXY_BLOCKED: %s", error
+                )
+                try:
+                    self.keep_running = False
+                except Exception:
+                    pass
+            if callable(orig_on_error):
+                orig_on_error(ws_obj, error)
+
+        try:
+            self.on_error = _guarded_on_error
+        except Exception:
+            pass
+        return orig_run_forever(self, *args, **kwargs)
+
+    _env_run_forever._ap_env_wrapped = True  # type: ignore[attr-defined]
+    try:
+        ws_app_cls.run_forever = _env_run_forever  # type: ignore[method-assign]
+    except Exception:
+        pass
+
+    orig_create_conn = getattr(websocket, "create_connection", None)
+    if callable(orig_create_conn) and not getattr(orig_create_conn, "_ap_env_wrapped", False):
+        def _env_create_connection(url: str, *args: Any, **kwargs: Any) -> Any:
+            ca_bundle = _resolve_env_ca_bundle()
+            if ca_bundle:
+                sslopt = dict(kwargs.get("sslopt") or {})
+                if "ca_certs" not in sslopt and "context" not in sslopt:
+                    sslopt["ca_certs"] = ca_bundle
+                    kwargs["sslopt"] = sslopt
+            if not kwargs.get("http_proxy_host"):
+                proxy_kw = _resolve_ws_proxy_kwargs(str(url or ""))
+                if proxy_kw:
+                    kwargs.update(proxy_kw)
+            return orig_create_conn(url, *args, **kwargs)
+
+        _env_create_connection._ap_env_wrapped = True  # type: ignore[attr-defined]
+        try:
+            websocket.create_connection = _env_create_connection  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
 
 def _wrap_handler_for_redaction(handler: logging.Handler) -> None:
     if not any(isinstance(flt, _RedactingLogFilter) for flt in handler.filters):
@@ -858,6 +1041,14 @@ def _classify_colab_error(
 
     low = (err or "").lower()
     if low:
+        if (
+            "ai_personas_ws_proxy_blocked" in low
+            or "websocket_upgrade_blocked_by_proxy" in low
+            or ("handshake status 502" in low and "protocol error" in low)
+            or ("handshake status 400" in low and "websocket" in low)
+            or ("handshake status 501" in low)
+        ):
+            return 502, "websocket_upgrade_blocked_by_proxy"
         if _HTTP_403_RE.search(low) or any(m in low for m in _FORBIDDEN_MARKERS):
             return 403, "permission_error"
         if _HTTP_401_RE.search(low) or any(m in low for m in _UNAUTHORIZED_MARKERS):

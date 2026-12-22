@@ -3,7 +3,7 @@ use super::{
     context::{self, Snapshot},
     failure,
     protocol::{
-        AppraisalChoice, AppraisalUse, Continuation, DecisionV4, NextModel, Participation, Persona,
+        AppraisalChoice, AppraisalUse, Continuation, DecisionV5, NextModel, Participation, Persona,
     },
     store::{self, Reference},
     tray, Result,
@@ -162,7 +162,7 @@ pub(super) fn select_appraisal(
     snapshot: &Snapshot,
     persona: &Persona,
     part: &mut Participation,
-    decision: &DecisionV4,
+    decision: &DecisionV5,
 ) -> Result<Option<AppraisalUse>> {
     match &decision.next_context.appraisal {
         AppraisalChoice::Keep => {

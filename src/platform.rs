@@ -121,12 +121,31 @@ pub fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
 pub fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        use std::os::unix::ffi::OsStrExt;
+        if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
     }
     #[cfg(not(unix))]
     {
-        fs::metadata(path).is_ok_and(|m| m.is_file())
+        if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| format!(".{}", s.to_ascii_lowercase()));
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into());
+        match ext {
+            Some(e) => pathext
+                .split(';')
+                .any(|p| p.trim().eq_ignore_ascii_case(&e)),
+            None => false,
+        }
     }
 }
 
@@ -388,6 +407,7 @@ pub fn executable_candidates(dir: &Path, name: &str) -> Vec<PathBuf> {
                 dir.join(format!("{name}.exe")),
                 dir.join(format!("{name}.cmd")),
                 dir.join(format!("{name}.bat")),
+                dir.join(format!("{name}.com")),
                 dir.join(name),
             ]
         }

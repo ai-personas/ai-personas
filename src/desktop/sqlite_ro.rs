@@ -130,17 +130,33 @@ impl Drop for ReadTxGuard<'_> {
 /// `query_only = ON`, `trusted_schema = OFF`, `temp_store = MEMORY`,
 /// `cache_size = -8192`, 64-slot prepared statement cache).
 pub fn open_readonly_db(path: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_with_flags(
+    let init = |conn: Connection| -> rusqlite::Result<Connection> {
+        conn.set_prepared_statement_cache_capacity(64);
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;\n\
+             PRAGMA trusted_schema = OFF;\n\
+             PRAGMA temp_store = MEMORY;\n\
+             PRAGMA cache_size = -8192;",
+        )?;
+        Ok(conn)
+    };
+    match Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.set_prepared_statement_cache_capacity(64);
-    conn.busy_timeout(Duration::from_millis(1500))?;
-    conn.execute_batch(
-        "PRAGMA query_only = ON;\n\
-         PRAGMA trusted_schema = OFF;\n\
-         PRAGMA temp_store = MEMORY;\n\
-         PRAGMA cache_size = -8192;",
-    )?;
-    Ok(conn)
+    )
+    .and_then(init)
+    {
+        Ok(conn) => Ok(conn),
+        Err(_) => {
+            let uri = format!("file:{}?immutable=1", path.display());
+            let conn = Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI,
+            )?;
+            init(conn)
+        }
+    }
 }

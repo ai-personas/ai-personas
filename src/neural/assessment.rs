@@ -299,7 +299,7 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
              WHERE e.kind IN ('appraisal_selected','model_changed','tool_result')
                AND (e.digest=?1 OR json_extract(CAST(o.bytes AS TEXT),'$.result')=?2)
                AND (e.kind IN ('appraisal_selected','model_changed')
-                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.search')))",
+                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.search','workcell.dispatch','workcell.answer_consultation','workcell.cancel','workcell.status')))",
             rusqlite::params![digest, reference],
             |r| r.get(0),
         )?;
@@ -314,7 +314,7 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
             "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
              WHERE e.seq=?1 AND e.kind IN ('appraisal_selected','model_changed','tool_result')
                AND (e.kind IN ('appraisal_selected','model_changed')
-                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.search')))",
+                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.search','workcell.dispatch','workcell.answer_consultation','workcell.cancel','workcell.status')))",
             [seq],
             |r| r.get(0),
         )?;

@@ -18,6 +18,8 @@ mod input_history;
 mod chat_completions;
 mod messages;
 mod web_search;
+pub mod capability_probe;
+pub mod gemini;
 pub use http_error::Diagnostic as HttpErrorDiagnostic;
 pub(crate) use http_error::input_text_length_rejected;
 pub(crate) use http_error::input_image_patch_rejection;
@@ -102,9 +104,13 @@ pub enum AccessMode {
     LocalLlm,
     #[serde(rename = "colab_cli")]
     ColabCli,
+    #[serde(rename = "gemini_api_key")]
+    GeminiApiKey,
+    #[serde(rename = "remote_endpoint")]
+    RemoteEndpoint,
 }
 impl AccessMode {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::ChatgptOAuth,
         Self::SiwcOAuth,
         Self::PlatformApiKey,
@@ -113,6 +119,8 @@ impl AccessMode {
         Self::OpenCodeApiKey,
         Self::LocalLlm,
         Self::ColabCli,
+        Self::GeminiApiKey,
+        Self::RemoteEndpoint,
     ];
     pub fn is_api_key(self) -> bool {
         matches!(
@@ -123,6 +131,8 @@ impl AccessMode {
                 | Self::OpenCodeApiKey
                 | Self::LocalLlm
                 | Self::ColabCli
+                | Self::GeminiApiKey
+                | Self::RemoteEndpoint
         )
     }
     pub(crate) fn is_api_key_profile(profile: &str) -> bool {
@@ -135,6 +145,8 @@ impl AccessMode {
             Self::OpenCodeApiKey => "opencode",
             Self::LocalLlm => "local_llm",
             Self::ColabCli => "colab_cli",
+            Self::GeminiApiKey => "gemini",
+            Self::RemoteEndpoint => "remote_endpoint",
             _ => "openai",
         }
     }
@@ -169,14 +181,16 @@ impl AccessMode {
             Self::OpenCodeApiKey => ("opencode_responses_v1", "https://opencode.ai/inference/openai/v1/responses", PUBLIC_HEADERS, None),
             Self::LocalLlm => ("local_llm_chat_v1", "http://127.0.0.1:18080/v1/chat/completions", PUBLIC_HEADERS, None),
             Self::ColabCli => ("colab_cli_chat_v1", "http://127.0.0.1:18081/v1/chat/completions", PUBLIC_HEADERS, None),
+            Self::GeminiApiKey => ("gemini_generate_content_v1", "https://generativelanguage.googleapis.com/v1beta/models", PUBLIC_HEADERS, None),
+            Self::RemoteEndpoint => ("remote_openai_chat_v1", "https://127.0.0.1/v1/chat/completions", PUBLIC_HEADERS, None),
         };
         WireProfile {
             id,
             method: "POST",
             url,
             headers,
-            authorization_header: if self == Self::AnthropicApiKey { "x-api-key" } else { "authorization" },
-            authorization_scheme: if self == Self::AnthropicApiKey { "" } else { "Bearer" },
+            authorization_header: match self { Self::AnthropicApiKey => "x-api-key", Self::GeminiApiKey => "x-goog-api-key", _ => "authorization" },
+            authorization_scheme: if matches!(self, Self::AnthropicApiKey | Self::GeminiApiKey) { "" } else { "Bearer" },
             account_header,
             input_role: "user",
             reusable_prefix_role: if is_chat_completions_mode(self) { "system" } else { "developer" },
@@ -190,11 +204,11 @@ pub(crate) const CHAT_COMPLETIONS_TEMPERATURE: f64 = 0.5;
 pub(crate) const CHAT_COMPLETIONS_PRESENCE_PENALTY: f64 = 0.4;
 
 pub(crate) fn is_chat_completions_mode(mode: AccessMode) -> bool {
-    matches!(mode, AccessMode::LocalLlm | AccessMode::ColabCli)
+    matches!(mode, AccessMode::LocalLlm | AccessMode::ColabCli | AccessMode::RemoteEndpoint)
 }
 
 pub(crate) fn is_chat_completions_profile(profile: &str) -> bool {
-    profile == AccessMode::LocalLlm.profile() || profile == AccessMode::ColabCli.profile()
+    profile == AccessMode::LocalLlm.profile() || profile == AccessMode::ColabCli.profile() || profile == AccessMode::RemoteEndpoint.profile()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,11 +392,14 @@ impl DirectSettings {
             return Err(Failure::Configuration);
         }
         if let Some(url) = &self.endpoint_url {
-            if !is_chat_completions_mode(self.mode)
-                || url.trim().is_empty()
-                || crate::local_llm::normalize_loopback_endpoint_base(url).as_deref()
-                    != Ok(url.as_str())
-            {
+            let valid = if self.mode == AccessMode::RemoteEndpoint {
+                capability_probe::normalize_remote_endpoint_base(url).as_deref() == Ok(url.as_str())
+            } else {
+                is_chat_completions_mode(self.mode)
+                    && crate::local_llm::normalize_loopback_endpoint_base(url).as_deref()
+                        == Ok(url.as_str())
+            };
+            if url.trim().is_empty() || !valid {
                 return Err(Failure::Configuration);
             }
         }
@@ -2230,9 +2247,8 @@ impl ReqwestTransport {
     }
 
     pub fn new() -> Result<Self, ProviderError> {
-        let client = reqwest::Client::builder()
+        let client = crate::http_fetch::client_builder_for_remote_https(reqwest::Client::builder())
             .https_only(true)
-            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
@@ -2286,7 +2302,20 @@ impl ReqwestTransport {
         authorization.set_sensitive(true);
         let method = reqwest::Method::from_bytes(profile.method.as_bytes())
             .map_err(|_| Failure::Configuration)?;
-        let (active_client, target_url) = if is_chat_completions_mode(request.mode) {
+        let (active_client, target_url) = if request.mode == AccessMode::RemoteEndpoint {
+            let url = match request.endpoint_override.as_deref() {
+                Some(override_url) => {
+                    if override_url.trim().is_empty() {
+                        return Err(Failure::Configuration);
+                    }
+                    let base = crate::provider::capability_probe::normalize_remote_endpoint_base(override_url)
+                        .map_err(|_| Failure::Configuration)?;
+                    crate::local_llm::chat_completions_url_from_base(&base)
+                }
+                None => profile.url.to_owned(),
+            };
+            (&self.client, url)
+        } else if is_chat_completions_mode(request.mode) {
             let url = match request.endpoint_override.as_deref() {
                 Some(override_url) => {
                     if override_url.trim().is_empty() {
@@ -3849,7 +3878,12 @@ pub(super) fn model_matches_requested(mode: AccessMode, requested: &str, reporte
         | AccessMode::ChatgptOAuth
         | AccessMode::SiwcOAuth
         | AccessMode::OpenCodeApiKey => is_date_pinned_snapshot(requested, reported),
-        AccessMode::LocalLlm | AccessMode::ColabCli => {
+        AccessMode::GeminiApiKey => {
+            let req_clean = requested.strip_prefix("models/").unwrap_or(requested);
+            let rep_clean = reported.strip_prefix("models/").unwrap_or(reported);
+            req_clean == rep_clean || is_date_pinned_snapshot(req_clean, rep_clean)
+        }
+        AccessMode::LocalLlm | AccessMode::ColabCli | AccessMode::RemoteEndpoint => {
             let norm_requested = normalize_local_or_colab_model_id(requested);
             let norm_reported = normalize_local_or_colab_model_id(reported);
             !norm_requested.is_empty() && norm_requested == norm_reported

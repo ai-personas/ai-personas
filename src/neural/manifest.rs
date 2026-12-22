@@ -25,7 +25,7 @@ use std::path::Path;
 pub const SCHEMA: &str = "studio-box-labels-v1";
 
 /// Canonical SQLite workspace storage format identifier.
-pub const STORE_FORMAT: &str = "neural-runtime-v2";
+pub const STORE_FORMAT: &str = "neural-runtime-v3";
 
 /// Build the canonical Ten Studio Box Labels manifest.
 ///

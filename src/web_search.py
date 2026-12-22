@@ -1415,6 +1415,19 @@ def _check_redirect_url_allowed(raw_url, allowed_private_origin=None):
     return True, None
 
 
+
+def _env_ssl_context():
+    import ssl as _ssl
+    for var in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
+        val = (os.environ.get(var) or "").strip()
+        if val and os.path.isfile(val):
+            try:
+                return _ssl.create_default_context(cafile=val)
+            except Exception:
+                pass
+    return _ssl.create_default_context()
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Disable automatic redirects so every redirect hop is SSRF-validated."""
 
@@ -1453,7 +1466,7 @@ def search_ddg_lite(query, max_results, region, timelimit, deadline=None):
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": "https://lite.duckduckgo.com/",
     }
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    opener = urllib.request.build_opener(_NoRedirectHandler(), urllib.request.HTTPSHandler(context=_env_ssl_context()))
     status = 200
     body = ""
     for attempt in range(2):
@@ -1691,7 +1704,7 @@ def _http_json_request(
     if not ok_init:
         return None, 0, False, f"{engine_label}: blocked URL: {_redact_error_text(reason, secret_values)}"
 
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    opener = urllib.request.build_opener(_NoRedirectHandler(), urllib.request.HTTPSHandler(context=_env_ssl_context()))
     initial_data = (
         json.dumps(json_body, ensure_ascii=False).encode("utf-8")
         if json_body is not None

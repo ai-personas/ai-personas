@@ -1,4 +1,4 @@
-//! Canonical, single-source-of-truth 4-tray `Snapshot.data` and `DecisionV4`
+//! Canonical, single-source-of-truth 4-tray `Snapshot.data` and `DecisionV5`
 //! JSON accessors plus reusable SQLite JSON expressions.
 
 use serde_json::{Map, Value};
@@ -188,10 +188,10 @@ pub fn selected_resources(data: &Value) -> &[Value] {
 }
 
 // ---------------------------------------------------------------------------
-// `DecisionV4` maintenance accessors
+// `DecisionV5` maintenance accessors
 // ---------------------------------------------------------------------------
 
-/// Return the character-maintenance declaration from a `DecisionV4` JSON value:
+/// Return the character-maintenance declaration from a `DecisionV5` JSON value:
 /// - `detailed`: `decision.maintenance.character`
 /// - `no_change`: `decision.maintenance`
 pub fn decision_character_maintenance(decision: &Value) -> &Value {
@@ -203,7 +203,7 @@ pub fn decision_character_maintenance(decision: &Value) -> &Value {
     }
 }
 
-/// Return the `considered_experience` handle array from `DecisionV4`
+/// Return the `considered_experience` handle array from `DecisionV5`
 /// (`maintenance.character.considered_experience`).
 pub fn decision_considered_experience(decision: &Value) -> &[Value] {
     decision_character_maintenance(decision)["considered_experience"]
@@ -248,7 +248,7 @@ pub const SQL_SNAP_CONTEXTUAL_BASIS: &str = "(CASE \
     ELSE 0 END)";
 
 /// SQLite JSON array expression yielding `considered_experience` handles from
-/// response object `reply.bytes` under `DecisionV4`
+/// response object `reply.bytes` under `DecisionV5`
 /// (`maintenance.character.considered_experience`). Always returns a valid JSON
 /// array (`'[]'` when absent) for `json_each(...)`. Expects response `objects`
 /// table alias `reply`.

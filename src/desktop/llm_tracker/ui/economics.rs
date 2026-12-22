@@ -1653,8 +1653,9 @@ fn show_econ_colab_section(
             ("payg", "Colab Pay As You Go (prepaid CU)"),
             ("pro", "Colab Pro ($9.99/mo · 100 CU)"),
             ("pro_plus", "Colab Pro+ ($49.99/mo · 500 CU)"),
-            ("ai_pro", "Google AI Pro ($19.99/mo · 100 CU)"),
-            ("ai_ultra", "Google AI Ultra ($249.99/mo · 500 CU)"),
+            ("ai_pro", "Google AI Pro ($19.99/mo · 200 CCU + $10 API)"),
+            ("ai_ultra_5x", "Google AI Ultra 5x ($124.99/mo · 1,000 CCU + $40 API)"),
+            ("ai_ultra", "Google AI Ultra 20x ($199.99/mo · 2,000 CCU + $100 API)"),
             ("enterprise", "Colab Enterprise"),
         ];
         ui.horizontal_wrapped(|ui| {

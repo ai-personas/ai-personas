@@ -744,7 +744,9 @@ pub async fn install(
         let bytes = controlled(
             async {
                 Ok(Vec::from(
-                    reqwest::Client::new()
+                    crate::http_fetch::client_builder_with_env_tls(reqwest::Client::builder())
+                        .https_only(true)
+                        .build()?
                         .get(URL)
                         .send()
                         .await?

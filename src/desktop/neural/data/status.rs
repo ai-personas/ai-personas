@@ -631,7 +631,7 @@ pub(super) fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
     let delivery_package_reviews = store::delivery_package_reviews(db)?;
 
     let mut status = json!({
-        "format": "neural-runtime-v2",
+        "format": "neural-runtime-v3",
         "personas": personas,
         "work": work,
         "participation": participation,
@@ -1008,7 +1008,7 @@ pub(super) fn load_status_cached(
         };
 
     let mut status = json!({
-        "format": "neural-runtime-v2",
+        "format": "neural-runtime-v3",
         "personas": personas,
         "work": work,
         "participation": participation,

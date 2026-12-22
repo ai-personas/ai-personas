@@ -76,7 +76,7 @@ const WINDOW_SECS: f64 = WINDOW_BUCKETS as f64 * SAMPLE_BUCKET_SECS;
 /// dropping back to strict `0.0 Hz` idle.
 const DECAY_WINDOW_SECS: f64 = 2.0_f64;
 
-/// Discrete real-time execution phase for an active DecisionV4 persona turn.
+/// Discrete real-time execution phase for an active DecisionV5 persona turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MindPhase {
     Deciding,

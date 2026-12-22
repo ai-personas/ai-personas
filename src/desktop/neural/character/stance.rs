@@ -1159,9 +1159,9 @@ fn show_latest_stance_card(
                 ui.label(design::semibold("Latest decision stance", 15.0_f32).color(p.text));
                 tip_badge(
                     ui,
-                    "DecisionV4",
+                    "DecisionV5",
                     PURPLE,
-                    Some("Derived from DecisionV4 work.reason, reply/operations, and dominant compass poles."),
+                    Some("Derived from DecisionV5 work.reason, reply/operations, and dominant compass poles."),
                 );
                 ui.label(
                     RichText::new(&subtitle)
@@ -1499,7 +1499,7 @@ impl App {
                     &self.work,
                 ));
 
-                // Resolve DecisionV4 stance with active character_state poles
+                // Resolve DecisionV5 stance with active character_state poles
                 let resolved_stance_owned = latest_stance
                     .map(|l| enrich_synthesized_stance(l, character_state, evaluation, contract));
                 let effective_stance = resolved_stance_owned.as_ref();
