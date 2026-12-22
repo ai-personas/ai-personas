@@ -1524,7 +1524,7 @@ fn parse_stance_cue(
     evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
     characters: &BTreeMap<String, Arc<data::Character>>,
 ) -> Option<StanceCue> {
-    // Synthesize a concise DecisionV4 stance cue from `character_state`,
+    // Synthesize a concise DecisionV5 stance cue from `character_state`,
     // inline or cached `evaluations` / baseline `characters`, and `judgment.reason`.
     let mut leading = decision
         .get("character_state")
