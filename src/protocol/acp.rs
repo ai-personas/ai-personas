@@ -232,12 +232,29 @@ pub fn write_workspace_agents_mcp_config(
     });
     let serialized = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("failed to serialize mcp_config.json: {e}"))?;
-    std::fs::write(&config_path, format!("{serialized}\n"))
-        .map_err(|e| format!("failed to write `{}`: {e}", config_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
+    let contents = format!("{serialized}\n");
+    let mut persisted = false;
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&agents_dir) {
+        use std::io::Write;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600));
+        }
+        if tmp.write_all(contents.as_bytes()).is_ok() && tmp.flush().is_ok() {
+            if tmp.persist(&config_path).is_ok() {
+                persisted = true;
+            }
+        }
+    }
+    if !persisted {
+        std::fs::write(&config_path, contents.as_bytes())
+            .map_err(|e| format!("failed to write `{}`: {e}", config_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
+        }
     }
     Ok(config_path)
 }
@@ -293,18 +310,14 @@ impl AcpAgentDescriptor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
+        crate::platform::configure_process_group(&mut cmd);
         cmd
     }
 }
 
 fn resolve_binary_in_dirs(bin: &str, dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
     let bin_path = Path::new(bin);
-    if bin_path.is_absolute() || bin.contains(std::path::MAIN_SEPARATOR) {
+    if bin_path.is_absolute() || bin.contains(std::path::MAIN_SEPARATOR) || bin.contains('/') {
         return crate::platform::is_executable_file(bin_path).then(|| bin_path.to_path_buf());
     }
     for dir in dirs {
@@ -511,12 +524,16 @@ pub fn build_session_prompt_request(id: u64, session_id: &str, prompt: &str) -> 
     })
 }
 
+const DEFAULT_MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ACP_STDERR_TAIL_BYTES: usize = 8 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct StdioAcpSessionConfig {
     pub client_name: String,
     pub client_version: String,
     pub request_timeout: std::time::Duration,
     pub prompt_timeout: std::time::Duration,
+    pub max_line_bytes: usize,
 }
 
 impl Default for StdioAcpSessionConfig {
@@ -526,6 +543,7 @@ impl Default for StdioAcpSessionConfig {
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             request_timeout: std::time::Duration::from_secs(15),
             prompt_timeout: std::time::Duration::from_secs(300),
+            max_line_bytes: DEFAULT_MAX_ACP_LINE_BYTES,
         }
     }
 }
@@ -542,6 +560,7 @@ pub struct StdioAcpSession {
     child: tokio::process::Child,
     stdin: Option<tokio::process::ChildStdin>,
     stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+    stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     next_id: u64,
     session_id: Option<String>,
     config: StdioAcpSessionConfig,
@@ -568,6 +587,7 @@ impl StdioAcpSession {
         {
             cmd.process_group(0);
         }
+        crate::platform::configure_tokio_no_window(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn ACP agent `{}`: {e}", descriptor.id))?;
@@ -579,10 +599,31 @@ impl StdioAcpSession {
             .stdout
             .take()
             .ok_or_else(|| format!("failed to capture stdout for `{}`", descriptor.id))?;
+        let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let tail = std::sync::Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = stderr.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut buf) = tail.lock() {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.len() > MAX_ACP_STDERR_TAIL_BYTES {
+                            let drop_len = buf.len() - MAX_ACP_STDERR_TAIL_BYTES;
+                            buf.drain(..drop_len);
+                        }
+                    }
+                }
+            });
+        }
         Ok(Self {
             child,
             stdin: Some(stdin),
             stdout: tokio::io::BufReader::new(stdout),
+            stderr_tail,
             next_id: 1,
             session_id: None,
             config,
@@ -617,25 +658,67 @@ impl StdioAcpSession {
             .map_err(|e| format!("ACP flush failed: {e}"))
     }
 
+    fn format_stderr_tail(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+            .unwrap_or_default()
+    }
+
     async fn read_response(
         &mut self,
         expected_id: u64,
         limit: std::time::Duration,
     ) -> Result<(Value, Vec<Value>), String> {
         use tokio::io::AsyncBufReadExt;
+        let max_bytes = self.config.max_line_bytes.max(1024);
         let mut notifications = Vec::new();
-        let mut line = String::new();
+        let mut raw = Vec::new();
         let res = tokio::time::timeout(limit, async {
             loop {
-                line.clear();
-                let n = self
-                    .stdout
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|e| format!("ACP read failed: {e}"))?;
-                if n == 0 {
-                    return Err(format!("ACP agent closed stdout before id={expected_id}"));
+                raw.clear();
+                let mut total = 0usize;
+                loop {
+                    let chunk = self
+                        .stdout
+                        .fill_buf()
+                        .await
+                        .map_err(|e| format!("ACP read failed: {e}"))?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let pos = chunk.iter().position(|&b| b == b'\n');
+                    let take = pos.map(|p| p + 1).unwrap_or(chunk.len());
+                    if total + take > max_bytes {
+                        return Err(format!(
+                            "ACP JSON-RPC frame exceeded max_line_bytes={max_bytes} waiting for id={expected_id}"
+                        ));
+                    }
+                    raw.extend_from_slice(&chunk[..take]);
+                    total += take;
+                    self.stdout.consume(take);
+                    if pos.is_some() {
+                        break;
+                    }
                 }
+                if total == 0 {
+                    let status_note = match self.child.try_wait() {
+                        Ok(Some(st)) => format!(" (exit {st})"),
+                        _ => String::new(),
+                    };
+                    let stderr_note = self.format_stderr_tail();
+                    let suffix = if stderr_note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {stderr_note}")
+                    };
+                    return Err(format!(
+                        "ACP agent closed stdout before id={expected_id}{status_note}{suffix}"
+                    ));
+                }
+                let line = std::str::from_utf8(&raw)
+                    .map_err(|e| format!("non-UTF-8 ACP JSON-RPC frame: {e}"))?;
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -654,7 +737,17 @@ impl StdioAcpSession {
         .await;
         match res {
             Ok(inner) => inner,
-            Err(_) => Err(format!("ACP RPC timed out waiting for id={expected_id}")),
+            Err(_) => {
+                let stderr_note = self.format_stderr_tail();
+                let suffix = if stderr_note.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr_note}")
+                };
+                Err(format!(
+                    "ACP RPC timed out waiting for id={expected_id}{suffix}"
+                ))
+            }
         }
     }
 
@@ -834,5 +927,40 @@ for raw in sys.stdin:
 
         let snew = build_session_new_request(1, dir.path(), "http://127.0.0.1:18090/mcp", Some("tok"));
         assert_eq!(snew["params"]["mcpServers"][0]["serverUrl"], "http://127.0.0.1:18090/mcp");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_acp_session_enforces_max_line_bytes_and_drains_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = dir.path().join("flood-acp.sh");
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\npython3 -c \"import sys; sys.stderr.write('e'*70000); sys.stderr.flush(); sys.stdout.write('x'*4096); sys.stdout.flush()\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let desc = AcpAgentDescriptor::custom(
+            "flood-acp",
+            "Flood ACP",
+            script_path.to_string_lossy().into_owned(),
+            Vec::new(),
+            AcpTransport::StdioAcp,
+        );
+        let mut session = StdioAcpSession::spawn(
+            &desc,
+            dir.path(),
+            StdioAcpSessionConfig {
+                max_line_bytes: 1024,
+                request_timeout: std::time::Duration::from_secs(3),
+                ..StdioAcpSessionConfig::default()
+            },
+        )
+        .unwrap();
+        let err = session.initialize().await.unwrap_err();
+        assert!(err.contains("max_line_bytes"), "unexpected error: {err}");
+        session.shutdown().await;
     }
 }

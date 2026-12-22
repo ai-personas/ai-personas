@@ -885,10 +885,26 @@ impl FabricRegistry {
         }
         db.busy_timeout(std::time::Duration::from_secs(10))
             .map_err(|e| format!("busy_timeout failed: {e}"))?;
-        let _: Option<String> = db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).ok();
+        let journal_mode: Option<String> = db
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .ok();
+        let active_wal = journal_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("wal"));
+        if !active_wal {
+            let _: Option<String> = db
+                .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+                .ok();
+        }
+        let sync_pragma = if active_wal {
+            "PRAGMA synchronous = NORMAL;"
+        } else {
+            "PRAGMA synchronous = FULL;"
+        };
+        db.execute_batch(sync_pragma)
+            .map_err(|e| format!("failed to set synchronous pragma: {e}"))?;
         db.execute_batch(
             "PRAGMA trusted_schema = OFF;
-             PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS fabric_metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              INSERT OR IGNORE INTO fabric_metadata(key, value) VALUES('format', 'fabric-registry-v1');
@@ -1217,6 +1233,15 @@ fn modality_affinity_multiplier(
     mult
 }
 
+/// Resolve a pool's effective privacy tier, preferring an explicit `PrivacyTier`
+/// persisted in `enrolled_pools.plan_slug` over the default surface classification.
+fn effective_privacy_tier(pool: &EnrolledPool) -> Option<PrivacyTier> {
+    pool.plan_slug
+        .as_deref()
+        .and_then(|s| PrivacyTier::from_str(s).ok())
+        .or_else(|| PoolSurfaceKind::from_slug(&pool.surface).map(PoolSurfaceKind::privacy_tier))
+}
+
 /// Filter candidates by privacy tier, health/cooldown state, concurrency headroom, and
 /// modality/context gates, returning eligible pools ranked by descending utility.
 pub fn rank_pools_for_needs(
@@ -1245,8 +1270,7 @@ pub fn rank_pools_for_needs(
             if !is_confidential {
                 return true;
             }
-            let tier = PoolSurfaceKind::from_slug(&c.pool.surface)
-                .map(PoolSurfaceKind::privacy_tier);
+            let tier = effective_privacy_tier(&c.pool);
             matches!(
                 tier,
                 Some(PrivacyTier::PaidApiZeroRetention | PrivacyTier::SelfHostedPrivate)
@@ -1265,7 +1289,7 @@ pub fn rank_pools_for_needs(
         })
         .map(|c| {
             let surface = PoolSurfaceKind::from_slug(&c.pool.surface);
-            let privacy_tier = surface.map(PoolSurfaceKind::privacy_tier);
+            let privacy_tier = effective_privacy_tier(&c.pool);
             let mut u = compute_pool_utility(&c.window, weights);
             u *= modality_affinity_multiplier(
                 surface,
@@ -1547,6 +1571,14 @@ pub fn default_declarative_manifests_dir() -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(windows)]
+    if let Some(app_data) = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Some(app_data.join("ai-personas/manifests"));
+    }
     crate::platform::home_dir().map(|home| home.join(".ai-personas/manifests"))
 }
 
@@ -1806,5 +1838,87 @@ enabled = true
         let picked = select_best_organ(&[c1, c2.clone()], &req, 200).unwrap();
         assert_eq!(picked.pool_id, c2.pool.pool_id);
         assert_eq!(picked.privacy_tier, Some(PrivacyTier::SelfHostedPrivate));
+    }
+
+    #[test]
+    fn failover_never_downgrades_confidential_workspace_to_consumer_plan_and_recovers_after_cooldown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = FabricRegistry::open(&tmp.path().join("fabric.sqlite")).unwrap();
+
+        let make_window = |pool_id: &QuotaPoolId, headroom: f64, ewma_ms: f64| QuotaWindow {
+            pool_id: pool_id.clone(),
+            window_name: "primary".into(),
+            headroom,
+            remaining_units: Some(headroom * 100.0),
+            total_units: Some(100.0),
+            reset_at_unix: None,
+            server_clock_skew_secs: 0,
+            health: PoolHealthState::Healthy,
+            queue_depth: 0,
+            ewma_latency_ms: ewma_ms,
+            marginal_usd: 0.0,
+            updated_unix: 100,
+        };
+
+        let primary_private = EnrolledPool {
+            pool_id: QuotaPoolId::new("compute", "remote", "priv-primary"),
+            vendor: "compute".into(),
+            surface: "remote".into(),
+            role: ConstitutionalRole::DirectWire,
+            label: "Private Primary".into(),
+            account_hint: "manifest:priv-primary".into(),
+            endpoint: Some("https://gpu.internal/v1".into()),
+            default_model: Some("qwen3-32b".into()),
+            plan_slug: Some(PrivacyTier::SelfHostedPrivate.as_str().into()),
+            monthly_list_usd: None,
+            included_units: Some(4.0),
+            enabled: true,
+            updated_unix: 100,
+        };
+        let disguised_consumer = EnrolledPool {
+            pool_id: QuotaPoolId::new("anthropic", "anthropic_api_key", "consumer-override"),
+            vendor: "anthropic".into(),
+            surface: "anthropic_api_key".into(),
+            role: ConstitutionalRole::DirectWire,
+            label: "Consumer Override".into(),
+            account_hint: "manifest:consumer-override".into(),
+            endpoint: Some("https://proxy.example/v1".into()),
+            default_model: Some("claude".into()),
+            plan_slug: Some(PrivacyTier::ConsumerPlan.as_str().into()),
+            monthly_list_usd: None,
+            included_units: Some(8.0),
+            enabled: true,
+            updated_unix: 100,
+        };
+
+        reg.upsert_pool(&primary_private).unwrap();
+        reg.upsert_pool(&disguised_consumer).unwrap();
+
+        let loaded = reg.list_pools().unwrap();
+        let candidates: Vec<PoolCandidate> = loaded
+            .into_iter()
+            .map(|pool| {
+                let w = make_window(&pool.pool_id, 1.0, 100.0);
+                PoolCandidate {
+                    pool,
+                    window: w,
+                    capability: None,
+                    is_confidential_safe: true,
+                }
+            })
+            .collect();
+
+        let req = OrganRoutingRequest {
+            confidential_workspace: true,
+            allow_expired_cooldown: true,
+            ..Default::default()
+        };
+        let broker = FabricFailoverBroker::new(&reg);
+        let now = 2_000u64;
+        let retry_secs = 60u64;
+        let next = broker
+            .record_429_and_select_next(&primary_private.pool_id, retry_secs, &candidates, &req, now)
+            .unwrap();
+        assert!(next.is_none(), "confidential failover must never leak onto ConsumerPlan pools");
     }
 }

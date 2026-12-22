@@ -295,6 +295,18 @@ impl IdleProbeGate {
                 .compare_exchange_weak(last, now_unix, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                let active_after = self.active_streams.load(Ordering::Acquire);
+                if active_after > 0 {
+                    let _ = self.last_probe_unix.compare_exchange(
+                        now_unix,
+                        last,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    return Err(ProbeGateBlock::ActiveStream {
+                        active_streams: active_after,
+                    });
+                }
                 return Ok(());
             }
         }
@@ -447,5 +459,29 @@ mod tests {
             gate.try_acquire_probe(1050),
             Err(ProbeGateBlock::TtlNotElapsed { .. })
         ));
+        assert_eq!(gate.try_acquire_probe(1090), Ok(()));
+    }
+
+    #[test]
+    fn idle_probe_gate_handles_overlapping_streams_and_concurrent_threads() {
+        use std::sync::Arc;
+        let gate = Arc::new(IdleProbeGate::default());
+        assert_eq!(gate.ttl_secs(), DEFAULT_IDLE_PROBE_TTL_SECS);
+        let g1 = gate.begin_stream();
+        let g2 = gate.begin_stream();
+        assert_eq!(gate.active_streams(), 2);
+        drop(g1);
+        assert_eq!(
+            gate.try_acquire_probe(2_000),
+            Err(ProbeGateBlock::ActiveStream { active_streams: 1 })
+        );
+        drop(g2);
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let g = Arc::clone(&gate);
+            handles.push(std::thread::spawn(move || g.try_acquire_probe(2_000)));
+        }
+        let winners = handles.into_iter().filter_map(|h| h.join().unwrap().ok()).count();
+        assert_eq!(winners, 1);
     }
 }

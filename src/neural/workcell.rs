@@ -35,6 +35,9 @@ pub struct WorkcellDispatchInput {
     /// Optional lease TTL in seconds (clamped to 60..=7200).
     #[serde(default)]
     pub lease_ttl_secs: Option<i64>,
+    /// When `true`, strictly rejects `PrivacyTier::ConsumerPlan` and unrecognized/browser surfaces.
+    #[serde(default)]
+    pub confidential_workspace: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -120,6 +123,49 @@ pub fn assert_not_blind_twin_assessment(is_assessment_arm: bool) -> Result<()> {
     Ok(())
 }
 
+/// Detect whether `invocation_id` is an isolated blind-twin assessment arm (`"purpose": "isolated_character_assessment"`).
+pub fn is_blind_twin_assessment_invocation(db: &Connection, invocation_id: &str) -> Result<bool> {
+    let snapshot_digest: Option<String> = db
+        .query_row(
+            "SELECT snapshot FROM invocations WHERE id=?1",
+            params![invocation_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(digest) = snapshot_digest else {
+        return Ok(false);
+    };
+    Ok(load_json_object(db, &digest)
+        .and_then(|v| {
+            v.get("purpose")
+                .and_then(Value::as_str)
+                .map(|s| s == "isolated_character_assessment")
+        })
+        .unwrap_or(false))
+}
+
+/// Confidential workspace guard: when `confidential_workspace == true`, strictly reject `ConsumerPlan` and unknown surfaces.
+pub fn assert_confidential_surface_allowed(
+    surface: &str,
+    confidential_workspace: bool,
+) -> Result<()> {
+    if !confidential_workspace {
+        return Ok(());
+    }
+    let tier = crate::fabric::PoolSurfaceKind::from_slug(surface)
+        .map(crate::fabric::PoolSurfaceKind::privacy_tier);
+    match tier {
+        Some(crate::fabric::PrivacyTier::PaidApiZeroRetention)
+        | Some(crate::fabric::PrivacyTier::SelfHostedPrivate) => Ok(()),
+        Some(crate::fabric::PrivacyTier::ConsumerPlan) => Err(failure(format!(
+            "confidential workspace forbids ConsumerPlan workcell surface '{surface}'"
+        ))),
+        None => Err(failure(format!(
+            "confidential workspace forbids unrecognized/non-confidential workcell surface '{surface}'"
+        ))),
+    }
+}
+
 /// Persist a new delegated task in `delegated_tasks` with its immutable brief in CAS `objects`.
 pub fn dispatch_task(
     tx: &Transaction<'_>,
@@ -129,6 +175,7 @@ pub fn dispatch_task(
     outbox_id: Option<&str>,
     input: &WorkcellDispatchInput,
 ) -> Result<DispatchedTaskReceipt> {
+    assert_confidential_surface_allowed(&input.surface, input.confidential_workspace)?;
     let ts = now();
     let ttl = input
         .lease_ttl_secs
@@ -190,6 +237,18 @@ pub fn open_consultation(
     question: &str,
     options: &[String],
 ) -> Result<(String, i64)> {
+    open_consultation_with_auth(tx, task_id, lease_token, false, target_actor, question, options)
+}
+
+pub fn open_consultation_with_auth(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    lease_token: &str,
+    gateway_verified: bool,
+    target_actor: &str,
+    question: &str,
+    options: &[String],
+) -> Result<(String, i64)> {
     let ts = now();
     let row: Option<(String, String, String, i64)> = tx
         .query_row(
@@ -201,9 +260,11 @@ pub fn open_consultation(
     let Some((work, status, stored_hash, expires_at)) = row else {
         return Err(failure(format!("unknown delegated task '{task_id}'")));
     };
-    let provided_hash = hash_lease_token(lease_token);
-    if !ct_eq(provided_hash.as_bytes(), stored_hash.as_bytes()) {
-        return Err(failure("invalid workcell lease token"));
+    if !gateway_verified {
+        let provided_hash = hash_lease_token(lease_token);
+        if !ct_eq(provided_hash.as_bytes(), stored_hash.as_bytes()) {
+            return Err(failure("invalid workcell lease token"));
+        }
     }
     if ts > expires_at {
         return Err(failure("workcell lease token has expired"));
@@ -332,10 +393,15 @@ pub fn verify_consultation_lease(
     consultation_id: &str,
     presented_lease_token: &str,
 ) -> Result<()> {
-    let trimmed = presented_lease_token.trim();
-    if trimmed.is_empty() {
-        return Err(failure("missing workcell lease token"));
-    }
+    verify_consultation_auth(db, consultation_id, presented_lease_token, false)
+}
+
+pub fn verify_consultation_auth(
+    db: &Connection,
+    consultation_id: &str,
+    presented_lease_token: &str,
+    gateway_verified: bool,
+) -> Result<()> {
     let expected_hash: Option<String> = db
         .query_row(
             "SELECT t.lease_token_hash
@@ -351,9 +417,15 @@ pub fn verify_consultation_lease(
             "unknown delegated consultation '{consultation_id}'"
         )));
     };
-    let actual = hash_lease_token(trimmed);
-    if !ct_eq(actual.as_bytes(), expected.as_bytes()) {
-        return Err(failure("invalid workcell lease token"));
+    if !gateway_verified {
+        let trimmed = presented_lease_token.trim();
+        if trimmed.is_empty() {
+            return Err(failure("missing workcell lease token"));
+        }
+        let actual = hash_lease_token(trimmed);
+        if !ct_eq(actual.as_bytes(), expected.as_bytes()) {
+            return Err(failure("invalid workcell lease token"));
+        }
     }
     Ok(())
 }
@@ -490,10 +562,11 @@ fn verify_task_lease_row(
     tx: &Transaction<'_>,
     task_id: Option<&str>,
     lease_token: &str,
+    gateway_verified: bool,
     ts: i64,
 ) -> Result<VerifiedTaskRow> {
     let trimmed = lease_token.trim();
-    if trimmed.is_empty() {
+    if !gateway_verified && trimmed.is_empty() {
         return Err(failure("missing workcell lease token"));
     }
     let provided_hash = hash_lease_token(trimmed);
@@ -542,7 +615,9 @@ fn verify_task_lease_row(
             })?;
             for entry in iter {
                 let candidate = entry?;
-                if ct_eq(provided_hash.as_bytes(), candidate.6.as_bytes()) && matched.is_none() {
+                if (gateway_verified || ct_eq(provided_hash.as_bytes(), candidate.6.as_bytes()))
+                    && matched.is_none()
+                {
                     matched = Some(candidate);
                 }
             }
@@ -558,7 +633,7 @@ fn verify_task_lease_row(
         });
     };
 
-    if !ct_eq(provided_hash.as_bytes(), stored_hash.as_bytes()) {
+    if !gateway_verified && !ct_eq(provided_hash.as_bytes(), stored_hash.as_bytes()) {
         return Err(failure("invalid workcell lease token"));
     }
     if ts > expires_at {
@@ -582,8 +657,17 @@ pub fn claim_task(
     task_id: Option<&str>,
     lease_token: &str,
 ) -> Result<ClaimedTaskView> {
+    claim_task_with_auth(tx, task_id, lease_token, false)
+}
+
+pub fn claim_task_with_auth(
+    tx: &Transaction<'_>,
+    task_id: Option<&str>,
+    lease_token: &str,
+    gateway_verified: bool,
+) -> Result<ClaimedTaskView> {
     let ts = now();
-    let row = verify_task_lease_row(tx, task_id, lease_token, ts)?;
+    let row = verify_task_lease_row(tx, task_id, lease_token, gateway_verified, ts)?;
     if matches!(row.status.as_str(), "completed" | "cancelled" | "uncertain") {
         return Err(failure(format!(
             "cannot claim task '{}' in terminal state '{}'",
@@ -659,12 +743,22 @@ pub fn report_task_progress(
     lease_token: &str,
     milestone: &str,
 ) -> Result<TaskProgressReceipt> {
+    report_task_progress_with_auth(tx, task_id, lease_token, false, milestone)
+}
+
+pub fn report_task_progress_with_auth(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    lease_token: &str,
+    gateway_verified: bool,
+    milestone: &str,
+) -> Result<TaskProgressReceipt> {
     let milestone_trimmed = milestone.trim();
     if milestone_trimmed.is_empty() {
         return Err(failure("milestone must not be empty"));
     }
     let ts = now();
-    let row = verify_task_lease_row(tx, Some(task_id), lease_token, ts)?;
+    let row = verify_task_lease_row(tx, Some(task_id), lease_token, gateway_verified, ts)?;
     if matches!(row.status.as_str(), "completed" | "cancelled" | "uncertain") {
         return Err(failure(format!(
             "cannot report progress on task '{}' in terminal state '{}'",
@@ -703,12 +797,23 @@ pub fn complete_task_via_mcp(
     summary: &str,
     artifacts: &[Value],
 ) -> Result<TaskCompletionReceipt> {
+    complete_task_via_mcp_with_auth(tx, task_id, lease_token, false, summary, artifacts)
+}
+
+pub fn complete_task_via_mcp_with_auth(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    lease_token: &str,
+    gateway_verified: bool,
+    summary: &str,
+    artifacts: &[Value],
+) -> Result<TaskCompletionReceipt> {
     let summary_trimmed = summary.trim();
     if summary_trimmed.is_empty() {
         return Err(failure("summary must not be empty"));
     }
     let ts = now();
-    let row = verify_task_lease_row(tx, Some(task_id), lease_token, ts)?;
+    let row = verify_task_lease_row(tx, Some(task_id), lease_token, gateway_verified, ts)?;
     if matches!(row.status.as_str(), "completed" | "cancelled" | "uncertain") {
         return Err(failure(format!(
             "cannot complete task '{}' in terminal state '{}'",
@@ -791,6 +896,8 @@ pub fn dispatch_task_conn(
     invocation: &str,
     input: &WorkcellDispatchInput,
 ) -> Result<Value> {
+    assert_not_blind_twin_assessment(is_blind_twin_assessment_invocation(db, invocation)?)?;
+    assert_confidential_surface_allowed(&input.surface, input.confidential_workspace)?;
     let ts = now();
     let ttl = input
         .lease_ttl_secs
@@ -980,4 +1087,44 @@ pub fn list_tasks_and_consultations(db: &Connection, work: Option<&str>) -> Resu
         "tasks": tasks,
         "consultations": consultations,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blind_twin_assessment_invocation_is_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::super::store::Store::create(dir.path(), |_| Ok(())).unwrap();
+        let db = &store.db;
+        let assess_bytes = br#"{"purpose":"isolated_character_assessment","prompt":"test"}"#;
+        let assess_digest = super::super::store::put_bytes(db, "application/json", assess_bytes).unwrap();
+        db.execute(
+            "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated) VALUES('inv_assess', 'w1', 'a1', 'running', ?1, NULL, NULL, 1, 1)",
+            params![assess_digest],
+        )
+        .unwrap();
+        assert!(is_blind_twin_assessment_invocation(db, "inv_assess").unwrap());
+        let input = WorkcellDispatchInput {
+            surface: "local".to_owned(),
+            brief: "Blocked in blind-twin arm".to_owned(),
+            expected_output: None,
+            lease_ttl_secs: Some(600),
+            confidential_workspace: true,
+        };
+        let err = dispatch_task_conn(db, "w1", "a1", "inv_assess", &input).unwrap_err();
+        assert!(err.to_string().contains("quarantined"));
+    }
+
+    #[test]
+    fn confidential_workspace_rejects_consumer_plan_and_unknown_workcell_surfaces() {
+        for forbidden in ["antigravity", "gemini_web_tasks", "codex", "claude", "browser_envelope"] {
+            assert!(assert_confidential_surface_allowed(forbidden, true).is_err());
+            assert!(assert_confidential_surface_allowed(forbidden, false).is_ok());
+        }
+        for allowed in ["local", "remote", "colab_cu", "anthropic_api_key", "gemini_api_credits"] {
+            assert!(assert_confidential_surface_allowed(allowed, true).is_ok());
+        }
+    }
 }

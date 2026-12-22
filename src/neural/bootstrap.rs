@@ -195,7 +195,13 @@ impl PersonaBootstrapFsm {
 
     pub async fn advance_storage_and_gateway(&mut self) -> Result<(), String> {
         self.require_phase(BootstrapPhase::Cold)?;
-        let mut store = Store::open(&self.config.workspace_root).map_err(|e| e.to_string())?;
+        let db_path = self.config.workspace_root.join("neural.sqlite");
+        let mut store = if db_path.is_file() {
+            Store::open(&self.config.workspace_root)
+        } else {
+            Store::create(&self.config.workspace_root, |_| Ok(()))
+        }
+        .map_err(|e| e.to_string())?;
         let reconciled = store
             .transaction(workcell::reconcile_delegated_tasks)
             .map_err(|e| e.to_string())?;
@@ -206,12 +212,20 @@ impl PersonaBootstrapFsm {
             }
             Err(_) => Vec::new(),
         };
+        let bootstrap_token = self
+            .config
+            .mcp_lease_token
+            .clone()
+            .filter(|tok| !tok.trim().is_empty())
+            .or_else(|| workcell::mint_lease_token().ok().map(|(tok, _)| tok));
+        self.config.mcp_lease_token = bootstrap_token.clone();
         let gateway = spawn_mcp_gateway(
             self.config.mcp_port,
             McpGatewayConfig {
                 workspace_root: self.config.workspace_root.clone(),
                 public_base_url: self.config.public_base_url.clone(),
                 allowed_public_hosts: self.config.allowed_public_hosts.clone(),
+                bootstrap_bearer_token: bootstrap_token,
             },
         )
         .await?;
@@ -536,5 +550,36 @@ mod tests {
         assert_eq!(rt.report.phase, BootstrapPhase::PersonaAwake);
         assert!(rt.report.mcp_config_path.unwrap().is_file());
         rt.gateway.shutdown();
+    }
+
+    #[tokio::test]
+    async fn bootstrap_fresh_workspace_passes_canary_verify_require_awake() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh_ws = dir.path().join("fresh-workspace");
+        assert!(!fresh_ws.exists());
+
+        let mut cfg = AtomicBootstrapConfig::for_workspace(&fresh_ws, 0);
+        cfg.colab_endpoint_base = "http://127.0.0.1:1/v1".to_owned();
+        cfg.local_llm_endpoint_base = "http://127.0.0.1:1/v1".to_owned();
+        cfg.probe_timeout_ms = 150;
+        cfg.probe_workcells = false;
+
+        let runtime = PersonaBootstrapFsm::new(cfg).run().await.unwrap();
+        assert_eq!(runtime.report.phase, BootstrapPhase::PersonaAwake);
+        runtime.gateway.shutdown();
+
+        let sqlite_path = fresh_ws.join("neural.sqlite");
+        assert!(sqlite_path.is_file());
+
+        let canary = crate::neural::evolution::canary_verify_shadow_db_async(&sqlite_path, true)
+            .await
+            .unwrap();
+        assert_eq!(canary.forge.quick_check, "ok");
+        assert_eq!(canary.forge.store_format, "neural-runtime-v3");
+        assert!(canary.forge.required_tables_ok);
+        assert!(canary.appraisal_eval_ok);
+        assert_eq!(canary.input_axes, 18);
+        assert_eq!(canary.output_axes, 12);
+        assert_eq!(canary.bootstrap_phase, BootstrapPhase::PersonaAwake);
     }
 }

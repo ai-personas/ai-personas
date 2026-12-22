@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -27,12 +27,15 @@ pub struct McpGatewayConfig {
     pub workspace_root: PathBuf,
     pub public_base_url: Option<String>,
     pub allowed_public_hosts: Vec<String>,
+    pub bootstrap_bearer_token: Option<String>,
 }
 
 pub struct McpGatewayHandle {
     pub local_addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     pub consultation_notify: watch::Sender<u64>,
+    #[allow(dead_code)]
+    oauth_state: Arc<Mutex<OAuthState>>,
 }
 
 impl McpGatewayHandle {
@@ -50,6 +53,13 @@ impl McpGatewayHandle {
     }
 }
 
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 #[derive(Clone, Debug)]
 struct RegisteredOAuthClient {
     redirect_uris: Vec<String>,
@@ -62,14 +72,14 @@ struct PendingAuthCode {
     redirect_uri: String,
     code_challenge: String,
     scope: String,
-    expires_at: Instant,
+    expires_at_ms: i64,
 }
 
 #[derive(Clone, Debug)]
 struct IssuedOAuthToken {
     client_id: String,
     scope: String,
-    expires_at: Instant,
+    expires_at_ms: i64,
 }
 
 #[derive(Default)]
@@ -81,9 +91,21 @@ struct OAuthState {
 }
 
 impl OAuthState {
-    fn prune_expired(&mut self, now: Instant) {
-        self.auth_codes.retain(|_, v| v.expires_at > now);
-        self.access_tokens.retain(|_, v| v.expires_at > now);
+    fn prune_expired(&mut self, now_ms: i64) {
+        self.auth_codes.retain(|_, v| v.expires_at_ms > now_ms);
+        self.access_tokens.retain(|_, v| v.expires_at_ms > now_ms);
+        self.refresh_tokens.retain(|_, v| v.expires_at_ms > now_ms);
+    }
+
+    fn validate_access_token(&mut self, presented: &str, now_ms: i64) -> Option<IssuedOAuthToken> {
+        self.prune_expired(now_ms);
+        let mut matched = None;
+        for (tok, meta) in &self.access_tokens {
+            if ct_eq_str(tok, presented) && meta.expires_at_ms > now_ms {
+                matched = Some(meta.clone());
+            }
+        }
+        matched
     }
 }
 
@@ -109,6 +131,7 @@ pub async fn spawn_mcp_gateway(
     let (consultation_notify, consultation_rx) = watch::channel(0u64);
     let cfg = Arc::new(config);
     let oauth_state = Arc::new(Mutex::new(OAuthState::default()));
+    let oauth_handle = Arc::clone(&oauth_state);
 
     tokio::spawn(async move {
         loop {
@@ -138,6 +161,7 @@ pub async fn spawn_mcp_gateway(
         local_addr,
         shutdown_tx,
         consultation_notify,
+        oauth_state: oauth_handle,
     })
 }
 
@@ -187,10 +211,18 @@ async fn handle_connection(
         }
     }
 
+    let mut allowed_hosts = cfg.allowed_public_hosts.clone();
+    if let Some(pub_url) = cfg.public_base_url.as_deref() {
+        if let Some(h) = tunnel_manager::extract_host(pub_url) {
+            if !allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
+                allowed_hosts.push(h);
+            }
+        }
+    }
     if let Err(msg) = validate_host_and_origin(
         headers.get("host").map(String::as_str),
         headers.get("origin").map(String::as_str),
-        &cfg.allowed_public_hosts,
+        &allowed_hosts,
     ) {
         write_http(
             &mut stream,
@@ -341,6 +373,9 @@ async fn handle_connection(
     }
 
     if rpc_method == "tools/call" {
+        let base = cfg.public_base_url.as_deref().unwrap_or(&default_base);
+        let resource_metadata_url =
+            format!("{}/.well-known/oauth-protected-resource", base.trim_end_matches('/'));
         let bearer = headers
             .get("authorization")
             .and_then(|v| {
@@ -348,20 +383,59 @@ async fn handle_connection(
                 scheme.eq_ignore_ascii_case("bearer").then(|| tok.trim())
             })
             .unwrap_or("");
+        if bearer.is_empty() {
+            write_http_unauthorized(&mut stream, &resource_metadata_url, "missing bearer token")
+                .await;
+            return Ok(());
+        }
+
+        let is_bootstrap = cfg
+            .bootstrap_bearer_token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .is_some_and(|expected| ct_eq_str(expected, bearer));
+        let now_ms = now_epoch_ms();
+        let is_oauth = oauth_state
+            .lock()
+            .ok()
+            .and_then(|mut g| g.validate_access_token(bearer, now_ms))
+            .is_some();
+        let gateway_verified = is_oauth || is_bootstrap;
+        if !gateway_verified && !bearer.starts_with("ap_lease_") {
+            write_http_unauthorized(
+                &mut stream,
+                &resource_metadata_url,
+                "invalid or expired bearer token",
+            )
+            .await;
+            return Ok(());
+        }
+
         let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
         let resp_val = match tool_name {
-            "personas_claim_delegated_task" => handle_claim_tool(&cfg.workspace_root, bearer, &args),
-            "personas_consult_persona" => {
-                handle_consult_tool(&cfg.workspace_root, bearer, &args, &mut consult_rx).await
+            "personas_claim_delegated_task" => {
+                handle_claim_tool(&cfg.workspace_root, bearer, gateway_verified, &args)
             }
-            "personas_poll_consultation" => handle_poll_tool(&cfg.workspace_root, bearer, &args),
+            "personas_consult_persona" => {
+                handle_consult_tool(
+                    &cfg.workspace_root,
+                    bearer,
+                    gateway_verified,
+                    &args,
+                    &mut consult_rx,
+                )
+                .await
+            }
+            "personas_poll_consultation" => {
+                handle_poll_tool(&cfg.workspace_root, bearer, gateway_verified, &args)
+            }
             "personas_report_progress" => {
-                handle_report_progress_tool(&cfg.workspace_root, bearer, &args)
+                handle_report_progress_tool(&cfg.workspace_root, bearer, gateway_verified, &args)
             }
             "personas_complete_task" => {
-                handle_complete_task_tool(&cfg.workspace_root, bearer, &args)
+                handle_complete_task_tool(&cfg.workspace_root, bearer, gateway_verified, &args)
             }
             _ => Err(format!("unknown MCP tool '{tool_name}'")),
         };
@@ -469,8 +543,8 @@ fn handle_oauth_authorize(
         let mut guard = oauth_state
             .lock()
             .map_err(|_| ("server_error", "lock poisoned".to_owned()))?;
-        let now = Instant::now();
-        guard.prune_expired(now);
+        let now_ms = now_epoch_ms();
+        guard.prune_expired(now_ms);
         if let Some(client) = guard.clients.get(client_id) {
             if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
                 return Err(("invalid_request", "unregistered redirect_uri".to_owned()));
@@ -483,7 +557,7 @@ fn handle_oauth_authorize(
                 redirect_uri: redirect_uri.clone(),
                 code_challenge: code_challenge.clone(),
                 scope: scope.to_owned(),
-                expires_at: now + OAUTH_AUTH_CODE_TTL,
+                expires_at_ms: now_ms + OAUTH_AUTH_CODE_TTL.as_millis() as i64,
             },
         );
     }
@@ -512,10 +586,10 @@ fn handle_oauth_token(
             let client_id = params.get("client_id").filter(|s| !s.is_empty()).ok_or(("invalid_request", "missing client_id".to_owned()))?;
 
             let mut guard = oauth_state.lock().map_err(|_| ("server_error", "lock poisoned".to_owned()))?;
-            let now = Instant::now();
-            guard.prune_expired(now);
+            let now_ms = now_epoch_ms();
+            guard.prune_expired(now_ms);
             let pending = guard.auth_codes.remove(code).ok_or(("invalid_grant", "unknown or expired code".to_owned()))?;
-            if pending.expires_at <= now
+            if pending.expires_at_ms <= now_ms
                 || !ct_eq_str(&pending.client_id, client_id)
                 || &pending.redirect_uri != redirect_uri
             {
@@ -539,7 +613,7 @@ fn handle_oauth_token(
                 IssuedOAuthToken {
                     client_id: pending.client_id.clone(),
                     scope: pending.scope.clone(),
-                    expires_at: now + OAUTH_ACCESS_TOKEN_TTL,
+                    expires_at_ms: now_ms + OAUTH_ACCESS_TOKEN_TTL.as_millis() as i64,
                 },
             );
             guard.refresh_tokens.insert(
@@ -547,7 +621,7 @@ fn handle_oauth_token(
                 IssuedOAuthToken {
                     client_id: pending.client_id,
                     scope: pending.scope.clone(),
-                    expires_at: now + Duration::from_secs(30 * 86_400),
+                    expires_at_ms: now_ms + (30 * 86_400_i64 * 1000),
                 },
             );
             Ok(tunnel_manager::build_token_response(
@@ -560,10 +634,10 @@ fn handle_oauth_token(
         "refresh_token" => {
             let rt = params.get("refresh_token").filter(|s| !s.is_empty()).ok_or(("invalid_request", "missing refresh_token".to_owned()))?;
             let mut guard = oauth_state.lock().map_err(|_| ("server_error", "lock poisoned".to_owned()))?;
-            let now = Instant::now();
-            guard.prune_expired(now);
+            let now_ms = now_epoch_ms();
+            guard.prune_expired(now_ms);
             let prev = guard.refresh_tokens.remove(rt).ok_or(("invalid_grant", "unknown refresh_token".to_owned()))?;
-            if prev.expires_at <= now {
+            if prev.expires_at_ms <= now_ms {
                 return Err(("invalid_grant", "refresh_token expired".to_owned()));
             }
             let access = tunnel_manager::random_oauth_token("ap_oauth", 32).map_err(|e| ("server_error", e))?;
@@ -573,7 +647,7 @@ fn handle_oauth_token(
                 IssuedOAuthToken {
                     client_id: prev.client_id.clone(),
                     scope: prev.scope.clone(),
-                    expires_at: now + OAUTH_ACCESS_TOKEN_TTL,
+                    expires_at_ms: now_ms + OAUTH_ACCESS_TOKEN_TTL.as_millis() as i64,
                 },
             );
             guard.refresh_tokens.insert(
@@ -581,7 +655,7 @@ fn handle_oauth_token(
                 IssuedOAuthToken {
                     client_id: prev.client_id,
                     scope: prev.scope.clone(),
-                    expires_at: now + Duration::from_secs(30 * 86_400),
+                    expires_at_ms: now_ms + (30 * 86_400_i64 * 1000),
                 },
             );
             Ok(tunnel_manager::build_token_response(
@@ -598,6 +672,7 @@ fn handle_oauth_token(
 async fn handle_consult_tool(
     workspace_root: &PathBuf,
     lease_token: &str,
+    gateway_verified: bool,
     args: &Value,
     consult_rx: &mut watch::Receiver<u64>,
 ) -> Result<Value, String> {
@@ -612,7 +687,17 @@ async fn handle_consult_tool(
 
     let mut store = Store::open(workspace_root).map_err(|e| e.to_string())?;
     let (consultation_id, _seq) = store
-        .transaction(|tx| workcell::open_consultation(tx, task_id, lease_token, target, question, &options))
+        .transaction(|tx| {
+            workcell::open_consultation_with_auth(
+                tx,
+                task_id,
+                lease_token,
+                gateway_verified,
+                target,
+                question,
+                &options,
+            )
+        })
         .map_err(|e| e.to_string())?;
 
     let deadline = tokio::time::Instant::now() + CONSULTATION_WAIT_BOUND;
@@ -632,32 +717,62 @@ async fn handle_consult_tool(
     }
 }
 
-fn handle_poll_tool(workspace_root: &PathBuf, bearer: &str, args: &Value) -> Result<Value, String> {
+fn handle_poll_tool(
+    workspace_root: &PathBuf,
+    bearer: &str,
+    gateway_verified: bool,
+    args: &Value,
+) -> Result<Value, String> {
     let cid = args.get("consultation_id").and_then(Value::as_str).ok_or_else(|| "missing consultation_id".to_owned())?;
     let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
-    workcell::verify_consultation_lease(&store.db, cid, bearer).map_err(|e| e.to_string())?;
+    workcell::verify_consultation_auth(&store.db, cid, bearer, gateway_verified).map_err(|e| e.to_string())?;
     let view = workcell::poll_consultation(&store.db, cid).map_err(|e| e.to_string())?;
     serde_json::to_value(view).map_err(|e| e.to_string())
 }
 
-fn handle_claim_tool(workspace_root: &PathBuf, lease_token: &str, args: &Value) -> Result<Value, String> {
+fn handle_claim_tool(
+    workspace_root: &PathBuf,
+    lease_token: &str,
+    gateway_verified: bool,
+    args: &Value,
+) -> Result<Value, String> {
     let task_id = args.get("task_id").and_then(Value::as_str);
     let mut store = Store::open(workspace_root).map_err(|e| e.to_string())?;
-    let view = store.transaction(|tx| workcell::claim_task(tx, task_id, lease_token)).map_err(|e| e.to_string())?;
+    let view = store
+        .transaction(|tx| workcell::claim_task_with_auth(tx, task_id, lease_token, gateway_verified))
+        .map_err(|e| e.to_string())?;
     serde_json::to_value(view).map_err(|e| e.to_string())
 }
 
-fn handle_report_progress_tool(workspace_root: &PathBuf, lease_token: &str, args: &Value) -> Result<Value, String> {
+fn handle_report_progress_tool(
+    workspace_root: &PathBuf,
+    lease_token: &str,
+    gateway_verified: bool,
+    args: &Value,
+) -> Result<Value, String> {
     let task_id = args.get("task_id").and_then(Value::as_str).ok_or_else(|| "missing task_id".to_owned())?;
     let milestone = args.get("milestone").and_then(Value::as_str).ok_or_else(|| "missing milestone".to_owned())?;
     let mut store = Store::open(workspace_root).map_err(|e| e.to_string())?;
     let receipt = store
-        .transaction(|tx| workcell::report_task_progress(tx, task_id, lease_token, milestone))
+        .transaction(|tx| {
+            workcell::report_task_progress_with_auth(
+                tx,
+                task_id,
+                lease_token,
+                gateway_verified,
+                milestone,
+            )
+        })
         .map_err(|e| e.to_string())?;
     serde_json::to_value(receipt).map_err(|e| e.to_string())
 }
 
-fn handle_complete_task_tool(workspace_root: &PathBuf, lease_token: &str, args: &Value) -> Result<Value, String> {
+fn handle_complete_task_tool(
+    workspace_root: &PathBuf,
+    lease_token: &str,
+    gateway_verified: bool,
+    args: &Value,
+) -> Result<Value, String> {
     let task_id = args.get("task_id").and_then(Value::as_str).ok_or_else(|| "missing task_id".to_owned())?;
     let summary = args.get("summary").and_then(Value::as_str).ok_or_else(|| "missing summary".to_owned())?;
     let artifacts: Vec<Value> = args
@@ -667,7 +782,16 @@ fn handle_complete_task_tool(workspace_root: &PathBuf, lease_token: &str, args: 
         .ok_or_else(|| "missing artifacts array".to_owned())?;
     let mut store = Store::open(workspace_root).map_err(|e| e.to_string())?;
     let receipt = store
-        .transaction(|tx| workcell::complete_task_via_mcp(tx, task_id, lease_token, summary, &artifacts))
+        .transaction(|tx| {
+            workcell::complete_task_via_mcp_with_auth(
+                tx,
+                task_id,
+                lease_token,
+                gateway_verified,
+                summary,
+                &artifacts,
+            )
+        })
         .map_err(|e| e.to_string())?;
     serde_json::to_value(receipt).map_err(|e| e.to_string())
 }
@@ -700,11 +824,26 @@ async fn write_http_redirect(stream: &mut TcpStream, location: &str) {
     let _ = stream.flush().await;
 }
 
+async fn write_http_unauthorized(stream: &mut TcpStream, resource_metadata_url: &str, message: &str) {
+    let body = json!({
+        "error": "invalid_token",
+        "error_description": message
+    })
+    .to_string();
+    let resp = format!(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nWWW-Authenticate: Bearer resource_metadata=\"{resource_metadata_url}\"\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
 fn http_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         302 => "Found",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
@@ -744,6 +883,7 @@ mod tests {
                         brief: "Run Gemini Task research".into(),
                         expected_output: Some("Verified table".into()),
                         lease_ttl_secs: Some(600),
+                        confidential_workspace: false,
                     },
                 )
             })
@@ -753,8 +893,9 @@ mod tests {
             0,
             McpGatewayConfig {
                 workspace_root: dir.path().to_path_buf(),
-                public_base_url: None,
+                public_base_url: Some("https://studio-wave4.example.ts.net".to_owned()),
                 allowed_public_hosts: vec![],
+                bootstrap_bearer_token: Some("ap_boot_secret".to_owned()),
             },
         )
         .await
@@ -822,10 +963,23 @@ mod tests {
         .await;
         assert_eq!(sc3, 200);
         let tok_json: Value = serde_json::from_str(&tok_b).unwrap();
-        assert!(tok_json["access_token"].as_str().unwrap().starts_with("ap_oauth_"));
+        let oauth_access = tok_json["access_token"].as_str().unwrap();
+        assert!(oauth_access.starts_with("ap_oauth_"));
 
-        // MCP claim -> report_progress -> complete_task
-        let auth_hdr = format!("Bearer {}", task.lease_token);
+        // Missing bearer -> 401 Unauthorized with RFC 9728 WWW-Authenticate
+        let (sc401, h401, _) = http_req(
+            port,
+            "POST",
+            "/mcp",
+            &[("Content-Type", "application/json")],
+            &json!({"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"personas_claim_delegated_task","arguments":{}}}).to_string(),
+        )
+        .await;
+        assert_eq!(sc401, 401);
+        assert!(h401.get("www-authenticate").unwrap().contains("/.well-known/oauth-protected-resource"));
+
+        // MCP claim -> report_progress -> complete_task using the OAuth 2.1 PKCE-minted token!
+        let auth_hdr = format!("Bearer {oauth_access}");
         let (_, _, claim_b) = http_req(
             port,
             "POST",

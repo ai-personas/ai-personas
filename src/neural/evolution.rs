@@ -79,6 +79,18 @@ impl Drop for EvolutionWorktree {
 pub fn snapshot_wal_database(src_db_path: &Path, dst_db_path: &Path) -> Result<(), String> {
     let result = (|| -> Result<(), String> {
         let src = Connection::open_with_flags(src_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .or_else(|_| {
+                let encoded = src_db_path
+                    .to_string_lossy()
+                    .replace('%', "%25")
+                    .replace('?', "%3F")
+                    .replace('#', "%23");
+                let uri = format!("file:{encoded}?immutable=1");
+                Connection::open_with_flags(
+                    uri,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+                )
+            })
             .map_err(|e| format!("open source WAL db failed: {e}"))?;
         let _ = src.busy_timeout(std::time::Duration::from_secs(10));
         let mut dst = Connection::open(dst_db_path)
@@ -260,29 +272,79 @@ impl ForgeCircuitBreaker {
     }
 }
 
-/// Atomically swap `current_bin` -> `current_bin.prev` and move `new_bin` -> `current_bin`.
+fn prev_binary_path(current_bin: &Path) -> PathBuf {
+    let mut name = current_bin.as_os_str().to_os_string();
+    name.push(".prev");
+    PathBuf::from(name)
+}
+
+fn move_file_atomic_cross_fs(src: &Path, dst: &Path) -> Result<(), String> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(e.raw_os_error(), Some(18) | Some(17))
+                || (cfg!(windows) && e.kind() == std::io::ErrorKind::AlreadyExists) =>
+        {
+            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+            let tmp_name = format!(
+                ".{}.swap.{}.tmp",
+                dst.file_name().and_then(|n| n.to_str()).unwrap_or("bin"),
+                std::process::id()
+            );
+            let tmp_dst = parent.join(tmp_name);
+            let copy_res = (|| -> std::io::Result<()> {
+                let mut from = std::fs::File::open(src)?;
+                let mut to = std::fs::File::create(&tmp_dst)?;
+                std::io::copy(&mut from, &mut to)?;
+                let perms = from.metadata()?.permissions();
+                let _ = to.set_permissions(perms);
+                to.sync_all()?;
+                drop(to);
+                #[cfg(windows)]
+                if dst.exists() {
+                    let _ = std::fs::remove_file(dst);
+                }
+                std::fs::rename(&tmp_dst, dst)?;
+                Ok(())
+            })();
+            if let Err(copy_err) = copy_res {
+                let _ = std::fs::remove_file(&tmp_dst);
+                return Err(format!(
+                    "cross-fs atomic move {} -> {} failed: {copy_err}",
+                    src.display(),
+                    dst.display()
+                ));
+            }
+            let _ = std::fs::remove_file(src);
+            Ok(())
+        }
+        Err(e) => Err(format!("rename {} -> {} failed: {e}", src.display(), dst.display())),
+    }
+}
+
+/// Atomically swap `current_bin` -> `<current_bin>.prev` and move `new_bin` -> `current_bin`.
 pub fn atomic_swap_binary(current_bin: &Path, new_bin: &Path) -> Result<PathBuf, String> {
-    let prev_bin = current_bin.with_extension("prev");
+    let prev_bin = prev_binary_path(current_bin);
     if current_bin.exists() {
-        std::fs::rename(current_bin, &prev_bin)
+        move_file_atomic_cross_fs(current_bin, &prev_bin)
             .map_err(|e| format!("failed to archive previous binary: {e}"))?;
     }
-    if let Err(e) = std::fs::rename(new_bin, current_bin) {
+    if let Err(e) = move_file_atomic_cross_fs(new_bin, current_bin) {
         if prev_bin.exists() {
-            let _ = std::fs::rename(&prev_bin, current_bin);
+            let _ = move_file_atomic_cross_fs(&prev_bin, current_bin);
         }
         return Err(format!("failed to install new binary: {e}"));
     }
     Ok(prev_bin)
 }
 
-/// Roll back `current_bin` from `current_bin.prev` if the 15-second post-restart health sentinel fails.
+/// Roll back `current_bin` from `<current_bin>.prev` if the 15-second post-restart health sentinel fails.
 pub fn rollback_binary(current_bin: &Path) -> Result<(), String> {
-    let prev_bin = current_bin.with_extension("prev");
+    let prev_bin = prev_binary_path(current_bin);
     if !prev_bin.exists() {
         return Err(format!("rollback binary {} not found", prev_bin.display()));
     }
-    std::fs::rename(&prev_bin, current_bin)
+    move_file_atomic_cross_fs(&prev_bin, current_bin)
         .map_err(|e| format!("failed to restore previous binary: {e}"))?;
     Ok(())
 }
@@ -369,7 +431,7 @@ pub async fn canary_verify_shadow_db_async(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let shadow_dir = std::env::temp_dir().join(format!("ai-personas-canary-{stamp}"));
+    let shadow_dir = std::env::temp_dir().join(format!("ai-personas-canary-{}-{stamp}", std::process::id()));
     std::fs::create_dir_all(&shadow_dir)
         .map_err(|e| format!("failed to create canary temp dir: {e}"))?;
     let _guard = TempShadowDirGuard(shadow_dir.clone());
@@ -403,4 +465,30 @@ pub async fn canary_verify_shadow_db_async(
         ephemeral_mcp_port: port,
         require_awake,
     })
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn prev_binary_path_preserves_windows_extension() {
+        let p = Path::new("/tmp/personas-desktop.exe");
+        assert_eq!(prev_binary_path(p), PathBuf::from("/tmp/personas-desktop.exe.prev"));
+    }
+
+    #[test]
+    fn atomic_swap_and_rollback_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cur = dir.path().join("personas-desktop");
+        let new = dir.path().join("personas-desktop.new");
+        std::fs::write(&cur, b"v1").unwrap();
+        std::fs::write(&new, b"v2").unwrap();
+        let prev = atomic_swap_binary(&cur, &new).unwrap();
+        assert_eq!(std::fs::read(&cur).unwrap(), b"v2");
+        assert_eq!(std::fs::read(&prev).unwrap(), b"v1");
+        rollback_binary(&cur).unwrap();
+        assert_eq!(std::fs::read(&cur).unwrap(), b"v1");
+        assert!(!prev.exists());
+    }
 }

@@ -386,6 +386,30 @@ pub fn list_proposals(
     Ok(proposals)
 }
 
+/// Hydrate a `ForgeCircuitBreaker` from persisted `"homeostasis.proposal"` events
+/// so the 3 PRs/24h cap and 1 retry/fingerprint/24h cooldown survive restarts.
+pub fn hydrate_circuit_breaker(
+    conn: &Connection,
+    work: Option<&str>,
+    failed_fingerprints: &[(&str, u64)],
+) -> Result<crate::neural::evolution::ForgeCircuitBreaker, String> {
+    let proposals = list_proposals(conn, work)?;
+    let mut breaker = crate::neural::evolution::ForgeCircuitBreaker::default();
+    for p in proposals {
+        if let Ok(ts) = u64::try_from(p.created_unix) {
+            breaker.pr_timestamps_unix.push(ts);
+        }
+    }
+    for &(fp, failed_unix) in failed_fingerprints {
+        breaker
+            .failed_attempts_by_fingerprint
+            .entry(fp.to_owned())
+            .or_default()
+            .push(failed_unix);
+    }
+    Ok(breaker)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +458,39 @@ mod tests {
         assert_eq!(rfc.input_axes, 18);
         assert_eq!(rfc.output_axes, 12);
         assert!(rfc.organ_switch_invariant);
+    }
+
+    #[test]
+    fn hydrated_circuit_breaker_enforces_daily_cap_and_fingerprint_cooldown() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE objects(digest TEXT PRIMARY KEY, media TEXT NOT NULL, bytes BLOB NOT NULL);
+             CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, work TEXT NOT NULL, actor TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, digest TEXT NOT NULL, invocation TEXT, created INTEGER NOT NULL);",
+        ).unwrap();
+        let contract = FeatureContract::standard();
+        let now = 1_700_000_000_i64;
+        for i in 0..3_i64 {
+            let p = EvolutionProposal {
+                rfc_id: format!("rfc-{i}"),
+                fingerprint: format!("fp-{i}"),
+                actor: "ada".into(),
+                trigger_kind: FrictionKind::TransportError,
+                source_organ: "local".into(),
+                proposed_action: "reprobe".into(),
+                evidence_event_seqs: vec![i + 1],
+                feature_contract_digest: contract.digest().unwrap(),
+                input_axes: 18,
+                output_axes: 12,
+                model_digest: "m".into(),
+                model_numerical_digest: "mn".into(),
+                organ_switch_invariant: true,
+                created_unix: now - 100 + i,
+                rationale: "test".into(),
+            };
+            persist_proposal(&conn, "w1", &p).unwrap();
+        }
+        let breaker = hydrate_circuit_breaker(&conn, Some("w1"), &[("fp-cool", (now - 60) as u64)]).unwrap();
+        assert!(breaker.can_attempt("fp-new", now as u64).is_err());
+        assert!(breaker.can_attempt("fp-cool", (now + 86_401) as u64).is_ok());
     }
 }

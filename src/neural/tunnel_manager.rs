@@ -252,8 +252,10 @@ async fn inspect_tailscale_funnel_with_bin(
         timeout,
         Command::new(bin)
             .args(["funnel", "status"])
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -319,6 +321,7 @@ async fn start_cloudflared_tunnel_with_bin(
         Ok(Some(url)) => url,
         _ => {
             let _ = child.kill().await;
+            let _ = child.wait().await;
             stderr_task.abort();
             stdout_task.abort();
             return Err("cloudflared failed to produce a trycloudflare.com URL before timeout".to_owned());
@@ -384,9 +387,34 @@ pub struct OAuthClientRegistrationRequest {
     pub scope: Option<String>,
 }
 
+fn validate_redirect_uri(raw: &str) -> Result<(), String> {
+    let parsed = Url::parse(raw.trim()).map_err(|e| format!("invalid redirect_uri '{raw}': {e}"))?;
+    match parsed.scheme() {
+        "https" if parsed.host_str().is_some_and(|h| !h.is_empty()) => Ok(()),
+        "http" => {
+            let host = parsed.host_str().unwrap_or_default();
+            let bare = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(host);
+            if bare == "127.0.0.1" || bare == "::1" || bare.eq_ignore_ascii_case("localhost") {
+                Ok(())
+            } else {
+                Err(format!(
+                    "redirect_uri '{raw}' must use https:// (http:// is allowed only on loopback)"
+                ))
+            }
+        }
+        other => Err(format!("unsupported redirect_uri scheme '{other}'")),
+    }
+}
+
 pub fn build_dcr_response(req: &OAuthClientRegistrationRequest) -> Result<Value, String> {
     if req.redirect_uris.is_empty() {
         return Err("redirect_uris must not be empty".to_owned());
+    }
+    for uri in &req.redirect_uris {
+        validate_redirect_uri(uri)?;
     }
     let auth_method = req.token_endpoint_auth_method.as_deref().unwrap_or("none");
     if !matches!(auth_method, "none" | "client_secret_post") {
@@ -467,5 +495,26 @@ mod tests {
             extract_tailscale_funnel_url(ts, Some(18090)).as_deref(),
             Some("https://workstation.tail1234.ts.net:8443")
         );
+    }
+
+    #[test]
+    fn dcr_allows_https_and_loopback_http_only() {
+        let ok_https = OAuthClientRegistrationRequest {
+            redirect_uris: vec!["https://claude.ai/api/mcp/auth_callback".to_owned()],
+            ..Default::default()
+        };
+        assert!(build_dcr_response(&ok_https).is_ok());
+
+        let ok_loopback = OAuthClientRegistrationRequest {
+            redirect_uris: vec!["http://127.0.0.1:9999/cb".to_owned()],
+            ..Default::default()
+        };
+        assert!(build_dcr_response(&ok_loopback).is_ok());
+
+        let bad_remote_http = OAuthClientRegistrationRequest {
+            redirect_uris: vec!["http://example.com/cb".to_owned()],
+            ..Default::default()
+        };
+        assert!(build_dcr_response(&bad_remote_http).is_err());
     }
 }

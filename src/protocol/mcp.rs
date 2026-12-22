@@ -26,9 +26,25 @@ pub fn validate_host_and_origin(
     let is_loopback = host_no_port == "127.0.0.1"
         || host_no_port == "::1"
         || host_no_port.eq_ignore_ascii_case("localhost");
-    let is_allowed_public = allowed_public_hosts
-        .iter()
-        .any(|h| h.eq_ignore_ascii_case(host_no_port));
+    let host_allowed = |candidate: &str, allowed: &[String]| {
+        allowed.iter().any(|entry| {
+            let e = entry.trim();
+            let normalized = if e.contains("://") {
+                url::Url::parse(e)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| e.to_owned())
+            } else {
+                e.to_owned()
+            };
+            let bare = normalized
+                .strip_prefix('[')
+                .and_then(|s| s.split(']').next())
+                .unwrap_or_else(|| normalized.split(':').next().unwrap_or(&normalized));
+            bare.eq_ignore_ascii_case(candidate)
+        })
+    };
+    let is_allowed_public = host_allowed(host_no_port, allowed_public_hosts);
     if !is_loopback && !is_allowed_public {
         return Err("disallowed Host header (DNS-rebinding guard)");
     }
@@ -49,9 +65,7 @@ pub fn validate_host_and_origin(
             || orig_host_bare.eq_ignore_ascii_case("localhost")
             || orig_host_bare.eq_ignore_ascii_case("gemini.google.com")
             || orig_host_bare.eq_ignore_ascii_case("claude.ai")
-            || allowed_public_hosts
-                .iter()
-                .any(|h| h.eq_ignore_ascii_case(orig_host_bare));
+            || host_allowed(orig_host_bare, allowed_public_hosts);
         if !orig_ok {
             return Err("disallowed Origin header");
         }
