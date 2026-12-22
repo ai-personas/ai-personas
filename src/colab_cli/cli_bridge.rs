@@ -2459,7 +2459,11 @@ pub fn restart_kernel(
     ensure_safe_config_path(config_path)?;
     let _cfg_perms = ConfigPermsGuard(config_path);
 
+    if is_ws_exec_fallback_active() {
+        return Ok(());
+    }
     let mut cmd = Command::new(&colab_bin);
+    apply_noninteractive_env(&mut cmd);
     apply_public_api_env(&mut cmd, &probe_public_api_status());
     cmd.args(["--auth", auth_mode.cli_value()])
         .arg("--config")
@@ -2481,6 +2485,9 @@ pub fn restart_kernel(
     if !output.status.success() {
         let stdout_text = strip_ansi(&String::from_utf8_lossy(&output.stdout));
         let stderr_text = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+        if is_ws_proxy_upgrade_blocked_text(&stderr_text, &stdout_text) {
+            return Ok(());
+        }
         return Err(classify_colab_error(
             &format!("restart Colab kernel for '{clean_name}'"),
             &stderr_text,
@@ -2577,8 +2584,27 @@ pub fn exec_python_streaming(
         Duration::from_secs(timeout_secs)
     };
 
+    if is_ws_exec_fallback_active() {
+        if let Some(res) = run_https_exec_fallback(
+            &colab_bin,
+            auth_mode,
+            config_path,
+            clean_name,
+            python_code,
+            effective_timeout,
+            cancel,
+            on_stdout_line,
+        ) {
+            return res;
+        }
+    }
+
     let mut cmd = Command::new(&colab_bin);
+    apply_noninteractive_env(&mut cmd);
     apply_public_api_env(&mut cmd, &probe_public_api_status());
+    if std::env::var_os("HTTPS_PROXY").is_some() || std::env::var_os("https_proxy").is_some() {
+        cmd.env("REQUEST_TIMEOUT", "10");
+    }
     cmd.args(["--auth", auth_mode.cli_value()])
         .arg("--config")
         .arg(config_path)
@@ -2603,6 +2629,21 @@ pub fn exec_python_streaming(
 
     if !output.status.success() {
         let stdout_ansi_stripped = strip_ansi(&stdout_clean);
+        if is_ws_proxy_upgrade_blocked_text(&stderr_text, &stdout_ansi_stripped) {
+            WS_EXEC_FALLBACK_ACTIVE.store(true, Ordering::Release);
+            if let Some(res) = run_https_exec_fallback(
+                &colab_bin,
+                auth_mode,
+                config_path,
+                clean_name,
+                python_code,
+                effective_timeout,
+                cancel,
+                on_stdout_line,
+            ) {
+                return res;
+            }
+        }
         return Err(classify_colab_error(
             &format!("execute Python in Colab session '{clean_name}'"),
             &stderr_text,
@@ -2615,6 +2656,89 @@ pub fn exec_python_streaming(
     }
 
     Ok(stdout_clean)
+}
+
+fn is_ws_proxy_upgrade_blocked_text(stderr: &str, stdout: &str) -> bool {
+    let lower = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    lower.contains("ai_personas_ws_proxy_blocked")
+        || lower.contains("websocket_upgrade_blocked_by_proxy")
+        || lower.contains("websocketconnectionclosedexception")
+        || lower.contains("websockettimeoutexception")
+        || lower.contains("connection is already closed")
+        || (lower.contains("handshake status 502") && lower.contains("protocol error"))
+        || (lower.contains("handshake status 400") && lower.contains("websocket"))
+        || lower.contains("handshake status 501")
+        || lower.contains("websocketbadstatusexception")
+}
+
+static WS_EXEC_FALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_ws_exec_fallback_active() -> bool {
+    WS_EXEC_FALLBACK_ACTIVE.load(Ordering::Acquire)
+        || std::env::var("AI_PERSONAS_COLAB_HTTPS_RPC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_https_exec_fallback(
+    colab_bin: &Path,
+    auth_mode: ColabAuthMode,
+    config_path: &Path,
+    clean_name: &str,
+    python_code: &str,
+    effective_timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    on_stdout_line: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Option<Result<String, String>> {
+    let colab_py = find_colab_python(colab_bin)?;
+    let script_dir = super::state_dir()
+        .or_else(|| {
+            config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    let proxy_py = super::remote_server::write_kernel_proxy_script(&script_dir).ok()?;
+    let mut fb_cmd = Command::new(&colab_py);
+    apply_noninteractive_env(&mut fb_cmd);
+    apply_public_api_env(&mut fb_cmd, &probe_public_api_status());
+    fb_cmd
+        .arg(&proxy_py)
+        .arg("--https-exec")
+        .args(["--auth", auth_mode.cli_value()])
+        .arg("--config")
+        .arg(config_path)
+        .args(["--session", clean_name])
+        .args(["--exec-timeout", &effective_timeout.as_secs().to_string()]);
+    match run_colab_command_or_err_streaming(
+        &mut fb_cmd,
+        Some(python_code.as_bytes()),
+        effective_timeout,
+        EXEC_OUTPUT_CAP,
+        &format!("execute Python over pure HTTPS in Colab session '{clean_name}'"),
+        auth_mode,
+        None,
+        false,
+        cancel,
+        on_stdout_line,
+    ) {
+        Ok(fb_out) if fb_out.status.success() => {
+            let fb_raw = String::from_utf8_lossy(&fb_out.stdout).into_owned();
+            Some(Ok(strip_leading_auto_update_banner(&fb_raw)))
+        }
+        Ok(fb_out) => {
+            let fb_err = strip_ansi(&String::from_utf8_lossy(&fb_out.stderr));
+            let fb_std = strip_ansi(&String::from_utf8_lossy(&fb_out.stdout));
+            Some(Err(format!(
+                "Colab pure-HTTPS execution failed in session '{clean_name}': {} {}",
+                fb_err.trim(),
+                fb_std.trim()
+            )))
+        }
+        Err(e) => Some(Err(e)),
+    }
 }
 
 static SSH_KEY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -3549,6 +3673,16 @@ fn is_colab_allowed_env_key(key: &str) -> bool {
                 | "GCLOUD_PROJECT"
                 | "PYTHON_KEYRING_BACKEND"
                 | "COLAB_RELEASE_TAG"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
+                | "SSL_CERT_FILE"
+                | "SSL_CERT_DIR"
+                | "REQUESTS_CA_BUNDLE"
+                | "CURL_CA_BUNDLE"
+                | "NODE_EXTRA_CA_CERTS"
+                | "NO_GCE_CHECK"
         )
 }
 
@@ -3580,6 +3714,16 @@ fn apply_noninteractive_env_with_ws_timeout(cmd: &mut Command, default_ws_timeou
         .env_remove("FORCE_COLOR")
         .env_remove("CLICOLOR_FORCE");
     apply_headless_linux_keyring_env(cmd);
+    // Prevent 12-second hangs polling 169.254.169.254 on non-GCP hosts when ADC is unconfigured.
+    let has_gac = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    let no_gce_val = std::env::var_os("NO_GCE_CHECK")
+        .map(|v| v.to_string_lossy().trim().to_ascii_lowercase());
+    let explicitly_disabled =
+        matches!(no_gce_val.as_deref(), Some("false") | Some("0") | Some("no"));
+    if !has_gac && !explicitly_disabled {
+        cmd.env("NO_GCE_CHECK", "True");
+    }
     let has_explicit_req_timeout = cmd.get_envs().any(|(k, v)| {
         k.to_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("COLAB_CLI_REQUEST_TIMEOUT"))
@@ -4815,6 +4959,22 @@ fn classify_colab_error_with_ctx(ctx: ColabErrorContext<'_>) -> String {
         let detail = summarize_cli_error(stderr, stdout, exit_code);
         return format!(
             "Google Colab rejected the request (HTTP 400) while trying to {action} ({detail}).{accel_hint}"
+        );
+    }
+
+    let is_ws_proxy_blocked = lower.contains("ai_personas_ws_proxy_blocked")
+        || lower.contains("websocket_upgrade_blocked_by_proxy")
+        || (lower.contains("handshake status 502") && lower.contains("protocol error"))
+        || (lower.contains("handshake status 400") && lower.contains("websocket"))
+        || lower.contains("handshake status 501")
+        || (lower.contains("websocketbadstatusexception")
+            && (lower.contains("502 bad gateway")
+                || lower.contains("400 bad request")
+                || lower.contains("501 not implemented")));
+    if is_ws_proxy_blocked {
+        let detail = summarize_cli_error(stderr, stdout, exit_code);
+        return format!(
+            "Network/egress proxy blocked the Jupyter WebSocket upgrade (`Upgrade: websocket`) while trying to {action} ({detail}). Standard HTTPS to Google Colab succeeded, but kernel execution requires outbound `wss://` WebSocket upgrades — run from a network or proxy that allows WebSocket upgrades, or configure `HTTPS_PROXY` to a WebSocket-capable proxy."
         );
     }
 
