@@ -62,21 +62,24 @@ pub(super) fn transport_label(profile: &str) -> Option<&'static str> {
             AccessMode::OpenCodeApiKey => "OpenCode API key",
             AccessMode::LocalLlm => "Local LLM",
             AccessMode::ColabCli => "Google Colab CLI",
+            AccessMode::GeminiApiKey => "Google Gemini API key",
+            AccessMode::RemoteEndpoint => "Remote GPU endpoint",
         })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ApiProvider { OpenAi, OpenRouter, Anthropic, OpenCode }
+pub enum ApiProvider { OpenAi, OpenRouter, Anthropic, OpenCode, Gemini }
 impl ApiProvider {
     pub fn label(self) -> &'static str { match self {
-        Self::OpenAi => "OpenAI", Self::OpenRouter => "OpenRouter", Self::Anthropic => "Anthropic", Self::OpenCode => "OpenCode",
+        Self::OpenAi => "OpenAI", Self::OpenRouter => "OpenRouter", Self::Anthropic => "Anthropic", Self::OpenCode => "OpenCode", Self::Gemini => "Google Gemini",
     }}
     fn models_url(self) -> &'static str { match self {
         Self::OpenAi => "https://api.openai.com/v1/models",
         Self::OpenRouter => "https://openrouter.ai/api/v1/models",
         Self::Anthropic => "https://api.anthropic.com/v1/models",
         Self::OpenCode => "https://opencode.ai/inference/v1/models",
+        Self::Gemini => "https://generativelanguage.googleapis.com/v1beta/models",
     }}
 }
 
