@@ -4128,6 +4128,28 @@ fn internal(
                 "correspond":"work.respond","history":"work.requests"});
             Ok(result)
         }
+        "workcell.dispatch" => {
+            let x: super::workcell::WorkcellDispatchInput = decode(input)?;
+            super::workcell::dispatch_task_conn(db, work, actor, call, &x)
+        }
+        "workcell.answer_consultation" => {
+            let x: super::workcell::WorkcellAnswerConsultationInput = decode(input)?;
+            super::workcell::answer_consultation_conn(db, &x.consultation_id, call, &x.reply)
+        }
+        "workcell.cancel" => {
+            let x: super::workcell::WorkcellCancelInput = decode(input)?;
+            super::workcell::cancel_task_conn(db, work, actor, &x)
+        }
+        "workcell.status" => {
+            let x: super::workcell::WorkcellStatusReadInput = decode(input)?;
+            let mut out = super::workcell::list_tasks_and_consultations(db, Some(work))?;
+            if let Some(tid) = x.task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(arr) = out.get_mut("tasks").and_then(Value::as_array_mut) {
+                    arr.retain(|t| t.get("task_id").and_then(Value::as_str) == Some(tid));
+                }
+            }
+            Ok(out)
+        }
         _ => Err(failure("not an internal tool")),
     }
 }
