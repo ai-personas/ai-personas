@@ -190,14 +190,19 @@ static SHARED_WEB_CLIENT: std::sync::OnceLock<std::result::Result<Client, String
 
 fn shared_web_client() -> Result<&'static Client> {
     let entry = SHARED_WEB_CLIENT.get_or_init(|| {
-        Client::builder()
+        let builder = crate::http_fetch::client_builder_with_env_tls(Client::builder())
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .retry(reqwest::retry::never())
             .redirect(redirect::Policy::none())
             .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Some(Duration::from_secs(60)))
-            .dns_resolver(Arc::new(SafePublicDnsResolver))
+            .pool_idle_timeout(Some(Duration::from_secs(60)));
+        let builder = if crate::http_fetch::has_env_https_proxy() {
+            builder
+        } else {
+            builder.dns_resolver(Arc::new(SafePublicDnsResolver))
+        };
+        builder
             .build()
             .map_err(|e| format!("Failed to build shared web.fetch HTTP client: {e}"))
     });
