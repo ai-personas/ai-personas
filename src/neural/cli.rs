@@ -53,16 +53,16 @@ pub enum Command {
         seeds: PathBuf,
         #[arg(long)]
         working_directory: PathBuf,
-        #[arg(long, required_unless_present_any = ["codex_executable","platform_key_file","openrouter_key_file","local_llm","colab"], conflicts_with_all = ["codex_executable","platform_key_file","openrouter_key_file","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["codex_executable","platform_key_file","openrouter_key_file","local_llm","colab"])]
         provider_config: Option<PathBuf>,
         /// Private plain-text OpenAI key file or a saved Studio provider-credentials.json.
-        #[arg(long, required_unless_present_any = ["provider_config","codex_executable","openrouter_key_file","local_llm","colab"], conflicts_with_all = ["provider_config","codex_executable","openrouter_key_file","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","openrouter_key_file","local_llm","colab"])]
         platform_key_file: Option<PathBuf>,
         /// Private plain-text OpenRouter key file or a saved Studio provider-credentials.json.
-        #[arg(long, required_unless_present_any = ["provider_config","codex_executable","platform_key_file","local_llm","colab"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","local_llm","colab"])]
         openrouter_key_file: Option<PathBuf>,
         /// Use a local Hugging Face / llama.cpp OpenAI-compatible LLM server on loopback.
-        #[arg(long, required_unless_present_any = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
         local_llm: bool,
         /// Loopback endpoint base URL for Local LLM (defaults to http://127.0.0.1:18080/v1).
         #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
@@ -77,7 +77,7 @@ pub enum Command {
         #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
         local_llm_auto_setup: bool,
         /// Use a Google Colab CLI GPU/TPU/CPU LLM server bridged onto loopback.
-        #[arg(long, required_unless_present_any = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
         colab: bool,
         /// Loopback endpoint base URL for Google Colab CLI bridge (defaults to http://127.0.0.1:18081/v1).
         #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
@@ -128,7 +128,7 @@ pub enum Command {
         )]
         colab_strict_accelerator: bool,
         /// Codex account connection for authentication only.
-        #[arg(long, required_unless_present_any = ["provider_config","platform_key_file","openrouter_key_file","local_llm","colab"], conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","local_llm","colab"])]
         codex_executable: Option<PathBuf>,
         #[arg(long, requires = "codex_executable", conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","local_llm","colab"])]
         host_home: Option<PathBuf>,
@@ -3723,9 +3723,9 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                 + usize::from(openrouter_key_file.is_some())
                 + usize::from(platform_key_file.is_some())
                 + usize::from(provider_config.is_some());
-            if selected_routes != 1 {
+            if selected_routes > 1 {
                 return Err(failure(
-                    "Select exactly one provider route (--provider-config, --platform-key-file, --openrouter-key-file, --local-llm, --colab, or --codex-executable)",
+                    "Select at most one provider route (--provider-config, --platform-key-file, --openrouter-key-file, --local-llm, --colab, or --codex-executable)",
                 ));
             }
             if root.exists() && !root.is_dir() {
@@ -3802,10 +3802,10 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
             if !working_directory.is_dir() {
                 return Err(failure("working directory must exist"));
             }
-            let platform_key_file = platform_key_file
+            let mut platform_key_file = platform_key_file
                 .map(|p| super::platform_key::canonical(&p, &working_directory))
                 .transpose()?;
-            let openrouter_key_file = openrouter_key_file
+            let mut openrouter_key_file = openrouter_key_file
                 .map(|p| super::platform_key::canonical(&p, &working_directory))
                 .transpose()?;
             let (provider, auth_route, local_llm_cfg, colab_cli_cfg) = if colab {
@@ -4305,8 +4305,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                     None,
                     None,
                 )
-            } else {
-                let (bytes, _) = required(provider_config_data, "--provider-config")?;
+            } else if let Some((bytes, _)) = provider_config_data {
                 let value = crate::files::parse_json_unique(&bytes)
                     .map_err(|e| failure(format!("JSON: {e}")))?;
                 (
@@ -4315,6 +4314,98 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                     None,
                     None,
                 )
+            } else {
+                if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
+                    let _ = crate::fabric::discover_and_enroll_logged_in_subscriptions(&reg);
+                }
+                let discovered = super::connection::discover_logged_in_subscription()
+                    .ok_or_else(|| {
+                        failure(
+                            "No logged-in provider subscription or live loopback LLM detected. Pass --provider-config, --platform-key-file, --openrouter-key-file, --local-llm, --colab, or --codex-executable.",
+                        )
+                    })?;
+                let chosen_model = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or(discovered.model_override);
+                let chosen_effort = effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_owned();
+                match discovered.route {
+                    super::connection::Route::Codex(route) => {
+                        let route = route.canonical()?;
+                        let m = chosen_model.as_deref().unwrap_or("gpt-5.4");
+                        let e = if chosen_effort == "default" { "medium" } else { &chosen_effort };
+                        let p = route.settings(m, e)?;
+                        (p, Some(route), None, None)
+                    }
+                    super::connection::Route::PlatformKeyFile(path) => {
+                        let path = super::platform_key::canonical(&path, &working_directory)?;
+                        let m = chosen_model.as_deref().unwrap_or("gpt-5.4");
+                        let p = super::platform_key::settings(&path, m, &chosen_effort)?;
+                        platform_key_file = Some(path);
+                        (p, None, None, None)
+                    }
+                    super::connection::Route::OpenRouterKeyFile(path) => {
+                        let path = super::platform_key::canonical(&path, &working_directory)?;
+                        let m = chosen_model.as_deref().unwrap_or("openai/gpt-5.4");
+                        let p = super::platform_key::settings_for_mode(
+                            crate::provider::AccessMode::OpenRouterApiKey,
+                            &path,
+                            m,
+                            &chosen_effort,
+                        )?;
+                        openrouter_key_file = Some(path);
+                        (p, None, None, None)
+                    }
+                    super::connection::Route::ProviderConfig(settings) => {
+                        let m = chosen_model.as_deref().unwrap_or(&settings.model);
+                        let p = settings.selection(m, &chosen_effort)?;
+                        (p, None, None, None)
+                    }
+                    super::connection::Route::LocalLlm { mut config, .. } => {
+                        config.normalize();
+                        let m = chosen_model.ok_or_else(|| failure("Live local LLM returned no model ID; pass --model"))?;
+                        let p = crate::provider::DirectSettings::local_llm(&config.endpoint_base, &m, &chosen_effort)?;
+                        (p, None, Some(config), None)
+                    }
+                    super::connection::Route::ColabCli {
+                        endpoint_base,
+                        accelerator,
+                        high_mem,
+                        engine,
+                        auth_mode,
+                        session_name,
+                        colab_binary,
+                        hf_repo,
+                        hf_file,
+                        auto_stop_on_exit,
+                        allow_low_tier_fallback,
+                        ..
+                    } => {
+                        let m = chosen_model.as_deref().unwrap_or("Qwen/Qwen2.5-7B-Instruct");
+                        let p = crate::provider::DirectSettings::colab_cli(&endpoint_base, m, &chosen_effort)?;
+                        let cfg = validate_and_normalize_colab_cfg(crate::colab_cli::WorkspaceColabConfig {
+                            endpoint_base,
+                            accelerator,
+                            high_mem,
+                            engine,
+                            auth_mode,
+                            session_name,
+                            colab_binary,
+                            hf_repo,
+                            hf_file,
+                            auto_stop_on_exit,
+                            allow_low_tier_fallback,
+                        })?;
+                        (p, None, None, Some(cfg))
+                    }
+                }
             };
             provider.validate()?;
             let project_start = super::intake::project_at_setup(&working_directory);
@@ -4343,10 +4434,16 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                         seed.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                     ) {
                         (None, None) => provider.clone(),
-                        (m, e) => provider.selection(
-                            m.unwrap_or(&provider.model),
-                            e.unwrap_or(&provider.effort),
-                        )?,
+                        (m, e) => {
+                            let target_effort = match e {
+                                Some("default") if !provider.mode.is_api_key() => {
+                                    provider.effort.as_str()
+                                }
+                                Some(explicit) => explicit,
+                                None => provider.effort.as_str(),
+                            };
+                            provider.selection(m.unwrap_or(&provider.model), target_effort)?
+                        }
                     };
                     write_prepared_seed(db, seed, operator, &persona_provider)?;
                 }
