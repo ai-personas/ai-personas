@@ -3265,16 +3265,21 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
-                let usage = tokio::task::spawn_blocking(move || {
-                    cli_bridge::probe_usage(bin_override.as_deref(), auth_mode)
+                let (auth_email, usage_res) = tokio::task::spawn_blocking(move || {
+                    let email = cli_bridge::probe_auth(bin_override.as_deref(), auth_mode)
+                        .email()
+                        .map(ToOwned::to_owned);
+                    let usage = cli_bridge::probe_usage(bin_override.as_deref(), auth_mode);
+                    (email, usage)
                 })
                 .await
-                .map_err(|e| format!("colab usage probe failed: {e}"))?
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("colab usage probe failed: {e}"))?;
+                let usage = usage_res.map_err(|e| e.to_string())?;
                 let burn_rate = (usage.consumption_rate_hourly > 0.0)
                     .then_some(usage.consumption_rate_hourly);
+                let account_handle = auth_email.as_deref().unwrap_or("default");
                 let _ = ai_personas::fabric::sync_colab_cu_to_fabric_registry(
-                    "default",
+                    account_handle,
                     usage.balance_compute_units,
                     burn_rate,
                     true,
