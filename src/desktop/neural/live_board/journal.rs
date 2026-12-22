@@ -145,7 +145,7 @@ fn load_character_stance(root: &Path, invocation: &str) -> Option<CharacterStanc
         return None;
     }
     let db = store::open_inspection(root).ok()?;
-    // DecisionV4: derive leading & restrained drives from `character_use.character_state`
+    // DecisionV5: derive leading & restrained drives from `character_use.character_state`
     // (or `compass`), falling back to the invocation snapshot's `data.tray_1_compass`.
     if let Some(usage_bytes) = db
         .query_row(
