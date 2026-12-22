@@ -103,6 +103,7 @@ impl CodeView {
         let (lines, max_line_cols, longest_line_candidates) = index_lines(&text);
         let first_line = lines.first().map(|r| &text[r.clone()]).unwrap_or("");
         let (backend, display_lang) = resolve_backend(&language, "", first_line);
+        let wrap = is_plain_text_prose(&display_lang, "", &language);
         Self {
             text,
             lines,
@@ -113,7 +114,7 @@ impl CodeView {
             display_lang,
             backend,
             start_line: 1,
-            wrap: false,
+            wrap,
             show_toolbar: true,
             truncated: false,
             id_salt: "code-view".to_owned(),
@@ -154,6 +155,7 @@ impl CodeView {
         let (backend, display_lang) = resolve_backend(&self.language, &self.filename, first_line);
         self.backend = backend;
         self.display_lang = display_lang;
+        self.wrap = is_plain_text_prose(&self.display_lang, &self.filename, &self.language);
         self.clear_caches();
         self
     }
@@ -747,7 +749,7 @@ impl CodeView {
             .max(40.0_f32);
 
         let wrap_cols = if self.wrap {
-            let cols = ((avail_w - gutter_w - 22.0_f32) / char_w)
+            let cols = ((avail_w - gutter_w - CODE_GUTTER_GAP - 18.0_f32) / char_w)
                 .floor()
                 .max(20.0_f32) as usize;
             self.ensure_visual_rows(cols);
@@ -1304,6 +1306,28 @@ impl FileRenderer for CodeRenderer {
     fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
         Ok(Box::new(SyntectCodeView::from_input(input)?))
     }
+}
+
+fn is_plain_text_prose(display_lang: &str, filename: &str, language: &str) -> bool {
+    let leaf = Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
+    if leaf.eq_ignore_ascii_case("cmakelists.txt") {
+        return false;
+    }
+    if display_lang.eq_ignore_ascii_case("TEXT") {
+        return true;
+    }
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| language.trim());
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt" | "text" | "rst" | "adoc"
+    )
 }
 
 fn is_specialized_text_format(ext: &str, format_id: &str) -> bool {

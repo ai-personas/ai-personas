@@ -467,7 +467,7 @@ impl App {
         }
     }
 
-    fn character_view_options(&mut self, ui: &mut Ui) {
+    fn character_view_options(&mut self, ui: &mut Ui, observed_basis: Basis) {
         self.sync_character_input(ui);
         let manual_id = egui::Id::new((
             "character-input-manual",
@@ -475,13 +475,20 @@ impl App {
             &self.persona,
             &self.work,
         ));
-        let mut manual_click = false;
-        for (view, label, tip) in [
+        let (next_label, next_tip) = if observed_basis == Basis::Baseline {
             (
-                InputView::Next,
+                "Next (baseline)",
+                "Next scheduled decision currently falls back to Enduring Climate baseline (no contextual appraisal active)",
+            )
+        } else {
+            (
                 "Next weather",
                 "Passing Weather (v, (value, known), VAD) — evaluate active Enduring Climate (U, c, b, W, V) on the next scheduled decision input",
-            ),
+            )
+        };
+        let mut manual_click = false;
+        for (view, label, tip) in [
+            (InputView::Next, next_label, next_tip),
             (
                 InputView::Recorded,
                 "Recorded weather",
@@ -521,12 +528,7 @@ impl App {
         let drawer_open = ui
             .data(|d| d.get_temp::<bool>(appraisal_drawer_id))
             .unwrap_or(false);
-
-        let key = (self.work.clone(), self.persona.clone());
-        let part = self.participation(&self.persona);
-        let provenance = self.snapshot.appraisal_provenance.get(&key);
-        let observed_basis = Basis::observed(&part, provenance);
-        let reconsider_due = provenance.is_some_and(|v| v["reconsideration"]["due"] == true);
+        let ribbon_what_if = self.character_tab == 5;
 
         egui::Frame::new()
             .fill(p.panel)
@@ -815,9 +817,12 @@ impl App {
                     }
 
                     ui.separator();
-                    self.character_view_options(ui);
-
-                    // Collapsible Appraisal Provenance Drawer Chip (replaces the 175px dead wall!)
+                    let key = (self.work.clone(), self.persona.clone());
+                    let part = self.participation(&self.persona);
+                    let provenance = self.snapshot.appraisal_provenance.get(&key);
+                    let observed_basis = Basis::observed(&part, provenance);
+                    let reconsider_due =
+                        provenance.is_some_and(|v| v["reconsideration"]["due"] == true);
                     let (basis_tag, basis_col) = match observed_basis {
                         Basis::Contextual => ("Contextual", TEAL),
                         Basis::Baseline => ("Baseline", theme::ACCENT),
@@ -825,53 +830,73 @@ impl App {
                         Basis::NoParticipation => ("Inactive", p.muted),
                         Basis::Unknown => ("Appraisal", p.muted),
                     };
-                    let chevron = if drawer_open { "▴" } else { "▾" };
-                    let chip_text = if reconsider_due {
-                        format!("● {basis_tag} · Due {chevron}")
+
+                    if ribbon_what_if {
+                        self.sync_character_input(ui);
+                        let ribbon_synth_id =
+                            egui::Id::new(("what-if-synth-state", &self.root, &self.persona));
+                        let what_if_n = ui
+                            .data(|d| d.get_temp::<WhatIfSynthState>(ribbon_synth_id))
+                            .map_or(0, |s| s.values.len());
+                        let total_inputs = fast_contract().inputs.len();
+                        let sandbox_label =
+                            format!("What-If Sandbox · {what_if_n}/{total_inputs}");
+                        design::pill_tag(ui, &sandbox_label, PURPLE, false, true)
+                            .on_hover_text(format!(
+                                "What-If Synth sandbox override active ({what_if_n}/{total_inputs} channels set) — live compass & VAD reflect local faders instead of workspace appraisal ({basis_tag}). Switch tabs to inspect workspace weather."
+                            ));
                     } else {
-                        format!("Appraisal · {basis_tag} {chevron}")
-                    };
-                    let raw_chip_hue = if reconsider_due {
-                        theme::ACCENT
-                    } else {
-                        basis_col
-                    };
-                    let chip_tint = p.ink(raw_chip_hue);
-                    let chip_fill = if drawer_open {
-                        p.selection
-                    } else if dark {
-                        chip_tint.gamma_multiply(0.13_f32)
-                    } else {
-                        p.panel.lerp_to_gamma(chip_tint, 0.14_f32)
-                    };
-                    let chip_text_col = if drawer_open {
-                        p.ink_on(p.text, chip_fill)
-                    } else {
-                        p.ink_on(raw_chip_hue, chip_fill)
-                    };
-                    let drawer_btn = egui::Button::new(
-                        RichText::new(chip_text)
-                            .size(11.5_f32)
-                            .color(chip_text_col),
-                    )
-                    .small()
-                    .fill(chip_fill)
-                    .stroke(Stroke::new(
-                        if dark { 0.85_f32 } else { 1.0_f32 },
-                        chip_tint.gamma_multiply(if drawer_open {
-                            0.72_f32
-                        } else if dark {
-                            0.40_f32
+                        self.character_view_options(ui, observed_basis);
+
+                        // Collapsible Appraisal Provenance Drawer Chip (replaces the 175px dead wall!)
+                        let chevron = if drawer_open { "▴" } else { "▾" };
+                        let chip_text = if reconsider_due {
+                            format!("● {basis_tag} · Due {chevron}")
                         } else {
-                            0.55_f32
-                        }),
-                    ));
-                    if ui
-                        .add(drawer_btn)
-                        .on_hover_text("Toggle next decision appraisal inputs, conditions, and provenance history")
-                        .clicked()
-                    {
-                        toggle_appraisal_drawer = true;
+                            format!("Appraisal · {basis_tag} {chevron}")
+                        };
+                        let raw_chip_hue = if reconsider_due {
+                            theme::ACCENT
+                        } else {
+                            basis_col
+                        };
+                        let chip_tint = p.ink(raw_chip_hue);
+                        let chip_fill = if drawer_open {
+                            p.selection
+                        } else if dark {
+                            chip_tint.gamma_multiply(0.13_f32)
+                        } else {
+                            p.panel.lerp_to_gamma(chip_tint, 0.14_f32)
+                        };
+                        let chip_text_col = if drawer_open {
+                            p.ink_on(p.text, chip_fill)
+                        } else {
+                            p.ink_on(raw_chip_hue, chip_fill)
+                        };
+                        let drawer_btn = egui::Button::new(
+                            RichText::new(chip_text)
+                                .size(11.5_f32)
+                                .color(chip_text_col),
+                        )
+                        .small()
+                        .fill(chip_fill)
+                        .stroke(Stroke::new(
+                            if dark { 0.85_f32 } else { 1.0_f32 },
+                            chip_tint.gamma_multiply(if drawer_open {
+                                0.72_f32
+                            } else if dark {
+                                0.40_f32
+                            } else {
+                                0.55_f32
+                            }),
+                        ));
+                        if ui
+                            .add(drawer_btn)
+                            .on_hover_text("Toggle next decision appraisal inputs, conditions, and provenance history")
+                            .clicked()
+                        {
+                            toggle_appraisal_drawer = true;
+                        }
                     }
                 });
             });
@@ -918,8 +943,8 @@ impl App {
         };
         let comparison_count = counts.comparison_count;
 
-        // Optional expandable Appraisal Provenance Drawer (0px tall when collapsed!)
-        if drawer_open {
+        // Optional expandable Appraisal Provenance Drawer (0px tall when collapsed or overridden by What-If!)
+        if drawer_open && !ribbon_what_if {
             ui.add_space(6.0_f32);
             self.appraisal_origin(ui, true);
         }
@@ -1529,14 +1554,20 @@ impl App {
                     let used_above = (ui.cursor().top() - stage_top_y).max(0.0_f32);
                     let row_w = ui.available_width().max(220.0_f32);
                     let estimate_pole_rows =
-                        |label_chars: usize, poles: &[(&str, f64)]| -> usize {
+                        |label_chars: usize, poles: &[(&str, f64)], tag_relative_low: bool| -> usize {
                             if poles.is_empty() {
                                 return 0;
                             }
                             let mut rows = 1usize;
                             let mut x = label_chars as f32 * 7.2_f32;
-                            for &(axis, _) in poles {
-                                let chip_w = (axis.len() + 6) as f32 * 7.2_f32 + 16.0_f32;
+                            for &(axis, val) in poles {
+                                let extra = if tag_relative_low && val > -0.20_f64 {
+                                    6usize
+                                } else {
+                                    0usize
+                                };
+                                let chip_w =
+                                    (axis.len() + 6 + extra) as f32 * 7.2_f32 + 16.0_f32;
                                 if x > 0.0_f32 && x + 5.0_f32 + chip_w > row_w {
                                     rows += 1;
                                     x = chip_w;
@@ -1550,9 +1581,14 @@ impl App {
                         .map(|st| {
                             let dom = parse_poles(st, "dominant_poles");
                             let res = parse_poles(st, "restrained_poles");
+                            let res_heading_len = if res.iter().all(|(_, v)| *v > -0.20_f64) {
+                                "Relative low".len()
+                            } else {
+                                "Restrained".len()
+                            };
                             (
-                                estimate_pole_rows("Dominant".len(), &dom),
-                                estimate_pole_rows("Restrained".len(), &res),
+                                estimate_pole_rows("Dominant".len(), &dom, false),
+                                estimate_pole_rows(res_heading_len, &res, true),
                             )
                         })
                         .unwrap_or((0, 0));

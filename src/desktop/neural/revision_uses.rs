@@ -475,7 +475,15 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt(("revision-history", &self.persona))
             .show(ui, |ui| {
-                let p = theme::palette(ui);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: 10,
+                        top: 0,
+                        bottom: 0,
+                    })
+                    .show(ui, |ui| {
+                        let p = theme::palette(ui);
                 if let Some(prev_model) = &character.previous {
                     let prev_epoch_lbl = if active_epoch > 1 {
                         format!("Epoch {}", active_epoch - 1)
@@ -526,7 +534,7 @@ impl App {
                 if events.is_empty() {
                     ui.weak("No recorded activation for this persona.");
                 }
-                for event in events {
+                for event in &events {
                     let body = &event["body"];
                     let reference = format!("experience:event-{}@1", event["event"]);
                     let ev_epoch = body["epoch"].as_u64().unwrap_or(0);
@@ -542,97 +550,209 @@ impl App {
                     } else {
                         "Activation"
                     };
-                    ui.push_id(&reference, |ui| {
-                        card(ui).show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                theme::badge(
-                                    ui,
-                                    &format!("Epoch {}", body["epoch"]),
-                                    match change {
-                                        "Rollback" => character::ROLLBACK_CORAL_CRIMSON,
-                                        "Activation" => character::ADOPTION_ANTIQUE_BRASS,
-                                        _ => TEAL,
-                                    },
-                                );
-                                ui.label(
-                                    design::semibold(change, 14.0_f32)
-                                        .color(theme::palette(ui).text),
-                                );
-                                if let Some(adoption) = adoption {
-                                    character::paint_adoption_status_badge(ui, adoption, p);
-                                }
-                                ui.small(time_label(event["created"].as_i64().unwrap_or(0)));
-                            });
-                            if let Some(reason) = body["choice"]["reason"].as_str() {
-                                document::message_markdown(ui, reason);
-                            }
-                            ui.add_space(3.0_f32);
-                            let (diff_lbl, diff_tone) = match body["numerical_change"].as_bool() {
-                                Some(true) => ("Weights moved", TEAL),
-                                Some(false) => ("Metadata rewrap · weights unchanged", p.amber),
-                                None => ("Output diff input-dependent", p.muted),
-                            };
-                            let wrapper_hash = s(body, "model");
-                            let weight_digest = body["numerical"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|d| !d.is_empty())
-                                .or_else(|| {
-                                    (wrapper_hash == character.baseline.model
-                                        && !character.numerical.is_empty())
-                                    .then_some(character.numerical.as_str())
-                                });
-                            character::paint_identity_triptych(
-                                ui,
-                                wrapper_hash,
-                                weight_digest,
-                                diff_lbl,
-                                diff_tone,
-                                body["prior_numerical"].as_str().map(|pn| {
-                                    format!("Prior weight digest: {pn}")
-                                }).as_deref(),
-                                p,
-                            );
-                            if change == "Rollback" {
-                                ui.add_space(2.0_f32);
-                                ui.label(
-                                    RichText::new(
-                                        "Rollback preserved memories, open commitments, and sleeping stops intact.",
-                                    )
-                                    .size(10.5_f32)
-                                    .color(p.muted),
-                                );
-                            }
-                            if let Some(adoption) = adoption {
-                                character::paint_adoption_details(
-                                    ui,
-                                    adoption,
-                                    p,
-                                    &mut open_ref,
-                                );
-                            }
-                            ui.add_space(4.0_f32);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button("Inspect later decisions").clicked() {
-                                    inspect = Some(reference.clone());
-                                }
-                            });
-                            ui.add_space(5.0_f32);
-                            egui::Frame::new()
-                                .fill(p.field)
-                                .stroke(Stroke::new(1.0_f32, p.border))
-                                .corner_radius(5)
-                                .inner_margin(egui::Margin::symmetric(8, 5))
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.collapsing("Change record", |ui| {
-                                        super::super::data_view::parameters(ui, body)
-                                    });
-                                });
+                    let is_rollback = change == "Rollback";
+                    let wrapper_hash = s(body, "model");
+                    let weight_digest = body["numerical"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .or_else(|| {
+                            (wrapper_hash == character.baseline.model
+                                && !character.numerical.is_empty())
+                            .then_some(character.numerical.as_str())
                         });
+                    let restored_from_epoch = if is_rollback {
+                        let norm_model = wrapper_hash
+                            .trim()
+                            .strip_prefix("object:")
+                            .unwrap_or(wrapper_hash.trim());
+                        adoption
+                            .and_then(|a| {
+                                character::adoption_body(a)["restored_from_epoch"]
+                                    .as_u64()
+                                    .filter(|&ep| ep > 0)
+                            })
+                            .or_else(|| {
+                                if norm_model.is_empty() && weight_digest.is_none() {
+                                    return None;
+                                }
+                                events
+                                    .iter()
+                                    .filter_map(|e| {
+                                        let eb = &e["body"];
+                                        let ep = eb["epoch"].as_u64().filter(|&ep| ep > 0)?;
+                                        if ev_epoch > 0 && ep >= ev_epoch {
+                                            return None;
+                                        }
+                                        let ev_model = s(eb, "model")
+                                            .trim()
+                                            .strip_prefix("object:")
+                                            .unwrap_or(s(eb, "model").trim());
+                                        let model_match =
+                                            !norm_model.is_empty() && ev_model == norm_model;
+                                        let weight_match = weight_digest.is_some_and(|wd| {
+                                            eb["numerical"]
+                                                .as_str()
+                                                .map(str::trim)
+                                                .filter(|v| !v.is_empty())
+                                                == Some(wd)
+                                        });
+                                        (model_match || weight_match).then_some(ep)
+                                    })
+                                    .min()
+                            })
+                    } else {
+                        None
+                    };
+                    let card_fill = if is_rollback {
+                        p.wash(character::ROLLBACK_CORAL_CRIMSON)
+                    } else {
+                        p.panel
+                    };
+                    let card_border = if is_rollback {
+                        p.border_for(character::ROLLBACK_CORAL_CRIMSON)
+                    } else {
+                        p.border
+                    };
+                    let note_col = if is_rollback {
+                        p.ink_on(p.muted, card_fill)
+                    } else {
+                        p.muted
+                    };
+                    ui.push_id(&reference, |ui| {
+                        let ev_frame = card(ui)
+                            .fill(card_fill)
+                            .stroke(Stroke::new(1.0_f32, card_border))
+                            .inner_margin(egui::Margin {
+                                left: if is_rollback { 12 } else { 10 },
+                                right: 10,
+                                top: 6,
+                                bottom: 6,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 2.5_f32;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 2.0_f32);
+                                    theme::badge(
+                                        ui,
+                                        &format!("Epoch {}", body["epoch"]),
+                                        match change {
+                                            "Rollback" => character::ROLLBACK_CORAL_CRIMSON,
+                                            "Activation" => character::ADOPTION_ANTIQUE_BRASS,
+                                            _ => TEAL,
+                                        },
+                                    );
+                                    ui.label(design::semibold(change, 14.0_f32).color(p.text));
+                                    if let Some(anc) = restored_from_epoch {
+                                        if ev_epoch > 0 {
+                                            theme::badge(
+                                                ui,
+                                                &format!("Restored E{anc} → E{ev_epoch}"),
+                                                TEAL,
+                                            );
+                                        } else {
+                                            theme::badge(
+                                                ui,
+                                                &format!("Restored ancestor E{anc}"),
+                                                TEAL,
+                                            );
+                                        }
+                                    }
+                                    if let Some(adoption) = adoption {
+                                        character::paint_adoption_status_badge(ui, adoption, p);
+                                    }
+                                    ui.small(time_label(event["created"].as_i64().unwrap_or(0)));
+                                });
+                                if let Some(reason) = body["choice"]["reason"]
+                                    .as_str()
+                                    .filter(|r| !r.trim().is_empty())
+                                {
+                                    document::message_markdown(ui, reason);
+                                }
+                                ui.add_space(1.0_f32);
+                                let (diff_lbl, diff_tone) = match body["numerical_change"].as_bool()
+                                {
+                                    Some(true) => ("Weights moved", TEAL),
+                                    Some(false) => {
+                                        ("Metadata rewrap · weights unchanged", p.amber)
+                                    }
+                                    None => ("Output diff input-dependent", p.muted),
+                                };
+                                character::paint_identity_triptych(
+                                    ui,
+                                    wrapper_hash,
+                                    weight_digest,
+                                    diff_lbl,
+                                    diff_tone,
+                                    body["prior_numerical"]
+                                        .as_str()
+                                        .map(|pn| format!("Prior weight digest: {pn}"))
+                                        .as_deref(),
+                                    p,
+                                );
+                                if is_rollback {
+                                    ui.add_space(1.0_f32);
+                                    ui.label(
+                                        RichText::new(
+                                            "Rollback preserved memories, open commitments, and sleeping stops intact.",
+                                        )
+                                        .size(10.5_f32)
+                                        .color(note_col),
+                                    );
+                                }
+                                if let Some(adoption) = adoption {
+                                    character::paint_adoption_details(
+                                        ui,
+                                        adoption,
+                                        p,
+                                        &mut open_ref,
+                                    );
+                                }
+                                ui.add_space(1.0_f32);
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().interact_size.y = 19.0_f32;
+                                    ui.spacing_mut().item_spacing.y = 2.0_f32;
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.small_button("Inspect later decisions").clicked() {
+                                            inspect = Some(reference.clone());
+                                        }
+                                    });
+                                    ui.collapsing(
+                                        RichText::new("Change record")
+                                            .size(12.0_f32)
+                                            .color(note_col),
+                                        |ui| {
+                                            egui::Frame::new()
+                                                .fill(p.field)
+                                                .stroke(Stroke::new(1.0_f32, p.border))
+                                                .corner_radius(5)
+                                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    super::super::data_view::parameters(ui, body);
+                                                });
+                                        },
+                                    );
+                                });
+                            });
+                        if is_rollback {
+                            let r = ev_frame.response.rect.shrink(1.0_f32);
+                            if r.height() > 14.0_f32 {
+                                ui.painter().line_segment(
+                                    [
+                                        r.left_top() + egui::vec2(1.5_f32, 6.0_f32),
+                                        r.left_bottom() + egui::vec2(1.5_f32, -6.0_f32),
+                                    ],
+                                    Stroke::new(
+                                        2.5_f32,
+                                        p.ink(character::ROLLBACK_CORAL_CRIMSON),
+                                    ),
+                                );
+                            }
+                        }
                     });
-                    ui.add_space(6.);
+                    ui.add_space(4.0_f32);
                 }
                 ui.add_space(10.);
                 section(ui, "Authored candidates", "Recorded proposals");
@@ -724,6 +844,7 @@ impl App {
                 if ui.small_button("Inspect model JSON").clicked() {
                     self.open_resource(ui.ctx(), format!("object:{}", character.baseline.model));
                 }
+                    });
             });
         if let Some(reference) = inspect {
             self.revision_uses.load(

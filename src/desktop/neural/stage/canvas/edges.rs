@@ -38,6 +38,7 @@ struct PeerPillCacheKey {
     first_init: char,
     second_init: char,
     directional: bool,
+    is_live: bool,
     count_label: String,
     max_w_px: i32,
     dark: bool,
@@ -203,6 +204,7 @@ pub(super) fn required_left_gutter_width(
     }
     let visible_ids: HashSet<&str> = scoped_personas.iter().map(|p| p.id.as_str()).collect();
     let mut has_peer_arc = false;
+    let mut has_live_intent = false;
     let mut max_count: u32 = 0;
 
     if scoped_personas.len() >= 2 {
@@ -232,6 +234,7 @@ pub(super) fn required_left_gutter_width(
         }
         if !detect_live_peer_intents(view, scoped_personas, &visible_ids).is_empty() {
             has_peer_arc = true;
+            has_live_intent = true;
             if max_count == 0 {
                 max_count = 1;
             }
@@ -240,8 +243,17 @@ pub(super) fn required_left_gutter_width(
 
     if has_peer_arc {
         // Measure spacious dual-dot pill: `[4px dot] W ↔ [4px dot] W · N`
+        // (or `[ring dot] W → [4px dot] W · N·live` when live peer intent exists).
         let sample_l = "W ↔ ";
-        let sample_r = format!("W · {}", max_count.max(1));
+        let sample_r = if has_live_intent {
+            if max_count <= 1 {
+                "W · live".to_owned()
+            } else {
+                format!("W · {}·live", max_count)
+            }
+        } else {
+            format!("W · {}", max_count.max(1))
+        };
         let wl = WidgetText::from(design::mono_bold(sample_l, 8.8_f32))
             .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
             .size()
@@ -252,9 +264,12 @@ pub(super) fn required_left_gutter_width(
             .size()
             .x
             .ceil();
-        // 2 × (4px dot + 2.5px gap) + 10px interior pad + 10px left pad + 12px right clearance
-        let max_pill_w_needed = wl + wr + (PEER_DOT_DIAM + 2.5_f32) * 2.0_f32 + 11.0_f32;
-        return (PEER_GUTTER_LEFT_PAD + max_pill_w_needed + 13.0_f32).clamp(86.0_f32, 110.0_f32);
+        // 2 × (4px dot + 2.5px gap) + live ring clearance + 11px interior pad + left/right clearance
+        let live_ring_pad = if has_live_intent { 2.0_f32 } else { 0.0_f32 };
+        let max_pill_w_needed =
+            wl + wr + (PEER_DOT_DIAM + 2.5_f32) * 2.0_f32 + live_ring_pad + 11.0_f32;
+        let max_gutter = if has_live_intent { 116.0_f32 } else { 110.0_f32 };
+        return (PEER_GUTTER_LEFT_PAD + max_pill_w_needed + 13.0_f32).clamp(86.0_f32, max_gutter);
     }
 
     let has_self_loop = scoped_personas.iter().any(|person| {
@@ -472,11 +487,13 @@ struct DualDotPill {
     mid_gap: f32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shape_dual_dot_pill(
     ui: &Ui,
     first_init: char,
     second_init: char,
     directional: bool,
+    is_live: bool,
     count_label: &str,
     max_w: f32,
     dark: bool,
@@ -485,6 +502,7 @@ fn shape_dual_dot_pill(
         first_init,
         second_init,
         directional,
+        is_live,
         count_label: count_label.to_owned(),
         max_w_px: max_w.round() as i32,
         dark,
@@ -539,9 +557,11 @@ fn shape_dual_dot_pill(
             f32::INFINITY,
             TextStyle::Small,
         );
+        let live_ring_extra = if is_live { 2.0_f32 } else { 0.0_f32 };
         let total_w = pad_x * 2.0_f32
             + PEER_DOT_DIAM
             + dot_gap
+            + live_ring_extra
             + lg.size().x
             + mid_gap
             + PEER_DOT_DIAM
@@ -583,8 +603,10 @@ fn paint_dual_dot_pill_contents(
     live_pulse: Option<f32>,
 ) {
     let cy = pill_rect.center().y;
+    let live_ring_extra = if live_pulse.is_some() { 2.0_f32 } else { 0.0_f32 };
     let content_w = PEER_DOT_DIAM
         + pill.dot_gap
+        + live_ring_extra
         + pill.left_galley.size().x
         + pill.mid_gap
         + PEER_DOT_DIAM
@@ -602,7 +624,7 @@ fn paint_dual_dot_pill_contents(
         );
     }
     painter.circle_filled(dot_a_center, PEER_DOT_R, dot_a_col);
-    x += PEER_DOT_DIAM + pill.dot_gap;
+    x += PEER_DOT_DIAM + pill.dot_gap + live_ring_extra;
 
     // Left text (`A ↔` or `A →`)
     let lsz = pill.left_galley.size();
@@ -1924,7 +1946,16 @@ pub(super) fn paint_peer_arcs(
         } else {
             arc.count.to_string()
         };
-        let pill = shape_dual_dot_pill(ui, from_init, to_init, true, &count_lbl, max_pill_w, dark);
+        let pill = shape_dual_dot_pill(
+            ui,
+            from_init,
+            to_init,
+            true,
+            is_live,
+            &count_lbl,
+            max_pill_w,
+            dark,
+        );
         let pill_max_x = (pill_right_limit - pill.pill_w).max(pill_min_x);
 
         let chosen_rect = place_peer_pill_rect(
@@ -2072,7 +2103,16 @@ pub(super) fn paint_peer_arcs(
         let init_a = peer_initial(model, arc.id_a);
         let init_b = peer_initial(model, arc.id_b);
         let count_lbl = arc.count.to_string();
-        let pill = shape_dual_dot_pill(ui, init_a, init_b, false, &count_lbl, max_pill_w, dark);
+        let pill = shape_dual_dot_pill(
+            ui,
+            init_a,
+            init_b,
+            false,
+            false,
+            &count_lbl,
+            max_pill_w,
+            dark,
+        );
         let pill_max_x = (pill_right_limit - pill.pill_w).max(pill_min_x);
 
         let Some(pill_rect) = place_peer_pill_rect(

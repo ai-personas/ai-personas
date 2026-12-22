@@ -54,23 +54,33 @@ fn overview_section_with_meta_spaced(
         ui.add_space(top_space);
     }
     if let Some(m) = meta.filter(|s| !s.is_empty()) {
-        egui::Sides::new().shrink_left().spacing(6.0_f32).show(
-            ui,
-            |ui| {
-                design::quiet_section_label(ui, label);
-            },
-            |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(m)
-                            .monospace()
-                            .size(10.0_f32)
-                            .color(p.muted_subtle()),
+        egui::Sides::new()
+            .shrink_right()
+            .truncate()
+            .spacing(6.0_f32)
+            .show(
+                ui,
+                |ui| {
+                    ui.add(
+                        egui::Label::new(design::caption(label, p.muted))
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .selectable(false),
+                    );
+                },
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(m)
+                                .monospace()
+                                .size(10.0_f32)
+                                .color(p.muted_subtle()),
+                        )
+                        .truncate()
+                        .selectable(false),
                     )
-                    .wrap_mode(egui::TextWrapMode::Extend),
-                );
-            },
-        );
+                    .on_hover_text(m);
+                },
+            );
     } else {
         design::quiet_section_label(ui, label);
     }
@@ -526,9 +536,12 @@ pub(super) fn overview(
         });
     let eyebrow_tone = if scope.scoped_live > 0 {
         Some(TEAL)
-    } else if has_scoped_uncertain || scope.scoped_paused > 0 || scope.scoped_rejections > 0 {
+    } else if has_scoped_uncertain || scope.scoped_rejections > 0 {
         Some(CORAL)
-    } else if scope.scoped_requests > 0 || scope.scoped_awaiting_review > 0 {
+    } else if scope.scoped_paused > 0
+        || scope.scoped_requests > 0
+        || scope.scoped_awaiting_review > 0
+    {
         Some(p.amber)
     } else {
         None
@@ -692,7 +705,29 @@ pub(super) fn overview(
                         );
                     ui.add_space(4.0_f32);
                 } else {
-                    overview_section_with_meta(ui, composer_heading, meta_title);
+                    ui.add_space(6.0_f32);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        ui.add(
+                            egui::Label::new(design::caption(composer_heading, p.muted))
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selectable(false),
+                        );
+                        if let Some(m) = meta_title {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("· {m}"))
+                                        .monospace()
+                                        .size(10.0_f32)
+                                        .color(p.muted_subtle()),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            )
+                            .on_hover_text(w.title.as_str());
+                        }
+                    });
+                    ui.add_space(4.0_f32);
                 }
                 let ctx_key = format!("overview:{}", w.id);
                 room_composer_ex(ui, view, state, &ctx_key, w, false, actions);
@@ -885,6 +920,9 @@ fn paint_overview_body(
                                     .truncate()
                                     .selectable(false),
                                 );
+                                if person.epoch == 0 {
+                                    mono_badge(ui, "E0", p.amber);
+                                }
                                 status_pill(ui, &cog_label, pill_tone, person.state.is_live());
                             },
                             |ui| {
@@ -1439,7 +1477,98 @@ fn paint_non_active_personas_card(
     p: theme::Palette,
 ) {
     let model = view.model;
+    let dark = palette_is_dark(p);
+    let mut pause_reason_counts: BTreeMap<String, (&str, usize)> = BTreeMap::new();
+    for &p_idx in persona_indices {
+        let Some(base) = model.personas.get(p_idx) else {
+            continue;
+        };
+        let person = model.persona_for_scope(&base.id, view.scope_work).unwrap_or(base);
+        if person.state == NowState::Paused {
+            if let Some(raw) = person
+                .pause_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let key = raw.to_ascii_lowercase();
+                let entry = pause_reason_counts.entry(key).or_insert((raw, 0));
+                entry.1 += 1;
+            }
+        }
+    }
+    let shared_pause_reason: Option<&str> = pause_reason_counts
+        .values()
+        .filter(|(_, count)| *count >= 2)
+        .max_by_key(|(_, count)| *count)
+        .map(|(raw, _)| *raw);
+
     editorial_card(ui, None, |ui| {
+        if let Some(shared_raw) = shared_pause_reason {
+            let (clean_shared, _) = sanitize_diagnostic_text(shared_raw);
+            let shared_src = if clean_shared.is_empty() {
+                shared_raw
+            } else {
+                clean_shared.as_str()
+            };
+            let shared_excerpt = document::excerpt(shared_src, 120);
+            let fill = p
+                .canvas
+                .lerp_to_gamma(p.amber, if dark { 0.085_f32 } else { 0.05_f32 });
+            let ink = p.ink_on(p.amber, fill);
+            let note_resp = egui::Frame::new()
+                .fill(fill)
+                .stroke(Stroke::NONE)
+                .corner_radius(4)
+                .inner_margin(egui::Margin {
+                    left: 9,
+                    right: 7,
+                    top: 3,
+                    bottom: 3,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        ui.add(
+                            egui::Label::new(
+                                design::mono_bold("PAUSED", 9.2_f32)
+                                    .extra_letter_spacing(0.6_f32)
+                                    .color(ink),
+                            )
+                            .selectable(false),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("·").size(10.5_f32).color(p.muted_subtle()),
+                            )
+                            .selectable(false),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&shared_excerpt)
+                                    .size(11.0_f32)
+                                    .color(p.text),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                    });
+                })
+                .response;
+            let r = note_resp.rect;
+            let spine = egui::Rect::from_min_max(
+                pos2(r.left() + 1.0_f32, r.top() + 2.0_f32),
+                pos2(r.left() + 3.0_f32, r.bottom() - 2.0_f32),
+            );
+            ui.painter()
+                .rect_filled(spine, egui::CornerRadius::same(1), ink);
+            if shared_raw != shared_excerpt {
+                note_resp.on_hover_text(shared_raw);
+            }
+            ui.add_space(4.0_f32);
+        }
+
         let mut shown = 0usize;
         for &p_idx in persona_indices {
             let Some(base) = model.personas.get(p_idx) else {
@@ -1450,16 +1579,37 @@ fn paint_non_active_personas_card(
                 hairline_divider(ui);
             }
             let tone = state_color(person.state, p);
+            let matches_shared = |text: &str| {
+                shared_pause_reason.is_some_and(|shared| text.eq_ignore_ascii_case(shared))
+            };
             let reason = person
                 .pause_reason
                 .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| person.waiting_on.as_deref().filter(|s| !s.trim().is_empty()))
-                .or_else(|| (!person.doing.trim().is_empty()).then_some(person.doing.as_str()))
-                .unwrap_or(if person.state == NowState::Retired {
-                    "Retired"
-                } else {
-                    "Idle"
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !matches_shared(s))
+                .or_else(|| {
+                    person
+                        .waiting_on
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !matches_shared(s))
+                })
+                .or_else(|| {
+                    let d = person.doing.trim();
+                    (!d.is_empty() && !matches_shared(d)).then_some(d)
+                })
+                .or_else(|| {
+                    person
+                        .stance
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !matches_shared(s))
+                })
+                .unwrap_or(match person.state {
+                    NowState::Retired => "Retired",
+                    NowState::Paused => "Paused",
+                    NowState::Canceled => "Canceled",
+                    _ => "Idle",
                 });
             let inner = ui.horizontal(|ui| {
                 let (sigil_rect, _) =
@@ -1476,6 +1626,9 @@ fn paint_non_active_personas_card(
                             )
                             .selectable(false),
                         );
+                        if person.epoch == 0 {
+                            mono_badge(ui, "E0", p.amber);
+                        }
                         if person.state == NowState::Retired {
                             let label =
                                 format!("{} {}", person.state.icon(), person.state.label());
@@ -1991,7 +2144,25 @@ fn paint_overview_latest_deltas(
         let author_hue = view.color(&rev.persona_id);
         let author_name = view.model.label(&rev.persona_id);
         let (source_tag, source_tone) = revision_source_tag(rev, p);
-        let headline = delta_rev_headline(rev, delta.as_deref());
+        let raw_headline = delta_rev_headline(rev, delta.as_deref());
+        let headline = if edit_count > 1 && raw_headline.trim().eq_ignore_ascii_case("unchanged") {
+            let is_metadata = matches!(
+                stat.as_ref(),
+                Some(OverviewDeltaStat::Single { text, .. })
+                    if text.trim().eq_ignore_ascii_case("metadata")
+            ) || delta.as_deref().is_some_and(|d| {
+                d.chips
+                    .iter()
+                    .any(|(t, _)| t.trim().eq_ignore_ascii_case("metadata"))
+            });
+            if is_metadata {
+                format!("Metadata updated across {edit_count} revisions")
+            } else {
+                format!("Updated across {edit_count} revisions")
+            }
+        } else {
+            raw_headline
+        };
         let is_selected = delta_view.expanded
             && delta_view
                 .selected_rev_id

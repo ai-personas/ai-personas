@@ -117,7 +117,8 @@ pub(super) fn paint_works_column<'a>(
                         ui.add_space(top_pad);
                     }
                     let start_y = ui.cursor().min.y;
-                    ui.spacing_mut().item_spacing.y = 12.0_f32;
+                    ui.spacing_mut().item_spacing.y =
+                        if stacked_works { 9.0_f32 } else { 12.0_f32 };
                     for &work in works {
                         let card_rect = paint_work_card(
                             ui,
@@ -157,7 +158,7 @@ pub(super) fn paint_works_column<'a>(
                     if can_center {
                         let _ = design::update_layout_height_bounded(ui.ctx(), height_key, content_h);
                     }
-                    ui.add_space(8.0_f32);
+                    ui.add_space(if stacked_works { 4.0_f32 } else { 8.0_f32 });
                 });
         });
 }
@@ -286,6 +287,8 @@ fn paint_work_card<'a>(
         }
         let inner_margin = if card_w < 204.0_f32 {
             Margin::symmetric(10, 9)
+        } else if stacked_works {
+            Margin::symmetric(13, 9)
         } else {
             Margin::symmetric(13, 11)
         };
@@ -306,7 +309,8 @@ fn paint_work_card<'a>(
                 ui.set_width(inner_w);
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
-                ui.spacing_mut().item_spacing.y = 6.0_f32;
+                ui.spacing_mut().item_spacing.y =
+                    if stacked_works { 4.5_f32 } else { 6.0_f32 };
 
                 // Clickable top zone: single warm EVENING TEA emblem or Task status pill + counts + editorial Serif title
                 let mut agree_pill_rect: Option<Rect> = None;
@@ -441,7 +445,7 @@ fn paint_work_card<'a>(
                         } else {
                             work.title.as_str()
                         };
-                        let title_sz = if card_w < 210.0_f32 {
+                        let title_sz = if card_w < 210.0_f32 || stacked_works {
                             19.5_f32
                         } else {
                             21.5_f32
@@ -874,7 +878,7 @@ fn paint_octagonal_atelier_table<'a>(
     dark: bool,
 ) -> (bool, bool) {
     let model = view.model;
-    let table_h = if stacked { 146.0_f32 } else { 172.0_f32 };
+    let table_h = if stacked { 118.0_f32 } else { 172.0_f32 };
     let (rect, _) = ui.allocate_exact_size(vec2(width, table_h), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return (false, false);
@@ -912,17 +916,22 @@ fn paint_octagonal_atelier_table<'a>(
     // 2. Machined 8-sided Octagonal Atelier Table
     let min_dim = rect.width().min(rect.height());
     let has_invited = !work.invited_members.is_empty();
-    let table_r = if stacked {
+    let max_side_r =
+        (rect.width() * 0.5_f32 - 11.5_f32 - 16.5_f32 - 44.0_f32).max(24.0_f32);
+    let max_vert_r =
+        (rect.height() * 0.5_f32 - 11.5_f32 - 18.5_f32 - 12.5_f32).max(18.0_f32);
+    let base_r = if stacked {
         if has_invited {
-            (min_dim * 0.21_f32).clamp(24.0_f32, 31.5_f32)
+            (min_dim * 0.21_f32).clamp(18.0_f32, 31.5_f32)
         } else {
-            (min_dim * 0.225_f32).clamp(25.0_f32, 33.0_f32)
+            (min_dim * 0.225_f32).clamp(18.0_f32, 33.0_f32)
         }
     } else if has_invited {
-        (min_dim * 0.24_f32).clamp(28.0_f32, 43.0_f32)
+        (min_dim * 0.24_f32).clamp(24.0_f32, 43.0_f32)
     } else {
-        (min_dim * 0.27_f32).clamp(30.0_f32, 46.0_f32)
+        (min_dim * 0.27_f32).clamp(24.0_f32, 46.0_f32)
     };
+    let table_r = base_r.min(max_side_r).min(max_vert_r);
     let oct_points = |r: f32| -> Vec<Pos2> {
         (0..8usize)
             .map(|k| {
@@ -1603,16 +1612,16 @@ fn paint_octagonal_atelier_table<'a>(
         );
         let lsz = lbl_g.size();
         let raw_lx = if ca > 0.25_f32 {
-            seat_c.x + 15.0_f32
+            seat_c.x + 16.5_f32
         } else if ca < -0.25_f32 {
-            seat_c.x - 15.0_f32 - lsz.x
+            seat_c.x - 16.5_f32 - lsz.x
         } else {
             seat_c.x - lsz.x * 0.5_f32
         };
         let raw_ly = if sa < -0.5_f32 {
-            seat_c.y - 14.0_f32 - lsz.y
+            seat_c.y - 18.5_f32 - lsz.y
         } else if sa > 0.5_f32 {
-            seat_c.y + 14.0_f32
+            seat_c.y + 18.5_f32
         } else {
             seat_c.y - lsz.y * 0.5_f32
         };

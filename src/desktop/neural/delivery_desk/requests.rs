@@ -90,7 +90,7 @@ impl App {
                 let requester_ink = if is_operator {
                     p.text
                 } else {
-                    p.ink(persona_color(requester))
+                    p.ink(self.color(requester))
                 };
                 if pos > 0 {
                     ui.add_space(5.0_f32);
@@ -195,7 +195,7 @@ impl App {
                 let requester_ink = if is_operator {
                     p.text
                 } else {
-                    p.ink(persona_color(requester))
+                    p.ink(self.color(requester))
                 };
                 let (state, color) = inbox::phase(s(body, "state"));
                 ui.push_id(("human-request-card", id), |ui| {

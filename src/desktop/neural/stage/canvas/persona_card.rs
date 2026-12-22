@@ -35,6 +35,7 @@ const SIGIL_RAIL_SIZE: f32 = 34.0_f32;
 const PERSONA_MIN_H: f32 = 76.0_f32;
 const FOOTER_BAR_H: f32 = 22.0_f32;
 const DIRECTIONAL_FOOTER_H: f32 = 18.0_f32;
+const DIRECTIONAL_FOOTER_TIGHT_H: f32 = 15.5_f32;
 
 fn active_social_work<'a>(view: &View<'a>, person: &PersonaNow) -> Option<&'a WorkNode> {
     if let Some(wid) = view.scope_work {
@@ -339,7 +340,8 @@ pub(super) fn paint_personas_column<'a>(
         f32::INFINITY
     };
     let tight_vertical = !in_delta_rail && per_card_budget < 152.0_f32;
-    let card_gap = if tight_vertical { 7.0_f32 } else { 10.0_f32 };
+    let hide_idle_telemetry = !in_delta_rail && per_card_budget < 112.0_f32;
+    let card_gap = if tight_vertical { 5.5_f32 } else { 10.0_f32 };
     let nudge_id = ui.id().with(if in_delta_rail {
         "stage-personas-delta-rail-nudge"
     } else {
@@ -417,6 +419,7 @@ pub(super) fn paint_personas_column<'a>(
                         person,
                         card_w,
                         tight_vertical,
+                        hide_idle_telemetry,
                         active_lit,
                         has_focus,
                         hovered_node,
@@ -456,7 +459,9 @@ pub(super) fn paint_personas_column<'a>(
                         }
                     }
                 }
-                ui.add_space(6.0_f32);
+                if !tight_vertical {
+                    ui.add_space(6.0_f32);
+                }
             });
         (hidden_above, hidden_below, hidden_below_names)
     });
@@ -1249,6 +1254,7 @@ fn paint_persona_card(
     person: &PersonaNow,
     card_w: f32,
     tight_vertical: bool,
+    hide_idle_telemetry: bool,
     active_lit: &LitSet,
     has_focus: bool,
     hovered_node: Option<&Node>,
@@ -1587,7 +1593,7 @@ fn paint_persona_card(
         let inner_margin = if in_delta_rail {
             Margin { left: 11, right: 9, top: 7, bottom: 7 }
         } else if tight_vertical {
-            Margin { left: 11, right: 10, top: 6, bottom: 6 }
+            Margin { left: 11, right: 10, top: 5, bottom: 5 }
         } else if compact_card {
             Margin { left: 11, right: 9, top: 8, bottom: 8 }
         } else {
@@ -1650,7 +1656,7 @@ fn paint_persona_card(
                 if min_card_h > 0.0_f32 {
                     ui.set_min_height(min_card_h);
                 }
-                ui.spacing_mut().item_spacing.y = if tight_vertical { 3.0_f32 } else { 5.0_f32 };
+                ui.spacing_mut().item_spacing.y = if tight_vertical { 2.0_f32 } else { 5.0_f32 };
 
                 if in_delta_rail {
                     // Compact Delta Rail filter card: sigil + name + status + clean `N diffs` count + active author cue
@@ -1720,8 +1726,16 @@ fn paint_persona_card(
                 let elapsed_short = is_live_in_card
                     .then(|| format_concise_elapsed(person.call_started_at, now_unix))
                     .flatten();
-                if elapsed_short.is_some() {
-                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+                if is_live_in_card && !animating && elapsed_short.is_some() {
+                    static LAST_ELAPSED_REPAINT_PASS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(u64::MAX);
+                    let pass = ui.ctx().cumulative_pass_nr();
+                    if LAST_ELAPSED_REPAINT_PASS
+                        .swap(pass, std::sync::atomic::Ordering::Relaxed)
+                        != pass
+                    {
+                        ui.ctx().request_repaint_after(Duration::from_secs(1));
+                    }
                 }
 
                 let sigil_focus = if !is_live_in_card {
@@ -1769,7 +1783,7 @@ fn paint_persona_card(
                         egui::Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(content_w);
-                            ui.spacing_mut().item_spacing.y = if tight_vertical { 3.0_f32 } else { 4.5_f32 };
+                            ui.spacing_mut().item_spacing.y = if tight_vertical { 2.0_f32 } else { 4.5_f32 };
 
                             // Row 1: Editorial Instrument Serif Name · M{n} Epoch · optional `↻ N` · Status Pill · optional rejection pill · `8t · 7s`
                             let display_turn = if in_social_room && !person_primary_in_scope {
@@ -1807,9 +1821,7 @@ fn paint_persona_card(
 
                             // Row 2: 2-line word-wrapped Live Utterance Well (4 cognitive postures) OR rejection reason OR humanized "Doing Now"
                             if let Some(ref utterance) = live_utterance {
-                                if in_social_room
-                                    && !matches!(utterance, LiveUtterance::AddressingPeer { .. })
-                                {
+                                if in_social_room {
                                     if let Some(ref note) = room_note {
                                         social_footer_override =
                                             Some(format!("Prior · {}", clip_words(note, 96)));
@@ -1987,7 +1999,7 @@ fn paint_persona_card(
                                 } else if is_second_heartbeat {
                                     paint_amethyst_heartbeat_pill(ui, p, dark);
                                 }
-                                if !tight_vertical {
+                                if !hide_idle_telemetry {
                                     let v_hit = paint_character_telemetry_row(
                                         ui,
                                         person,
@@ -2055,7 +2067,11 @@ fn paint_persona_card(
                 {
                     match &live_utterance {
                         Some(LiveUtterance::AddressingPeer { peer_label, .. }) => {
-                            Some(format!("↗ To {}", clip_words(peer_label, 18)))
+                            if is_live_in_card && posture_kind == LivePostureKind::AddressingPeer {
+                                None
+                            } else {
+                                Some(format!("↗ To {}", clip_words(peer_label, 18)))
+                            }
                         }
                         Some(_) => None,
                         None => flow_p.and_then(|fp| match fp.last_passed_to.as_ref()? {
@@ -2075,6 +2091,7 @@ fn paint_persona_card(
                     view.root,
                     in_social_room,
                     is_birth_sanctum,
+                    tight_vertical,
                     social_footer_override.as_deref(),
                     directional_hint.as_deref(),
                     footer_epoch,
@@ -2673,9 +2690,9 @@ fn paint_live_utterance_well(
     );
     let h = if tight_vertical {
         if is_italic_well {
-            38.0_f32
+            35.0_f32
         } else {
-            34.0_f32
+            32.0_f32
         }
     } else if is_italic_well {
         42.0_f32
@@ -2694,7 +2711,7 @@ fn paint_live_utterance_well(
     };
     let clip = ui.clip_rect().intersect(rect);
     let painter = ui.painter().with_clip_rect(clip);
-    let italic_sz = if tight_vertical { 12.8_f32 } else { 14.5_f32 };
+    let italic_sz = if tight_vertical { 12.5_f32 } else { 14.5_f32 };
 
     match utterance {
         LiveUtterance::ThinkingSelf { text } => {
@@ -2706,7 +2723,7 @@ fn paint_live_utterance_well(
             let inner_border = p.ink_on(amethyst, well_fill).gamma_multiply(if dark {
                 0.18_f32 + 0.16_f32 * breath
             } else {
-                0.38_f32 + 0.16_f32 * breath
+                0.65_f32 + 0.16_f32 * breath
             });
             painter.rect(
                 rect,
@@ -3103,12 +3120,27 @@ fn paint_live_telemetry_bar(
                 persona_col,
                 false,
             ),
-            (LivePostureKind::SteppingIn, _) => (
-                Some("Weighing invitation".to_owned()),
-                Some("Weighing invitation and joining".to_owned()),
-                p.amber,
-                false,
-            ),
+            (LivePostureKind::SteppingIn, _) => {
+                if person
+                    .live_reply
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    (
+                        Some("Joining room · replying".to_owned()),
+                        Some("Accepting invitation and replying to the room".to_owned()),
+                        p.amber,
+                        false,
+                    )
+                } else {
+                    (
+                        Some("Weighing invitation".to_owned()),
+                        Some("Weighing invitation and joining".to_owned()),
+                        p.amber,
+                        false,
+                    )
+                }
+            }
             (LivePostureKind::ToolActing, _) => (
                 Some("Running craft tool".to_owned()),
                 person.active_phase_detail.clone(),
@@ -3213,7 +3245,14 @@ fn paint_live_telemetry_bar(
                         ui.painter().rect_stroke(
                             r,
                             CornerRadius::same(8),
-                            Stroke::new(0.7_f32, bi.gamma_multiply(0.32_f32)),
+                            Stroke::new(
+                                if dark { 0.7_f32 } else { 0.85_f32 },
+                                if dark {
+                                    bi.gamma_multiply(0.32_f32)
+                                } else {
+                                    p.border_for(primary_tone)
+                                },
+                            ),
                             StrokeKind::Inside,
                         );
                         ui.painter().galley(
@@ -4053,7 +4092,14 @@ fn paint_command_result_badge(
         painter.rect_stroke(
             tag_rect,
             CornerRadius::same(4),
-            Stroke::new(0.7_f32, tag_ink.gamma_multiply(0.38_f32)),
+            Stroke::new(
+                if dark { 0.7_f32 } else { 0.85_f32 },
+                if dark {
+                    tag_ink.gamma_multiply(0.38_f32)
+                } else {
+                    p.border_for(tone)
+                },
+            ),
             StrokeKind::Inside,
         );
         painter.galley(
@@ -4204,7 +4250,14 @@ fn paint_persona_change_strip(
         clip_p.rect_stroke(
             pill_rect,
             CornerRadius::same(4),
-            Stroke::new(0.7_f32, pill_ink.gamma_multiply(0.36_f32)),
+            Stroke::new(
+                if dark { 0.7_f32 } else { 0.85_f32 },
+                if dark {
+                    pill_ink.gamma_multiply(0.36_f32)
+                } else {
+                    p.border_for(fmt_col)
+                },
+            ),
             StrokeKind::Inside,
         );
         clip_p.galley(
@@ -4433,7 +4486,14 @@ fn paint_model_epoch_pill(
         rect,
         CornerRadius::same(5),
         fill,
-        Stroke::new(0.7_f32, ink.gamma_multiply(0.32_f32)),
+        Stroke::new(
+            if dark { 0.7_f32 } else { 0.85_f32 },
+            if dark {
+                ink.gamma_multiply(0.32_f32)
+            } else {
+                p.border_for(tone)
+            },
+        ),
         StrokeKind::Inside,
     );
     ui.painter().galley(
@@ -4753,6 +4813,7 @@ fn paint_persona_footer(
     root: &std::path::Path,
     in_social_room: bool,
     is_birth_sanctum: bool,
+    tight_vertical: bool,
     social_footer: Option<&str>,
     directional_hint: Option<&str>,
     folded_epoch: Option<u64>,
@@ -4761,6 +4822,11 @@ fn paint_persona_footer(
 ) {
     let epoch_tag = folded_epoch.map(model_epoch_tag);
     let in_active_wing = persona_wing_tier(person) <= 3;
+    let footer_h = if tight_vertical {
+        DIRECTIONAL_FOOTER_TIGHT_H
+    } else {
+        DIRECTIONAL_FOOTER_H
+    };
 
     let left_line: Option<String> = if display_state == NowState::Stopped {
         // NEVER show stale `Next ·` queue strings on stopped personas!
@@ -4794,7 +4860,7 @@ fn paint_persona_footer(
             .map(|s| clip_words(&humanize_studio_prose(s, root), 112))
     };
 
-    if left_line.is_none() && epoch_tag.is_none() && !in_active_wing {
+    if left_line.is_none() && epoch_tag.is_none() && (!in_active_wing || tight_vertical) {
         return;
     }
 
@@ -4811,11 +4877,11 @@ fn paint_persona_footer(
     };
 
     ui.allocate_ui_with_layout(
-        vec2(content_w, DIRECTIONAL_FOOTER_H),
+        vec2(content_w, footer_h),
         egui::Layout::left_to_right(Align::Center),
         |ui| {
             ui.set_width(content_w);
-            ui.set_min_height(DIRECTIONAL_FOOTER_H);
+            ui.set_min_height(footer_h);
             ui.spacing_mut().item_spacing.x = 4.0_f32;
             if let Some(ref line) = left_line {
                 if left_w >= 20.0_f32 {
@@ -4825,7 +4891,7 @@ fn paint_persona_footer(
                     .into_galley(ui, Some(TextWrapMode::Truncate), left_w, TextStyle::Small);
                     let sz = galley.size();
                     let (r, _) =
-                        ui.allocate_exact_size(vec2(left_w, DIRECTIONAL_FOOTER_H), Sense::hover());
+                        ui.allocate_exact_size(vec2(left_w, footer_h), Sense::hover());
                     ui.painter().galley(
                         pos2(r.left(), r.center().y - sz.y * 0.5_f32),
                         galley,
@@ -4833,14 +4899,14 @@ fn paint_persona_footer(
                     );
                 }
             } else if in_active_wing {
-                // Fixed-height 18px directional footer reservation prevents vertical layout jitter mid-stream
-                ui.allocate_exact_size(vec2(left_w.max(1.0_f32), DIRECTIONAL_FOOTER_H), Sense::hover());
+                // Fixed-height directional footer reservation prevents vertical layout jitter mid-stream
+                ui.allocate_exact_size(vec2(left_w.max(1.0_f32), footer_h), Sense::hover());
             }
             if let Some(galley) = counts_galley {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let sz = galley.size();
                     let (r, _) =
-                        ui.allocate_exact_size(vec2(sz.x, DIRECTIONAL_FOOTER_H), Sense::hover());
+                        ui.allocate_exact_size(vec2(sz.x, footer_h), Sense::hover());
                     ui.painter().galley(
                         pos2(r.left(), r.center().y - sz.y * 0.5_f32),
                         galley,
@@ -4900,8 +4966,12 @@ fn paint_status_pill_galley(
         rect,
         CornerRadius::same(9),
         Stroke::new(
-            0.75_f32,
-            ink.gamma_multiply(if tone == p.muted { 0.25_f32 } else { 0.36_f32 }),
+            if p.dark { 0.75_f32 } else { 0.85_f32 },
+            if p.dark {
+                ink.gamma_multiply(if tone == p.muted { 0.25_f32 } else { 0.36_f32 })
+            } else {
+                p.border_for(tone)
+            },
         ),
         StrokeKind::Inside,
     );
@@ -4982,7 +5052,14 @@ fn paint_tool_pill(
     painter.rect_stroke(
         rect,
         CornerRadius::same(9),
-        Stroke::new(0.75_f32, ink.gamma_multiply(0.36_f32)),
+        Stroke::new(
+            if dark { 0.75_f32 } else { 0.85_f32 },
+            if dark {
+                ink.gamma_multiply(0.36_f32)
+            } else {
+                p.border_for(tone)
+            },
+        ),
         StrokeKind::Inside,
     );
     // Crisp vector gear/sprocket mark (no Unicode ⚙ emoji).

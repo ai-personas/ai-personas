@@ -130,6 +130,7 @@ pub(super) struct Desk {
     check_tally_cache: CheckTallyCache,
     retired_peer_passes: RetiredPeerPassesCache,
     selected: usize,
+    explorer_scrolled_selection: Option<(String, usize)>,
     pending_file: Option<String>,
     detail_tab: DetailTab,
     folio_drawer_open: bool,
@@ -169,6 +170,7 @@ impl Default for Desk {
             check_tally_cache: CheckTallyCache::default(),
             retired_peer_passes: RetiredPeerPassesCache::default(),
             selected: 0,
+            explorer_scrolled_selection: None,
             pending_file: None,
             detail_tab: DetailTab::default(),
             folio_drawer_open: true,
@@ -369,6 +371,26 @@ impl Package {
                 })
             })
             .unwrap_or(0)
+    }
+}
+
+fn auto_descend_single_folder(directory: &mut String, files: &[File]) {
+    use ai_personas::library_folders::{self, Entry};
+    loop {
+        let rows = library_folders::entries(
+            Some(directory.as_str()),
+            files.iter().enumerate().map(|(i, f)| (i, f.path.as_str())),
+        );
+        match rows.as_slice() {
+            [Entry::Folder { name, .. }] => {
+                let next = library_folders::child(directory, name);
+                if next == *directory {
+                    break;
+                }
+                *directory = next;
+            }
+            _ => break,
+        }
     }
 }
 
@@ -1713,6 +1735,9 @@ impl App {
                 desk.explorer_search.clear();
                 desk.explorer_category = None;
                 desk.explorer_folders.directory.clear();
+                if let Some(pkg) = model.as_deref() {
+                    auto_descend_single_folder(&mut desk.explorer_folders.directory, &pkg.files);
+                }
                 desk.file_search.clear();
                 desk.file_folders.directory.clear();
                 desk.focus_preview = false;
@@ -2511,7 +2536,7 @@ impl App {
         let owner = s(b, "owner");
         let work = s(b, "work");
         let owner_label = self.label(owner).to_owned();
-        let owner_hue = persona_color(owner);
+        let owner_hue = self.color(owner);
         let owner_ink = colors.ink(owner_hue);
         let title = s(b, "title");
         let slips_count = p.body["dispatches"].as_array().map_or(0, Vec::len);
@@ -2939,7 +2964,7 @@ impl App {
         let owner_hue = if owner.starts_with("operator:") {
             colors.muted
         } else {
-            persona_color(owner)
+            self.color(owner)
         };
         let work_title = self.work_name(work);
         let work_rev = self
@@ -3587,10 +3612,12 @@ impl App {
                 if drawer_open {
                     // Open Left Folio Drawer: compact provenance identity strip + 4-tab switcher.
                     ui.vertical(|ui| {
+                        let col_top = ui.cursor().top();
                         ui.spacing_mut().item_spacing.x = spacing_x;
                         ui.set_width(left_w);
                         ui.set_max_width(left_w);
                         ui.set_min_height(pane_h);
+                        ui.set_max_height(pane_h);
 
                         let dark = ui.visuals().dark_mode;
                         let owner = s(&p.body, "owner");
@@ -3600,7 +3627,7 @@ impl App {
                         let owner_ink = if owner.starts_with("operator:") {
                             colors.text
                         } else {
-                            colors.ink(persona_color(owner))
+                            colors.ink(self.color(owner))
                         };
                         let total_bytes: u64 = p.files.iter().filter_map(|f| f.bytes).sum();
                         let has_any_bytes = p.files.iter().any(|f| f.bytes.is_some());
@@ -3634,7 +3661,7 @@ impl App {
                         let mut open_issuer: Option<String> = None;
                         let mut open_work: Option<String> = None;
 
-                        let id_strip_resp = egui::Frame::new()
+                        egui::Frame::new()
                             .fill(colors.panel)
                             .stroke(Stroke::new(0.9_f32, colors.border))
                             .corner_radius(6)
@@ -3748,8 +3775,7 @@ impl App {
                                         }
                                     },
                                 );
-                            })
-                            .response;
+                            });
                         if let Some(person) = open_issuer {
                             self.show_person(&person);
                         }
@@ -3798,7 +3824,7 @@ impl App {
                                     .to_owned(),
                             ),
                         ];
-                        let tab_bar_resp = egui::Frame::new()
+                        egui::Frame::new()
                             .fill(colors.header)
                             .stroke(Stroke::new(1.0_f32, colors.border))
                             .corner_radius(6)
@@ -3853,16 +3879,10 @@ impl App {
                                         }
                                     }
                                 });
-                            })
-                            .response;
+                            });
                         ui.add_space(4.0_f32);
 
-                        let body_h = (pane_h
-                            - id_strip_resp.rect.height()
-                            - 4.0_f32
-                            - tab_bar_resp.rect.height()
-                            - 4.0_f32)
-                            .max(200.0_f32);
+                        let body_h = (col_top + pane_h - ui.cursor().top()).max(200.0_f32);
                         if self.delivery_desk.drawer_pane == DrawerPane::Files {
                             ui.allocate_ui_with_layout(
                                 egui::vec2(left_w, body_h),
@@ -4154,342 +4174,34 @@ impl App {
             }
 
             // Compact inline Package Snapshot beneath the lone file row instead of empty void.
-            ui.add_space(6.0_f32);
-            let mut snapshot_jump: Option<DrawerPane> = None;
-            let use_text = s(&p.body, "supported_use").trim();
-            let open_items: Vec<&str> = strings(&p.body["remaining"]).collect();
-            let latest_detail = self
-                .cached_active_check_tally(&p.reference)
-                .latest_detail
-                .clone();
-            let brief_drift_owned;
-            let brief_drift = match header {
-                Some(h) => h.brief_drift.as_deref(),
-                None => {
-                    brief_drift_owned = self.brief_drift_warning(&p.reference);
-                    brief_drift_owned.as_deref()
-                }
-            };
-            let (retired_prior, retired_details) = match header {
-                Some(h) => (h.retired_prior_passes, Arc::clone(&h.retired_prior_details)),
-                None => self.retired_prior_peer_passes(p),
-            };
-            let brief_rev = p
-                .briefs
-                .last()
-                .and_then(|&idx| self.records("work").get(idx))
-                .and_then(|rec| {
-                    let handle = inbox::handle(rec);
-                    revision(&handle).map(str::to_owned)
-                });
-            let snap_body_col = if ui.visuals().dark_mode {
-                Color32::from_rgb(0xD6, 0xDA, 0xE0)
-            } else {
-                colors.text
-            };
-            let snap_max_h = (ui.available_height() - 6.0_f32).max(120.0_f32);
-            egui::ScrollArea::vertical()
-                .id_salt(("single-archive-snapshot", &p.reference))
-                .max_height(snap_max_h)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    egui::Frame::new()
-                        .fill(colors.panel)
-                        .stroke(Stroke::new(1.0_f32, colors.border))
-                        .corner_radius(7)
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            eyebrow(ui, "PACKAGE SNAPSHOT");
-                            ui.add_space(5.0_f32);
-
-                            if let Some(drift_msg) = brief_drift {
-                                let wash = colors.wash(theme::ACCENT);
-                                let ink = colors.ink_on(theme::ACCENT, wash);
-                                egui::Frame::new()
-                                    .fill(wash)
-                                    .stroke(Stroke::new(0.85_f32, colors.border_for(theme::ACCENT)))
-                                    .corner_radius(5)
-                                    .inner_margin(egui::Margin::symmetric(8, 5))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.add(
-                                            egui::Label::new(
-                                                design::semibold(format!("! {drift_msg}"), 11.5_f32)
-                                                    .color(ink),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                                ui.add_space(6.0_f32);
-                            }
-
-                            if retired_prior > 0 {
-                                let wash = colors.wash(theme::ACCENT);
-                                let ink = colors.ink_on(theme::ACCENT, wash);
-                                egui::Frame::new()
-                                    .fill(wash)
-                                    .stroke(Stroke::new(0.85_f32, colors.border_for(theme::ACCENT)))
-                                    .corner_radius(5)
-                                    .inner_margin(egui::Margin::symmetric(8, 5))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.add(
-                                            egui::Label::new(
-                                                design::semibold(
-                                                    format!(
-                                                        "! {} prior-edition peer {} retired after file edit",
-                                                        retired_prior,
-                                                        if retired_prior == 1 { "pass" } else { "passes" }
-                                                    ),
-                                                    11.5_f32,
-                                                )
-                                                .color(ink),
-                                            )
-                                            .wrap(),
-                                        );
-                                        if let Some(first) = retired_details.first() {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(first)
-                                                        .size(11.0_f32)
-                                                        .color(colors.text),
-                                                )
-                                                .wrap(),
-                                            );
-                                        }
-                                    });
-                                ui.add_space(6.0_f32);
-                            }
-
-                            // Supported Use (full wrapped text up to 480 chars before overflow link)
-                            ui.label(design::semibold("Supported use", 11.5_f32).color(colors.muted));
-                            ui.add_space(2.0_f32);
-                            if use_text.is_empty() {
-                                ui.label(
-                                    RichText::new("No supported use recorded.")
-                                        .size(12.0_f32)
-                                        .color(colors.muted),
-                                );
-                            } else {
-                                let use_clipped = use_text.chars().count() > 480;
-                                let excerpt = if use_clipped {
-                                    widgets::short_text(use_text, 480)
-                                } else {
-                                    use_text.to_owned()
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(excerpt)
-                                            .size(12.0_f32)
-                                            .color(snap_body_col),
-                                    )
-                                    .wrap(),
-                                );
-                                if use_clipped
-                                    && ui
-                                        .link(
-                                            RichText::new("Read full use & limits →")
-                                                .size(11.0_f32),
-                                        )
-                                        .clicked()
-                                {
-                                    snapshot_jump = Some(DrawerPane::UseAndLimits);
-                                }
-                            }
-
-                            // Per-file qualifications (surfaced inline even in single-file mode)
-                            if !file.qualifications.is_empty() {
-                                ui.add_space(8.0_f32);
-                                design::divider_h(ui);
-                                ui.add_space(6.0_f32);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                    ui.label(
-                                        design::semibold("File qualifications", 11.5_f32)
-                                            .color(colors.muted),
-                                    );
-                                    status_pill(
-                                        ui,
-                                        &counted(
-                                            file.qualifications.len() as u64,
-                                            "qualification",
-                                            "qualifications",
-                                        ),
-                                        theme::ACCENT,
-                                        "Recorded limitations or scope notes attached to this file revision",
-                                    );
-                                });
-                                ui.add_space(3.0_f32);
-                                for q in &file.qualifications {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("• {q}"))
-                                                .size(11.5_f32)
-                                                .color(snap_body_col),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                            }
-
-                            ui.add_space(8.0_f32);
-                            design::divider_h(ui);
-                            ui.add_space(6.0_f32);
-
-                            // Open caveats: full wrapped text for first 3 caveats (zero 96-char truncation!)
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                ui.label(
-                                    design::semibold("Open caveats", 11.5_f32).color(colors.muted),
-                                );
-                                if open_items.is_empty() {
-                                    status_pill(
-                                        ui,
-                                        "None recorded at issue",
-                                        TEAL,
-                                        "No open caveats declared by the issuer at release",
-                                    );
-                                } else if status_pill_button(
-                                    ui,
-                                    &format!("! {} open", open_items.len()),
-                                    theme::ACCENT,
-                                    false,
-                                    "Inspect all open items in Use & limits",
-                                ) {
-                                    snapshot_jump = Some(DrawerPane::UseAndLimits);
-                                }
-                            });
-                            if !open_items.is_empty() {
-                                ui.add_space(3.0_f32);
-                                for item in open_items.iter().take(3) {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("• {item}"))
-                                                .size(11.5_f32)
-                                                .color(snap_body_col),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                if open_items.len() > 3 {
-                                    if ui
-                                        .link(
-                                            RichText::new(format!(
-                                                "+{} more in Use & limits →",
-                                                open_items.len() - 3
-                                            ))
-                                            .size(11.0_f32),
-                                        )
-                                        .clicked()
-                                    {
-                                        snapshot_jump = Some(DrawerPane::UseAndLimits);
-                                    }
-                                }
-                            }
-
-                            ui.add_space(8.0_f32);
-                            design::divider_h(ui);
-                            ui.add_space(6.0_f32);
-
-                            // Byte-bound provenance footer (Checks/Peer/Human live permanently in Command Bar above)
-                            if let Some(detail) = &latest_detail {
-                                if !detail.is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(widgets::short_text(detail, 140))
-                                                .size(11.5_f32)
-                                                .color(colors.text),
-                                        )
-                                        .wrap(),
-                                    );
-                                    ui.add_space(5.0_f32);
-                                }
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
-                                if let Some(digest) =
-                                    file.digest.as_deref().or(p.digest.as_deref())
-                                {
-                                    let short_hash = digest
-                                        .strip_prefix("sha256:")
-                                        .unwrap_or(digest);
-                                    let preview = if short_hash.len() > 12 {
-                                        format!("sha256:{}…", &short_hash[..12])
-                                    } else {
-                                        format!("sha256:{short_hash}")
-                                    };
-                                    if ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(preview)
-                                                    .monospace()
-                                                    .size(10.5_f32)
-                                                    .color(colors.ink(TEAL)),
-                                            )
-                                            .sense(egui::Sense::click()),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!("Click to copy full digest:\n{digest}"))
-                                        .clicked()
-                                    {
-                                        ui.ctx().copy_text(digest.to_owned());
-                                    }
-                                }
-                                if let Some(rev) = &brief_rev {
-                                    ui.label(
-                                        RichText::new(format!("· Brief r{rev}"))
-                                            .monospace()
-                                            .size(10.5_f32)
-                                            .color(colors.muted),
-                                    );
-                                }
-                            });
-                            ui.add_space(5.0_f32);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0_f32;
-                                if ui
-                                    .link(RichText::new("Checks & reviews →").size(11.0_f32))
-                                    .clicked()
-                                {
-                                    snapshot_jump = Some(DrawerPane::ChecksAndReviews);
-                                }
-                                if ui
-                                    .link(RichText::new("Use & limits →").size(11.0_f32))
-                                    .clicked()
-                                {
-                                    snapshot_jump = Some(DrawerPane::UseAndLimits);
-                                }
-                                if ui
-                                    .link(RichText::new("Provenance →").size(11.0_f32))
-                                    .clicked()
-                                {
-                                    snapshot_jump = Some(DrawerPane::Provenance);
-                                }
-                            });
-                        });
-                });
-            if let Some(pane) = snapshot_jump {
-                self.delivery_desk.drawer_pane = pane;
-                match pane {
-                    DrawerPane::ChecksAndReviews => {
-                        self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
-                    }
-                    DrawerPane::UseAndLimits => {
-                        self.delivery_desk.detail_tab = DetailTab::UseAndLimits;
-                    }
-                    DrawerPane::Provenance => {
-                        self.delivery_desk.detail_tab = DetailTab::Provenance;
-                    }
-                    DrawerPane::Files => {}
-                }
-            }
+            ui.add_space(2.0_f32);
+            self.render_package_snapshot(
+                ui,
+                p,
+                header,
+                Some(file),
+                "single-archive-snapshot",
+                false,
+            );
             return;
         }
 
         let group_counts = &p.group_counts;
-        panel(ui).show(ui, |ui| {
+        let explorer_frame = if compact_pane {
+            egui::Frame::new()
+                .fill(colors.panel)
+                .stroke(Stroke::new(1.0_f32, colors.border))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+        } else {
+            panel(ui)
+        };
+        explorer_frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if compact_pane {
+                ui.spacing_mut().interact_size.y = 18.0_f32;
+                ui.spacing_mut().item_spacing.y = 3.0_f32;
+            }
             ui.horizontal(|ui| {
                 eyebrow(ui, "PACKAGE FILES");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4497,9 +4209,9 @@ impl App {
                 });
             });
             if group_counts.len() >= 2 {
-                ui.add_space(4.0_f32);
+                ui.add_space(if compact_pane { 1.0_f32 } else { 4.0_f32 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
                     let all_active = self.delivery_desk.explorer_category.is_none();
                     if status_pill_button(
                         ui,
@@ -4530,12 +4242,18 @@ impl App {
                     }
                 });
             }
-            ui.add_space(4.0_f32);
-            let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+            ui.add_space(if compact_pane { 1.0_f32 } else { 4.0_f32 });
+            let search_h = if compact_pane {
+                24.0_f32
+            } else {
+                ui.spacing().interact_size.y
+            };
+            let row = egui::vec2(ui.available_width(), search_h);
             ui.allocate_ui_with_layout(
                 row,
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
+                    ui.spacing_mut().interact_size.y = search_h;
                     let has_query = !self.delivery_desk.explorer_search.is_empty();
                     let clear_w = 24.0_f32;
                     let gap = 4.0_f32;
@@ -4564,7 +4282,7 @@ impl App {
                     );
                 },
             );
-            ui.add_space(4.0_f32);
+            ui.add_space(if compact_pane { 1.0_f32 } else { 4.0_f32 });
             let query = self.delivery_desk.explorer_search.trim().to_lowercase();
             let active_cat = self.delivery_desk.explorer_category;
             let flattened = !query.is_empty() || active_cat.is_some();
@@ -4612,26 +4330,75 @@ impl App {
                 cache.category = active_cat;
                 cache.rows = matching;
             }
-            ui.add_space(4.0_f32);
-            let explorer_h = if compact_pane {
-                (ui.available_height() - 10.0_f32).max(200.0_f32)
-            } else {
-                420.0_f32
-            };
+            ui.add_space(if compact_pane { 1.0_f32 } else { 4.0_f32 });
             let row_count = self.delivery_desk.explorer_cache.rows.len();
             if row_count == 0 {
                 ui.weak("No matching files.");
             } else {
-                let card_h = if flattened { 62.0_f32 } else { 48.0_f32 };
-                let row_stride = card_h + 3.0_f32;
+                let pkg_owner = s(&p.body, "owner");
+                let row_gap = 3.0_f32;
+                let card_h = if compact_pane {
+                    if flattened { 50.0_f32 } else { 37.0_f32 }
+                } else if flattened {
+                    62.0_f32
+                } else {
+                    48.0_f32
+                };
+                let row_stride = card_h + row_gap;
+                let explorer_h = if compact_pane {
+                    let avail_list = (ui.available_height() - 6.0_f32).max(166.0_f32);
+                    if row_count <= 6 {
+                        let natural_h = (row_count as f32) * row_stride + 6.0_f32;
+                        let snapshot_reserve = 250.0_f32;
+                        let min_four_rows = (4.0_f32 * row_stride + 6.0_f32).min(natural_h);
+                        if avail_list >= snapshot_reserve + min_four_rows {
+                            natural_h.min((avail_list - snapshot_reserve).max(min_four_rows))
+                        } else {
+                            natural_h.min(avail_list)
+                        }
+                    } else {
+                        avail_list
+                    }
+                } else {
+                    420.0_f32
+                };
+                let selection_changed = self
+                    .delivery_desk
+                    .explorer_scrolled_selection
+                    .as_ref()
+                    .is_none_or(|(pkg, idx)| {
+                        pkg != &p.reference || *idx != self.delivery_desk.selected
+                    });
+                let scroll_selected_into_view = selection_changed && row_count > 4;
                 let mut open_folder_name: Option<String> = None;
                 let mut select_index: Option<usize> = None;
-                egui::ScrollArea::vertical()
-                    .id_salt(("delivery-explorer", &p.reference))
-                    .max_height(explorer_h)
-                    .auto_shrink([false, true])
-                    .show_rows(ui, row_stride, row_count, |ui, row_range| {
-                        ui.spacing_mut().item_spacing.y = 0.0_f32;
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = row_gap;
+                    ui.spacing_mut().interact_size.y = 18.0_f32;
+                    let mut explorer_scroll = egui::ScrollArea::vertical()
+                        .id_salt(("delivery-explorer", &p.reference))
+                        .max_height(explorer_h)
+                        .auto_shrink([false, true]);
+                    if scroll_selected_into_view {
+                        if let Some(target_row) = self
+                            .delivery_desk
+                            .explorer_cache
+                            .rows
+                            .iter()
+                            .position(|entry| {
+                                matches!(entry, Entry::File(i) if *i == self.delivery_desk.selected)
+                            })
+                        {
+                            let center_offset = ((target_row as f32 + 0.5_f32) * row_stride
+                                - explorer_h * 0.5_f32)
+                                .max(0.0_f32);
+                            explorer_scroll =
+                                explorer_scroll.vertical_scroll_offset(center_offset);
+                        }
+                    }
+                    explorer_scroll.show_rows(ui, card_h, row_count, |ui, row_range| {
+                        ui.spacing_mut().item_spacing.y = row_gap;
+                        ui.spacing_mut().interact_size.y = 18.0_f32;
                         let avail_w = ui.available_width().max(1.0_f32);
                         let end = row_range.end.min(self.delivery_desk.explorer_cache.rows.len());
                         let start = row_range.start.min(end);
@@ -4641,103 +4408,101 @@ impl App {
                                 Entry::Folder { name, files } => {
                                     let folder_name = name.clone();
                                     let folder_files = *files;
-                                    ui.allocate_ui_with_layout(
+                                    let (slot_rect, _) = ui.allocate_exact_size(
                                         egui::vec2(avail_w, card_h),
-                                        egui::Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                            let pad_top = ((card_h - 30.0_f32) * 0.5_f32).max(0.0_f32);
-                                            if pad_top > 0.0_f32 {
-                                                ui.add_space(pad_top);
-                                            }
-                                            let next_dir = library_folders::child(
-                                                &self.delivery_desk.explorer_folders.directory,
-                                                &folder_name,
-                                            );
-                                            let (rect, resp) = ui.allocate_exact_size(
-                                                egui::vec2(avail_w, 30.0_f32),
-                                                egui::Sense::click(),
-                                            );
-                                            let hovered = resp.hovered() || resp.has_focus();
-                                            let fill = if hovered {
-                                                colors.hover
-                                            } else {
-                                                colors.field
-                                            };
-                                            ui.painter().rect(
-                                                rect,
-                                                6,
-                                                fill,
-                                                Stroke::new(0.75_f32, colors.border),
-                                                egui::StrokeKind::Inside,
-                                            );
-                                            let icon_r = egui::Rect::from_center_size(
-                                                egui::pos2(rect.left() + 16.0_f32, rect.center().y),
-                                                egui::Vec2::splat(13.0_f32),
-                                            );
-                                            theme::paint_icon(
-                                                ui.painter(),
-                                                icon_r,
-                                                Icon::Folder,
-                                                colors.ink_on(theme::ACCENT, fill),
-                                            );
-                                            let count_txt =
-                                                counted(folder_files as u64, "file", "files");
-                                            let count_g = egui::WidgetText::from(
-                                                RichText::new(format!("{count_txt} ›"))
-                                                    .monospace()
-                                                    .size(10.5_f32),
-                                            )
-                                            .into_galley(
-                                                ui,
-                                                Some(egui::TextWrapMode::Extend),
-                                                f32::INFINITY,
-                                                egui::TextStyle::Small,
-                                            );
-                                            let name_max_w =
-                                                (rect.width() - 36.0_f32 - count_g.size().x - 14.0_f32)
-                                                    .max(24.0_f32);
-                                            let fitted_folder = theme::elide_filename_to_width(
-                                                ui,
-                                                &folder_name,
-                                                name_max_w,
-                                                |s| design::semibold(s, 12.5_f32),
-                                            );
-                                            let name_g = egui::WidgetText::from(
-                                                design::semibold(fitted_folder.as_ref(), 12.5_f32),
-                                            )
-                                            .into_galley(
-                                                ui,
-                                                Some(egui::TextWrapMode::Extend),
-                                                f32::INFINITY,
-                                                egui::TextStyle::Body,
-                                            );
-                                            ui.painter().galley(
-                                                egui::pos2(
-                                                    rect.left() + 28.0_f32,
-                                                    rect.center().y - name_g.size().y * 0.5_f32,
-                                                ),
-                                                name_g,
-                                                colors.text,
-                                            );
-                                            ui.painter().galley(
-                                                egui::pos2(
-                                                    rect.right() - 8.0_f32 - count_g.size().x,
-                                                    rect.center().y - count_g.size().y * 0.5_f32,
-                                                ),
-                                                count_g,
-                                                colors.muted,
-                                            );
-                                            let resp = resp
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_ui(|ui| {
-                                                    ui.label(format!("{next_dir}/ · {count_txt}"));
-                                                });
-                                            if resp.clicked() {
-                                                open_folder_name = Some(next_dir);
-                                            }
-                                        },
+                                        egui::Sense::hover(),
                                     );
-                                    ui.add_space(3.0_f32);
+                                    let rect = egui::Rect::from_center_size(
+                                        slot_rect.center(),
+                                        egui::vec2(avail_w, 30.0_f32.min(card_h)),
+                                    );
+                                    let next_dir = library_folders::child(
+                                        &self.delivery_desk.explorer_folders.directory,
+                                        &folder_name,
+                                    );
+                                    let resp = ui.interact(
+                                        rect,
+                                        ui.id().with(("explorer-folder", row_idx)),
+                                        egui::Sense::click(),
+                                    );
+                                    let hovered = resp.hovered() || resp.has_focus();
+                                    let fill = if hovered {
+                                        colors.hover
+                                    } else {
+                                        colors.field
+                                    };
+                                    ui.painter().rect(
+                                        rect,
+                                        6,
+                                        fill,
+                                        Stroke::new(0.75_f32, colors.border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let icon_r = egui::Rect::from_center_size(
+                                        egui::pos2(rect.left() + 16.0_f32, rect.center().y),
+                                        egui::Vec2::splat(13.0_f32),
+                                    );
+                                    theme::paint_icon(
+                                        ui.painter(),
+                                        icon_r,
+                                        Icon::Folder,
+                                        colors.ink_on(theme::ACCENT, fill),
+                                    );
+                                    let count_txt =
+                                        counted(folder_files as u64, "file", "files");
+                                    let count_g = egui::WidgetText::from(
+                                        RichText::new(format!("{count_txt} ›"))
+                                            .monospace()
+                                            .size(10.5_f32),
+                                    )
+                                    .into_galley(
+                                        ui,
+                                        Some(egui::TextWrapMode::Extend),
+                                        f32::INFINITY,
+                                        egui::TextStyle::Small,
+                                    );
+                                    let name_max_w =
+                                        (rect.width() - 36.0_f32 - count_g.size().x - 14.0_f32)
+                                            .max(24.0_f32);
+                                    let fitted_folder = theme::elide_filename_to_width(
+                                        ui,
+                                        &folder_name,
+                                        name_max_w,
+                                        |s| design::semibold(s, 12.5_f32),
+                                    );
+                                    let name_g = egui::WidgetText::from(
+                                        design::semibold(fitted_folder.as_ref(), 12.5_f32),
+                                    )
+                                    .into_galley(
+                                        ui,
+                                        Some(egui::TextWrapMode::Extend),
+                                        f32::INFINITY,
+                                        egui::TextStyle::Body,
+                                    );
+                                    ui.painter().galley(
+                                        egui::pos2(
+                                            rect.left() + 28.0_f32,
+                                            rect.center().y - name_g.size().y * 0.5_f32,
+                                        ),
+                                        name_g,
+                                        colors.text,
+                                    );
+                                    ui.painter().galley(
+                                        egui::pos2(
+                                            rect.right() - 8.0_f32 - count_g.size().x,
+                                            rect.center().y - count_g.size().y * 0.5_f32,
+                                        ),
+                                        count_g,
+                                        colors.muted,
+                                    );
+                                    let resp = resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_ui(|ui| {
+                                            ui.label(format!("{next_dir}/ · {count_txt}"));
+                                        });
+                                    if resp.clicked() {
+                                        open_folder_name = Some(next_dir);
+                                    }
                                 }
                                 Entry::File(i) => {
                                     let index = *i;
@@ -4745,19 +4510,41 @@ impl App {
                                     let selected = self.delivery_desk.selected == index;
                                     let (dir, basename) = library_folders::split(&file.path);
                                     let tag = file.tag;
+                                    let distinct_author = file
+                                        .author
+                                        .as_deref()
+                                        .filter(|a| !a.is_empty() && *a != pkg_owner);
                                     let resp = ui
                                         .allocate_ui_with_layout(
                                             egui::vec2(avail_w, card_h),
                                             egui::Layout::top_down(egui::Align::Min),
                                             |ui| {
+                                                ui.spacing_mut().interact_size.y = 18.0_f32;
+                                                let fill = if selected {
+                                                    colors.selection
+                                                } else {
+                                                    colors.field
+                                                };
+                                                let margin = if compact_pane {
+                                                    egui::Margin::symmetric(8, 5)
+                                                } else {
+                                                    egui::Margin {
+                                                        left: 10,
+                                                        right: 8,
+                                                        top: 5,
+                                                        bottom: 5,
+                                                    }
+                                                };
+                                                let horiz_margin =
+                                                    (margin.left + margin.right) as f32;
+                                                let vert_margin =
+                                                    (margin.top + margin.bottom) as f32;
+                                                let inner_target_h =
+                                                    (card_h - vert_margin).max(1.0_f32);
                                                 egui::Frame::new()
-                                                    .fill(if selected {
-                                                        colors.selection
-                                                    } else {
-                                                        colors.field
-                                                    })
+                                                    .fill(fill)
                                                     .stroke(Stroke::new(
-                                                        if selected { 1.2_f32 } else { 0.75_f32 },
+                                                        if selected { 1.25_f32 } else { 0.75_f32 },
                                                         if selected {
                                                             colors.accent
                                                         } else {
@@ -4765,107 +4552,233 @@ impl App {
                                                         },
                                                     ))
                                                     .corner_radius(6)
-                                                    .inner_margin(egui::Margin {
-                                                        left: 10,
-                                                        right: 8,
-                                                        top: 5,
-                                                        bottom: 5,
-                                                    })
+                                                    .inner_margin(margin)
                                                     .show(ui, |ui| {
-                                                        ui.set_width((avail_w - 18.0_f32).max(1.0_f32));
-                                                        ui.set_min_height(
-                                                            (card_h - 10.0_f32).max(1.0_f32),
+                                                        ui.set_width(
+                                                            (avail_w - horiz_margin).max(1.0_f32),
                                                         );
-                                                        ui.set_max_height(
-                                                            (card_h - 10.0_f32).max(1.0_f32),
-                                                        );
+                                                        ui.set_min_height(inner_target_h);
+                                                        ui.set_max_height(inner_target_h);
                                                         ui.spacing_mut().item_spacing.y = 2.0_f32;
-                                                        ui.horizontal(|ui| {
-                                                            ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                                            file_tag_pill(
-                                                                ui, tag.label, tag.color, "",
-                                                            );
-                                                            let name_cap = ui.available_width();
-                                                            theme::filename_label(
-                                                                ui,
-                                                                basename,
-                                                                name_cap,
-                                                                |s| {
-                                                                    design::semibold(s, 12.5_f32)
-                                                                        .color(colors.text)
-                                                                },
-                                                            );
-                                                        });
-                                                        if flattened && !dir.is_empty() {
-                                                            let dir_label = format!("{dir}/");
-                                                            let dir_cap = ui.available_width();
-                                                            theme::filename_label(
-                                                                ui,
-                                                                &dir_label,
-                                                                dir_cap,
-                                                                |s| {
-                                                                    RichText::new(s)
-                                                                        .size(10.5_f32)
-                                                                        .color(colors.muted)
-                                                                },
-                                                            );
-                                                        }
-                                                        ui.horizontal(|ui| {
-                                                            ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                                            if let Some(n) = file.bytes {
-                                                                ui.label(
-                                                                    RichText::new(size(n))
-                                                                        .size(11.0_f32)
-                                                                        .color(colors.muted),
-                                                                );
-                                                            }
-                                                            if let Some(rev) =
-                                                                revision(&file.reference)
-                                                            {
-                                                                ui.label(
-                                                                    RichText::new(format!("v{rev}"))
-                                                                        .size(11.0_f32)
-                                                                        .color(colors.muted),
-                                                                );
-                                                            }
-                                                            if !file.qualifications.is_empty() {
-                                                                file_tag_pill(
+                                                        if compact_pane {
+                                                            let row_h = if flattened {
+                                                                22.0_f32
+                                                            } else {
+                                                                inner_target_h
+                                                            };
+                                                            let name_col = if selected {
+                                                                colors.ink_on(colors.accent, fill)
+                                                            } else {
+                                                                colors.text
+                                                            };
+                                                            let name_rich = if selected {
+                                                                design::semibold(
+                                                                    basename, 12.0_f32,
+                                                                )
+                                                                .color(name_col)
+                                                            } else {
+                                                                design::medium(basename, 12.0_f32)
+                                                                    .color(name_col)
+                                                            };
+                                                            egui::Sides::new()
+                                                                .height(row_h)
+                                                                .shrink_left()
+                                                                .spacing(5.0_f32)
+                                                                .show(
                                                                     ui,
-                                                                    "QUAL",
-                                                                    theme::ACCENT,
-                                                                    "",
-                                                                );
-                                                            }
-                                                            if let Some(author) = &file.author {
-                                                                if ui.available_width() >= 34.0_f32 {
-                                                                    ui.with_layout(
-                                                                        egui::Layout::right_to_left(
-                                                                            egui::Align::Center,
-                                                                        ),
-                                                                        |ui| {
+                                                                    |ui| {
+                                                                        ui.spacing_mut()
+                                                                            .item_spacing
+                                                                            .x = 5.0_f32;
+                                                                        file_tag_pill(
+                                                                            ui, tag.label,
+                                                                            tag.color, "",
+                                                                        );
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                name_rich,
+                                                                            )
+                                                                            .truncate()
+                                                                            .selectable(false),
+                                                                        );
+                                                                    },
+                                                                    |ui| {
+                                                                        ui.spacing_mut()
+                                                                            .item_spacing
+                                                                            .x = 4.0_f32;
+                                                                        // Right side of egui::Sides is RTL: add rightmost item first.
+                                                                        if let Some(n) = file.bytes
+                                                                        {
                                                                             ui.add(
                                                                                 egui::Label::new(
                                                                                     RichText::new(
-                                                                                        self.label(
-                                                                                            author,
-                                                                                        ),
+                                                                                        size(n),
                                                                                     )
-                                                                                    .size(11.0_f32)
+                                                                                    .monospace()
+                                                                                    .size(10.5_f32)
                                                                                     .color(
-                                                                                        colors.ink(
-                                                                                            persona_color(
-                                                                                                author,
-                                                                                            ),
-                                                                                        ),
+                                                                                        colors
+                                                                                            .muted,
                                                                                     ),
                                                                                 )
-                                                                                .truncate(),
+                                                                                .selectable(false),
                                                                             );
-                                                                        },
+                                                                        }
+                                                                        if !file
+                                                                            .qualifications
+                                                                            .is_empty()
+                                                                        {
+                                                                            file_tag_pill(
+                                                                                ui,
+                                                                                "QUAL",
+                                                                                theme::ACCENT,
+                                                                                "",
+                                                                            );
+                                                                        }
+                                                                        if let Some(author) =
+                                                                            distinct_author
+                                                                        {
+                                                                            let short_author =
+                                                                                widgets::short_text(
+                                                                                    self.label(
+                                                                                        author,
+                                                                                    ),
+                                                                                    12,
+                                                                                );
+                                                                            ui.add(
+                                                                                egui::Label::new(
+                                                                                    RichText::new(
+                                                                                        short_author,
+                                                                                    )
+                                                                                    .size(10.5_f32)
+                                                                                    .color(
+                                                                                        colors
+                                                                                            .ink_on(
+                                                                                                self.color(
+                                                                                                    author,
+                                                                                                ),
+                                                                                                fill,
+                                                                                            ),
+                                                                                    ),
+                                                                                )
+                                                                                .selectable(false),
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                );
+                                                            if flattened && !dir.is_empty() {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(format!(
+                                                                            "{dir}/"
+                                                                        ))
+                                                                        .size(10.5_f32)
+                                                                        .color(colors.muted),
+                                                                    )
+                                                                    .truncate()
+                                                                    .selectable(false),
+                                                                );
+                                                            }
+                                                        } else {
+                                                            ui.horizontal(|ui| {
+                                                                ui.spacing_mut().item_spacing.x =
+                                                                    6.0_f32;
+                                                                file_tag_pill(
+                                                                    ui, tag.label, tag.color, "",
+                                                                );
+                                                                let name_cap =
+                                                                    ui.available_width();
+                                                                theme::filename_label(
+                                                                    ui,
+                                                                    basename,
+                                                                    name_cap,
+                                                                    |s| {
+                                                                        design::semibold(
+                                                                            s, 12.5_f32,
+                                                                        )
+                                                                        .color(colors.text)
+                                                                    },
+                                                                );
+                                                            });
+                                                            if flattened && !dir.is_empty() {
+                                                                let dir_label = format!("{dir}/");
+                                                                let dir_cap = ui.available_width();
+                                                                theme::filename_label(
+                                                                    ui,
+                                                                    &dir_label,
+                                                                    dir_cap,
+                                                                    |s| {
+                                                                        RichText::new(s)
+                                                                            .size(10.5_f32)
+                                                                            .color(colors.muted)
+                                                                    },
+                                                                );
+                                                            }
+                                                            ui.horizontal(|ui| {
+                                                                ui.spacing_mut().item_spacing.x =
+                                                                    5.0_f32;
+                                                                if let Some(n) = file.bytes {
+                                                                    ui.label(
+                                                                        RichText::new(size(n))
+                                                                            .size(11.0_f32)
+                                                                            .color(colors.muted),
                                                                     );
                                                                 }
-                                                            }
-                                                        });
+                                                                if let Some(rev) =
+                                                                    revision(&file.reference)
+                                                                {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "v{rev}"
+                                                                        ))
+                                                                        .size(11.0_f32)
+                                                                        .color(colors.muted),
+                                                                    );
+                                                                }
+                                                                if !file.qualifications.is_empty() {
+                                                                    file_tag_pill(
+                                                                        ui,
+                                                                        "QUAL",
+                                                                        theme::ACCENT,
+                                                                        "",
+                                                                    );
+                                                                }
+                                                                if let Some(author) = &file.author {
+                                                                    if ui.available_width()
+                                                                        >= 34.0_f32
+                                                                    {
+                                                                        ui.with_layout(
+                                                                            egui::Layout::right_to_left(
+                                                                                egui::Align::Center,
+                                                                            ),
+                                                                            |ui| {
+                                                                                ui.add(
+                                                                                    egui::Label::new(
+                                                                                        RichText::new(
+                                                                                            self.label(
+                                                                                                author,
+                                                                                            ),
+                                                                                        )
+                                                                                        .size(
+                                                                                            11.0_f32,
+                                                                                        )
+                                                                                        .color(
+                                                                                            colors
+                                                                                                .ink(
+                                                                                                    self.color(
+                                                                                                        author,
+                                                                                                    ),
+                                                                                                ),
+                                                                                        ),
+                                                                                    )
+                                                                                    .truncate(),
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                }
+                                                            });
+                                                        }
                                                     })
                                                     .response
                                             },
@@ -4903,20 +4816,27 @@ impl App {
                                         paint_left_stripe(
                                             ui,
                                             resp.rect,
+                                            2.0_f32,
                                             2.5_f32,
-                                            3.0_f32,
                                             4.0_f32,
                                             colors.accent,
                                         );
+                                        if scroll_selected_into_view {
+                                            resp.scroll_to_me(Some(egui::Align::Center));
+                                        }
                                     }
                                     if resp.clicked() {
                                         select_index = Some(index);
                                     }
-                                    ui.add_space(3.0_f32);
                                 }
                             }
                         }
                     });
+                });
+                if selection_changed {
+                    self.delivery_desk.explorer_scrolled_selection =
+                        Some((p.reference.clone(), self.delivery_desk.selected));
+                }
                 if let Some(dir) = open_folder_name {
                     self.delivery_desk.explorer_folders.directory = dir;
                 }
@@ -4926,6 +4846,623 @@ impl App {
                 }
             }
         });
+        if compact_pane && ui.available_height() >= 170.0_f32 {
+            ui.add_space(2.0_f32);
+            let focus_file = p.files.get(self.delivery_desk.selected);
+            self.render_package_snapshot(
+                ui,
+                p,
+                header,
+                focus_file,
+                "explorer-package-snapshot",
+                true,
+            );
+        }
+    }
+
+    fn render_package_snapshot(
+        &mut self,
+        ui: &mut Ui,
+        p: &Package,
+        header: Option<&DeliveryHeaderSignals>,
+        focus_file: Option<&File>,
+        id_tag: &str,
+        below_explorer: bool,
+    ) {
+        let colors = theme::palette(ui);
+        let mut snapshot_jump: Option<DrawerPane> = None;
+        let use_text = s(&p.body, "supported_use").trim();
+        let open_items: Vec<&str> = strings(&p.body["remaining"]).collect();
+        let latest_detail = self
+            .cached_active_check_tally(&p.reference)
+            .latest_detail
+            .clone();
+        let brief_drift_owned;
+        let brief_drift = match header {
+            Some(h) => h.brief_drift.as_deref(),
+            None => {
+                brief_drift_owned = self.brief_drift_warning(&p.reference);
+                brief_drift_owned.as_deref()
+            }
+        };
+        let (retired_prior, retired_details) = match header {
+            Some(h) => (h.retired_prior_passes, Arc::clone(&h.retired_prior_details)),
+            None => self.retired_prior_peer_passes(p),
+        };
+        let brief_rev = p
+            .briefs
+            .last()
+            .and_then(|&idx| self.records("work").get(idx))
+            .and_then(|rec| {
+                let handle = inbox::handle(rec);
+                revision(&handle).map(str::to_owned)
+            });
+        let file_qualifications: Vec<(Option<&str>, &str)> = if p.files.len() == 1 {
+            focus_file
+                .into_iter()
+                .flat_map(|f| f.qualifications.iter().map(|q| (None, q.as_str())))
+                .collect()
+        } else {
+            p.files
+                .iter()
+                .flat_map(|f| {
+                    let (_, base) = ai_personas::library_folders::split(&f.path);
+                    f.qualifications
+                        .iter()
+                        .map(move |q| (Some(base), q.as_str()))
+                })
+                .collect()
+        };
+        let qualified_file_count = p
+            .files
+            .iter()
+            .filter(|f| !f.qualifications.is_empty())
+            .count();
+        let primary_qual: Option<(Option<&str>, &str)> = focus_file
+            .and_then(|f| {
+                f.qualifications.first().map(|q| {
+                    let name = (p.files.len() > 1)
+                        .then(|| ai_personas::library_folders::split(&f.path).1);
+                    (name, q.as_str())
+                })
+            })
+            .or_else(|| file_qualifications.first().copied());
+        let snap_body_col = if ui.visuals().dark_mode {
+            Color32::from_rgb(0xD6, 0xDA, 0xE0)
+        } else {
+            colors.text
+        };
+        let digest_opt = focus_file
+            .and_then(|f| f.digest.as_deref())
+            .or(p.digest.as_deref());
+        let has_digest_row = digest_opt.is_some() || brief_rev.is_some();
+        let outer_h = ui.available_height().max(120.0_f32);
+        let compact_budget = below_explorer || outer_h < 380.0_f32;
+        let pad_y: i8 = 8;
+        // Deduct frame vertical inner_margin (2 * pad_y) and 1px top/bottom border (2px)
+        // so the closed rounded bottom border aligns flush with the right preview pane.
+        let inner_h = (outer_h - (pad_y as f32) * 2.0_f32 - 2.0_f32).max(80.0_f32);
+        let footer_h = if has_digest_row { 46.0_f32 } else { 27.0_f32 };
+
+        egui::Frame::new()
+            .fill(colors.panel)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, pad_y))
+            .show(ui, |ui| {
+                let inner_top = ui.cursor().top();
+                let inner_w = ui.available_width().max(1.0_f32);
+                ui.set_width(inner_w);
+                ui.set_min_height(inner_h);
+                ui.set_max_height(inner_h);
+                ui.spacing_mut().item_spacing.y = 3.0_f32;
+                ui.spacing_mut().interact_size.y = 16.0_f32;
+
+                eyebrow(ui, "PACKAGE SNAPSHOT");
+                ui.add_space(2.0_f32);
+
+                let scroll_max_h =
+                    (inner_top + inner_h - ui.cursor().top() - footer_h).max(48.0_f32);
+                let scroll_out = egui::ScrollArea::vertical()
+                    .id_salt((id_tag, &p.reference))
+                    .max_height(scroll_max_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width().max(1.0_f32));
+                        ui.spacing_mut().item_spacing.y = 3.0_f32;
+                        ui.spacing_mut().interact_size.y = 18.0_f32;
+
+                        if let Some(drift_msg) = brief_drift {
+                            let wash = colors.wash(theme::ACCENT);
+                            let ink = colors.ink_on(theme::ACCENT, wash);
+                            egui::Frame::new()
+                                .fill(wash)
+                                .stroke(Stroke::new(0.85_f32, colors.border_for(theme::ACCENT)))
+                                .corner_radius(5)
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            design::semibold(format!("! {drift_msg}"), 11.0_f32)
+                                                .color(ink),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            ui.add_space(3.0_f32);
+                        }
+
+                        if retired_prior > 0 {
+                            let wash = colors.wash(theme::ACCENT);
+                            let ink = colors.ink_on(theme::ACCENT, wash);
+                            egui::Frame::new()
+                                .fill(wash)
+                                .stroke(Stroke::new(0.85_f32, colors.border_for(theme::ACCENT)))
+                                .corner_radius(5)
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            design::semibold(
+                                                format!(
+                                                    "! {} prior-edition peer {} retired after file edit",
+                                                    retired_prior,
+                                                    if retired_prior == 1 { "pass" } else { "passes" }
+                                                ),
+                                                11.0_f32,
+                                            )
+                                            .color(ink),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if let Some(first) = retired_details.first() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(first)
+                                                    .size(10.5_f32)
+                                                    .color(colors.text),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            ui.add_space(3.0_f32);
+                        }
+
+                        // Supported Use (compact 3-line / ~165-char summary below explorer; full text in tooltip & Use tab)
+                        ui.label(
+                            design::semibold(
+                                "Supported use",
+                                if compact_budget { 11.0_f32 } else { 11.5_f32 },
+                            )
+                            .color(colors.muted),
+                        );
+                        if use_text.is_empty() {
+                            ui.label(
+                                RichText::new("No supported use recorded.")
+                                    .size(if compact_budget { 11.5_f32 } else { 12.0_f32 })
+                                    .color(colors.muted),
+                            );
+                        } else {
+                            let max_chars = if compact_budget { 165 } else { 480 };
+                            let use_clipped = use_text.chars().count() > max_chars;
+                            let excerpt = if compact_budget || use_clipped {
+                                widgets::short_text(use_text, max_chars)
+                            } else {
+                                use_text.to_owned()
+                            };
+                            let use_resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(excerpt)
+                                        .size(if compact_budget { 11.5_f32 } else { 12.0_f32 })
+                                        .color(snap_body_col),
+                                )
+                                .wrap(),
+                            );
+                            if use_clipped {
+                                use_resp.on_hover_text(use_text);
+                                if !compact_budget
+                                    && ui
+                                        .link(
+                                            RichText::new("Read full use & limits →")
+                                                .size(11.0_f32),
+                                        )
+                                        .clicked()
+                                {
+                                    snapshot_jump = Some(DrawerPane::UseAndLimits);
+                                }
+                            }
+                        }
+
+                        // Per-file qualifications (compact 1-line header + [N qualified] pill + 1-line summary below explorer)
+                        if !file_qualifications.is_empty() {
+                            ui.add_space(if compact_budget { 4.0_f32 } else { 7.0_f32 });
+                            design::divider_h(ui);
+                            ui.add_space(if compact_budget { 3.0_f32 } else { 5.0_f32 });
+                            if compact_budget {
+                                let qual_pill = format!(
+                                    "{} qualified",
+                                    if p.files.len() > 1 {
+                                        qualified_file_count
+                                    } else {
+                                        file_qualifications.len()
+                                    }
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    ui.label(
+                                        design::semibold("File qualifications", 11.0_f32)
+                                            .color(colors.muted),
+                                    );
+                                    status_pill(
+                                        ui,
+                                        &qual_pill,
+                                        theme::ACCENT,
+                                        "Recorded limitations or scope notes attached to issued file revisions",
+                                    );
+                                });
+                                if let Some((lead_name, lead_q)) = primary_qual {
+                                    let lead_text = match lead_name {
+                                        Some(name) => format!("{name}: {lead_q}"),
+                                        None => lead_q.to_owned(),
+                                    };
+                                    let other_count = file_qualifications.len().saturating_sub(1);
+                                    let format_qual_hover = || {
+                                        let mut out = String::from("File qualifications:");
+                                        for (basename, q) in &file_qualifications {
+                                            out.push_str("\n• ");
+                                            if let Some(name) = basename {
+                                                out.push_str(name);
+                                                out.push_str(": ");
+                                            }
+                                            out.push_str(q);
+                                        }
+                                        out
+                                    };
+                                    let (lead_resp, more_resp) = egui::Sides::new()
+                                        .height(16.0_f32)
+                                        .shrink_left()
+                                        .spacing(4.0_f32)
+                                        .show(
+                                            ui,
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&lead_text)
+                                                            .size(11.0_f32)
+                                                            .color(snap_body_col),
+                                                    )
+                                                    .truncate()
+                                                    .selectable(false),
+                                                )
+                                            },
+                                            |ui| {
+                                                if other_count > 0 {
+                                                    Some(ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "· +{other_count} more"
+                                                            ))
+                                                            .size(10.5_f32)
+                                                            .color(colors.muted),
+                                                        )
+                                                        .selectable(false),
+                                                    ))
+                                                } else {
+                                                    None
+                                                }
+                                            },
+                                        );
+                                    lead_resp.on_hover_ui(|ui| {
+                                        ui.label(format_qual_hover());
+                                    });
+                                    if let Some(mr) = more_resp {
+                                        mr.on_hover_ui(|ui| {
+                                            ui.label(format_qual_hover());
+                                        });
+                                    }
+                                }
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    ui.label(
+                                        design::semibold("File qualifications", 11.5_f32)
+                                            .color(colors.muted),
+                                    );
+                                    status_pill(
+                                        ui,
+                                        &counted(
+                                            file_qualifications.len() as u64,
+                                            "qualification",
+                                            "qualifications",
+                                        ),
+                                        theme::ACCENT,
+                                        if p.files.len() == 1 {
+                                            "Recorded limitations or scope notes attached to this file revision"
+                                        } else {
+                                            "Recorded limitations or scope notes attached to issued file revisions"
+                                        },
+                                    );
+                                });
+                                ui.add_space(2.0_f32);
+                                for (basename, q) in &file_qualifications {
+                                    let line = match basename {
+                                        Some(name) => format!("• {name}: {q}"),
+                                        None => format!("• {q}"),
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line)
+                                                .size(11.5_f32)
+                                                .color(snap_body_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                        }
+
+                        ui.add_space(if compact_budget { 4.0_f32 } else { 7.0_f32 });
+                        design::divider_h(ui);
+                        ui.add_space(if compact_budget { 3.0_f32 } else { 5.0_f32 });
+
+                        // Open caveats: compact amber strip above the fold below explorer; full bullets when spacious
+                        if compact_budget {
+                            if open_items.is_empty() {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    ui.label(
+                                        design::semibold("Open caveats", 11.0_f32)
+                                            .color(colors.muted),
+                                    );
+                                    status_pill(
+                                        ui,
+                                        "None recorded",
+                                        TEAL,
+                                        "No open caveats declared by the issuer at release",
+                                    );
+                                });
+                            } else {
+                                let dark = ui.visuals().dark_mode;
+                                let wash = widgets::dual_wash(colors, dark, theme::ACCENT);
+                                let ink = colors.ink_on(theme::ACCENT, wash);
+                                let border = widgets::dual_border(colors, dark, theme::ACCENT);
+                                let count_lbl =
+                                    counted(open_items.len() as u64, "caveat", "caveats");
+                                let excerpt_limit = if open_items.len() > 1 { 54 } else { 68 };
+                                let first_excerpt =
+                                    widgets::short_text(open_items[0], excerpt_limit);
+                                let strip_text = if open_items.len() > 1 {
+                                    format!(
+                                        "! {count_lbl} · {first_excerpt} (+{} more)",
+                                        open_items.len() - 1
+                                    )
+                                } else {
+                                    format!("! {count_lbl} · {first_excerpt}")
+                                };
+                                let caveat_resp = egui::Frame::new()
+                                    .fill(wash)
+                                    .stroke(Stroke::new(0.85_f32, border))
+                                    .corner_radius(5)
+                                    .inner_margin(egui::Margin::symmetric(7, 4))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                design::semibold(strip_text, 11.0_f32).color(ink),
+                                            )
+                                            .wrap()
+                                            .selectable(false),
+                                        );
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_ui(|ui| {
+                                        let mut tip = String::from(
+                                            "Open caveats (click to inspect in Use & limits):",
+                                        );
+                                        for item in &open_items {
+                                            tip.push_str("\n• ");
+                                            tip.push_str(item);
+                                        }
+                                        ui.label(tip);
+                                    });
+                                if caveat_resp.clicked() {
+                                    snapshot_jump = Some(DrawerPane::UseAndLimits);
+                                }
+                            }
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                ui.label(
+                                    design::semibold("Open caveats", 11.5_f32).color(colors.muted),
+                                );
+                                if open_items.is_empty() {
+                                    status_pill(
+                                        ui,
+                                        "None recorded at issue",
+                                        TEAL,
+                                        "No open caveats declared by the issuer at release",
+                                    );
+                                } else if status_pill_button(
+                                    ui,
+                                    &format!("! {} open", open_items.len()),
+                                    theme::ACCENT,
+                                    false,
+                                    "Inspect all open items in Use & limits",
+                                ) {
+                                    snapshot_jump = Some(DrawerPane::UseAndLimits);
+                                }
+                            });
+                            if !open_items.is_empty() {
+                                ui.add_space(2.0_f32);
+                                for item in open_items.iter().take(3) {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("• {item}"))
+                                                .size(11.5_f32)
+                                                .color(snap_body_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if open_items.len() > 3
+                                    && ui
+                                        .link(
+                                            RichText::new(format!(
+                                                "+{} more in Use & limits →",
+                                                open_items.len() - 3
+                                            ))
+                                            .size(11.0_f32),
+                                        )
+                                        .clicked()
+                                {
+                                    snapshot_jump = Some(DrawerPane::UseAndLimits);
+                                }
+                            }
+                        }
+
+                        if let Some(detail) = &latest_detail {
+                            if !detail.is_empty() {
+                                ui.add_space(4.0_f32);
+                                if compact_budget {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(widgets::short_text(detail, 80))
+                                                .size(10.5_f32)
+                                                .color(colors.muted),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(detail);
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(widgets::short_text(detail, 140))
+                                                .size(11.5_f32)
+                                                .color(colors.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                        }
+                    });
+
+                // Guarded 24px 2-stop bottom fade when content overflows inside ScrollArea
+                let overflows_bottom =
+                    scroll_out.content_size.y > scroll_out.inner_rect.height() + 2.0_f32
+                        && scroll_out.state.offset.y + scroll_out.inner_rect.height()
+                            < scroll_out.content_size.y - 2.0_f32;
+                let vp = scroll_out.inner_rect;
+                if overflows_bottom && vp.is_finite() && vp.is_positive() {
+                    let clip = ui.clip_rect().intersect(vp);
+                    if clip.is_finite() && clip.is_positive() {
+                        let fade_h = 24.0_f32.min(vp.height() * 0.4_f32);
+                        let fade_rect = egui::Rect::from_min_max(
+                            egui::pos2(vp.left(), vp.bottom() - fade_h),
+                            vp.right_bottom(),
+                        );
+                        if fade_rect.is_finite() && fade_rect.is_positive() {
+                            let bg = colors.panel;
+                            let top_c =
+                                Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0);
+                            let bot_c =
+                                Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 255);
+                            let mut mesh = egui::Mesh::default();
+                            mesh.colored_vertex(fade_rect.left_top(), top_c);
+                            mesh.colored_vertex(fade_rect.right_top(), top_c);
+                            mesh.colored_vertex(fade_rect.right_bottom(), bot_c);
+                            mesh.colored_vertex(fade_rect.left_bottom(), bot_c);
+                            mesh.add_triangle(0, 1, 2);
+                            mesh.add_triangle(0, 2, 3);
+                            ui.painter().with_clip_rect(clip).add(mesh);
+                        }
+                    }
+                }
+
+                // Pinned Integrity (SHA-256) & Quick Drawer Links visibly above the closed bottom border
+                design::divider_h(ui);
+                if has_digest_row {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        if let Some(digest) = digest_opt {
+                            let short_hash = digest.strip_prefix("sha256:").unwrap_or(digest);
+                            let preview = if short_hash.len() > 12 {
+                                format!("sha256:{}…", &short_hash[..12])
+                            } else {
+                                format!("sha256:{short_hash}")
+                            };
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(preview)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(colors.ink(TEAL)),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("Click to copy full digest:\n{digest}"))
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(digest.to_owned());
+                            }
+                        }
+                        if let Some(rev) = &brief_rev {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("· Brief r{rev}"))
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(colors.muted),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0_f32;
+                    if ui
+                        .link(RichText::new("Checks →").size(10.5_f32))
+                        .clicked()
+                    {
+                        snapshot_jump = Some(DrawerPane::ChecksAndReviews);
+                    }
+                    if ui
+                        .link(RichText::new("Use & limits →").size(10.5_f32))
+                        .clicked()
+                    {
+                        snapshot_jump = Some(DrawerPane::UseAndLimits);
+                    }
+                    if ui
+                        .link(RichText::new("Provenance →").size(10.5_f32))
+                        .clicked()
+                    {
+                        snapshot_jump = Some(DrawerPane::Provenance);
+                    }
+                });
+            });
+        if let Some(pane) = snapshot_jump {
+            self.delivery_desk.drawer_pane = pane;
+            match pane {
+                DrawerPane::ChecksAndReviews => {
+                    self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
+                }
+                DrawerPane::UseAndLimits => {
+                    self.delivery_desk.detail_tab = DetailTab::UseAndLimits;
+                }
+                DrawerPane::Provenance => {
+                    self.delivery_desk.detail_tab = DetailTab::Provenance;
+                }
+                DrawerPane::Files => {}
+            }
+        }
     }
 
     fn apply_drawer_jump(&mut self, jump: Option<Jump>) {

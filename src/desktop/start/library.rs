@@ -847,7 +847,11 @@ impl App {
                     ui.set_min_width(avail_w);
                     let mut draw_folio_copy = |ui: &mut Ui, open_hero: &mut Option<PathBuf>| {
                         ui.label(design::caption(
-                            "Nocturnal Atelier · Studio Folio",
+                            if p.dark {
+                                "Nocturnal Atelier · Studio Folio"
+                            } else {
+                                "Sunlit Atelier · Studio Folio"
+                            },
                             p.ink_on(p.amber, hero_fill),
                         ));
                         ui.add_space(1.0_f32);
@@ -2347,7 +2351,7 @@ fn paint_studio_spotlight(
     let well_muted = p.ink_on(p.muted, well_bg);
     let right_caption_text = if plinth_hovered {
         "Open ↗".to_owned()
-    } else if total_turns > 0 {
+    } else if total_turns > 0 && !single_two_col {
         format!(
             "{total_turns} {}",
             if total_turns == 1 { "turn" } else { "turns" }

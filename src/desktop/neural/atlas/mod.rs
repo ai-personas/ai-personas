@@ -986,7 +986,6 @@ impl Panel {
                         }
                         // Compact Cohort Diversity strip (Mean L1 · Opposing axes · Restraint (<0))
                         if let Some(mean_l1) = ensemble_mean_l1 {
-                            design::divider_v(ui, 13.0_f32);
                             let div_text = format!(
                                 "Mean L1 {mean_l1:.2} · Opposing {opposing_axes_count}/{total_axes} · Restraint (<0) {restraint_peers}/{}",
                                 constellation.len()

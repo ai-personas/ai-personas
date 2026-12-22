@@ -730,6 +730,10 @@ fn seeded_crystal_spec(
 ) -> design::PersonaSigilSpec {
     let mut spec = design::PersonaSigilSpec::seeded(seed_key);
     spec.epoch = epoch;
+    if epoch == 0 {
+        spec.housing = design::SigilHousing::Medallion;
+        spec.compass_ring = false;
+    }
     spec.inclinations = preset_for_profile(profile_text)
         .and_then(|preset| preset_canonical_axes(preset.name));
     spec

@@ -287,10 +287,12 @@ impl App {
                 .is_some_and(|(eval, contextual)| {
                     contextual && eval.appraisal.features.values().any(|f| f.value.is_some())
                 });
-        self.character_input = if !next_is_contextual && recorded_is_contextual {
+        self.character_input = if next_is_contextual {
+            InputView::Next
+        } else if recorded_is_contextual {
             InputView::Recorded
         } else {
-            InputView::Next
+            InputView::Baseline
         };
     }
 

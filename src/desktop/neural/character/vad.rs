@@ -494,9 +494,9 @@ pub(super) fn show_mind_stage_vad_meter(
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 RichText::new(if is_what_if {
-                                    "0/3 preview · k=0"
+                                    "0/3 set · k=0"
                                 } else {
-                                    "0/3 untested · k=0"
+                                    "3/3 untested · k=0"
                                 })
                                 .monospace()
                                 .size(9.5_f32)
@@ -725,7 +725,7 @@ pub(super) fn render_affective_circumplex_pad(
 
     let draw_pad = |ui: &mut Ui, values: &mut BTreeMap<String, f64>, changed: &mut bool| {
         let pad_w = 192.0_f32.min(ui.available_width().max(156.0_f32));
-        let pad_h = 196.0_f32;
+        let pad_h = 152.0_f32;
         let (rect, resp) =
             ui.allocate_exact_size(egui::vec2(pad_w, pad_h), egui::Sense::click_and_drag());
         let is_dragged = resp.dragged();
@@ -737,7 +737,7 @@ pub(super) fn render_affective_circumplex_pad(
 
         // Dedicated top/bottom & side margin bands keep the orb (even at extreme (±1, ±1))
         // and its glow halo cleanly clear of all 4 corner quadrant labels and V±/A± end-caps.
-        let top_band = 44.0_f32;
+        let top_band = 38.0_f32;
         let side_band = 26.0_f32;
         let half = ((pad_w - side_band * 2.0_f32)
             .min(pad_h - top_band * 2.0_f32)
@@ -821,7 +821,7 @@ pub(super) fn render_affective_circumplex_pad(
         let q_alpha = if dark { 0.085_f32 } else { 0.065_f32 };
         let plate = rect.shrink(3.0_f32);
         let label_font = FontId::new(10.5_f32, theme::font_medium());
-        let line_step = 12.5_f32;
+        let line_step = 11.5_f32;
         let quadrants = [
             (
                 egui::Rect::from_min_max(plate.min, center),

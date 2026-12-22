@@ -2031,9 +2031,21 @@ impl App {
         let mut toggled_pegboard_from_menu = false;
         let mut toggled_tag_from_menu: Option<&'static str> = None;
 
+        // Shared band height for the Scope button + search field: both are
+        // `Align::Center`ed inside it, so they stay vertically centered on each other.
+        // Uses last frame's measured search-field height (estimate on first frame).
+        let search_row_h_id = ui.id().with("artifact-library-search-row-h");
+        let search_row_h = ui
+            .data(|d| d.get_temp::<f32>(search_row_h_id))
+            .unwrap_or_else(|| {
+                ui.text_style_height(&egui::TextStyle::Body).max(18.0_f32) + 10.0_f32
+            })
+            .max(24.0_f32);
+
         let search_edited = ui
             .horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0_f32;
+                ui.set_min_height(search_row_h);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let scope_active = active_scope_count > 0;
                     let scope_label = if scope_active {
@@ -2159,15 +2171,26 @@ impl App {
                             }
                         });
 
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        design::search_field(
-                            ui,
-                            &mut parsed.text,
-                            "Search files…",
-                            "artifact-library-search",
-                        )
-                    })
-                    .inner
+                    let search = ui.with_layout(
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            design::search_field(
+                                ui,
+                                &mut parsed.text,
+                                "Search files…",
+                                "artifact-library-search",
+                            )
+                        },
+                    );
+                    let measured_h = search.response.rect.height();
+                    if measured_h.is_finite()
+                        && measured_h > 0.0_f32
+                        && (measured_h - search_row_h).abs() > 0.5_f32
+                    {
+                        ui.data_mut(|d| d.insert_temp(search_row_h_id, measured_h));
+                        ui.ctx().request_repaint();
+                    }
+                    search.inner
                 })
                 .inner
             })
@@ -2680,95 +2703,106 @@ impl App {
                 .auto_shrink([false, false])
                 .show_viewport(ui, |ui, viewport| {
                     ui.spacing_mut().item_spacing.y = 0.0_f32;
-                    let content_w = ui.available_width().max(1.0_f32);
-                    let vy0 = viewport.min.y.max(0.0_f32);
-                    let vy1 = viewport.max.y.max(vy0);
+                    // 8px right gutter: keep the floating scrollbar off the folder cards.
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: 8,
+                            top: 0,
+                            bottom: 0,
+                        })
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0_f32;
+                            let content_w = ui.available_width().max(1.0_f32);
+                            let vy0 = viewport.min.y.max(0.0_f32);
+                            let vy1 = viewport.max.y.max(vy0);
 
-                    let f1 = if prefix_folders == 0 || vy1 <= 0.0_f32 {
-                        0
-                    } else {
-                        ((vy1 / folder_stride).ceil() as usize).min(prefix_folders)
-                    };
-                    let f0 = if prefix_folders == 0 || vy0 >= folders_total_h {
-                        f1
-                    } else {
-                        ((vy0 / folder_stride).floor() as usize).min(f1)
-                    };
+                            let f1 = if prefix_folders == 0 || vy1 <= 0.0_f32 {
+                                0
+                            } else {
+                                ((vy1 / folder_stride).ceil() as usize).min(prefix_folders)
+                            };
+                            let f0 = if prefix_folders == 0 || vy0 >= folders_total_h {
+                                f1
+                            } else {
+                                ((vy0 / folder_stride).floor() as usize).min(f1)
+                            };
 
-                    let fy0 = (vy0 - folders_total_h).max(0.0_f32);
-                    let fy1 = (vy1 - folders_total_h).max(0.0_f32);
-                    let m1 = if file_count == 0 || vy1 <= folders_total_h {
-                        0
-                    } else {
-                        ((fy1 / row_stride).ceil() as usize).min(file_count)
-                    };
-                    let m0 = if file_count == 0 || vy0 >= folders_total_h + files_total_h {
-                        m1
-                    } else {
-                        ((fy0 / row_stride).floor() as usize).min(m1)
-                    };
+                            let fy0 = (vy0 - folders_total_h).max(0.0_f32);
+                            let fy1 = (vy1 - folders_total_h).max(0.0_f32);
+                            let m1 = if file_count == 0 || vy1 <= folders_total_h {
+                                0
+                            } else {
+                                ((fy1 / row_stride).ceil() as usize).min(file_count)
+                            };
+                            let m0 = if file_count == 0 || vy0 >= folders_total_h + files_total_h {
+                                m1
+                            } else {
+                                ((fy0 / row_stride).floor() as usize).min(m1)
+                            };
 
-                    let mut cur_y = 0.0_f32;
-                    if f0 < f1 {
-                        let pad = f0 as f32 * folder_stride;
-                        if pad > 0.0_f32 {
-                            ui.allocate_space(egui::vec2(content_w, pad));
-                        }
-                        for i in f0..f1 {
-                            if let Entry::Folder { name, files } = &view.rows[i] {
-                                let discs = view
-                                    .folder_discs
-                                    .get(name.as_str())
-                                    .map_or(&[][..], Vec::as_slice);
-                                ui.push_id(("folder", name), |ui| {
-                                    if let Some(dir) = self.folder_row(
-                                        ui,
-                                        name,
-                                        *files,
-                                        discs,
-                                        FOLDER_CARD_H,
-                                    ) {
-                                        open_directory = Some(dir);
+                            let mut cur_y = 0.0_f32;
+                            if f0 < f1 {
+                                let pad = f0 as f32 * folder_stride;
+                                if pad > 0.0_f32 {
+                                    ui.allocate_space(egui::vec2(content_w, pad));
+                                }
+                                for i in f0..f1 {
+                                    if let Entry::Folder { name, files } = &view.rows[i] {
+                                        let discs = view
+                                            .folder_discs
+                                            .get(name.as_str())
+                                            .map_or(&[][..], Vec::as_slice);
+                                        ui.push_id(("folder", name), |ui| {
+                                            if let Some(dir) = self.folder_row(
+                                                ui,
+                                                name,
+                                                *files,
+                                                discs,
+                                                FOLDER_CARD_H,
+                                            ) {
+                                                open_directory = Some(dir);
+                                            }
+                                        });
+                                        ui.add_space(CARD_GAP);
                                     }
-                                });
-                                ui.add_space(CARD_GAP);
+                                }
+                                cur_y = f1 as f32 * folder_stride;
                             }
-                        }
-                        cur_y = f1 as f32 * folder_stride;
-                    }
 
-                    if m0 < m1 {
-                        let target_y = folders_total_h + m0 as f32 * row_stride;
-                        let gap = (target_y - cur_y).max(0.0_f32);
-                        if gap > 0.0_f32 {
-                            ui.allocate_space(egui::vec2(content_w, gap));
-                        }
-                        for rel in m0..m1 {
-                            if let Entry::File(index) = &view.rows[prefix_folders + rel] {
-                                let asset = &self.snapshot.assets[*index];
-                                let indexed = &assets_idx.items[*index];
-                                ui.push_id(s(asset, "reference"), |ui| {
-                                    if let Some(act) = self.specimen_file_row(
-                                        ui,
-                                        asset,
-                                        indexed,
-                                        card_height,
-                                        three_lines,
-                                        show_work,
-                                    ) {
-                                        row_action = Some(act);
+                            if m0 < m1 {
+                                let target_y = folders_total_h + m0 as f32 * row_stride;
+                                let gap = (target_y - cur_y).max(0.0_f32);
+                                if gap > 0.0_f32 {
+                                    ui.allocate_space(egui::vec2(content_w, gap));
+                                }
+                                for rel in m0..m1 {
+                                    if let Entry::File(index) = &view.rows[prefix_folders + rel] {
+                                        let asset = &self.snapshot.assets[*index];
+                                        let indexed = &assets_idx.items[*index];
+                                        ui.push_id(s(asset, "reference"), |ui| {
+                                            if let Some(act) = self.specimen_file_row(
+                                                ui,
+                                                asset,
+                                                indexed,
+                                                card_height,
+                                                three_lines,
+                                                show_work,
+                                            ) {
+                                                row_action = Some(act);
+                                            }
+                                        });
+                                        ui.add_space(CARD_GAP);
                                     }
-                                });
-                                ui.add_space(CARD_GAP);
+                                }
+                                cur_y = folders_total_h + m1 as f32 * row_stride;
                             }
-                        }
-                        cur_y = folders_total_h + m1 as f32 * row_stride;
-                    }
 
-                    let trailing = (total_h - cur_y).max(0.0_f32);
-                    if trailing > 0.0_f32 {
-                        ui.allocate_space(egui::vec2(content_w, trailing));
-                    }
+                            let trailing = (total_h - cur_y).max(0.0_f32);
+                            if trailing > 0.0_f32 {
+                                ui.allocate_space(egui::vec2(content_w, trailing));
+                            }
+                        });
                 });
             if scroll_out.content_size.y > scroll_out.inner_rect.height() + 2.0_f32
                 && scroll_out.state.offset.y + scroll_out.inner_rect.height()

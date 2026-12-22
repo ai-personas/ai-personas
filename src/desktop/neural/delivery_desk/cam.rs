@@ -2324,7 +2324,7 @@ impl App {
             .max(egui::vec2(1.0_f32, 1.0_f32));
         let owner = s(&p.body, "owner");
         let work = s(&p.body, "work");
-        let owner_color = persona_color(owner);
+        let owner_color = self.color(owner);
         let owner_sigil = (!owner.is_empty() && !owner.starts_with("operator:"))
             .then(|| self.persona_sigil_spec(owner, (!work.is_empty()).then_some(work)));
         let title = s(&p.body, "title");

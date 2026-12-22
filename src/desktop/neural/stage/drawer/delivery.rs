@@ -328,7 +328,10 @@ pub(super) fn delivery(
     let checks_sig = if d.checks_failed > 0 {
         (format!("! {} failed", d.checks_failed), CORAL)
     } else if d.checks_passed > 0 {
-        (format!("✓ {} checks", d.checks_passed), theme::GREEN)
+        (
+            format!("✓ {}", count_label(d.checks_passed, "check", "checks")),
+            theme::GREEN,
+        )
     } else if d.checks > 0 {
         (count_label(d.checks, "check", "checks"), p.muted)
     } else {

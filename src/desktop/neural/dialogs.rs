@@ -172,7 +172,7 @@ impl Dialog {
                 category: "OFF-DUTY FELLOWSHIP · NO DELIVERABLES",
                 accent: Color32::from_rgb(76, 174, 140),
                 default_w: 600.0_f32,
-                default_h: 590.0_f32,
+                default_h: 632.0_f32,
             },
             Self::Activity {
                 edition: Some(_), ..
@@ -181,14 +181,14 @@ impl Dialog {
                 category: "EDITION BRIEF · VERBATIM COMMISSION",
                 accent: theme::ACCENT,
                 default_w: 600.0_f32,
-                default_h: 610.0_f32,
+                default_h: 645.0_f32,
             },
             Self::Activity { .. } => ModalChrome {
                 window_id: "studio-invitation",
                 category: "VERBATIM COMMISSION · VOLUNTARY ACCEPTANCE",
                 accent: theme::ACCENT,
                 default_w: 600.0_f32,
-                default_h: 600.0_f32,
+                default_h: 632.0_f32,
             },
             Self::Participation {
                 action: Action::Message,
@@ -233,7 +233,7 @@ impl Dialog {
                     .map(persona_color)
                     .unwrap_or(PURPLE),
                 default_w: 580.0_f32,
-                default_h: 640.0_f32,
+                default_h: 660.0_f32,
             },
             Self::ActivityState { reopen, .. } => ModalChrome {
                 window_id: "studio-activity-state",
@@ -942,7 +942,10 @@ impl App {
                                     egui::Vec2::splat(64.0_f32),
                                     egui::Sense::hover(),
                                 );
-                                let spec = design::PersonaSigilSpec::seeded(preview_key);
+                                let mut spec = design::PersonaSigilSpec::seeded(preview_key);
+                                spec.housing = design::SigilHousing::Medallion;
+                                spec.compass_ring = false;
+                                spec.epoch = 0;
                                 design::persona_sigil(
                                     ui,
                                     sig_rect,
@@ -1039,7 +1042,7 @@ impl App {
 
                             // Editorial name field with baseline-locked "Start from temperament ▾" menu
                             let mut name_label_id = None;
-                            ui.horizontal_centered(|ui| {
+                            ui.horizontal(|ui| {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -1177,7 +1180,7 @@ impl App {
                                         )
                                         .color(placeholder_color(dark)),
                                     )
-                                    .desired_rows(5)
+                                    .desired_rows(4)
                                     .desired_width(f32::INFINITY),
                             )
                             .labelled_by(char_label.id);

@@ -1024,23 +1024,20 @@ pub(super) fn scroll_section<R>(
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .auto_shrink([false, false])
             .show(ui, draw);
-        let overflows_bottom =
-            out.state.offset.y + out.inner_rect.height() + 2.0_f32 < out.content_size.y;
+        let max_offset = (out.content_size.y - out.inner_rect.height()).max(0.0_f32);
+        let overflows_bottom = max_offset > 4.0_f32 && out.state.offset.y < max_offset - 4.0_f32;
         if overflows_bottom {
             let vp = out.inner_rect;
-            let fade_h = 18.0_f32.min(vp.height() * 0.25_f32);
+            let fade_h = 14.0_f32.min(vp.height() * 0.25_f32);
             let fade_rect = egui::Rect::from_min_max(
                 egui::pos2(vp.left(), vp.bottom() - fade_h),
                 vp.max,
             );
             let mut mesh = egui::Mesh::default();
-            let top_c = Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 0);
-            let bot_c =
-                Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 230);
-            mesh.colored_vertex(fade_rect.left_top(), top_c);
-            mesh.colored_vertex(fade_rect.right_top(), top_c);
-            mesh.colored_vertex(fade_rect.right_bottom(), bot_c);
-            mesh.colored_vertex(fade_rect.left_bottom(), bot_c);
+            mesh.colored_vertex(fade_rect.left_top(), Color32::TRANSPARENT);
+            mesh.colored_vertex(fade_rect.right_top(), Color32::TRANSPARENT);
+            mesh.colored_vertex(fade_rect.right_bottom(), p.canvas);
+            mesh.colored_vertex(fade_rect.left_bottom(), p.canvas);
             mesh.add_triangle(0, 1, 2);
             mesh.add_triangle(0, 2, 3);
             ui.painter().with_clip_rect(vp).add(mesh);
@@ -1151,6 +1148,56 @@ fn compose_steering_summary(dossier: &DossierEval, epoch: u64) -> String {
     } else {
         format!("{} · {basis_note}.", parts.join("; "))
     }
+}
+
+fn normalize_prose_for_overlap(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = true;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn intent_echoes_seed(intent: &str, seed: &str) -> bool {
+    let norm_intent = normalize_prose_for_overlap(intent);
+    let norm_seed = normalize_prose_for_overlap(seed);
+    if norm_intent.is_empty() || norm_seed.is_empty() {
+        return false;
+    }
+    if norm_intent == norm_seed
+        || norm_seed.contains(&norm_intent)
+        || norm_intent.contains(&norm_seed)
+    {
+        return true;
+    }
+    let p_intent: String = norm_intent.chars().take(40).collect();
+    let p_seed: String = norm_seed.chars().take(40).collect();
+    if p_intent.chars().count() >= 40 && p_intent == p_seed {
+        return true;
+    }
+    let seed_words: BTreeSet<&str> = norm_seed.split_whitespace().collect();
+    let intent_words: Vec<&str> = norm_intent.split_whitespace().collect();
+    if intent_words.is_empty() {
+        return false;
+    }
+    let shared = intent_words
+        .iter()
+        .copied()
+        .filter(|w| seed_words.contains(w))
+        .count();
+    shared * 5 >= intent_words.len() * 3
 }
 
 impl App {
@@ -1393,7 +1440,7 @@ impl App {
             ),
             (ProfileView::Requests, request_label, request_count),
         ];
-        ui.add_space(4.0_f32);
+        ui.add_space(2.0_f32);
         egui::ScrollArea::horizontal()
             .id_salt("profile-section-tabs")
             .auto_shrink([false, true])
@@ -1406,11 +1453,11 @@ impl App {
                     Some(person_color),
                 );
             });
-        ui.add_space(3.0_f32);
+        ui.add_space(2.0_f32);
         design::divider_h(ui);
         let view = self.profile_view;
         let mut contents = |ui: &mut Ui| {
-            ui.add_space(4.0_f32);
+            ui.add_space(2.0_f32);
             match view {
                 ProfileView::Overview => {
                     if !showed_full_heading && !s(&person, "seed").trim().is_empty() {
@@ -1432,7 +1479,7 @@ impl App {
                         let mut highlight_action = None;
                         let mut work_action = None;
                         if peer_clicked.is_none() {
-                            ui.add_space(5.0_f32);
+                            ui.add_space(3.0_f32);
                             let avail = view_w.min(ui.available_width());
                             if avail >= 840.0_f32 {
                                 let gap = 12.0_f32;
@@ -1603,7 +1650,7 @@ impl App {
         let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
         let mut clicked_peer: Option<String> = None;
 
-        ui.add_space(4.0_f32);
+        ui.add_space(2.0_f32);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
             design::quiet_section_label(
@@ -1771,7 +1818,7 @@ impl App {
                 }
             }
         });
-        ui.add_space(4.0_f32);
+        ui.add_space(2.0_f32);
         design::divider_h(ui);
         clicked_peer
     }
@@ -2290,7 +2337,7 @@ impl App {
             .fill(hero_fill)
             .stroke(egui::Stroke::new(1.0_f32, p.border_for(color)))
             .shadow(p.shadow())
-            .inner_margin(egui::Margin::symmetric(if compact_hero { 10 } else { 14 }, 9))
+            .inner_margin(egui::Margin::symmetric(if compact_hero { 10 } else { 14 }, 6))
             .corner_radius(10)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -2304,7 +2351,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.set_width(left_w);
                         ui.set_max_width(left_w);
-                        let sigil_size = if compact_hero { 46.0_f32 } else { 62.0_f32 };
+                        let sigil_size = if compact_hero { 44.0_f32 } else { 54.0_f32 };
                         let sigil_gap = if compact_hero { 9.0_f32 } else { 12.0_f32 };
                         let text_w = (left_w - sigil_size - sigil_gap).max(140.0_f32);
                         ui.horizontal_top(|ui| {
@@ -2313,7 +2360,7 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.set_width(text_w);
                                 ui.set_max_width(text_w);
-                                ui.spacing_mut().item_spacing.y = 3.0_f32;
+                                ui.spacing_mut().item_spacing.y = 2.0_f32;
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0_f32;
                                     ui.add(
@@ -2372,30 +2419,19 @@ impl App {
                                 ui.add(
                                     egui::Label::new(design::safe_display_serif(
                                         &current,
-                                        if compact_hero { 26.0_f32 } else { 34.0_f32 },
+                                        if compact_hero { 24.0_f32 } else { 30.0_f32 },
                                         p.text,
                                     ))
                                     .truncate(),
                                 )
                                 .on_hover_text(&pid);
-                                // Primary bio: deterministic live Compass Steering Profile (never retired seed prose!)
-                                let steering_summary = compose_steering_summary(dossier, epoch);
-                                let trimmed_intent = model_intent.trim();
-                                let distinct_intent = !trimmed_intent.is_empty()
-                                    && trimmed_intent != seed_text.as_str();
-                                let primary_bio = if distinct_intent {
-                                    format!(
-                                        "{} — {}",
-                                        document::excerpt(trimmed_intent, 170),
-                                        steering_summary
-                                    )
-                                } else {
-                                    steering_summary
-                                };
+                                // Primary bio: strictly deterministic live Compass Steering Profile
+                                // (never retired birth seed prose!)
+                                let primary_bio = compose_steering_summary(dossier, epoch);
                                 {
                                     let mut job = egui::WidgetText::from(
                                         RichText::new(&primary_bio)
-                                            .size(13.0_f32)
+                                            .size(12.5_f32)
                                             .color(p.ink_on(p.text, hero_fill)),
                                     )
                                     .into_layout_job(
@@ -2404,9 +2440,27 @@ impl App {
                                         egui::Align::Min,
                                     );
                                     Arc::make_mut(&mut job).wrap.max_width = text_w;
-                                    Arc::make_mut(&mut job).wrap.max_rows = 3;
+                                    Arc::make_mut(&mut job).wrap.max_rows = 2;
                                     ui.add(egui::Label::new(job).wrap())
                                         .on_hover_text(&primary_bio);
+                                }
+                                let trimmed_intent = model_intent.trim();
+                                let show_revision_intent = epoch > 1
+                                    && !trimmed_intent.is_empty()
+                                    && !intent_echoes_seed(trimmed_intent, &seed_text);
+                                if show_revision_intent {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "Revision intent · {}",
+                                                document::excerpt(trimmed_intent, 120)
+                                            ))
+                                            .size(11.0_f32)
+                                            .color(p.muted),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(trimmed_intent);
                                 }
                                 // Subdued, collapsible Origin Seed provenance (explicitly marked Retired at E1)
                                 if !seed_text.is_empty() {
@@ -2444,7 +2498,7 @@ impl App {
                                     });
                                 }
                                 if active_member_work.is_some() || !seed_text.is_empty() {
-                                    ui.add_space(3.0_f32);
+                                    ui.add_space(2.0_f32);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 7.0_f32;
                                         if let Some(work_id) = active_member_work.as_ref() {
@@ -2503,7 +2557,7 @@ impl App {
                         ui.vertical(|ui| {
                             ui.set_width(right_panel_w);
                             ui.set_max_width(right_panel_w);
-                            ui.spacing_mut().item_spacing.y = 3.0_f32;
+                            ui.spacing_mut().item_spacing.y = 2.0_f32;
                             ui.horizontal(|ui| {
                                 let pad = ((right_panel_w - 286.0_f32) * 0.5_f32).max(0.0_f32);
                                 if pad > 0.0_f32 {
@@ -2535,13 +2589,14 @@ impl App {
                                 );
                             });
                             if dossier.basis_code == "contextual" && !dossier.shifts.is_empty() {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0_f32;
                                     for sh in dossier.shifts.iter().take(2) {
                                         let axis_title = title(&sh.axis);
+                                        let code = axis_watchmaker_code(&sh.axis);
                                         let mark = if sh.reversed { " ↔" } else { "" };
                                         let label = format!(
-                                            "{axis_title} {:+.2}→{:+.2}{mark}",
+                                            "{code} {:+.2}→{:+.2}{mark}",
                                             sh.base, sh.live
                                         );
                                         let tip = format!(
@@ -2568,14 +2623,15 @@ impl App {
                                     }
                                 });
                             } else if let Some(ev) = &dossier.live_eval {
-                                // Symmetric Steering Profile chips: dominant positive drives + restrained/low poles
+                                // Single-row top-2 / lowest-1 steering profile chips (3-char Watchmaker codes)
                                 let top2 = widgets::top_drives(ev, 2);
                                 let low1 = bottom_drives(ev, 1);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0_f32;
                                     for (ax, val) in &top2 {
                                         let axis_title = title(ax);
-                                        let label = format!("↑ {axis_title} {val:+.2}");
+                                        let label =
+                                            format!("↑ {} {val:+.2}", axis_watchmaker_code(ax));
                                         let tip = format!(
                                             "Dominant {} drive: {axis_title} ({val:+.3})",
                                             dossier.basis_label
@@ -2594,7 +2650,10 @@ impl App {
                                         }
                                         let axis_title = title(ax);
                                         let prefix = if *val < 0.0 { "↓" } else { "·" };
-                                        let label = format!("{prefix} {axis_title} {val:+.2}");
+                                        let label = format!(
+                                            "{prefix} {} {val:+.2}",
+                                            axis_watchmaker_code(ax)
+                                        );
                                         let tip = format!(
                                             "{} {} pole: {axis_title} ({val:+.3})",
                                             if *val < 0.0 { "Restrained" } else { "Lowest" },
@@ -2927,8 +2986,8 @@ impl App {
             .inner_margin(egui::Margin {
                 left: 15,
                 right: 11,
-                top: 8,
-                bottom: 8,
+                top: 6,
+                bottom: 6,
             })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -3074,7 +3133,7 @@ impl App {
             })
             .response;
         paint_left_accent(ui, resp.rect, accent_ink);
-        ui.add_space(6.0_f32);
+        ui.add_space(4.0_f32);
     }
 
     fn render_active_stance_card(
@@ -3109,8 +3168,8 @@ impl App {
             .inner_margin(egui::Margin {
                 left: 16,
                 right: 12,
-                top: 9,
-                bottom: 9,
+                top: 7,
+                bottom: 7,
             })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -3391,7 +3450,7 @@ impl App {
             .response;
 
         paint_left_accent(ui, resp.rect, accent_ink);
-        ui.add_space(6.0_f32);
+        ui.add_space(4.0_f32);
         action
     }
 
@@ -3514,7 +3573,7 @@ impl App {
             .fill(p.field)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(8)
-            .inner_margin(egui::Margin::symmetric(12, 7))
+            .inner_margin(egui::Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
 
@@ -3768,9 +3827,9 @@ impl App {
                         (lbl, val, vad_mask[idx])
                     });
 
-                    ui.add_space(6.0_f32);
+                    ui.add_space(4.0_f32);
                     design::divider_h(ui);
-                    ui.add_space(6.0_f32);
+                    ui.add_space(4.0_f32);
 
                     // Heartbeat 1 — Daily Craft: Bipolar Compass Bars + Modeled Affect (VAD)
                     let hb_w = ui.available_width().max(200.0_f32);
@@ -3946,9 +4005,9 @@ impl App {
                     }
 
                     // Heartbeat 2 — Tested Wisdom: Weight Digest ≠ Wrapper Proof & Lineage
-                    ui.add_space(6.0_f32);
+                    ui.add_space(4.0_f32);
                     design::divider_h(ui);
-                    ui.add_space(5.0_f32);
+                    ui.add_space(3.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
                         ui.label(
@@ -3993,7 +4052,7 @@ impl App {
                 // Row 2: Keep full two-track ribbon when >= 2 epochs or >= 1 contextual shift exists;
                 // otherwise render a crisp compact Steady Baseline summary + Character Lab link.
                 if epochs.len() >= 2 || ctx_turns >= 1 {
-                    ui.add_space(5.0_f32);
+                    ui.add_space(3.0_f32);
                     paint_epoch_polarity_timeline_ribbon(
                         ui,
                         epochs,
@@ -4004,7 +4063,7 @@ impl App {
                         &mut action,
                     );
                 } else if !epochs.is_empty() || !timeline.is_empty() || epoch > 0 {
-                    ui.add_space(5.0_f32);
+                    ui.add_space(3.0_f32);
                     let ep_num = epochs
                         .first()
                         .and_then(|e| e.epoch)
@@ -4067,7 +4126,7 @@ impl App {
                 }
             });
 
-        ui.add_space(6.0_f32);
+        ui.add_space(4.0_f32);
         action
     }
 
@@ -4950,14 +5009,14 @@ fn paint_hero_mini_compass(
 ) {
     let n = contract.outputs.len();
     let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(286.0_f32, 174.0_f32), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(286.0_f32, 146.0_f32), egui::Sense::hover());
     if n == 0 {
         return;
     }
     let dark = p.dark;
     let painter = ui.painter_at(rect);
     let center = rect.center();
-    let radius = 58.0_f32;
+    let radius = 49.0_f32;
     let equator_r = radius * 0.57_f32;
     let inner_r = radius * 0.14_f32;
     let ink = p.ink(hue);
@@ -5189,7 +5248,7 @@ fn paint_hero_mini_compass(
         let code = axis_watchmaker_code(&ax.id);
         let galley = painter.layout_no_wrap(code.to_owned(), FontId::monospace(9.5_f32), label_col);
         let gsz = galley.size();
-        let label_r = radius + 14.5_f32;
+        let label_r = radius + 13.5_f32;
         let anchor = center + dir * label_r;
         let mut pos = egui::pos2(anchor.x - gsz.x * 0.5_f32, anchor.y - gsz.y * 0.5_f32);
         pos.x = pos.x.clamp(

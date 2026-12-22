@@ -1745,11 +1745,12 @@ impl Form {
             } else {
                 "Model override (optional)"
             });
+            let hint_col = super::placeholder_color(palette.dark);
             if ui
                 .add_enabled(
                     editable,
                     egui::TextEdit::singleline(model)
-                        .hint_text(model_hint)
+                        .hint_text(RichText::new(model_hint).color(hint_col))
                         .desired_width(210.0_f32),
                 )
                 .labelled_by(model_lbl.id)
@@ -1762,11 +1763,14 @@ impl Form {
                 .add_enabled(
                     editable,
                     egui::TextEdit::singleline(effort)
-                        .hint_text(if disallow_default_effort {
-                            "high"
-                        } else {
-                            "default"
-                        })
+                        .hint_text(
+                            RichText::new(if disallow_default_effort {
+                                "high"
+                            } else {
+                                "default"
+                            })
+                            .color(hint_col),
+                        )
                         .desired_width(76.0_f32),
                 )
                 .labelled_by(effort_lbl.id)
@@ -2178,7 +2182,11 @@ impl Form {
                                 ui.ctx().request_repaint();
                             }
                         });
-                        if outcome.primary_label.is_some() && ui.available_width() >= 90.0_f32 {
+                        if !app.busy
+                            && outcome.primary_label.is_some()
+                            && outcome.primary_enabled
+                            && ui.available_width() >= 90.0_f32
+                        {
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
@@ -3451,7 +3459,10 @@ impl Form {
                     editable,
                     egui::TextEdit::singleline(&mut self.openrouter_key_input)
                         .password(true)
-                        .hint_text("sk-or-v1-…")
+                        .hint_text(
+                            RichText::new("sk-or-v1-…")
+                                .color(super::placeholder_color(palette.dark)),
+                        )
                         .desired_width(f32::INFINITY),
                 )
                 .labelled_by(key_lbl.id);
@@ -3490,7 +3501,10 @@ impl Form {
                                     .add_enabled(
                                         editable,
                                         egui::TextEdit::singleline(&mut self.openrouter_key_file)
-                                            .hint_text(hint)
+                                            .hint_text(
+                                                RichText::new(hint)
+                                                    .color(super::placeholder_color(palette.dark)),
+                                            )
                                             .desired_width(ui.available_width().max(80.0_f32)),
                                     )
                                     .labelled_by(label.id)
@@ -3581,7 +3595,10 @@ impl Form {
                                     .add_enabled(
                                         editable,
                                         egui::TextEdit::singleline(&mut self.key_file)
-                                            .hint_text(hint)
+                                            .hint_text(
+                                                RichText::new(hint)
+                                                    .color(super::placeholder_color(palette.dark)),
+                                            )
                                             .desired_width(ui.available_width().max(80.0_f32)),
                                     )
                                     .labelled_by(label.id)
@@ -4118,11 +4135,14 @@ impl Form {
                     let mut model_edit = ui.add_enabled(
                         editable,
                         egui::TextEdit::singleline(&mut self.edit_model)
-                            .hint_text(if is_colab_choice {
-                                "e.g. hf/unsloth/Qwen3.5-9B-GGUF:Q4_K_M"
-                            } else {
-                                "e.g. gpt-5.4 or anthropic/claude-sonnet-4"
-                            })
+                            .hint_text(
+                                RichText::new(if is_colab_choice {
+                                    "e.g. hf/unsloth/Qwen3.5-9B-GGUF:Q4_K_M"
+                                } else {
+                                    "e.g. gpt-5.4 or anthropic/claude-sonnet-4"
+                                })
+                                .color(super::placeholder_color(palette.dark)),
+                            )
                             .desired_width(f32::INFINITY)
                             .min_size(egui::vec2(0.0_f32, row_h))
                             .vertical_align(egui::Align::Center),
@@ -4192,7 +4212,10 @@ impl Form {
             ui.add_enabled(
                 editable,
                 egui::TextEdit::singleline(&mut self.edit_model)
-                    .hint_text("e.g. hf/unsloth/Qwen3.5-9B-GGUF:Q4_K_M")
+                    .hint_text(
+                        RichText::new("e.g. hf/unsloth/Qwen3.5-9B-GGUF:Q4_K_M")
+                            .color(super::placeholder_color(palette.dark)),
+                    )
                     .desired_width(f32::INFINITY)
                     .min_size(egui::vec2(0.0_f32, row_h))
                     .vertical_align(egui::Align::Center),
@@ -4202,6 +4225,7 @@ impl Form {
 
         ui.add_space(9.0_f32);
         // Row 2: Reasoning effort (labeled) + Swap log note (labeled)
+        let hint_col = super::placeholder_color(palette.dark);
         if wide_fields {
             let gap = 12.0_f32;
             let effort_w = 180.0_f32;
@@ -4215,7 +4239,9 @@ impl Form {
                     ui.add_enabled(
                         editable,
                         egui::TextEdit::singleline(&mut self.edit_effort)
-                            .hint_text("default / low / medium / high")
+                            .hint_text(
+                                RichText::new("default / low / medium / high").color(hint_col),
+                            )
                             .desired_width(f32::INFINITY)
                             .min_size(egui::vec2(0.0_f32, row_h))
                             .vertical_align(egui::Align::Center),
@@ -4229,7 +4255,10 @@ impl Form {
                     ui.add_enabled(
                         editable,
                         egui::TextEdit::singleline(&mut self.edit_reason)
-                            .hint_text("Logged separately from character growth…")
+                            .hint_text(
+                                RichText::new("Logged separately from character growth…")
+                                    .color(hint_col),
+                            )
                             .desired_width(f32::INFINITY)
                             .min_size(egui::vec2(0.0_f32, row_h))
                             .vertical_align(egui::Align::Center),
@@ -4243,7 +4272,7 @@ impl Form {
             ui.add_enabled(
                 editable,
                 egui::TextEdit::singleline(&mut self.edit_effort)
-                    .hint_text("default / low / medium / high")
+                    .hint_text(RichText::new("default / low / medium / high").color(hint_col))
                     .desired_width(f32::INFINITY)
                     .min_size(egui::vec2(0.0_f32, row_h))
                     .vertical_align(egui::Align::Center),
@@ -4255,7 +4284,9 @@ impl Form {
             ui.add_enabled(
                 editable,
                 egui::TextEdit::singleline(&mut self.edit_reason)
-                    .hint_text("Logged separately from character growth…")
+                    .hint_text(
+                        RichText::new("Logged separately from character growth…").color(hint_col),
+                    )
                     .desired_width(f32::INFINITY)
                     .min_size(egui::vec2(0.0_f32, row_h))
                     .vertical_align(egui::Align::Center),
@@ -4576,21 +4607,35 @@ impl Form {
         let (zoom_resp, zoom_changed) = ui
             .horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0_f32;
-                let resp = ui.add(
-                    egui::Slider::new(
-                        &mut self.draft_scale,
-                        theme::MIN_ZOOM..=theme::MAX_ZOOM,
-                    )
-                    .step_by(0.05_f64)
-                    .clamping(egui::SliderClamping::Always)
-                    .update_while_editing(false)
-                    .custom_formatter(|n, _| format!("{}%", (n * 100.0_f64).round() as i32))
-                    .custom_parser(|raw| {
-                        let t = raw.trim().trim_end_matches('%').trim();
-                        let v = t.parse::<f64>().ok()?;
-                        Some(if v > 10.0_f64 { v / 100.0_f64 } else { v })
-                    }),
-                );
+                let resp = ui
+                    .scope(|ui| {
+                        if dark_mode {
+                            let v = ui.visuals_mut();
+                            v.slider_trailing_fill = true;
+                            v.selection.bg_fill = p.panel.lerp_to_gamma(p.accent, 0.58_f32);
+                            v.widgets.inactive.bg_fill =
+                                p.border.lerp_to_gamma(p.muted, 0.28_f32);
+                            v.widgets.hovered.bg_fill =
+                                p.border.lerp_to_gamma(p.accent, 0.35_f32);
+                            v.widgets.active.bg_fill = p.accent;
+                        }
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.draft_scale,
+                                theme::MIN_ZOOM..=theme::MAX_ZOOM,
+                            )
+                            .step_by(0.05_f64)
+                            .clamping(egui::SliderClamping::Always)
+                            .update_while_editing(false)
+                            .custom_formatter(|n, _| format!("{}%", (n * 100.0_f64).round() as i32))
+                            .custom_parser(|raw| {
+                                let t = raw.trim().trim_end_matches('%').trim();
+                                let v = t.parse::<f64>().ok()?;
+                                Some(if v > 10.0_f64 { v / 100.0_f64 } else { v })
+                            }),
+                        )
+                    })
+                    .inner;
                 let at_default = (self.draft_scale - 1.0_f32).abs() < 0.005_f32
                     && (app.layout.scale - 1.0_f32).abs() < 0.005_f32;
                 let reset_btn = egui::Button::new(

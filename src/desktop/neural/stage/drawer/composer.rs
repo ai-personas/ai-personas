@@ -151,8 +151,8 @@ fn paint_paused_queue_notice(
     let dark = palette_is_dark(p);
     let fill = p
         .canvas
-        .lerp_to_gamma(CORAL, if dark { 0.075_f32 } else { 0.045_f32 });
-    let ink = p.ink_on(CORAL, fill);
+        .lerp_to_gamma(p.amber, if dark { 0.085_f32 } else { 0.055_f32 });
+    let ink = p.ink_on(p.amber, fill);
     ui.add_space(4.0_f32);
     let frame_resp = egui::Frame::new()
         .fill(fill)
@@ -203,14 +203,14 @@ fn paint_paused_queue_notice(
 }
 
 /// Presence dot tone `(color, live_halo, hollow_asleep)`:
-/// emerald = live (`Thinking`/`Acting`/`Ready`), warm brass = waiting (`Waiting`/`Invited`),
-/// coral = paused/held/uncertain (`Paused`/`Canceled`/`Uncertain`), muted = asleep/inactive.
+/// emerald = live (`Thinking`/`Acting`/`Ready`), warm amber = waiting/paused (`Waiting`/`Invited`/`Paused`),
+/// coral = canceled/uncertain (`Canceled`/`Uncertain`), muted = asleep/inactive.
 pub(super) fn presence_dot_style(state: NowState, p: theme::Palette) -> (Color32, bool, bool) {
     match state {
         NowState::Thinking | NowState::Acting => (p.green, true, false),
         NowState::Ready => (p.green, false, false),
-        NowState::Waiting | NowState::Invited => (p.amber, false, false),
-        NowState::Paused | NowState::Canceled | NowState::Uncertain => (p.coral, false, false),
+        NowState::Waiting | NowState::Invited | NowState::Paused => (p.amber, false, false),
+        NowState::Canceled | NowState::Uncertain => (p.coral, false, false),
         NowState::Stopped
         | NowState::Idle
         | NowState::Declined
@@ -1000,24 +1000,18 @@ pub(super) fn direct_inline_composer(
                 actions,
             );
         } else if matches!(persona_state, NowState::Paused | NowState::Canceled) {
-            let persona_scope = format!("persona:{persona_id}");
-            let work_scope = format!("work:{work_id}");
-            let resume_scope = if view
-                .model
-                .need(&persona_scope)
-                .is_some_and(|n| n.kind == super::super::model::NeedKind::Paused)
-            {
-                persona_scope
-            } else if view
-                .model
-                .need(&work_scope)
-                .is_some_and(|n| n.kind == super::super::model::NeedKind::Paused)
-            {
-                work_scope
+            let p = theme::palette(ui);
+            ui.add_space(3.0_f32);
+            let note = if persona_state == NowState::Canceled {
+                "Messages queue while canceled"
             } else {
-                "global".to_owned()
+                "Messages queue while paused"
             };
-            paint_paused_queue_notice(ui, resume_scope, !view.busy, actions);
+            ui.add(
+                egui::Label::new(RichText::new(note).size(10.5_f32).color(p.muted))
+                    .truncate()
+                    .selectable(false),
+            );
         }
     });
 }

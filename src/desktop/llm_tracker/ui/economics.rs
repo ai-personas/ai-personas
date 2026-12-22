@@ -6,17 +6,15 @@ use super::{
     fmt::{
         badge, billing_color, clip_str, colab_cu_balance_tone, colab_live_status_badge,
         colab_unprobed_status_badge, fmt_billed_usd, fmt_market_equiv_usd, fmt_raw_bytes_summary,
-        fmt_row_billed, fmt_tok_s, fmt_tokens_with_unknown, fmt_usd_compact_delta, frameless_link,
-        legend_dot, plural, responsive_grid_4, responsive_two_col, responsive_two_col_mut,
-        show_instrument_card, show_section_card,
+        fmt_row_billed, fmt_tok_s, fmt_tokens_with_unknown, fmt_usd_compact_delta,
+        format_colab_accelerator_headline, format_colab_memory_spec, frameless_link, legend_dot,
+        normalize_colab_hw_label, plural, responsive_grid_4, responsive_two_col,
+        responsive_two_col_mut, show_instrument_card, show_section_card,
     },
     fmt_duration_ms, fmt_int, fmt_usd, fmt_usd_rate, fmt_usd_short,
 };
 use super::super::{
-    hardware::{
-        format_remote_accelerator, format_remote_memory, remote_hardware_tier_badge,
-        LocalHardwareProfile, RemoteAcceleratorKind,
-    },
+    hardware::{remote_hardware_tier_badge, LocalHardwareProfile, RemoteAcceleratorKind},
     pricing::{
         now_unix, BillingMode, CloudCreditSource, CloudDeployedInstance, CreditBurnAllocation,
         CreditKind, DeployedInstanceUsage, RateCard, BENCHMARK_RATE_PRESETS,
@@ -1224,7 +1222,8 @@ fn show_econ_overview_pillar(
                                     }
                                 }
                                 for hw_lbl in &acct.colab_accelerators {
-                                    badge(ui, hw_lbl, p.teal, p);
+                                    let clean_hw = normalize_colab_hw_label(hw_lbl);
+                                    badge(ui, &clean_hw, p.teal, p);
                                 }
                                 if ui.small_button("View Colab Runtimes →").clicked() {
                                     ctrl.econ_tab = EconomicsSubTab::CloudCredits;
@@ -1350,175 +1349,229 @@ fn show_econ_overview_pillar(
     // Section B: Actual Self-Hosted Infrastructure Summary (Cloud Deployments + Local Hardware)
     let cs = &r.cloud_summary;
     let ls = &r.local_summary;
+    let avail = ui.available_width();
+    let two_col = avail >= 720.0;
+    let avail_bucket = (avail / 16.0).round() as i32;
+    let infra_row_h_id = egui::Id::new(("econ-overview-infra-row-h", avail_bucket));
+    let stored_infra_h = if two_col {
+        ui.ctx()
+            .data(|d| d.get_temp::<f32>(infra_row_h_id))
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let infra_min_h = if two_col { stored_infra_h } else { 0.0 };
 
-    responsive_two_col_mut(
+    let (left_h, right_h) = responsive_two_col_mut(
         ui,
         ctrl,
         720.0,
         |ui, ctrl| {
             // Left card: Cloud Credits & Deployed LLM Instances (ACTUAL ONLY)
             show_section_card(ui, p, Some(p.blue), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(design::semibold("Cloud Credits & Deployed LLMs", 15.0_f32).color(p.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if frameless_link(ui, "Manage Cloud & Credits →", p.blue, p) {
-                            ctrl.econ_tab = EconomicsSubTab::CloudCredits;
-                        }
+                if infra_min_h > 0.0 {
+                    ui.set_min_height(infra_min_h);
+                }
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            design::semibold("Cloud Credits & Deployed LLMs", 15.0_f32)
+                                .color(p.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if frameless_link(ui, "Manage Cloud & Credits →", p.blue, p) {
+                                ctrl.econ_tab = EconomicsSubTab::CloudCredits;
+                            }
+                        });
                     });
-                });
-                ui.add_space(6.0);
-                if cs.allocations.is_empty()
-                    && cs.instances.is_empty()
-                    && r.colab_summary.calls == 0
-                    && r.colab_summary.live_balance_cu.is_none()
-                {
-                    ui.label(
-                        RichText::new(
-                            "No cloud credit accounts, Colab runtimes, or deployed LLM instances registered yet.",
-                        )
-                        .size(11.0)
-                        .color(p.muted),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "Connect Google Colab CLI (GPU/TPU) or register GCP / AWS / RunPod / Lambda credits and deployed GPU instances to track exact CU/credit burn, token volume, and hypothetical API value.",
-                        )
-                        .size(11.0)
-                        .color(p.muted),
-                    );
-                } else {
-                    if r.colab_summary.calls > 0 || r.colab_summary.live_balance_cu.is_some() {
-                        let colab = &r.colab_summary;
-                        let bal_str = colab
-                            .live_balance_cu
-                            .map(|b| format!("{b:.1} CU left"))
-                            .unwrap_or_else(|| "balance —".to_owned());
-                        mono_label(
-                            ui,
-                            format!(
-                                "Google Colab CLI: {} {} · {} tok ({} {}) · ~{:.2} CU · {bal_str}",
-                                colab.runtimes.len(),
-                                plural(colab.runtimes.len() as u64, "runtime", "runtimes"),
-                                compact_tokens(colab.total_tokens),
-                                fmt_int(colab.calls),
-                                plural(colab.calls, "call", "calls"),
-                                colab.estimated_cu_burned,
-                            ),
-                            p.ink_on(p.blue, p.panel),
+                    ui.add_space(6.0);
+                    if cs.allocations.is_empty()
+                        && cs.instances.is_empty()
+                        && r.colab_summary.calls == 0
+                        && r.colab_summary.live_balance_cu.is_none()
+                    {
+                        ui.label(
+                            RichText::new(
+                                "No cloud credit accounts, Colab runtimes, or deployed LLM instances registered yet.",
+                            )
+                            .size(11.0)
+                            .color(p.muted),
                         );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Connect Google Colab CLI (GPU/TPU) or register GCP / AWS / RunPod / Lambda credits and deployed GPU instances to track exact CU/credit burn, token volume, and hypothetical API value.",
+                            )
+                            .size(11.0)
+                            .color(p.muted),
+                        );
+                    } else {
+                        if r.colab_summary.calls > 0 || r.colab_summary.live_balance_cu.is_some() {
+                            let colab = &r.colab_summary;
+                            let bal_str = colab
+                                .live_balance_cu
+                                .map(|b| format!("{b:.1} CU left"))
+                                .unwrap_or_else(|| "balance —".to_owned());
+                            mono_label(
+                                ui,
+                                format!(
+                                    "Google Colab CLI: {} {} · {} tok ({} {}) · ~{:.2} CU · {bal_str}",
+                                    colab.runtimes.len(),
+                                    plural(colab.runtimes.len() as u64, "runtime", "runtimes"),
+                                    compact_tokens(colab.total_tokens),
+                                    fmt_int(colab.calls),
+                                    plural(colab.calls, "call", "calls"),
+                                    colab.estimated_cu_burned,
+                                ),
+                                p.ink_on(p.blue, p.panel),
+                            );
+                        }
+                        if !cs.allocations.is_empty() || !cs.instances.is_empty() {
+                            mono_label(
+                                ui,
+                                format!(
+                                    "Credits: {} used · {} left (pool {})",
+                                    fmt_usd(cs.total_credits_used_usd),
+                                    fmt_usd(cs.total_credits_remaining_usd),
+                                    fmt_usd(cs.total_credit_pool_usd)
+                                ),
+                                p.ink_on(p.green, p.panel),
+                            );
+                            mono_label(
+                                ui,
+                                format!(
+                                    "Deployed instances: {} · Actual traffic: {} tok ({} {})",
+                                    cs.instances.len(),
+                                    compact_tokens(cs.total_deployed_tokens),
+                                    fmt_int(cs.total_deployed_calls),
+                                    plural(cs.total_deployed_calls, "call", "calls"),
+                                ),
+                                p.text,
+                            );
+                            mono_label(
+                                ui,
+                                format!(
+                                    "Instance cost: {} (net cash {}) · Hypothetical API: ~{}",
+                                    fmt_usd(cs.total_instance_cost_usd),
+                                    fmt_usd(cs.total_net_cash_usd),
+                                    fmt_usd(cs.total_deployed_api_equiv_usd)
+                                ),
+                                p.ink_on(p.accent, p.panel),
+                            );
+                        } else {
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(
+                                    "No manual cloud credit accounts or deployed GPU instances registered.",
+                                )
+                                .size(11.0)
+                                .color(p.muted),
+                            );
+                        }
                     }
-                    if !cs.allocations.is_empty() || !cs.instances.is_empty() {
-                        mono_label(
-                            ui,
-                            format!(
-                                "Credits: {} used · {} left (pool {})",
-                                fmt_usd(cs.total_credits_used_usd),
-                                fmt_usd(cs.total_credits_remaining_usd),
-                                fmt_usd(cs.total_credit_pool_usd)
-                            ),
-                            p.ink_on(p.green, p.panel),
+                })
+                .response
+                .rect
+                .height()
+            })
+            .inner
+        },
+        |ui, ctrl| {
+            // Right card: Local Machine Hardware & Actual Local Usage (ACTUAL ONLY)
+            show_section_card(ui, p, Some(p.teal), |ui| {
+                if infra_min_h > 0.0 {
+                    ui.set_min_height(infra_min_h);
+                }
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            design::semibold("Local Hardware Usage", 15.0_f32).color(p.text),
                         );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if frameless_link(ui, "Inspect Local Hardware →", p.teal, p) {
+                                ctrl.econ_tab = EconomicsSubTab::LocalRig;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let hw = &ctrl.local_hw;
+                    let label_has_ram = hw
+                        .recommended_rig_label
+                        .to_ascii_uppercase()
+                        .contains("GB RAM")
+                        || hw
+                            .recommended_rig_label
+                            .split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|tok| tok.eq_ignore_ascii_case("RAM"));
+                    let rig_summary = if label_has_ram || hw.ram_total_gb <= 0.0 {
+                        format!(
+                            "{} · {:.0}W ({}/hr)",
+                            hw.recommended_rig_label,
+                            ctrl.config.local_hosting.load_watts,
+                            fmt_usd_rate(ctrl.config.local_hosting.hourly_power_usd())
+                        )
+                    } else {
+                        format!(
+                            "{} · {:.1} GB RAM · {:.0}W ({}/hr)",
+                            hw.recommended_rig_label,
+                            hw.ram_total_gb,
+                            ctrl.config.local_hosting.load_watts,
+                            fmt_usd_rate(ctrl.config.local_hosting.hourly_power_usd())
+                        )
+                    };
+                    ui.label(
+                        RichText::new(rig_summary)
+                            .size(11.0)
+                            .color(p.ink_on(p.teal, p.panel)),
+                    );
+                    ui.add_space(3.0);
+                    if ls.calls == 0 {
+                        mono_label(ui, "Idle in scope · 0 calls · 0 tok", p.muted);
+                    } else {
+                        let speed_suffix =
+                            fmt_tok_s(ls.avg_measured_decode_tok_s, ls.effective_output_tok_s)
+                                .map(|s| format!(" · {s}"))
+                                .unwrap_or_default();
                         mono_label(
                             ui,
                             format!(
-                                "Deployed instances: {} · Actual traffic: {} tok ({} {})",
-                                cs.instances.len(),
-                                compact_tokens(cs.total_deployed_tokens),
-                                fmt_int(cs.total_deployed_calls),
-                                plural(cs.total_deployed_calls, "call", "calls"),
+                                "Actual local usage: {} tok ({} {}) · {:.2}h{speed_suffix}",
+                                compact_tokens(ls.total_tokens),
+                                fmt_int(ls.calls),
+                                plural(ls.calls, "call", "calls"),
+                                ls.billed_hours
                             ),
                             p.text,
                         );
                         mono_label(
                             ui,
                             format!(
-                                "Instance cost: {} (net cash {}) · Hypothetical API: ~{}",
-                                fmt_usd(cs.total_instance_cost_usd),
-                                fmt_usd(cs.total_net_cash_usd),
-                                fmt_usd(cs.total_deployed_api_equiv_usd)
+                                "Electricity: {} · Hypothetical API: ~{} (saved {})",
+                                fmt_usd(ls.actual_power_usd),
+                                fmt_usd(ls.hypothetical_api_usd),
+                                fmt_usd(ls.savings_vs_api_usd)
                             ),
-                            p.ink_on(p.accent, p.panel),
+                            p.ink_on(p.green, p.panel),
                         );
                     }
-                }
-            });
-        },
-        |ui, ctrl| {
-            let hw = &ctrl.local_hw;
-            // Right card: Local Machine Hardware & Actual Local Usage (ACTUAL ONLY)
-            show_section_card(ui, p, Some(p.teal), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(design::semibold("Local Hardware Usage", 15.0_f32).color(p.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if frameless_link(ui, "Inspect Local Hardware →", p.teal, p) {
-                            ctrl.econ_tab = EconomicsSubTab::LocalRig;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                let label_has_ram = hw
-                    .recommended_rig_label
-                    .to_ascii_uppercase()
-                    .contains("GB RAM")
-                    || hw
-                        .recommended_rig_label
-                        .split(|c: char| !c.is_ascii_alphanumeric())
-                        .any(|tok| tok.eq_ignore_ascii_case("RAM"));
-                let rig_summary = if label_has_ram || hw.ram_total_gb <= 0.0 {
-                    format!(
-                        "{} · {:.0}W ({}/hr)",
-                        hw.recommended_rig_label,
-                        ctrl.config.local_hosting.load_watts,
-                        fmt_usd_rate(ctrl.config.local_hosting.hourly_power_usd())
-                    )
-                } else {
-                    format!(
-                        "{} · {:.1} GB RAM · {:.0}W ({}/hr)",
-                        hw.recommended_rig_label,
-                        hw.ram_total_gb,
-                        ctrl.config.local_hosting.load_watts,
-                        fmt_usd_rate(ctrl.config.local_hosting.hourly_power_usd())
-                    )
-                };
-                ui.label(
-                    RichText::new(rig_summary)
-                        .size(11.0)
-                        .color(p.ink_on(p.teal, p.panel)),
-                );
-                ui.add_space(3.0);
-                if ls.calls == 0 {
-                    mono_label(ui, "Idle in scope · 0 calls · 0 tok", p.muted);
-                } else {
-                    let speed_suffix =
-                        fmt_tok_s(ls.avg_measured_decode_tok_s, ls.effective_output_tok_s)
-                            .map(|s| format!(" · {s}"))
-                            .unwrap_or_default();
-                    mono_label(
-                        ui,
-                        format!(
-                            "Actual local usage: {} tok ({} {}) · {:.2}h{speed_suffix}",
-                            compact_tokens(ls.total_tokens),
-                            fmt_int(ls.calls),
-                            plural(ls.calls, "call", "calls"),
-                            ls.billed_hours
-                        ),
-                        p.text,
-                    );
-                    mono_label(
-                        ui,
-                        format!(
-                            "Electricity: {} · Hypothetical API: ~{} (saved {})",
-                            fmt_usd(ls.actual_power_usd),
-                            fmt_usd(ls.hypothetical_api_usd),
-                            fmt_usd(ls.savings_vs_api_usd)
-                        ),
-                        p.ink_on(p.green, p.panel),
-                    );
-                }
-            });
+                })
+                .response
+                .rect
+                .height()
+            })
+            .inner
         },
     );
+    if two_col {
+        let target_h = left_h.max(right_h).ceil();
+        if (target_h - stored_infra_h).abs() > 1.0 {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(infra_row_h_id, target_h));
+            ui.ctx().request_repaint();
+        }
+    }
 }
 
 // ── Pillar 2: Google Colab CLI Runtimes, Cloud Credit Accounts & Deployed Cloud LLM Instances ──
@@ -1865,10 +1918,19 @@ fn show_econ_colab_section(
                     RemoteAcceleratorKind::GoogleTpu => p.purple,
                     RemoteAcceleratorKind::CloudCpu => p.teal,
                 };
-                let accel_headline =
-                    format_remote_accelerator(kind, &rt.accelerator, rt.high_mem, rt.memory_gb);
+                let accel_headline = format_colab_accelerator_headline(
+                    kind,
+                    &rt.accelerator,
+                    rt.high_mem,
+                    rt.memory_gb,
+                );
                 let tier_badge = remote_hardware_tier_badge(kind, &rt.accelerator, rt.high_mem);
-                let mem_spec = format_remote_memory(kind, rt.memory_gb, rt.system_ram_gb);
+                let mem_spec = format_colab_memory_spec(
+                    kind,
+                    &rt.accelerator,
+                    rt.memory_gb,
+                    rt.system_ram_gb,
+                );
                 let rt_speed = fmt_tok_s(rt.avg_measured_decode_tok_s, rt.effective_output_tok_s);
                 let rt_cache = rt
                     .cache_hit_ratio()
@@ -2075,8 +2137,9 @@ fn show_econ_colab_section(
                                     "{} ({})\nAccelerator memory: {}\nReference burn rate: ~{:.2} CU/hr (~{}/hr @ {}/CU)",
                                     preset.label,
                                     kind.label(),
-                                    format_remote_memory(
+                                    format_colab_memory_spec(
                                         kind,
+                                        preset.code,
                                         (preset.memory_gb > 0.0).then_some(preset.memory_gb),
                                         Some(preset.system_ram_gb),
                                     ),

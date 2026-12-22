@@ -12,6 +12,10 @@ use super::super::{
 };
 use super::{
     clip_words,
+    dock::{
+        consume_hwheel_card_step, measure_edge_stepper_rail_w, paint_edge_stepper_rail,
+        sanitize_plain_single_line_preview, solve_whole_card_window, WholeCardWindowSpec,
+    },
     flow_dock::{
         command_output_preview_line, command_status_pill_spec, meaningful_output_preview,
         relay_badge_spec,
@@ -20,14 +24,13 @@ use super::{
     human_tool_verb, is_visual_delta, phosphor_caret_color,
     prose::{
         fit_docked_prose_job, inline_markdown_galley, inline_markdown_layout_job,
-        paint_cadence_wave_bars_only, paint_cached_streaming_prose, paint_micro_cadence_spark,
-        paint_top_scroll_fade, repair_midword_truncation, sanitize_live_voice_prose,
-        ProseBaseStyle,
+        paint_cadence_wave_bars_only, paint_micro_cadence_spark, paint_top_scroll_fade,
+        repair_midword_truncation, sanitize_live_voice_prose, ProseBaseStyle,
     },
-    resolve_work_status_chip, revision_headline_text, sanitize_single_line_preview,
-    scoped_revision_count, short_format_badge, strip_workspace_prefixes, theater_pill_btn,
-    throughput_summary, CardStripKind, DeltaBinStat, DeltaDensityCache, DockMode, DockOutput,
-    DockSize, FlowKindFilter, MindPhase, PersonaStreamTrace, StreamMonitorState, CORAL,
+    resolve_work_status_chip, revision_headline_text, scoped_revision_count, short_format_badge,
+    strip_workspace_prefixes, theater_pill_btn, throughput_summary, CardStripKind, DeltaBinStat,
+    DeltaDensityCache, DockMode, DockOutput, DockSize, FlowKindFilter, MindPhase,
+    PersonaStreamTrace, StreamMonitorState, CORAL,
 };
 use ai_personas::neural::live::LivePreviewKind;
 use crate::desktop::{
@@ -270,7 +273,8 @@ pub(super) fn show_mode_delta_sequence(
         .or_else(|| slice.get_display(0, newest_first).map(|(_, r)| r.id));
 
     if !in_central_panel {
-        // Virtualized Docked filmstrip (`260 × card_h`) — renders only ~4-6 visible cards per frame!
+        // Responsive whole-card Docked filmstrip — fits all <= 4 cards cleanly when >= 200px each,
+        // and uses non-overlapping edge stepper rails when overflowing so NO card is ever clipped.
         let avail_h = ui.available_height().max(1.0_f32);
         let density_h = if total_steps >= 2 && avail_h >= 122.0_f32 {
             11.0_f32
@@ -281,97 +285,27 @@ pub(super) fn show_mode_delta_sequence(
         let strip_avail_h = (avail_h - density_h - density_gap).max(1.0_f32);
         let rail_h = 15.0_f32;
         let rail_gap = 2.0_f32;
-        let card_h = (strip_avail_h - rail_h - rail_gap - 4.0_f32).max(0.0_f32);
+        let card_h = (strip_avail_h - rail_h - rail_gap - 2.0_f32).max(0.0_f32);
         let slot_h = (rail_h + rail_gap + card_h).min(strip_avail_h);
-        let card_w = 260.0_f32;
-        let gap = 8.0_f32;
-        let stride = card_w + gap;
-        let total_w = (total_steps as f32) * card_w
-            + (total_steps.saturating_sub(1) as f32) * gap;
-        let mut clicked_rev: Option<(u64, String)> = None;
-        let mut viewport_frac: Option<(f32, f32)> = None;
 
-        egui::ScrollArea::horizontal()
-            .id_salt((
-                "stage-delta-sequence-docked-hscroll",
-                state.persona_filter.as_deref(),
-                newest_first,
-            ))
-            .max_height(strip_avail_h)
-            .auto_shrink([false, false])
-            .show_viewport(ui, |ui, viewport| {
-                let (content_rect, _) =
-                    ui.allocate_exact_size(vec2(total_w.max(1.0_f32), slot_h), Sense::hover());
-
-                if let Some(scroll_rev) = state.pending_delta_scroll_rev.take() {
-                    if let Some(chrono_idx) = slice.position_chrono_by_id(scroll_rev) {
-                        let disp_idx = if newest_first {
-                            total_steps.saturating_sub(1).saturating_sub(chrono_idx)
-                        } else {
-                            chrono_idx
-                        };
-                        let sx = content_rect.left() + (disp_idx as f32) * stride;
-                        let srect = Rect::from_min_size(
-                            pos2(sx, content_rect.top()),
-                            vec2(card_w, slot_h),
-                        );
-                        ui.scroll_to_rect(srect.expand2(vec2(16.0_f32, 0.0_f32)), Some(Align::Center));
-                    }
-                }
-
-                if total_w.is_finite() && total_w > 1.0_f32 && viewport.is_finite() {
-                    let f0 = (viewport.min.x / total_w).clamp(0.0_f32, 1.0_f32);
-                    let f1 = (viewport.max.x / total_w).clamp(f0, 1.0_f32);
-                    viewport_frac = Some((f0, f1));
-                }
-
-                let vis_start = ((viewport.min.x / stride).floor().max(0.0_f32) as usize)
-                    .saturating_sub(1)
-                    .min(total_steps);
-                let vis_end = (((viewport.max.x / stride).ceil().max(0.0_f32) as usize)
-                    .saturating_add(2))
-                .max(vis_start)
-                .min(total_steps);
-
-                for disp_idx in vis_start..vis_end {
-                    let Some((step_no, rev)) = slice.get_display(disp_idx, newest_first) else {
-                        continue;
-                    };
-                    let is_selected = active_rev_id == Some(rev.id);
-                    let has_next = disp_idx.saturating_add(1) < total_steps;
-                    let slot_x = content_rect.left() + (disp_idx as f32) * stride;
-                    let slot_rect = Rect::from_min_size(
-                        pos2(slot_x, content_rect.top()),
-                        vec2(card_w, slot_h),
-                    );
-                    let mut slot_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .id_salt(("delta-seq-docked-slot", rev.id))
-                            .max_rect(slot_rect)
-                            .layout(egui::Layout::top_down(Align::Min)),
-                    );
-                    let clicked = paint_sequence_filmstrip_slot(
-                        &mut slot_ui,
-                        view,
-                        rev,
-                        step_no,
-                        total_steps,
-                        has_next,
-                        is_selected,
-                        card_w,
-                        rail_h,
-                        rail_gap,
-                        card_h,
-                        slot_h,
-                        delta_service,
-                        p,
-                        dark,
-                    );
-                    if clicked.0 || clicked.1 {
-                        clicked_rev = Some((rev.id, rev.persona_id.clone()));
-                    }
-                }
-            });
+        let (picked_strip, viewport_frac) = paint_delta_sequence_filmstrip(
+            ui,
+            false,
+            view,
+            state,
+            &slice,
+            active_rev_id,
+            newest_first,
+            rail_h,
+            rail_gap,
+            card_h,
+            slot_h,
+            delta_service,
+            p,
+            dark,
+        );
+        let mut clicked_rev: Option<(u64, String)> =
+            picked_strip.map(|(rev_id, pid, _)| (rev_id, pid));
 
         if density_h > 0.0_f32 {
             ui.add_space(density_gap);
@@ -407,113 +341,29 @@ pub(super) fn show_mode_delta_sequence(
         return;
     }
 
-    // Expanded (CentralPanel) mode: virtualized top ~148px horizontal filmstrip + density rail + bottom full interactive inspector
+    // Expanded (CentralPanel) mode: responsive whole-card top filmstrip + density rail + bottom full interactive inspector
     let total_avail_h = ui.available_height().max(320.0_f32);
     let rail_h = 14.0_f32;
     let rail_gap = 2.0_f32;
-    let strip_card_h = 122.0_f32;
+    let strip_card_h =
+        122.0_f32.min((total_avail_h * 0.44_f32 - rail_h - rail_gap).max(112.0_f32));
     let slot_h = rail_h + rail_gap + strip_card_h;
-    let strip_box_h = (slot_h + 10.0_f32).min(total_avail_h * 0.44_f32);
-    let strip_card_w = 256.0_f32;
-    let gap = 8.0_f32;
-    let stride = strip_card_w + gap;
-    let total_w = (total_steps as f32) * strip_card_w
-        + (total_steps.saturating_sub(1) as f32) * gap;
-    let mut selected_in_strip: Option<(u64, String, bool)> = None;
-    let mut viewport_frac: Option<(f32, f32)> = None;
 
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width().max(240.0_f32), strip_box_h),
-        egui::Layout::top_down(Align::Min),
-        |ui| {
-            ui.set_min_height(strip_box_h);
-            ui.set_max_height(strip_box_h);
-            egui::ScrollArea::horizontal()
-                .id_salt((
-                    "stage-delta-sequence-expanded-hscroll",
-                    state.persona_filter.as_deref(),
-                    newest_first,
-                ))
-                .auto_shrink([false, false])
-                .show_viewport(ui, |ui, viewport| {
-                    let (content_rect, _) =
-                        ui.allocate_exact_size(vec2(total_w.max(1.0_f32), slot_h), Sense::hover());
-
-                    if let Some(scroll_rev) = state.pending_delta_scroll_rev.take() {
-                        if let Some(chrono_idx) = slice.position_chrono_by_id(scroll_rev) {
-                            let disp_idx = if newest_first {
-                                total_steps.saturating_sub(1).saturating_sub(chrono_idx)
-                            } else {
-                                chrono_idx
-                            };
-                            let sx = content_rect.left() + (disp_idx as f32) * stride;
-                            let srect = Rect::from_min_size(
-                                pos2(sx, content_rect.top()),
-                                vec2(strip_card_w, slot_h),
-                            );
-                            ui.scroll_to_rect(
-                                srect.expand2(vec2(16.0_f32, 0.0_f32)),
-                                Some(Align::Center),
-                            );
-                        }
-                    }
-
-                    if total_w.is_finite() && total_w > 1.0_f32 && viewport.is_finite() {
-                        let f0 = (viewport.min.x / total_w).clamp(0.0_f32, 1.0_f32);
-                        let f1 = (viewport.max.x / total_w).clamp(f0, 1.0_f32);
-                        viewport_frac = Some((f0, f1));
-                    }
-
-                    let vis_start = ((viewport.min.x / stride).floor().max(0.0_f32) as usize)
-                        .saturating_sub(1)
-                        .min(total_steps);
-                    let vis_end = (((viewport.max.x / stride).ceil().max(0.0_f32) as usize)
-                        .saturating_add(2))
-                    .max(vis_start)
-                    .min(total_steps);
-
-                    for disp_idx in vis_start..vis_end {
-                        let Some((step_no, rev)) = slice.get_display(disp_idx, newest_first) else {
-                            continue;
-                        };
-                        let is_selected = active_rev_id == Some(rev.id);
-                        let has_next = disp_idx.saturating_add(1) < total_steps;
-                        let slot_x = content_rect.left() + (disp_idx as f32) * stride;
-                        let slot_rect = Rect::from_min_size(
-                            pos2(slot_x, content_rect.top()),
-                            vec2(strip_card_w, slot_h),
-                        );
-                        let mut slot_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .id_salt(("delta-seq-expanded-slot", rev.id))
-                                .max_rect(slot_rect)
-                                .layout(egui::Layout::top_down(Align::Min)),
-                        );
-                        let (clicked, dbl_clicked) = paint_sequence_filmstrip_slot(
-                            &mut slot_ui,
-                            view,
-                            rev,
-                            step_no,
-                            total_steps,
-                            has_next,
-                            is_selected,
-                            strip_card_w,
-                            rail_h,
-                            rail_gap,
-                            strip_card_h,
-                            slot_h,
-                            delta_service,
-                            p,
-                            dark,
-                        );
-                        if dbl_clicked {
-                            selected_in_strip = Some((rev.id, rev.persona_id.clone(), true));
-                        } else if clicked {
-                            selected_in_strip = Some((rev.id, rev.persona_id.clone(), false));
-                        }
-                    }
-                });
-        },
+    let (mut selected_in_strip, viewport_frac) = paint_delta_sequence_filmstrip(
+        ui,
+        true,
+        view,
+        state,
+        &slice,
+        active_rev_id,
+        newest_first,
+        rail_h,
+        rail_gap,
+        strip_card_h,
+        slot_h,
+        delta_service,
+        p,
+        dark,
     );
 
     if total_steps >= 2 {
@@ -684,6 +534,242 @@ pub(super) fn show_mode_delta_sequence(
         p,
         dark,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_delta_sequence_filmstrip(
+    ui: &mut Ui,
+    in_central_panel: bool,
+    view: &View,
+    state: &mut StreamMonitorState,
+    slice: &DeltaViewSlice<'_>,
+    active_rev_id: Option<u64>,
+    newest_first: bool,
+    rail_h: f32,
+    rail_gap: f32,
+    card_h: f32,
+    slot_h: f32,
+    delta_service: &mut DeltaService,
+    p: theme::Palette,
+    dark: bool,
+) -> (Option<(u64, String, bool)>, Option<(f32, f32)>) {
+    let total_steps = slice.len();
+    if total_steps == 0 {
+        return (None, None);
+    }
+    let avail_w = ui.available_width().max(180.0_f32);
+    let gap = 8.0_f32;
+    let edge_pad_x = 0.0_f32;
+    let stepper_gap = 6.0_f32;
+    let min_card_w = 200.0_f32;
+    let max_card_w = if total_steps == 1 {
+        340.0_f32
+    } else {
+        320.0_f32
+    };
+    let compact_rails = avail_w < 540.0_f32;
+    let left_btn_w = measure_edge_stepper_rail_w(ui, total_steps, true, compact_rails);
+    let right_btn_w = measure_edge_stepper_rail_w(ui, total_steps, false, compact_rails);
+    let left_rail_w = left_btn_w + stepper_gap;
+    let right_rail_w = right_btn_w + stepper_gap;
+
+    let win_id = egui::Id::new((
+        if in_central_panel {
+            "stage-delta-sequence-expanded-window-start"
+        } else {
+            "stage-delta-sequence-docked-window-start"
+        },
+        view.scope_work,
+        state.persona_filter.as_deref(),
+        newest_first,
+    ));
+    let saved_start = ui.ctx().data(|d| d.get_temp::<usize>(win_id).unwrap_or(0));
+
+    let solve = |desired_start: usize, anchor_to_end: bool| {
+        solve_whole_card_window(WholeCardWindowSpec {
+            total: total_steps,
+            avail_w,
+            desired_start,
+            anchor_to_end,
+            min_card_w,
+            max_card_w,
+            gap,
+            edge_pad_x,
+            left_rail_w,
+            right_rail_w,
+        })
+    };
+
+    let mut desired_start = saved_start;
+    let mut anchor_to_end = false;
+    let mut ensure_disp: Option<usize> = None;
+
+    if let Some(scroll_rev) = state.pending_delta_scroll_rev.take() {
+        if let Some(chrono_idx) = slice.position_chrono_by_id(scroll_rev) {
+            let disp_idx = if newest_first {
+                total_steps.saturating_sub(1).saturating_sub(chrono_idx)
+            } else {
+                chrono_idx
+            };
+            ensure_disp = Some(disp_idx);
+            let prov = solve(saved_start, false);
+            let in_view = disp_idx >= prov.start_idx
+                && disp_idx < prov.start_idx.saturating_add(prov.visible_count);
+            if !in_view {
+                if disp_idx.saturating_add(1) >= total_steps {
+                    anchor_to_end = true;
+                } else if disp_idx < prov.start_idx {
+                    desired_start = disp_idx;
+                } else {
+                    desired_start = disp_idx
+                        .saturating_add(1)
+                        .saturating_sub(prov.visible_count.max(1));
+                }
+            }
+        }
+    }
+
+    let mut win = solve(desired_start, anchor_to_end);
+    if let Some(disp_idx) = ensure_disp {
+        let vis_end = win.start_idx.saturating_add(win.visible_count);
+        if disp_idx >= vis_end {
+            win = solve(disp_idx, disp_idx.saturating_add(1) >= total_steps);
+        } else if disp_idx < win.start_idx {
+            win = solve(disp_idx, false);
+        }
+    }
+
+    let (ribbon_rect, _) = ui.allocate_exact_size(vec2(avail_w, slot_h), Sense::hover());
+    let card_top_y = ribbon_rect.top() + rail_h + rail_gap;
+    let cards_left = ribbon_rect.left() + edge_pad_x + win.left_rail_reserved;
+    let card_w = win.card_w;
+    let stride = card_w + gap;
+
+    let mut next_start: Option<usize> =
+        (win.start_idx != saved_start).then_some(win.start_idx);
+    let mut picked: Option<(u64, String, bool)> = None;
+
+    if win.hidden_left > 0 {
+        let left_rect = Rect::from_min_size(
+            pos2(ribbon_rect.left() + edge_pad_x, card_top_y),
+            vec2(left_btn_w, card_h),
+        );
+        if paint_edge_stepper_rail(
+            ui,
+            left_rect,
+            true,
+            win.hidden_left,
+            compact_rails,
+            p.amber,
+            win_id.with("left-rail"),
+            &format!(
+                "Show {} changes ({} hidden on left)",
+                if newest_first { "newer" } else { "earlier" },
+                win.hidden_left
+            ),
+            p,
+            dark,
+        ) {
+            next_start = Some(win.start_idx.saturating_sub(win.visible_count.max(1)));
+        }
+    }
+
+    for slot_i in 0..win.visible_count {
+        let disp_idx = win.start_idx.saturating_add(slot_i);
+        let Some((step_no, rev)) = slice.get_display(disp_idx, newest_first) else {
+            continue;
+        };
+        let is_selected = active_rev_id == Some(rev.id);
+        let has_next = slot_i.saturating_add(1) < win.visible_count
+            && disp_idx.saturating_add(1) < total_steps;
+        let slot_x = cards_left + (slot_i as f32) * stride;
+        let slot_rect = Rect::from_min_size(pos2(slot_x, ribbon_rect.top()), vec2(card_w, slot_h));
+        let mut slot_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt((
+                    if in_central_panel {
+                        "delta-seq-expanded-slot"
+                    } else {
+                        "delta-seq-docked-slot"
+                    },
+                    rev.id,
+                ))
+                .max_rect(slot_rect)
+                .layout(egui::Layout::top_down(Align::Min)),
+        );
+        let (clicked, dbl_clicked) = paint_sequence_filmstrip_slot(
+            &mut slot_ui,
+            view,
+            rev,
+            step_no,
+            total_steps,
+            has_next,
+            is_selected,
+            card_w,
+            rail_h,
+            rail_gap,
+            card_h,
+            slot_h,
+            delta_service,
+            p,
+            dark,
+        );
+        if dbl_clicked {
+            picked = Some((rev.id, rev.persona_id.clone(), true));
+        } else if clicked {
+            picked = Some((rev.id, rev.persona_id.clone(), false));
+        }
+    }
+
+    if win.hidden_right > 0 {
+        let right_rect = Rect::from_min_size(
+            pos2(ribbon_rect.right() - edge_pad_x - right_btn_w, card_top_y),
+            vec2(right_btn_w, card_h),
+        );
+        if paint_edge_stepper_rail(
+            ui,
+            right_rect,
+            false,
+            win.hidden_right,
+            compact_rails,
+            p.amber,
+            win_id.with("right-rail"),
+            &format!(
+                "Show {} changes ({} more on right)",
+                if newest_first { "older" } else { "later" },
+                win.hidden_right
+            ),
+            p,
+            dark,
+        ) {
+            next_start = Some(win.start_idx.saturating_add(win.visible_count.max(1)));
+        }
+    }
+
+    let wheel_step = consume_hwheel_card_step(
+        ui,
+        ribbon_rect,
+        win_id.with("wheel"),
+        win.hidden_left > 0,
+        win.hidden_right > 0,
+    );
+    if wheel_step > 0 {
+        next_start = Some(win.start_idx.saturating_add(wheel_step as usize));
+    } else if wheel_step < 0 {
+        next_start = Some(win.start_idx.saturating_sub(wheel_step.unsigned_abs()));
+    }
+
+    if let Some(ns) = next_start {
+        ui.ctx().data_mut(|d| d.insert_temp(win_id, ns));
+        if ns != win.start_idx {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    let f0 = (win.start_idx as f32 / total_steps as f32).clamp(0.0_f32, 1.0_f32);
+    let f1 = ((win.start_idx.saturating_add(win.visible_count)) as f32 / total_steps as f32)
+        .clamp(f0, 1.0_f32);
+    (picked, Some((f0, f1)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1002,7 +1088,8 @@ pub(super) fn paint_mind_card_with_delta(
         !shared_pause_reason.is_some_and(|shared| shared.eq_ignore_ascii_case(r))
     });
     let pause_banner_line: Option<String> = unique_pause_reason.and_then(|reason| {
-        let cleaned = sanitize_single_line_preview(&strip_workspace_prefixes(reason, view.root));
+        let cleaned =
+            sanitize_plain_single_line_preview(&strip_workspace_prefixes(reason, view.root));
         (!cleaned.is_empty()).then(|| format!("Paused · {cleaned}"))
     });
     let single_line_chars = ((inner_w - 16.0_f32) / 5.8_f32).floor().max(24.0_f32) as usize;
@@ -1153,35 +1240,13 @@ pub(super) fn paint_mind_card_with_delta(
                                     Vec::new()
                                 };
 
-                                // Unified right-side reservation across all sibling cards so longer names
-                                // like `Veritas` NEVER drop their rate into an asymmetric stepper!
-                                let r_gap = 4.5_f32;
-                                let circumplex_reserve =
-                                    if person.vad.is_some() { 20.0_f32 + r_gap } else { 0.0_f32 };
-                                let time_exact_w = time_str.as_ref().map_or(0.0_f32, |(s, _)| {
-                                    measure_mono_text_w(ui, s, 9.5_f32) + 2.0_f32
-                                });
-                                let tp_exact_w = tp.as_ref().map_or(0.0_f32, |s| {
-                                    measure_mono_text_w(ui, s, 9.2_f32) + 9.0_f32
-                                });
-                                let resting_min_w = resting_candidates
-                                    .last()
-                                    .map_or(0.0_f32, |s| measure_mono_text_w(ui, s, 9.2_f32) + 8.0_f32);
-                                let essential_right_w = circumplex_reserve
-                                    + if time_exact_w > 0.0_f32 {
-                                        time_exact_w + r_gap
-                                    } else {
-                                        0.0_f32
-                                    }
-                                    + if tp_exact_w > 0.0_f32 {
-                                        tp_exact_w + r_gap
-                                    } else if resting_min_w > 0.0_f32 && inner_w >= 210.0_f32 {
-                                        resting_min_w + r_gap
-                                    } else {
-                                        0.0_f32
-                                    };
-
+                                let is_unborn = person.epoch == 0;
                                 let status_pill_w = measure_status_pill_w(ui, mind_status);
+                                let e0_badge_w = if is_unborn {
+                                    measure_e0_badge_w(ui) + hdr_gap
+                                } else {
+                                    0.0_f32
+                                };
                                 let rej_chip_w = if has_rejection_streak {
                                     measure_mini_rejection_chip_width(
                                         ui,
@@ -1193,9 +1258,78 @@ pub(super) fn paint_mind_card_with_delta(
                                 let left_fixed = sigil_sz
                                     + hdr_gap
                                     + status_pill_w
+                                    + e0_badge_w
                                     + rej_chip_w
                                     + hdr_gap
-                                    + 4.0_f32;
+                                    + hdr_gap
+                                    + 1.0_f32;
+                                let full_name_w = WidgetText::from(
+                                    design::semibold(&person.label, 12.6_f32),
+                                )
+                                .into_galley(
+                                    ui,
+                                    Some(TextWrapMode::Extend),
+                                    f32::INFINITY,
+                                    TextStyle::Body,
+                                )
+                                .size()
+                                .x
+                                .ceil();
+
+                                let r_gap = 4.5_f32;
+                                let circumplex_reserve =
+                                    if person.vad.is_some() { 20.0_f32 + r_gap } else { 0.0_f32 };
+                                let time_exact_w = time_str.as_ref().map_or(0.0_f32, |(s, _)| {
+                                    measure_mono_text_w(ui, s, 9.5_f32) + 2.0_f32
+                                });
+                                let time_reserve = time_exact_w;
+                                let tp_exact_w = tp.as_ref().map_or(0.0_f32, |s| {
+                                    let rt = if live_bps > 0.0_f32 {
+                                        design::mono_bold(s, 9.5_f32)
+                                    } else {
+                                        RichText::new(s).monospace().size(9.5_f32)
+                                    };
+                                    WidgetText::from(rt)
+                                        .into_galley(
+                                            ui,
+                                            Some(TextWrapMode::Extend),
+                                            f32::INFINITY,
+                                            TextStyle::Small,
+                                        )
+                                        .size()
+                                        .x
+                                        .ceil()
+                                        + 8.0_f32
+                                });
+                                let resting_min_w = resting_candidates
+                                    .last()
+                                    .map_or(0.0_f32, |s| measure_mono_text_w(ui, s, 9.2_f32) + 8.0_f32);
+
+                                // Only reserve optional throughput/resting width when the full
+                                // protagonist name (`Kestrel`, `Veritas`) fits completely untruncated
+                                // alongside the circumplex + timer — never truncate names for a chip
+                                // that Priority 3 would drop anyway.
+                                let rem_for_optional = inner_w
+                                    - left_fixed
+                                    - time_reserve
+                                    - circumplex_reserve
+                                    - full_name_w;
+                                let essential_right_w = circumplex_reserve
+                                    + time_reserve
+                                    + if tp_exact_w > 0.0_f32
+                                        && rem_for_optional >= tp_exact_w + r_gap
+                                    {
+                                        tp_exact_w + r_gap
+                                    } else if tp_exact_w == 0.0_f32
+                                        && resting_min_w > 0.0_f32
+                                        && inner_w >= 210.0_f32
+                                        && rem_for_optional >= resting_min_w + r_gap
+                                    {
+                                        resting_min_w + r_gap
+                                    } else {
+                                        0.0_f32
+                                    };
+
                                 let name_floor = if compact_card { 42.0_f32 } else { 52.0_f32 };
                                 let max_name_w = (inner_w - left_fixed - essential_right_w)
                                     .max(name_floor)
@@ -1233,6 +1367,9 @@ pub(super) fn paint_mind_card_with_delta(
                                     p,
                                     dark,
                                 );
+                                if is_unborn {
+                                    paint_e0_badge(ui, p, dark);
+                                }
                                 if has_rejection_streak {
                                     rej_chip_rect = Some(paint_mini_rejection_chip(
                                         ui,
@@ -1527,7 +1664,7 @@ pub(super) fn paint_mind_card_with_delta(
                         if let Some(reason) = rejection_reason {
                             let rej_fill = widgets::dual_wash(p, dark, CORAL);
                             let rej_ink = p.ink_on(CORAL, rej_fill);
-                            let cleaned_reason = sanitize_single_line_preview(
+                            let cleaned_reason = sanitize_plain_single_line_preview(
                                 &strip_workspace_prefixes(reason, view.root),
                             );
                             let line =
@@ -1787,13 +1924,15 @@ pub(super) fn paint_mind_card_with_delta(
                                             if !person.top_drives.is_empty() {
                                                 paint_top_shift_drives(ui, person, hue, p, dark);
                                             } else if person.epoch == 0 {
+                                                let unborn_footer = if is_live {
+                                                    "Forging M0 compass…"
+                                                } else {
+                                                    "E0 · Unborn seed · lazy-on-invite"
+                                                };
                                                 ui.add(
                                                     egui::Label::new(
-                                                        design::italic(
-                                                            "Forging M0 compass…",
-                                                            10.0_f32,
-                                                        )
-                                                        .color(p.muted),
+                                                        design::italic(unborn_footer, 10.0_f32)
+                                                            .color(p.muted),
                                                     )
                                                     .truncate()
                                                     .selectable(false),
@@ -1920,13 +2059,30 @@ impl MindStatusKind {
     fn from_persona(person: &PersonaNow) -> Self {
         match person.state {
             NowState::Acting => {
-                if is_stepping_in(person) {
+                if person
+                    .live_reply
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    Self::Composing
+                } else if is_stepping_in(person) {
                     Self::SteppingIn
                 } else {
                     Self::Acting
                 }
             }
             NowState::Thinking => {
+                let has_reply = person
+                    .live_reply
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || matches!(
+                        person.active_phase_detail.as_deref(),
+                        Some("Streaming response" | "Composing")
+                    );
+                if has_reply {
+                    return Self::Composing;
+                }
                 if is_stepping_in(person) {
                     return Self::SteppingIn;
                 }
@@ -1941,18 +2097,8 @@ impl MindStatusKind {
                         let t = d.trim_start();
                         t.starts_with("Tools: peer.") || t.starts_with("Tool: peer.")
                     });
-                let has_reply = person
-                    .live_reply
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-                    || matches!(
-                        person.active_phase_detail.as_deref(),
-                        Some("Streaming response" | "Composing")
-                    );
                 if person.call_stage == "tool" || person.tool.is_some() {
                     Self::Acting
-                } else if has_reply {
-                    Self::Composing
                 } else if has_peer {
                     Self::ToPeer
                 } else {
@@ -2024,6 +2170,47 @@ fn measure_status_pill_w(ui: &Ui, status: MindStatusKind) -> f32 {
         + 10.0_f32
 }
 
+fn measure_e0_badge_w(ui: &Ui) -> f32 {
+    WidgetText::from(design::mono_bold("E0", 9.2_f32))
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Small,
+        )
+        .size()
+        .x
+        .ceil()
+        + 9.0_f32
+}
+
+fn paint_e0_badge(ui: &mut Ui, p: theme::Palette, dark: bool) {
+    let fill = widgets::dual_wash(p, dark, p.amber);
+    let ink = p.ink_on(p.amber, fill);
+    let stroke_col = if dark {
+        ink.gamma_multiply(0.38_f32)
+    } else {
+        p.border_for(p.amber)
+    };
+    let g = WidgetText::from(design::mono_bold("E0", 9.2_f32).color(ink))
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let sz = g.size();
+    let (r, resp) = ui.allocate_exact_size(vec2(sz.x.ceil() + 9.0_f32, 15.5_f32), Sense::hover());
+    ui.painter().rect(
+        r,
+        CornerRadius::same(5),
+        fill,
+        Stroke::new(0.75_f32, stroke_col),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(r.center().x - sz.x * 0.5_f32, r.center().y - sz.y * 0.5_f32),
+        g,
+        ink,
+    );
+    resp.on_hover_text("Unborn seed (Epoch 0) — compass activates lazily on first invite");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_status_pill(
     ui: &mut Ui,
@@ -2042,6 +2229,11 @@ fn paint_status_pill(
         widgets::dual_wash(p, dark, tone)
     };
     let ink = p.ink_on(tone, fill);
+    let stroke_col = if dark {
+        ink.gamma_multiply(0.38_f32)
+    } else {
+        p.border_for(tone)
+    };
     let g = WidgetText::from(design::semibold(status.label(), 9.5_f32).color(ink))
         .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
     let sz = g.size();
@@ -2050,7 +2242,7 @@ fn paint_status_pill(
         r,
         CornerRadius::same(7),
         fill,
-        Stroke::new(0.75_f32, ink.gamma_multiply(0.38_f32)),
+        Stroke::new(0.75_f32, stroke_col),
         StrokeKind::Inside,
     );
     ui.painter().galley(
@@ -2253,12 +2445,12 @@ fn paint_compact_vad_bars(
     });
 }
 
-enum LiveChannelKind {
-    /// Inner Thinking: translucent amethyst wash + breathing amethyst spine + editorial serif italic (`13.8pt`).
-    Thinking { eyebrow: String },
+enum LiveChannelKind<'a> {
+    /// Inner Thinking: translucent amethyst wash + breathing amethyst spine + editorial serif italic (`13.8pt` full, `11.8pt` dual-channel compressed).
+    Thinking { eyebrow: &'a str, compressed: bool },
     /// Outward Speech / Peer Dialogue: crisp upright Inter (`12.2pt`) on warm ivory/panel + directional pill.
     Speech {
-        recipient_label: String,
+        recipient_label: &'a str,
         recipient_tone: Color32,
         truncated_tail: bool,
     },
@@ -2320,7 +2512,7 @@ fn paint_dual_channel_live_well(
 
     let peer_target_badge = |fallback_lbl: &str| -> (String, Color32) {
         if stepping_in {
-            return ("Stepping in".to_owned(), p.amber);
+            return ("Invitation".to_owned(), p.amber);
         }
         match person
             .live_peer_target
@@ -2370,7 +2562,7 @@ fn paint_dual_channel_live_well(
                     .as_deref()
                     .is_some_and(|h| h.to_ascii_lowercase().contains("invitation"));
                 let (lbl, tone) = if stepping_in || hint_is_invitation {
-                    ("Stepping in".to_owned(), p.amber)
+                    ("Invitation".to_owned(), p.amber)
                 } else {
                     peer_target_badge("To Room")
                 };
@@ -2399,7 +2591,7 @@ fn paint_dual_channel_live_well(
             if let Some(h) = hint {
                 let h_low = h.to_ascii_lowercase();
                 if h_low.contains("invitation") || (stepping_in && h_low.contains("peer")) {
-                    outward = Some((text, "Stepping in".to_owned(), p.amber, false));
+                    outward = Some((text, "Invitation".to_owned(), p.amber, false));
                 } else if h_low.contains("peer") {
                     let (lbl, tone) = peer_target_badge(&h);
                     outward = Some((text, lbl, tone, false));
@@ -2408,7 +2600,7 @@ fn paint_dual_channel_live_well(
                 }
             } else if is_reply_like {
                 let (lbl, tone) = if stepping_in {
-                    ("Stepping in".to_owned(), p.amber)
+                    ("Invitation".to_owned(), p.amber)
                 } else if person.active_phase_detail.as_deref() == Some("To Peer") {
                     peer_target_badge("To Room")
                 } else {
@@ -2418,7 +2610,7 @@ fn paint_dual_channel_live_well(
             } else {
                 thinking_fallback = Some((
                     if stepping_in {
-                        "STEPPING IN"
+                        "INVITATION"
                     } else {
                         "THINKING"
                     }
@@ -2448,9 +2640,12 @@ fn paint_dual_channel_live_well(
             ui.spacing_mut().item_spacing.y = split_gap;
             paint_borderless_live_channel(
                 ui,
-                ("live-thinking", &person.id),
+                ("live-thinking", &person.id, person.call_id.as_deref()),
                 &think,
-                LiveChannelKind::Thinking { eyebrow: think_hdr },
+                LiveChannelKind::Thinking {
+                    eyebrow: &think_hdr,
+                    compressed: true,
+                },
                 time,
                 well_w,
                 think_h,
@@ -2460,10 +2655,10 @@ fn paint_dual_channel_live_well(
             );
             paint_borderless_live_channel(
                 ui,
-                ("live-speech", &person.id),
+                ("live-speech", &person.id, &recip_lbl, person.call_id.as_deref()),
                 &speech,
                 LiveChannelKind::Speech {
-                    recipient_label: recip_lbl,
+                    recipient_label: &recip_lbl,
                     recipient_tone: recip_tone,
                     truncated_tail: truncated,
                 },
@@ -2478,10 +2673,10 @@ fn paint_dual_channel_live_well(
         (_, Some((speech, recip_lbl, recip_tone, truncated))) => {
             paint_borderless_live_channel(
                 ui,
-                ("live-speech", &person.id),
+                ("live-speech", &person.id, &recip_lbl, person.call_id.as_deref()),
                 &speech,
                 LiveChannelKind::Speech {
-                    recipient_label: recip_lbl,
+                    recipient_label: &recip_lbl,
                     recipient_tone: recip_tone,
                     truncated_tail: truncated,
                 },
@@ -2496,9 +2691,12 @@ fn paint_dual_channel_live_well(
         (Some((think_hdr, think)), None) => {
             paint_borderless_live_channel(
                 ui,
-                ("live-thinking", &person.id),
+                ("live-thinking", &person.id, person.call_id.as_deref()),
                 &think,
-                LiveChannelKind::Thinking { eyebrow: think_hdr },
+                LiveChannelKind::Thinking {
+                    eyebrow: &think_hdr,
+                    compressed: false,
+                },
                 time,
                 well_w,
                 well_h,
@@ -2517,7 +2715,7 @@ fn paint_borderless_live_channel(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash,
     text: &str,
-    channel: LiveChannelKind,
+    channel: LiveChannelKind<'_>,
     time: f64,
     well_w: f32,
     well_h: f32,
@@ -2527,17 +2725,18 @@ fn paint_borderless_live_channel(
 ) {
     let breath = 0.45_f32 + 0.55_f32 * design::organic_breath(time, 3.6_f64, 0.0_f64);
     let (bg_fill, spine_tone, font_size, base_style, text_col, caret_tone) = match &channel {
-        LiveChannelKind::Thinking { .. } => {
+        LiveChannelKind::Thinking { compressed, .. } => {
             let bg = p
                 .panel
                 .lerp_to_gamma(p.purple, if dark { 0.095_f32 } else { 0.055_f32 });
             let ink = p
                 .text
                 .lerp_to_gamma(p.muted, if dark { 0.14_f32 } else { 0.10_f32 });
+            let sz = if *compressed { 11.8_f32 } else { 13.8_f32 };
             (
                 bg,
                 p.purple,
-                13.8_f32,
+                sz,
                 ProseBaseStyle::EditorialItalic,
                 ink,
                 p.purple,
@@ -2560,6 +2759,13 @@ fn paint_borderless_live_channel(
         }
     };
 
+    let compressed_thinking = matches!(
+        channel,
+        LiveChannelKind::Thinking {
+            compressed: true,
+            ..
+        }
+    );
     let pad = Margin {
         left: 9,
         right: 6,
@@ -2568,8 +2774,16 @@ fn paint_borderless_live_channel(
     };
     let inner_w = (well_w - f32::from(pad.left + pad.right)).max(80.0_f32);
     let inner_h = (well_h - f32::from(pad.top + pad.bottom)).max(12.0_f32);
-    let hdr_h = 13.0_f32;
-    let hdr_gap = 2.0_f32;
+    let hdr_h = if compressed_thinking && well_h <= 48.0_f32 {
+        11.0_f32
+    } else {
+        13.0_f32
+    };
+    let hdr_gap = if compressed_thinking && well_h <= 48.0_f32 {
+        1.5_f32
+    } else {
+        2.0_f32
+    };
     let show_hdr = inner_h >= 28.0_f32;
     let raw_scroll_h = if show_hdr {
         (inner_h - hdr_h - hdr_gap).max(12.0_f32)
@@ -2592,10 +2806,7 @@ fn paint_borderless_live_channel(
     };
     let caret_col = phosphor_caret_color(caret_tone, time, p);
     let well_stroke = if !dark && matches!(channel, LiveChannelKind::Thinking { .. }) {
-        Stroke::new(
-            0.75_f32,
-            p.ink_on(p.purple, bg_fill).gamma_multiply(0.38_f32),
-        )
+        Stroke::new(0.75_f32, p.border_for(p.purple))
     } else {
         Stroke::NONE
     };
@@ -2620,11 +2831,11 @@ fn paint_borderless_live_channel(
                             ui.set_width(inner_w);
                             ui.spacing_mut().item_spacing.x = 5.0_f32;
                             match &channel {
-                                LiveChannelKind::Thinking { eyebrow } => {
+                                LiveChannelKind::Thinking { eyebrow, .. } => {
                                     let ink = p.ink_on(p.purple, bg_fill);
                                     ui.add(
                                         egui::Label::new(
-                                            design::mono_bold(eyebrow, 8.8_f32)
+                                            design::mono_bold(*eyebrow, 8.8_f32)
                                                 .extra_letter_spacing(0.6_f32)
                                                 .color(ink),
                                         )
@@ -2637,10 +2848,16 @@ fn paint_borderless_live_channel(
                                     recipient_tone,
                                     truncated_tail,
                                 } => {
+                                    let display_recipient = if *recipient_label == "Stepping in" {
+                                        "Invitation"
+                                    } else {
+                                        *recipient_label
+                                    };
                                     let pill_fill = widgets::dual_wash(p, dark, *recipient_tone);
                                     let pill_ink = p.ink_on(*recipient_tone, pill_fill);
                                     let pg = WidgetText::from(
-                                        design::mono_bold(recipient_label, 8.8_f32).color(pill_ink),
+                                        design::mono_bold(display_recipient, 8.8_f32)
+                                            .color(pill_ink),
                                     )
                                     .into_galley(
                                         ui,
@@ -2689,45 +2906,105 @@ fn paint_borderless_live_channel(
                     );
                 }
 
-                let scroll_out = egui::ScrollArea::vertical()
-                    .id_salt(id_salt)
-                    .min_scrolled_height(scroll_h)
-                    .max_height(scroll_h)
-                    .auto_shrink([false, scroll_h <= 0.5_f32])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        let text_w = ui.available_width().max(80.0_f32);
-                        ui.set_width(text_w);
-                        if show_caret {
-                            paint_cached_streaming_prose(
-                                ui,
-                                text,
-                                font_size,
-                                base_style,
-                                text_col,
-                                bg_fill,
-                                caret_col,
-                                text_w,
-                                p,
-                                dark,
-                            );
+                let text_w = inner_w.max(80.0_f32);
+                let caret_w = 4.5_f32;
+                let caret_gap = 2.5_f32;
+                let wrap_w = if show_caret {
+                    (text_w - caret_w - caret_gap - 1.0_f32).max(60.0_f32)
+                } else {
+                    text_w
+                };
+                let galley = inline_markdown_galley(
+                    ui,
+                    text.trim_end(),
+                    font_size,
+                    base_style,
+                    text_col,
+                    bg_fill,
+                    wrap_w,
+                    p,
+                    dark,
+                );
+                let content_h = galley.size().y;
+                let salt_id = egui::Id::new(id_salt);
+                let follow_id = ui.make_persistent_id(salt_id).with("live-channel-follow");
+
+                let paint_galley = |ui: &mut Ui, galley: Arc<egui::Galley>| {
+                    ui.set_width(text_w);
+                    let resp = ui.add(egui::Label::new(Arc::clone(&galley)).selectable(true));
+                    if show_caret {
+                        let galley_pos = resp.rect.left_top();
+                        let caret_rect = if let Some(last_row) = galley.rows.last() {
+                            let row_r = last_row.rect().translate(galley_pos.to_vec2());
+                            let caret_h = (row_r.height() * 0.78_f32)
+                                .clamp(9.0_f32, font_size.max(10.0_f32));
+                            let cx =
+                                (row_r.right() + caret_gap).min(galley_pos.x + text_w - caret_w);
+                            let cy = row_r.center().y - caret_h * 0.5_f32;
+                            Rect::from_min_size(pos2(cx, cy), vec2(caret_w, caret_h))
                         } else {
-                            let galley = inline_markdown_galley(
-                                ui,
-                                text.trim_end(),
-                                font_size,
-                                base_style,
-                                text_col,
-                                bg_fill,
-                                text_w,
-                                p,
-                                dark,
-                            );
-                            ui.add(egui::Label::new(galley).selectable(true));
+                            let caret_h = (font_size * 0.9_f32).clamp(9.0_f32, 14.0_f32);
+                            Rect::from_min_size(galley_pos, vec2(caret_w, caret_h))
+                        };
+                        if ui.is_rect_visible(caret_rect) {
+                            ui.painter()
+                                .rect_filled(caret_rect, CornerRadius::same(1), caret_col);
                         }
+                    }
+                };
+
+                if content_h <= raw_scroll_h {
+                    ui.ctx().data_mut(|d| {
+                        d.remove_temp::<bool>(follow_id);
                     });
-                if scroll_out.state.offset.y > 1.0_f32 {
-                    paint_top_scroll_fade(ui, scroll_out.inner_rect, bg_fill, 18.0_f32);
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, raw_scroll_h),
+                        egui::Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(text_w);
+                            ui.set_min_height(raw_scroll_h);
+                            ui.set_max_height(raw_scroll_h);
+                            ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect().expand(1.0_f32)));
+                            paint_galley(ui, galley);
+                        },
+                    );
+                } else {
+                    let following_live = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<bool>(follow_id))
+                        .unwrap_or(true);
+                    let target_offset = (content_h - scroll_h).max(0.0_f32);
+                    let mut scroll = egui::ScrollArea::vertical()
+                        .id_salt(salt_id)
+                        .min_scrolled_height(scroll_h)
+                        .max_height(scroll_h)
+                        .auto_shrink([false, scroll_h <= 0.5_f32])
+                        .stick_to_bottom(true);
+                    if well_h <= 48.0_f32 {
+                        scroll = scroll.scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        );
+                    }
+                    if following_live {
+                        scroll = scroll.vertical_scroll_offset(target_offset);
+                    }
+                    let scroll_out = scroll.show(ui, |ui| {
+                        paint_galley(ui, galley);
+                    });
+                    let actual_max =
+                        (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0_f32);
+                    let at_bottom = actual_max <= 0.5_f32
+                        || scroll_out.state.offset.y
+                            >= actual_max - 2.0_f32.min(actual_max * 0.5_f32);
+                    ui.ctx().data_mut(|d| d.insert_temp(follow_id, at_bottom));
+                    if scroll_out.state.offset.y > 1.0_f32 {
+                        let max_fade_h = if well_h <= 48.0_f32 {
+                            6.0_f32
+                        } else {
+                            18.0_f32
+                        };
+                        paint_top_scroll_fade(ui, scroll_out.inner_rect, bg_fill, max_fade_h);
+                    }
                 }
             });
         })
@@ -2796,7 +3073,7 @@ fn paint_contemplating_live_well(
             "Forging initial 18→12 character compass behind the birth curtain…",
         )
     } else if is_considering_invite {
-        ("STEPPING IN", "Weighing the invitation…")
+        ("INVITATION", "Weighing the invitation…")
     } else if person.tool.is_some() {
         ("CONTEMPLATING", "Carrying out studio craft operation…")
     } else if person.call_stage == "probe" {
@@ -2806,10 +3083,7 @@ fn paint_contemplating_live_well(
     };
 
     let well_stroke = if !dark {
-        Stroke::new(
-            0.75_f32,
-            p.ink_on(accent_tone, bg_fill).gamma_multiply(0.38_f32),
-        )
+        Stroke::new(0.75_f32, p.border_for(accent_tone))
     } else {
         Stroke::NONE
     };
@@ -2989,7 +3263,7 @@ fn latest_outgoing_peer_relay<'a>(
 }
 
 fn peer_relay_excerpt(relay: &FlowRelay, root: &std::path::Path, expanded: bool) -> String {
-    let clean = |s: &str| sanitize_single_line_preview(&strip_workspace_prefixes(s, root));
+    let clean = |s: &str| sanitize_plain_single_line_preview(&strip_workspace_prefixes(s, root));
     let full = expanded
         .then(|| {
             relay
@@ -5640,7 +5914,7 @@ fn paint_passing_pill(
             };
             (lbl, p.amber)
         }
-        RelayTarget::Team(_) => ("→ Room notice".to_owned(), p.blue),
+        RelayTarget::Team(_) => ("→ Room".to_owned(), p.blue),
         RelayTarget::User | RelayTarget::Operator(_) => ("→ You".to_owned(), p.accent),
         RelayTarget::Runtime => ("→ Runtime".to_owned(), p.muted),
     };

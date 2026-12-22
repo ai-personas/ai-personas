@@ -4,7 +4,7 @@ use super::{
     economics::begin_edit_model_rate,
     fmt::{
         badge, billing_color, clip_str, fmt_cache_pct, fmt_market_equiv_usd,
-        fmt_raw_bytes_summary, fmt_row_billed, fmt_tokens_with_unknown, format_call_subcounts,
+        fmt_raw_bytes_compact, fmt_row_billed, fmt_tokens_with_unknown, format_call_subcounts,
         frameless_link, is_colab_disconnect_call, mini_metric_bar, paint_inline_persona_sigil,
         persona_key, plural, show_section_card,
     },
@@ -250,6 +250,7 @@ pub(super) fn show_breakdown_tab(
 
     match ctrl.breakdown {
         BreakdownKind::Tasks => {
+            let single_workspace = !matches!(r.scope, TrackerScope::Global);
             let mut task_dc: HashMap<(&std::path::Path, &str), LatestDisconnect> = HashMap::new();
             for ec in &r.recent_calls {
                 task_dc
@@ -284,18 +285,28 @@ pub(super) fn show_breakdown_tab(
                     {
                         format!(
                             "{} {} ({})",
-                            task.metrics.calls,
+                            fmt_int(task.metrics.calls),
                             plural(task.metrics.calls, "call", "calls"),
-                            format_call_subcounts(&task.metrics, false),
+                            format_call_subcounts(&task.metrics, true),
                         )
                     } else {
                         format!(
                             "{} {}",
-                            task.metrics.calls,
+                            fmt_int(task.metrics.calls),
                             plural(task.metrics.calls, "call", "calls")
                         )
                     };
-                    let bytes_part = fmt_raw_bytes_summary(&task.metrics)
+                    let acct_part = if task.accounts_used.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", task.accounts_used.join(", "))
+                    };
+                    let studio_part = if single_workspace {
+                        String::new()
+                    } else {
+                        format!(" · {}", task.workspace_name)
+                    };
+                    let bytes_part = fmt_raw_bytes_compact(&task.metrics)
                         .map(|b| format!(" · {b}"))
                         .unwrap_or_default();
                     let row = RowSummary {
@@ -315,10 +326,8 @@ pub(super) fn show_breakdown_tab(
                             )
                         },
                         caption: format!(
-                            "When: {}  ·  Account: {}  ·  Studio: {}  ·  {calls_detail} · {} tok{bytes_part} · {} cache",
+                            "{}{acct_part}{studio_part} · {calls_detail} · {} tok · {} cache{bytes_part}",
                             fmt_span(task.first_call_unix, task.last_call_unix),
-                            task.accounts_used.join(", "),
-                            task.workspace_name,
                             fmt_tokens_with_unknown(
                                 task.metrics.total_tokens,
                                 task.metrics.unreported_token_calls,
@@ -403,7 +412,7 @@ pub(super) fn show_breakdown_tab(
                             plural(m.metrics.calls, "call", "calls")
                         )
                     };
-                    let bytes_part = fmt_raw_bytes_summary(&m.metrics)
+                    let bytes_part = fmt_raw_bytes_compact(&m.metrics)
                         .map(|b| format!(" · {b}"))
                         .unwrap_or_default();
                     let row = RowSummary {
@@ -424,7 +433,7 @@ pub(super) fn show_breakdown_tab(
                             )
                         },
                         caption: format!(
-                            "When: {} · {} · {calls_detail} · {} tok{bytes_part} · Rate: ${:.2} in / ${:.2} cache / ${:.2} write / ${:.2} out per 1M",
+                            "{} · {} · {calls_detail} · {} tok · Rate: ${:.2} in / ${:.2} cache / ${:.2} write / ${:.2} out per 1M{bytes_part}",
                             fmt_span(m.first_unix, m.last_unix),
                             m.provider_label,
                             fmt_tokens_with_unknown(
@@ -472,6 +481,7 @@ pub(super) fn show_breakdown_tab(
         }
 
         BreakdownKind::Personas => {
+            let single_workspace = !matches!(r.scope, TrackerScope::Global);
             show_breakdown_section_card(
                 ui,
                 p,
@@ -485,7 +495,12 @@ pub(super) fn show_breakdown_tab(
                 |ui, p_idx, per, max_tok| {
                     let pid = persona_key(&per.actor, &per.actor_label);
                     let subcounts = format_call_subcounts(&per.metrics, true);
-                    let bytes_part = fmt_raw_bytes_summary(&per.metrics)
+                    let studio_part = if single_workspace {
+                        String::new()
+                    } else {
+                        format!(" · {}", per.workspace_name)
+                    };
+                    let bytes_part = fmt_raw_bytes_compact(&per.metrics)
                         .map(|b| format!(" · {b}"))
                         .unwrap_or_default();
                     let row = RowSummary {
@@ -504,10 +519,9 @@ pub(super) fn show_breakdown_tab(
                             ),
                         ),
                         caption: format!(
-                            "When: {} · Studio: {} · {} {} ({subcounts}) · {} cache{bytes_part}",
+                            "{}{studio_part} · {} {} ({subcounts}) · {} cache{bytes_part}",
                             fmt_span(per.first_unix, per.last_unix),
-                            per.workspace_name,
-                            per.metrics.calls,
+                            fmt_int(per.metrics.calls),
                             plural(per.metrics.calls, "call", "calls"),
                             fmt_cache_pct(per.metrics.cache_hit_ratio()),
                         ),
@@ -625,9 +639,14 @@ pub(super) fn show_breakdown_tab(
                             plural(ws.metrics.calls, "call", "calls")
                         )
                     };
-                    let bytes_part = fmt_raw_bytes_summary(&ws.metrics)
+                    let bytes_part = fmt_raw_bytes_compact(&ws.metrics)
                         .map(|b| format!(" · {b}"))
                         .unwrap_or_default();
+                    let acct_part = if ws.accounts_used.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", ws.accounts_used.join(", "))
+                    };
                     let row = RowSummary {
                         metrics: &ws.metrics,
                         max_tok,
@@ -645,9 +664,8 @@ pub(super) fn show_breakdown_tab(
                             )
                         },
                         caption: format!(
-                            "When: {}  ·  Account: {}  ·  {calls_detail} · {} tok{bytes_part} · {} cache",
+                            "{}{acct_part} · {calls_detail} · {} tok · {} cache{bytes_part}",
                             fmt_span(ws.first_call_unix, ws.last_call_unix),
-                            ws.accounts_used.join(", "),
                             fmt_tokens_with_unknown(
                                 ws.metrics.total_tokens,
                                 ws.metrics.unreported_token_calls,
@@ -740,7 +758,7 @@ pub(super) fn show_breakdown_tab(
                             plural(prov.metrics.calls, "call", "calls")
                         )
                     };
-                    let bytes_part = fmt_raw_bytes_summary(&prov.metrics)
+                    let bytes_part = fmt_raw_bytes_compact(&prov.metrics)
                         .map(|b| format!(" · {b}"))
                         .unwrap_or_default();
                     let prov_billed = if prov.billing_mode == BillingMode::ColabCompute
@@ -771,7 +789,7 @@ pub(super) fn show_breakdown_tab(
                             )
                         },
                         caption: format!(
-                            "{calls_detail} · {} tok{bytes_part} · Cache {} · Net cache {}",
+                            "{calls_detail} · {} tok · Cache {} · Net cache {}{bytes_part}",
                             fmt_tokens_with_unknown(
                                 prov.metrics.total_tokens,
                                 prov.metrics.unreported_token_calls,

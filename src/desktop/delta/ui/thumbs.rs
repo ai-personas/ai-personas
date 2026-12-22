@@ -91,21 +91,17 @@ fn paint_line_left(
     if !max_w.is_finite() || max_w < 6.0_f32 || text.is_empty() {
         return 0.0_f32;
     }
-    let char_w = font.size * if mono { 0.60_f32 } else { 0.52_f32 };
-    if !char_w.is_finite() || char_w <= 0.0_f32 {
-        return 0.0_f32;
-    }
-    let ratio = max_w / char_w;
-    let max_chars = if ratio.is_finite() {
-        ratio.floor().max(1.0_f32) as usize
-    } else {
-        1
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w,
+        max_rows: 1,
+        break_anywhere: mono,
+        overflow_character: Some('…'),
     };
-    let clipped = truncate_chars_cow(text, max_chars);
-    let g = painter.layout_no_wrap(clipped.into_owned(), font, color);
-    let gsz = g.size();
+    let galley = painter.layout_job(job);
+    let gsz = galley.size();
     let clip = Rect::from_min_max(pos2(x, cy - gsz.y), pos2(x + max_w, cy + gsz.y));
-    clip_painter(painter, clip).galley(pos2(x, cy - gsz.y * 0.5_f32), g, color);
+    clip_painter(painter, clip).galley(pos2(x, cy - gsz.y * 0.5_f32), galley, color);
     gsz.x.min(max_w)
 }
 

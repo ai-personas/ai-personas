@@ -35,24 +35,29 @@ fn row(db: &Connection, scope: &str) -> Result<Option<Value>> {
         .optional()?)
 }
 
-/// Return the current execution control for `scope`, requiring a matching
-/// journaled `"control"` head record.
+/// Return the current execution control for `scope`.
+/// Links the matching journaled `"control"` head record when present; legacy
+/// unjournaled control rows degrade gracefully with `record: null, origin: null`
+/// without inventing authorship or history.
 pub fn current(db: &Connection, scope: &str) -> Result<Option<Value>> {
     let Some(mut value) = row(db, scope)? else {
         return Ok(None);
     };
-    let record = store::required(db, "control", scope)?;
-    if !["scope", "state", "revision", "reason", "updated"]
-        .iter()
-        .all(|field| record.body[*field] == value[*field])
-    {
-        return Err(failure(format!(
-            "control row for {scope} differs from its journaled head {}",
-            record.reference.handle()
-        )));
+    value["record"] = Value::Null;
+    value["origin"] = Value::Null;
+    if let Some(record) = store::head(db, "control", scope)? {
+        if !["scope", "state", "revision", "reason", "updated"]
+            .iter()
+            .all(|field| record.body[*field] == value[*field])
+        {
+            return Err(failure(format!(
+                "control row for {scope} differs from its journaled head {}",
+                record.reference.handle()
+            )));
+        }
+        value["record"] = json!(record.reference.handle());
+        value["origin"] = record.body["origin"].clone();
     }
-    value["record"] = json!(record.reference.handle());
-    value["origin"] = record.body["origin"].clone();
     Ok(Some(value))
 }
 

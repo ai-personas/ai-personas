@@ -51,6 +51,7 @@ struct CachedCathedralGeom {
     rect_bits: [u32; 4],
     sw_gl: bool,
     hidden_biases: Vec<f64>,
+    output_biases: Vec<f64>,
     input_pos: Vec<egui::Pos2>,
     hidden_pos: Vec<egui::Pos2>,
     output_pos: Vec<egui::Pos2>,
@@ -947,7 +948,7 @@ impl App {
         let (rect, bg_resp) =
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
         let left_inset = (width * 0.24_f32).clamp(148.0_f32, 206.0_f32);
-        let right_inset = (width * 0.25_f32).clamp(162.0_f32, 220.0_f32);
+        let right_inset = (width * 0.26_f32).clamp(168.0_f32, 228.0_f32);
         let left = rect.left() + left_inset;
         let right = rect.right() - right_inset;
         let mid = (left + right) * 0.5_f32;
@@ -972,9 +973,12 @@ impl App {
             Some(cached) => cached,
             None => {
                 let mut hidden_biases = vec![0.0_f64; hidden_count];
+                let mut output_biases = vec![0.0_f64; contract.outputs.len()];
                 for param in &character.model.parameters {
                     if param.tensor == Tensor::HiddenBias && param.row < hidden_count {
                         hidden_biases[param.row] = param.value;
+                    } else if param.tensor == Tensor::Bias && param.row < contract.outputs.len() {
+                        output_biases[param.row] = param.value;
                     }
                 }
                 let mut input_pos = vec![egui::Pos2::ZERO; contract.inputs.len()];
@@ -1010,7 +1014,7 @@ impl App {
                 let mut hid_in_deg = vec![0usize; hidden_count];
                 let mut hid_out_deg = vec![0usize; hidden_count];
                 let mut max_edge_weight = 0.0_f64;
-                let arch_y_min = rect.top() + 76.0_f32;
+                let arch_y_min = rect.top() + (header_h - 8.0_f32).max(56.0_f32);
                 let arch_y_max = rect.bottom() - 26.0_f32;
                 let body_center_y = top + body_span * 0.5_f32;
                 let lo_steps = if sw_gl { 14 } else { 20 };
@@ -1028,7 +1032,7 @@ impl App {
                                 None
                             } else {
                                 let a = input_pos[in_idx]
-                                    + egui::vec2(5.0_f32, if known { 3.5_f32 } else { -3.5_f32 });
+                                    + egui::vec2(8.0_f32, if known { 1.5_f32 } else { -1.5_f32 });
                                 let b =
                                     hidden_pos[h_idx] - egui::vec2(medallion_r + 2.0_f32, 0.0_f32);
                                 let dx = (b.x - a.x) * 0.48_f32;
@@ -1073,7 +1077,7 @@ impl App {
                                 None
                             } else {
                                 let a = input_pos[in_idx]
-                                    + egui::vec2(5.0_f32, if known { 3.5_f32 } else { -3.5_f32 });
+                                    + egui::vec2(8.0_f32, if known { 1.5_f32 } else { -1.5_f32 });
                                 let b = output_pos[out_idx] - egui::vec2(8.0_f32, 0.0_f32);
                                 let avg_y = (a.y + b.y) * 0.5_f32;
                                 let arch_dir = if avg_y <= body_center_y {
@@ -1082,12 +1086,64 @@ impl App {
                                     1.0_f32
                                 };
                                 let lane = ((in_idx * 3 + out_idx) % 4) as f32;
-                                let lift = (48.0_f32 + lane * 11.0_f32) * arch_dir;
-                                let dx = (b.x - a.x) * 0.34_f32;
+                                // Route Direct (W) bypasses through dedicated upper/lower outer
+                                // corridors strictly outside the h1..hN medallion band.
+                                let (c1_y, c2_y) = if let (Some(h_first), Some(h_last)) =
+                                    (hidden_pos.first(), hidden_pos.last())
+                                {
+                                    let band_top = h_first.y - medallion_r - 14.0_f32;
+                                    let band_bot = h_last.y + medallion_r + 25.0_f32;
+                                    if arch_dir < 0.0_f32 {
+                                        let corridor_hi = arch_y_min;
+                                        let corridor_lo = band_top.max(corridor_hi);
+                                        let target_mid = (corridor_lo - lane * 4.5_f32)
+                                            .clamp(corridor_hi, corridor_lo);
+                                        let needed = (target_mid - 0.25_f32 * avg_y) / 0.75_f32;
+                                        let lift = -(32.0_f32 + lane * 8.0_f32);
+                                        (
+                                            (a.y + lift)
+                                                .min(needed)
+                                                .clamp(corridor_hi, corridor_lo),
+                                            (b.y + lift)
+                                                .min(needed)
+                                                .clamp(corridor_hi, corridor_lo),
+                                        )
+                                    } else {
+                                        let corridor_lo = arch_y_max;
+                                        let corridor_hi = band_bot.min(corridor_lo);
+                                        let target_mid = (corridor_hi + lane * 4.5_f32)
+                                            .clamp(corridor_hi, corridor_lo);
+                                        let needed = (target_mid - 0.25_f32 * avg_y) / 0.75_f32;
+                                        let lift = 32.0_f32 + lane * 8.0_f32;
+                                        // The cubic peaks at most at 0.25*max(a, b) + 0.75*ctrl
+                                        // (t = 0.5), so this keeps it above corridor_lo for all t.
+                                        let end_y = a.y.max(b.y);
+                                        let ctrl_max = (corridor_lo - 0.25_f32 * end_y) / 0.75_f32;
+                                        let ctrl_max = ctrl_max.max(corridor_lo);
+                                        (
+                                            (a.y + lift)
+                                                .max(needed)
+                                                .clamp(corridor_hi, ctrl_max),
+                                            (b.y + lift)
+                                                .max(needed)
+                                                .clamp(corridor_hi, ctrl_max),
+                                        )
+                                    }
+                                } else {
+                                    let lift = (48.0_f32 + lane * 11.0_f32) * arch_dir;
+                                    // Order the bounds so a short rect can never make clamp panic.
+                                    let arch_lo = arch_y_min.min(arch_y_max);
+                                    let arch_hi = arch_y_max.max(arch_y_min);
+                                    (
+                                        (a.y + lift).clamp(arch_lo, arch_hi),
+                                        (b.y + lift).clamp(arch_lo, arch_hi),
+                                    )
+                                };
+                                let dx = (b.x - a.x) * 0.36_f32;
                                 let ctrl = [
                                     a,
-                                    egui::pos2(a.x + dx, (a.y + lift).clamp(arch_y_min, arch_y_max)),
-                                    egui::pos2(b.x - dx, (b.y + lift).clamp(arch_y_min, arch_y_max)),
+                                    egui::pos2(a.x + dx, c1_y),
+                                    egui::pos2(b.x - dx, c2_y),
                                     b,
                                 ];
                                 in_out_deg[in_idx] += 1;
@@ -1128,6 +1184,7 @@ impl App {
                     rect_bits,
                     sw_gl,
                     hidden_biases,
+                    output_biases,
                     input_pos,
                     hidden_pos,
                     output_pos,
@@ -1143,6 +1200,7 @@ impl App {
         };
 
         let hidden_biases = &geom.hidden_biases;
+        let output_biases = &geom.output_biases;
         let input_pos = &geom.input_pos;
         let hidden_pos = &geom.hidden_pos;
         let output_pos = &geom.output_pos;
@@ -1235,7 +1293,7 @@ impl App {
             let pos = input_pos[i];
             let hit = egui::Rect::from_min_max(
                 egui::pos2(rect.left() + 8.0_f32, pos.y - input_hit_half),
-                egui::pos2(pos.x + 8.0_f32, pos.y + input_hit_half),
+                egui::pos2(pos.x + 10.0_f32, pos.y + input_hit_half),
             );
             let resp = ui
                 .interact(hit, ui.id().with(("cathedral-input", i)), egui::Sense::click())
@@ -1920,7 +1978,7 @@ impl App {
         p.text(
             egui::pos2(right + 12.0_f32, hdr_row2_y),
             egui::Align2::LEFT_CENTER,
-            "−1 … +1 output",
+            "−1 … +1 output · b bias",
             FontId::proportional(10.0_f32),
             palette.muted,
         );
@@ -2159,7 +2217,7 @@ impl App {
             if is_primary || is_pinned {
                 let row_rect = egui::Rect::from_min_max(
                     egui::pos2(rect.left() + 14.0_f32, pos.y - 10.0_f32),
-                    egui::pos2(pos.x + 8.0_f32, pos.y + 10.0_f32),
+                    egui::pos2(pos.x + 10.0_f32, pos.y + 10.0_f32),
                 );
                 let hi_col = if is_pinned { amber_ink } else { pos_ink };
                 p.rect(
@@ -2185,48 +2243,63 @@ impl App {
                 port_color
             };
 
-            // Value port (solid dot) & Known-mask port:
-            // Distinct high-contrast ring for Checked Neutral (0.00, known=1) vs dim hollow ring for Untested Ignorance (known=0).
-            let val_port = pos - egui::vec2(0.0_f32, 3.5_f32);
-            let known_port = pos + egui::vec2(0.0_f32, 3.5_f32);
-            if val.is_some() && focused {
-                p.circle_filled(
-                    val_port,
-                    5.2_f32,
-                    port_col_eff.gamma_multiply(if dark { 0.25_f32 } else { 0.16_f32 }),
-                );
-            }
-            if val.is_some() {
-                p.circle_filled(val_port, 3.1_f32, port_col_eff);
-                if is_checked_neutral {
-                    // Checked Neutral (0.00, known=1): high-contrast outer ring + crisp inner dot
-                    p.circle_filled(
-                        known_port,
-                        4.8_f32,
-                        port_col_eff.gamma_multiply(if dark { 0.22_f32 } else { 0.14_f32 }),
-                    );
-                    p.circle_filled(known_port, 3.2_f32, palette.panel);
-                    p.circle_stroke(known_port, 3.2_f32, Stroke::new(1.75_f32, port_col_eff));
-                    p.circle_filled(known_port, 1.35_f32, port_col_eff);
+            // Value port & Known-mask port:
+            // When k=0 and unhovered, paint a single clean centered hollow dashed ring (no Figure-8 stack).
+            // Split into side-by-side (x - 4, x + 4) val + known ports when k=1 or hovered/pinned.
+            if val.is_some() || is_primary || is_pinned {
+                let val_port = pos - egui::vec2(4.0_f32, 0.0_f32);
+                let known_port = pos + egui::vec2(4.0_f32, 0.0_f32);
+                if val.is_some() {
+                    if focused {
+                        p.circle_filled(
+                            val_port,
+                            4.8_f32,
+                            port_col_eff.gamma_multiply(if dark { 0.25_f32 } else { 0.16_f32 }),
+                        );
+                    }
+                    p.circle_filled(val_port, 2.8_f32, port_col_eff);
+                    if is_checked_neutral {
+                        // Checked Neutral (0.00, known=1): high-contrast outer ring + crisp inner dot
+                        p.circle_filled(
+                            known_port,
+                            4.5_f32,
+                            port_col_eff.gamma_multiply(if dark { 0.22_f32 } else { 0.14_f32 }),
+                        );
+                        p.circle_filled(known_port, 3.0_f32, palette.panel);
+                        p.circle_stroke(known_port, 3.0_f32, Stroke::new(1.65_f32, port_col_eff));
+                        p.circle_filled(known_port, 1.25_f32, port_col_eff);
+                    } else {
+                        p.circle_filled(known_port, 2.6_f32, port_col_eff.gamma_multiply(0.36_f32));
+                        p.circle_stroke(known_port, 2.6_f32, Stroke::new(1.3_f32, port_col_eff));
+                    }
                 } else {
-                    p.circle_filled(known_port, 2.8_f32, port_col_eff.gamma_multiply(0.36_f32));
-                    p.circle_stroke(known_port, 2.8_f32, Stroke::new(1.35_f32, port_col_eff));
+                    // Hovered/pinned Untested Ignorance (k=0): side-by-side hollow dashed val + known ports
+                    p.circle_filled(val_port, 2.7_f32, well_fill);
+                    widgets::paint_dashed_circle(
+                        &p,
+                        val_port,
+                        2.7_f32,
+                        Stroke::new(0.95_f32, port_col_eff),
+                        6,
+                    );
+                    p.circle_filled(known_port, 2.6_f32, well_fill);
+                    widgets::paint_dashed_circle(
+                        &p,
+                        known_port,
+                        2.6_f32,
+                        Stroke::new(0.95_f32, port_col_eff),
+                        6,
+                    );
                 }
             } else {
-                // Untested Ignorance (0.00, known=0): hollow dashed rings (distinct from solid Checked Neutral k=1)
+                // Resting Untested Ignorance (0.00, known=0): single clean centered hollow dashed circle
+                p.circle_filled(pos, 3.2_f32, well_fill);
                 widgets::paint_dashed_circle(
                     &p,
-                    val_port,
-                    2.9_f32,
-                    Stroke::new(0.95_f32, port_col_eff),
-                    6,
-                );
-                widgets::paint_dashed_circle(
-                    &p,
-                    known_port,
-                    2.7_f32,
-                    Stroke::new(0.9_f32, port_col_eff),
-                    6,
+                    pos,
+                    3.2_f32,
+                    Stroke::new(1.0_f32, port_col_eff),
+                    8,
                 );
             }
 
@@ -2247,26 +2320,26 @@ impl App {
                 };
                 if is_checked_neutral {
                     p.text(
-                        pos - egui::vec2(10.0_f32, 0.0_f32),
+                        pos - egui::vec2(12.0_f32, 0.0_f32),
                         egui::Align2::RIGHT_CENTER,
                         "0.00 · k=1",
                         FontId::monospace(9.5_f32),
                         val_txt_col,
                     );
-                    pos.x - 66.0_f32
+                    pos.x - 68.0_f32
                 } else {
                     p.text(
-                        pos - egui::vec2(10.0_f32, 0.0_f32),
+                        pos - egui::vec2(12.0_f32, 0.0_f32),
                         egui::Align2::RIGHT_CENTER,
                         format!("{v:+.2}"),
                         FontId::monospace(10.0_f32),
                         val_txt_col,
                     );
-                    pos.x - 48.0_f32
+                    pos.x - 50.0_f32
                 }
             } else {
                 p.text(
-                    pos - egui::vec2(10.0_f32, 0.0_f32),
+                    pos - egui::vec2(12.0_f32, 0.0_f32),
                     egui::Align2::RIGHT_CENTER,
                     "k=0",
                     FontId::monospace(9.0_f32),
@@ -2278,7 +2351,7 @@ impl App {
                         palette.muted_subtle()
                     },
                 );
-                pos.x - 34.0_f32
+                pos.x - 36.0_f32
             };
             let min_label_x = rect.left() + 16.0_f32;
             let max_in_label_w = (name_right - min_label_x).max(32.0_f32);
@@ -2458,6 +2531,50 @@ impl App {
                     Stroke::new(1.2_f32, hidden_ink),
                 );
             }
+
+            // Hidden bias `c` micro-tag beneath medallion when nonzero so resting ReLU thresholds are visible
+            let h_bias = hidden_biases.get(i).copied().unwrap_or(0.0_f64);
+            if h_bias.is_finite() && h_bias.abs() >= 1e-4_f64 {
+                let tag_text = format!("c {h_bias:+.2}");
+                let tag_center = egui::pos2(pos.x, pos.y + medallion_r + 10.5_f32);
+                let tag_bg = Color32::from_rgba_unmultiplied(
+                    palette.panel.r(),
+                    palette.panel.g(),
+                    palette.panel.b(),
+                    224,
+                );
+                let tag_txt_col = if dimmed {
+                    palette.muted.gamma_multiply(0.45_f32)
+                } else if is_primary || is_pinned {
+                    if h_bias >= 0.0_f64 { pos_ink } else { neg_ink }
+                } else {
+                    palette.ink_on(palette.muted, tag_bg)
+                };
+                let tag_g = p.layout_no_wrap(tag_text, FontId::monospace(9.2_f32), tag_txt_col);
+                let tag_sz = tag_g.size();
+                let tag_rect = egui::Rect::from_center_size(
+                    tag_center,
+                    egui::vec2(tag_sz.x + 8.0_f32, tag_sz.y + 2.0_f32),
+                );
+                p.rect(
+                    tag_rect,
+                    3,
+                    tag_bg,
+                    Stroke::new(
+                        0.7_f32,
+                        palette.hairline.gamma_multiply(if dimmed { 0.35_f32 } else { 0.85_f32 }),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                p.galley(
+                    egui::pos2(
+                        tag_center.x - tag_sz.x * 0.5_f32,
+                        tag_center.y - tag_sz.y * 0.5_f32,
+                    ),
+                    tag_g,
+                    tag_txt_col,
+                );
+            }
         }
 
         // --- PAINTING LAYER 4C: Polarity Output Orbs + 42px Micro-Bars ---
@@ -2524,12 +2641,19 @@ impl App {
                 );
             }
 
-            // Galley-truncated output label + monospace readout + responsive bipolar micro-bar
+            // Galley-truncated output label + monospace readout + responsive bipolar micro-bar + bias b tick/readout
+            let bias = evaluation
+                .outputs
+                .get(&axis.id)
+                .map(|o| o.bias)
+                .filter(|v| v.is_finite())
+                .unwrap_or_else(|| output_biases.get(i).copied().unwrap_or(0.0_f64));
+            let has_bias = bias.is_finite() && bias.abs() >= 1e-4_f64;
             let bar_right = rect.right() - 14.0_f32;
             let bar_w = if right_inset >= 190.0_f32 {
-                42.0_f32
+                44.0_f32
             } else {
-                30.0_f32
+                38.0_f32
             };
             let bar_left = bar_right - bar_w;
             let val_galley = egui::WidgetText::from(
@@ -2574,10 +2698,17 @@ impl App {
                 out_label_col,
             );
 
-            let bar_rect = egui::Rect::from_min_max(
-                egui::pos2(bar_left, pos.y - 3.2_f32),
-                egui::pos2(bar_right, pos.y + 3.2_f32),
-            );
+            let bar_rect = if has_bias {
+                egui::Rect::from_min_max(
+                    egui::pos2(bar_left, pos.y - 7.0_f32),
+                    egui::pos2(bar_right, pos.y - 1.4_f32),
+                )
+            } else {
+                egui::Rect::from_min_max(
+                    egui::pos2(bar_left, pos.y - 3.2_f32),
+                    egui::pos2(bar_right, pos.y + 3.2_f32),
+                )
+            };
             let bar_mid = bar_rect.center().x;
             let bar_end = bar_mid + (value.clamp(-1.0_f64, 1.0_f64) as f32) * (bar_w * 0.5_f32);
             if dark {
@@ -2612,6 +2743,36 @@ impl App {
                     palette.muted.gamma_multiply(if dimmed { 0.35_f32 } else { 0.80_f32 }),
                 ),
             );
+            if has_bias {
+                let bias_tick_x =
+                    bar_mid + (bias.tanh().clamp(-1.0_f64, 1.0_f64) as f32) * (bar_w * 0.5_f32);
+                let tick_col = if dimmed {
+                    amber_ink.gamma_multiply(0.35_f32)
+                } else {
+                    amber_ink
+                };
+                p.line_segment(
+                    [
+                        egui::pos2(bias_tick_x, bar_rect.top() - 1.4_f32),
+                        egui::pos2(bias_tick_x, bar_rect.bottom() + 1.4_f32),
+                    ],
+                    Stroke::new(1.4_f32, tick_col),
+                );
+                let b_txt_col = if dimmed {
+                    palette.muted.gamma_multiply(0.42_f32)
+                } else if is_primary || is_pinned {
+                    amber_ink
+                } else {
+                    palette.ink_on(palette.muted, well_fill)
+                };
+                p.text(
+                    egui::pos2(bar_right, pos.y + 0.5_f32),
+                    egui::Align2::RIGHT_TOP,
+                    format!("b {bias:+.2}"),
+                    FontId::monospace(8.8_f32),
+                    b_txt_col,
+                );
+            }
         }
 
         // --- PAINTING LAYER 5: Spotlight Midpoint Weight + Signal Pills (topmost, collision-nudged) ---
@@ -2676,7 +2837,9 @@ impl App {
                             } else {
                                 -18.0_f32
                             };
-                            pos.y = pos.y.clamp(rect.top() + 62.0_f32, rect.bottom() - 32.0_f32);
+                            let lo = rect.top() + 62.0_f32;
+                            let hi = (rect.bottom() - 32.0_f32).max(lo);
+                            pos.y = pos.y.clamp(lo, hi);
                             bumped = true;
                         }
                     }

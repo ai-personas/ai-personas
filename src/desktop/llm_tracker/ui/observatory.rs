@@ -9,9 +9,9 @@ use super::{
     fmt::{
         badge, billed_spend_tag, billing_color, clickable_semantic_chip, clip_str,
         colab_cu_balance_tone, colab_live_status_badge, colab_unprobed_status_badge,
-        fmt_billed_usd, fmt_market_equiv_usd, fmt_raw_bytes_summary, fmt_tokens_with_unknown,
-        fmt_usd_compact_delta, frameless_link, legend_dot, plural, responsive_two_col,
-        show_instrument_card, show_section_card, HERO_CARD_INNER_MIN_H,
+        fmt_billed_usd, fmt_market_equiv_usd, fmt_raw_bytes_compact, fmt_raw_bytes_summary,
+        fmt_tokens_with_unknown, fmt_usd_compact_delta, frameless_link, legend_dot, plural,
+        responsive_two_col, show_instrument_card, show_section_card, HERO_CARD_INNER_MIN_H,
     },
     fmt_duration_ms, fmt_hours_human, fmt_int, fmt_usd, fmt_usd_short,
 };
@@ -662,112 +662,79 @@ fn show_radial_instrument_cluster(
 ) {
     let t = &r.total;
     let avail = ui.available_width();
+    let avail_bucket = (avail / 16.0).round() as i32;
 
     if avail >= 920.0 {
-        ui.columns(3, |cols| {
-            paint_token_observatory_instrument(
+        let row_h_id = egui::Id::new(("obs-hero-row-h", avail_bucket));
+        let stored_h = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(row_h_id))
+            .unwrap_or(HERO_CARD_INNER_MIN_H);
+        let min_h = HERO_CARD_INNER_MIN_H.max(stored_h);
+        let max_nat_h = ui.columns(3, |cols| {
+            let h0 = paint_token_observatory_instrument(
                 &mut cols[0],
                 ctrl,
                 t,
                 r,
                 has_workspace_context,
                 has_audit_tab,
+                min_h,
                 p,
             );
-            paint_cache_arc_dial_instrument(&mut cols[1], t, p);
-            paint_spend_value_bridge_instrument(&mut cols[2], ctrl, r, p);
+            let h1 = paint_cache_arc_dial_instrument(&mut cols[1], t, min_h, p);
+            let h2 = paint_spend_value_bridge_instrument(&mut cols[2], ctrl, r, min_h, p);
+            h0.max(h1).max(h2)
         });
+        let target_h = HERO_CARD_INNER_MIN_H.max(max_nat_h).ceil();
+        if (target_h - stored_h).abs() > 1.0 {
+            ui.ctx().data_mut(|d| d.insert_temp(row_h_id, target_h));
+            ui.ctx().request_repaint();
+        }
     } else if avail >= 580.0 {
-        paint_token_observatory_instrument(
+        let _ = paint_token_observatory_instrument(
             ui,
             ctrl,
             t,
             r,
             has_workspace_context,
             has_audit_tab,
+            HERO_CARD_INNER_MIN_H,
             p,
         );
         ui.add_space(8.0);
-        ui.columns(2, |cols| {
-            paint_cache_arc_dial_instrument(&mut cols[0], t, p);
-            paint_spend_value_bridge_instrument(&mut cols[1], ctrl, r, p);
+        let row2_h_id = egui::Id::new(("obs-hero-row2-h", avail_bucket));
+        let stored_h = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(row2_h_id))
+            .unwrap_or(HERO_CARD_INNER_MIN_H);
+        let min_h = HERO_CARD_INNER_MIN_H.max(stored_h);
+        let max_nat_h = ui.columns(2, |cols| {
+            let h1 = paint_cache_arc_dial_instrument(&mut cols[0], t, min_h, p);
+            let h2 = paint_spend_value_bridge_instrument(&mut cols[1], ctrl, r, min_h, p);
+            h1.max(h2)
         });
+        let target_h = HERO_CARD_INNER_MIN_H.max(max_nat_h).ceil();
+        if (target_h - stored_h).abs() > 1.0 {
+            ui.ctx().data_mut(|d| d.insert_temp(row2_h_id, target_h));
+            ui.ctx().request_repaint();
+        }
     } else {
-        paint_token_observatory_instrument(
+        let _ = paint_token_observatory_instrument(
             ui,
             ctrl,
             t,
             r,
             has_workspace_context,
             has_audit_tab,
+            HERO_CARD_INNER_MIN_H,
             p,
         );
         ui.add_space(8.0);
-        paint_cache_arc_dial_instrument(ui, t, p);
+        let _ = paint_cache_arc_dial_instrument(ui, t, HERO_CARD_INNER_MIN_H, p);
         ui.add_space(8.0);
-        paint_spend_value_bridge_instrument(ui, ctrl, r, p);
+        let _ = paint_spend_value_bridge_instrument(ui, ctrl, r, HERO_CARD_INNER_MIN_H, p);
     }
-}
-
-fn fmt_bytes_tight(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= TIB {
-        let t = b / TIB;
-        if t >= 100.0 {
-            format!("{t:.0}T")
-        } else {
-            format!("{t:.1}T")
-        }
-    } else if b >= GIB {
-        let g = b / GIB;
-        if g >= 100.0 {
-            format!("{g:.0}G")
-        } else if g >= 10.0 {
-            format!("{g:.1}G")
-        } else {
-            format!("{g:.2}G")
-        }
-    } else if b >= MIB {
-        let m = b / MIB;
-        if m >= 999.95 {
-            format!("{m:.0}M")
-        } else {
-            format!("{m:.1}M")
-        }
-    } else if b >= KIB {
-        let k = b / KIB;
-        if k >= 999.95 {
-            format!("{k:.0}K")
-        } else {
-            format!("{k:.1}K")
-        }
-    } else {
-        format!("{bytes}B")
-    }
-}
-
-fn fmt_raw_bytes_hero_compact(m: &MetricBucket) -> Option<String> {
-    if !m.has_raw_bytes() {
-        return None;
-    }
-    let mut parts = Vec::with_capacity(4);
-    if m.prompt_bytes > 0 {
-        parts.push(format!("{} pr", fmt_bytes_tight(m.prompt_bytes)));
-    }
-    if m.request_bytes > 0 {
-        parts.push(format!("{} req", fmt_bytes_tight(m.request_bytes)));
-    }
-    if m.schema_bytes > 0 {
-        parts.push(format!("{} sch", fmt_bytes_tight(m.schema_bytes)));
-    }
-    if m.stream_bytes > 0 {
-        parts.push(format!("{} str", fmt_bytes_tight(m.stream_bytes)));
-    }
-    (!parts.is_empty()).then(|| format!("Wire: {}", parts.join(" · ")))
 }
 
 fn paint_token_observatory_instrument(
@@ -777,8 +744,9 @@ fn paint_token_observatory_instrument(
     r: &TrackerRollup,
     has_workspace_context: bool,
     has_audit_tab: bool,
+    min_h: f32,
     p: theme::Palette,
-) {
+) -> f32 {
     let unmeasured_calls = r
         .recent_calls
         .iter()
@@ -791,12 +759,14 @@ fn paint_token_observatory_instrument(
     let unmeasured = t.unreported_token_calls.max(unmeasured_calls);
 
     show_instrument_card(ui, p, Some(p.teal), |ui| {
-        ui.set_min_height(HERO_CARD_INNER_MIN_H);
-        // Scope compact row/chip height locally to Card 1 so metric/legend/outcome rows
-        // don't inherit global 28px button inflation and Card 1 equalizes with Cards 2 & 3.
-        ui.spacing_mut().interact_size.y = 18.0;
-        ui.spacing_mut().button_padding = vec2(6.0, 2.0);
-        ui.add_space(5.0);
+        ui.set_min_height(min_h);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            // Scope compact row/chip height locally to Card 1 so metric/legend/outcome rows
+            // don't inherit global 28px button inflation and Card 1 equalizes with Cards 2 & 3.
+            ui.spacing_mut().interact_size.y = 18.0;
+            ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+            ui.add_space(5.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
             ui.label(design::caption("TOKEN VOLUME", p.muted));
@@ -896,9 +866,10 @@ fn paint_token_observatory_instrument(
                 ui.label(meta_job);
             });
         });
-        if let (Some(compact_bytes), Some(raw_bytes)) =
-            (fmt_raw_bytes_hero_compact(t), fmt_raw_bytes_summary(t))
-        {
+        if let (Some(compact_bytes), Some(raw_bytes)) = (
+            fmt_raw_bytes_compact(t).map(|b| format!("Wire: {b}")),
+            fmt_raw_bytes_summary(t),
+        ) {
             ui.add(
                 egui::Label::new(
                     RichText::new(compact_bytes)
@@ -983,97 +954,195 @@ fn paint_token_observatory_instrument(
             legend_dot(ui, "Thinking", p.purple, p);
         });
 
+        let outcome_segments = usize::from(t.accepted > 0 || t.calls == 0)
+            + usize::from(t.rehearsals > 0)
+            + usize::from(t.rejected > 0)
+            + usize::from(t.provider_failed > 0)
+            + usize::from(t.uncertain_calls > 0)
+            + usize::from(t.abandoned > 0)
+            + usize::from(t.in_flight > 0);
+        let compact_outcomes = outcome_segments >= 5;
+
         ui.add_space(3.0);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
-            if t.accepted > 0 || t.calls == 0 {
-                ui.label(
-                    RichText::new(format!("{} accepted", fmt_int(t.accepted)))
+            ui.spacing_mut().item_spacing = if compact_outcomes {
+                vec2(4.5, 3.0)
+            } else {
+                vec2(6.0, 3.0)
+            };
+            if compact_outcomes {
+                if (t.accepted > 0 || t.calls == 0) && t.rehearsals > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ok · {} reh",
+                            compact_tokens(t.accepted),
+                            compact_tokens(t.rehearsals),
+                        ))
                         .size(11.0)
                         .color(p.muted),
-                );
-            }
-            if t.rehearsals > 0 {
-                ui.label(
-                    RichText::new(format!(
-                        "· {} {}",
+                    )
+                    .on_hover_text(format!(
+                        "{} accepted · {} {}",
+                        fmt_int(t.accepted),
                         fmt_int(t.rehearsals),
-                        plural(t.rehearsals, "rehearsal", "rehearsals")
-                    ))
-                    .size(11.0)
-                    .color(p.muted),
-                );
+                        plural(t.rehearsals, "rehearsal", "rehearsals"),
+                    ));
+                } else if t.accepted > 0 || t.calls == 0 {
+                    ui.label(
+                        RichText::new(format!("{} ok", compact_tokens(t.accepted)))
+                            .size(11.0)
+                            .color(p.muted),
+                    )
+                    .on_hover_text(format!("{} accepted", fmt_int(t.accepted)));
+                } else if t.rehearsals > 0 {
+                    ui.label(
+                        RichText::new(format!("{} reh", compact_tokens(t.rehearsals)))
+                            .size(11.0)
+                            .color(p.muted),
+                    )
+                    .on_hover_text(format!(
+                        "{} {}",
+                        fmt_int(t.rehearsals),
+                        plural(t.rehearsals, "rehearsal", "rehearsals"),
+                    ));
+                }
+            } else {
+                if t.accepted > 0 || t.calls == 0 {
+                    ui.label(
+                        RichText::new(format!("{} accepted", fmt_int(t.accepted)))
+                            .size(11.0)
+                            .color(p.muted),
+                    );
+                }
+                if t.rehearsals > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "· {} {}",
+                            fmt_int(t.rehearsals),
+                            plural(t.rehearsals, "rehearsal", "rehearsals")
+                        ))
+                        .size(11.0)
+                        .color(p.muted),
+                    );
+                }
             }
             if t.rejected > 0 {
-                let lbl = format!(
-                    "{} {}",
-                    fmt_int(t.rejected),
-                    plural(t.rejected, "retry", "retries")
-                );
-                if clickable_semantic_chip(
-                    ui,
-                    &lbl,
-                    p.amber,
-                    "Click to inspect rejected / schema-retry calls in the Calls tab",
-                    p,
-                ) {
+                let lbl = if compact_outcomes {
+                    format!("{} ret", compact_tokens(t.rejected))
+                } else {
+                    format!(
+                        "{} {}",
+                        fmt_int(t.rejected),
+                        plural(t.rejected, "retry", "retries")
+                    )
+                };
+                let tip = if compact_outcomes {
+                    format!(
+                        "{} {} — Click to inspect rejected / schema-retry calls in the Calls tab",
+                        fmt_int(t.rejected),
+                        plural(t.rejected, "retry", "retries"),
+                    )
+                } else {
+                    "Click to inspect rejected / schema-retry calls in the Calls tab".to_owned()
+                };
+                if clickable_semantic_chip(ui, &lbl, p.amber, &tip, p) {
                     ctrl.call_filter = CallFilter::Rejected;
                     ctrl.call_search.clear();
                     ctrl.tab = TrackerTab::Calls;
                 }
             }
             if t.provider_failed > 0 {
-                let lbl = format!("{} failed", fmt_int(t.provider_failed));
-                if clickable_semantic_chip(
-                    ui,
-                    &lbl,
-                    p.coral,
-                    "Click to inspect failed / disconnected calls in the Calls tab",
-                    p,
-                ) {
+                let lbl = if compact_outcomes {
+                    format!("{} fail", compact_tokens(t.provider_failed))
+                } else {
+                    format!("{} failed", fmt_int(t.provider_failed))
+                };
+                let tip = if compact_outcomes {
+                    format!(
+                        "{} failed — Click to inspect failed / disconnected calls in the Calls tab",
+                        fmt_int(t.provider_failed),
+                    )
+                } else {
+                    "Click to inspect failed / disconnected calls in the Calls tab".to_owned()
+                };
+                if clickable_semantic_chip(ui, &lbl, p.coral, &tip, p) {
                     ctrl.call_filter = CallFilter::Failed;
                     ctrl.call_search.clear();
                     ctrl.tab = TrackerTab::Calls;
                 }
             }
             if t.uncertain_calls > 0 {
-                let lbl = format!("{} uncertain", fmt_int(t.uncertain_calls));
-                if clickable_semantic_chip(
-                    ui,
-                    &lbl,
-                    p.coral,
-                    "Crash-interrupted Lane C calls — click to inspect in Calls",
-                    p,
-                ) {
+                let lbl = if compact_outcomes {
+                    format!("{} unc", compact_tokens(t.uncertain_calls))
+                } else {
+                    format!("{} uncertain", fmt_int(t.uncertain_calls))
+                };
+                let tip = if compact_outcomes {
+                    format!(
+                        "{} uncertain — Crash-interrupted Lane C calls — click to inspect in Calls",
+                        fmt_int(t.uncertain_calls),
+                    )
+                } else {
+                    "Crash-interrupted Lane C calls — click to inspect in Calls".to_owned()
+                };
+                if clickable_semantic_chip(ui, &lbl, p.coral, &tip, p) {
                     ctrl.call_filter = CallFilter::All;
                     ctrl.call_search = "uncertain".to_owned();
                     ctrl.tab = TrackerTab::Calls;
                 }
             }
             if t.abandoned > 0 {
-                ui.label(
-                    RichText::new(format!("· {} abandoned", fmt_int(t.abandoned)))
-                        .size(11.0)
-                        .color(p.muted),
-                );
+                if compact_outcomes {
+                    ui.label(
+                        RichText::new(format!("· {} abnd", compact_tokens(t.abandoned)))
+                            .size(11.0)
+                            .color(p.muted),
+                    )
+                    .on_hover_text(format!("{} abandoned", fmt_int(t.abandoned)));
+                } else {
+                    ui.label(
+                        RichText::new(format!("· {} abandoned", fmt_int(t.abandoned)))
+                            .size(11.0)
+                            .color(p.muted),
+                    );
+                }
             }
             if t.in_flight > 0 {
-                ui.label(
-                    RichText::new(format!("· {} live", fmt_int(t.in_flight)))
-                        .size(11.0)
-                        .color(p.ink_on(p.teal, p.panel)),
+                // Atomic segment: NBSP between count and "live" plus
+                // Extend wrap so "live" never orphans onto the next line.
+                let lbl = if compact_outcomes {
+                    format!("· {}\u{00A0}live", compact_tokens(t.in_flight))
+                } else {
+                    format!("· {}\u{00A0}live", fmt_int(t.in_flight))
+                };
+                let resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(lbl)
+                            .size(11.0)
+                            .color(p.ink_on(p.teal, p.panel)),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
                 );
+                if compact_outcomes {
+                    resp.on_hover_text(format!("{} live", fmt_int(t.in_flight)));
+                }
             }
         });
-    });
+        })
+        .response
+        .rect
+        .height()
+    })
+    .inner
 }
 
 fn paint_spend_value_bridge_instrument(
     ui: &mut Ui,
     ctrl: &TrackerController,
     r: &TrackerRollup,
+    min_h: f32,
     p: theme::Palette,
-) {
+) -> f32 {
     let t = &r.total;
     let cs = &r.cloud_summary;
     let has_deployed_cloud = !cs.instances.is_empty() && cs.total_instance_cost_usd > 0.0;
@@ -1338,8 +1407,10 @@ fn paint_spend_value_bridge_instrument(
         };
 
     show_instrument_card(ui, p, Some(pill_tone), |ui| {
-        ui.set_min_height(HERO_CARD_INNER_MIN_H);
-        egui::Sides::new().shrink_left().truncate().show(
+        ui.set_min_height(min_h);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            egui::Sides::new().shrink_left().truncate().show(
             ui,
             |ui| {
                 ui.add(
@@ -1494,7 +1565,12 @@ fn paint_spend_value_bridge_instrument(
             egui::Label::new(RichText::new(&footer_text).size(11.0).color(p.muted)).truncate(),
         )
         .on_hover_text(&footer_hover);
-    });
+        })
+        .response
+        .rect
+        .height()
+    })
+    .inner
 }
 
 fn show_billing_mix_compact_card(

@@ -248,82 +248,128 @@ impl MarkdownDocView {
                         ui.max_rect().bottom().max(plate_top),
                     ),
                 );
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(plate_max_rect)
-                        .layout(egui::Layout::top_down(Align::Min)),
-                    |ui| {
-                        ui.set_width(plate_w);
-                        let frame = egui::Frame::new()
-                            .fill(p.panel)
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .corner_radius(6)
-                            .inner_margin(inner_margin)
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width(content_w);
-                                    if self.query.is_empty()
-                                        && scroll_heading.is_none()
-                                        && self.section_markers.is_empty()
-                                    {
-                                        self.match_count = 0;
-                                        if let Some(base) = self.base_dir.as_deref() {
-                                            document::markdown_at(ui, &self.text, Some(base));
+                let plate_span = ui
+                    .scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(plate_max_rect)
+                            .layout(egui::Layout::top_down(Align::Min)),
+                        |ui| {
+                            ui.set_width(plate_w);
+                            let frame = egui::Frame::new()
+                                .fill(p.panel)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(6)
+                                .inner_margin(inner_margin)
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(content_w);
+                                        if self.query.is_empty()
+                                            && scroll_heading.is_none()
+                                            && self.section_markers.is_empty()
+                                        {
+                                            self.match_count = 0;
+                                            if let Some(base) = self.base_dir.as_deref() {
+                                                document::markdown_at(ui, &self.text, Some(base));
+                                            } else {
+                                                document::markdown(ui, &self.text);
+                                            }
                                         } else {
-                                            document::markdown(ui, &self.text);
-                                        }
-                                    } else {
-                                        let layer_id = ui.painter().layer_id();
-                                        let start_idx = (!self.query.is_empty())
-                                            .then(|| ui.painter().add(egui::Shape::Noop));
-                                        let report = document::markdown_document(
-                                            ui,
-                                            &self.text,
-                                            self.base_dir.as_deref(),
-                                            document::MarkdownViewOptions {
-                                                find_query: &self.query,
-                                                active_match: self.active_match,
-                                                scroll_to_match: scroll_match,
-                                                scroll_to_heading: scroll_heading,
-                                                section_markers: &self.section_markers,
-                                                ..Default::default()
-                                            },
-                                        );
-                                        if let Some(start_idx) = start_idx {
-                                            let end_idx = ui.painter().add(egui::Shape::Noop);
-                                            upgrade_markdown_find_highlights(
+                                            let layer_id = ui.painter().layer_id();
+                                            let start_idx = (!self.query.is_empty())
+                                                .then(|| ui.painter().add(egui::Shape::Noop));
+                                            let report = document::markdown_document(
                                                 ui,
-                                                layer_id,
-                                                start_idx,
-                                                end_idx,
-                                                &self.query,
-                                                p,
-                                                dark,
+                                                &self.text,
+                                                self.base_dir.as_deref(),
+                                                document::MarkdownViewOptions {
+                                                    find_query: &self.query,
+                                                    active_match: self.active_match,
+                                                    scroll_to_match: scroll_match,
+                                                    scroll_to_heading: scroll_heading,
+                                                    section_markers: &self.section_markers,
+                                                    ..Default::default()
+                                                },
                                             );
+                                            if let Some(start_idx) = start_idx {
+                                                let end_idx = ui.painter().add(egui::Shape::Noop);
+                                                upgrade_markdown_find_highlights(
+                                                    ui,
+                                                    layer_id,
+                                                    start_idx,
+                                                    end_idx,
+                                                    &self.query,
+                                                    p,
+                                                    dark,
+                                                );
+                                            }
+                                            self.match_count = report.match_count;
+                                            if self.match_count == 0 {
+                                                self.active_match = 0;
+                                            } else if self.active_match >= self.match_count {
+                                                self.active_match =
+                                                    self.match_count.saturating_sub(1);
+                                            }
                                         }
-                                        self.match_count = report.match_count;
-                                        if self.match_count == 0 {
-                                            self.active_match = 0;
-                                        } else if self.active_match >= self.match_count {
-                                            self.active_match = self.match_count.saturating_sub(1);
-                                        }
-                                    }
-                                    ui.add_space(6.0_f32);
+                                        ui.add_space(6.0_f32);
+                                    });
                                 });
-                            });
-                        design::specimen_card_chrome(
-                            ui.painter(),
-                            frame.response.rect,
-                            6.0_f32,
-                            None,
-                            p,
-                            dark,
-                        );
-                    },
-                );
+                            design::specimen_card_chrome(
+                                ui.painter(),
+                                frame.response.rect,
+                                6.0_f32,
+                                None,
+                                p,
+                                dark,
+                            );
+                            (
+                                frame.response.rect.left() + 1.0_f32,
+                                frame.response.rect.right() - 1.0_f32,
+                            )
+                        },
+                    )
+                    .inner;
                 ui.add_space(4.0_f32);
+                plate_span
             });
-        scroll_out.inner_rect
+        // Subtle 16px bottom scroll fade inside the reading plate whenever more prose lies below.
+        let vp = scroll_out.inner_rect;
+        let hidden_below =
+            scroll_out.state.offset.y + vp.height() < scroll_out.content_size.y - 6.0_f32;
+        if hidden_below && vp.is_finite() && vp.is_positive() && vp.height() >= 28.0_f32 {
+            let (plate_x0, plate_x1) = scroll_out.inner;
+            let x0 = plate_x0.max(vp.left());
+            let x1 = plate_x1.min(vp.right());
+            let fade_h = 16.0_f32.min(vp.height() * 0.25_f32);
+            if x0.is_finite()
+                && x1.is_finite()
+                && x1 > x0 + 2.0_f32
+                && fade_h.is_finite()
+                && fade_h > 1.0_f32
+            {
+                let fade_r = Rect::from_min_max(
+                    egui::pos2(x0, vp.bottom() - fade_h),
+                    egui::pos2(x1, vp.bottom()),
+                );
+                if fade_r.is_finite() && fade_r.is_positive() {
+                    let solid = Color32::from_rgb(p.panel.r(), p.panel.g(), p.panel.b());
+                    let mut mesh = egui::Mesh::default();
+                    mesh.colored_vertex(fade_r.left_top(), Color32::TRANSPARENT);
+                    mesh.colored_vertex(fade_r.right_top(), Color32::TRANSPARENT);
+                    mesh.colored_vertex(fade_r.right_bottom(), solid);
+                    mesh.colored_vertex(fade_r.left_bottom(), solid);
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    ui.painter()
+                        .with_clip_rect(ui.clip_rect().intersect(vp))
+                        .add(egui::Shape::mesh(mesh));
+                }
+            }
+        }
+        vp
+    }
+
+    fn toc_popup_id(&self, ui: &Ui) -> egui::Id {
+        ui.id().with((&self.id_salt, "toc-overlay-card"))
     }
 
     fn render_floating_outline_pill(
@@ -336,7 +382,8 @@ impl MarkdownDocView {
     ) -> (bool, Option<Rect>) {
         let vis = plate_rect.intersect(ui.clip_rect());
         let top_inset = shell::hud_safe_zones(ui.ctx()).top_right_inset;
-        if !vis.is_positive()
+        if !vis.is_finite()
+            || !vis.is_positive()
             || vis.width() < 200.0_f32
             || vis.height() < 40.0_f32 + top_inset
         {
@@ -349,7 +396,11 @@ impl MarkdownDocView {
 
         let pill_h = 24.0_f32;
         let top = vis.top() + 8.0_f32 + top_inset;
-        let pill_anchor = egui::pos2((vis.right() - 16.0_f32).max(vis.left() + 80.0_f32), top);
+        let right = (vis.right() - 16.0_f32).max(vis.left() + 80.0_f32);
+        let pill_rect = Rect::from_min_max(
+            egui::pos2(vis.left() + 8.0_f32, top),
+            egui::pos2(right, (top + pill_h).min(vis.bottom())),
+        );
 
         let base_bg = if show_toc {
             p.panel
@@ -374,71 +425,42 @@ impl MarkdownDocView {
             p.ink_on(p.text, fill)
         };
 
-        let draw_pill = |ui: &mut Ui, sense: egui::Sense| {
-            ui.spacing_mut().interact_size.y = pill_h;
-            ui.spacing_mut().button_padding = egui::vec2(9.0_f32, 2.0_f32);
-            let pill_text = format!("Outline ({})", self.headings.len());
-            let pill_label = if show_toc {
-                design::semibold(pill_text, 11.5_f32).color(ink)
-            } else {
-                design::medium(pill_text, 11.5_f32).color(ink)
-            };
-            ui.add(
+        // Always render inline on `parent_layer` via a child `Ui` so this floating pill NEVER
+        // spawns an independent `egui::Area`: background panes stay strictly behind Studio sheets,
+        // and sheets (`Tool::Artifacts` / `Tool::Delivery`) never mistake a stray foreground area
+        // for a child modal on the next frame.
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt((&self.id_salt, "floating-outline-pill"))
+                .max_rect(pill_rect)
+                .layout(egui::Layout::right_to_left(Align::Center)),
+        );
+        child.shrink_clip_rect(vis);
+        child.spacing_mut().interact_size.y = pill_h;
+        child.spacing_mut().button_padding = egui::vec2(9.0_f32, 2.0_f32);
+        let pill_text = format!("Outline ({})", self.headings.len());
+        let pill_label = if show_toc {
+            design::semibold(pill_text, 11.5_f32).color(ink)
+        } else {
+            design::medium(pill_text, 11.5_f32).color(ink)
+        };
+        let resp = child
+            .add(
                 egui::Button::new(pill_label)
                     .fill(fill)
                     .stroke(stroke)
                     .corner_radius(egui::CornerRadius::same(12))
                     .min_size(egui::vec2(0.0_f32, pill_h))
                     .wrap_mode(egui::TextWrapMode::Extend)
-                    .sense(sense),
+                    .sense(egui::Sense::click_and_drag()),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(if show_toc {
                 "Hide heading outline"
             } else {
                 "Show heading outline"
-            })
-        };
-
-        // Scope the floating pill to `parent_layer.order` so background panes (Stage / File Desk
-        // in `Order::Background`) stay strictly behind Studio sheets (`Files`, `Characters`,
-        // `Delivery Desk` in `Order::Middle`) and `Order::Foreground` modals. Because egui only
-        // supports 1-level `set_sublayer` nesting, when `parent_layer` is already a sublayer of a
-        // backdrop scrim (such as `Files` / `Delivery Desk`), paint inline on `parent_layer` so
-        // the pill stays locked inside the sheet without detaching or vanishing behind it on click.
-        let parent_is_sublayer = ui
-            .ctx()
-            .memory(|m| m.areas().parent_layer(parent_layer).is_some());
-        if parent_is_sublayer {
-            let pill_rect = Rect::from_min_max(
-                egui::pos2(vis.left() + 8.0_f32, top),
-                egui::pos2(pill_anchor.x, (top + pill_h).min(vis.bottom())),
-            );
-            let mut child = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt((&self.id_salt, "floating-outline-pill-inline"))
-                    .max_rect(pill_rect)
-                    .layout(egui::Layout::right_to_left(Align::Center)),
-            );
-            let resp = draw_pill(&mut child, egui::Sense::click_and_drag());
-            (resp.clicked(), Some(resp.rect))
-        } else {
-            let pill_id = ui.id().with((&self.id_salt, "floating-outline-pill"));
-            let area_resp = egui::Area::new(pill_id)
-                .order(parent_layer.order)
-                .pivot(egui::Align2::RIGHT_TOP)
-                .fixed_pos(pill_anchor)
-                .default_size(egui::vec2(104.0_f32, pill_h))
-                .movable(false)
-                .interactable(true)
-                .fade_in(false)
-                .constrain_to(vis)
-                .show(ui.ctx(), |ui| draw_pill(ui, egui::Sense::click()));
-            ui.ctx()
-                .set_sublayer(parent_layer, area_resp.response.layer_id);
-            let resp = area_resp.inner;
-            (resp.clicked(), Some(area_resp.response.rect))
-        }
+            });
+        (resp.clicked(), Some(resp.rect))
     }
 
     fn render_toc_overlay_card(
@@ -449,16 +471,30 @@ impl MarkdownDocView {
         p: theme::Palette,
         dark: bool,
     ) {
+        let card_id = self.toc_popup_id(ui);
         let vis = plate_rect.intersect(ui.clip_rect());
         let top_inset = shell::hud_safe_zones(ui.ctx()).top_right_inset;
-        if !vis.is_positive()
+        let parent_layer = ui.layer_id();
+        let has_higher_overlay = ui.ctx().memory(|m| {
+            m.areas().visible_layer_ids().iter().any(|l| {
+                l.id != card_id
+                    && l.order > parent_layer.order
+                    && l.order <= egui::Order::Foreground
+            })
+        });
+        if !vis.is_finite()
+            || !vis.is_positive()
             || vis.width() < 200.0_f32
             || vis.height() < 80.0_f32 + top_inset
+            || !ui.ctx().memory(|m| m.is_above_modal_layer(parent_layer))
+            || has_higher_overlay
         {
-            return;
-        }
-        let parent_layer = ui.layer_id();
-        if !ui.ctx().memory(|m| m.is_above_modal_layer(parent_layer)) {
+            if egui::Popup::is_id_open(ui.ctx(), card_id) {
+                egui::Popup::close_id(ui.ctx(), card_id);
+            }
+            if has_higher_overlay {
+                self.toc_override = Some(false);
+            }
             return;
         }
 
@@ -471,6 +507,10 @@ impl MarkdownDocView {
             (vis.right() - 16.0_f32 - card_w).max(vis.left() + 8.0_f32),
             card_top,
         );
+        let global_card_pos = ui
+            .ctx()
+            .layer_transform_to_global(parent_layer)
+            .map_or(card_pos, |to_global| to_global * card_pos);
         let card_bg = Color32::from_rgba_unmultiplied(
             p.panel.r(),
             p.panel.g(),
@@ -478,17 +518,27 @@ impl MarkdownDocView {
             if dark { 246 } else { 250 },
         );
 
+        // Register this actively open overlay as an `egui::Popup` so `Popup::is_id_open` tracks
+        // it cleanly (preventing Studio tool sheets from treating it as a blocking child modal)
+        // and closed states allocate zero extra `egui::Area` layers.
+        if !egui::Popup::is_id_open(ui.ctx(), card_id) {
+            if egui::Popup::is_any_open(ui.ctx()) {
+                self.toc_override = Some(false);
+                return;
+            }
+            egui::Popup::open_id(ui.ctx(), card_id);
+        }
+
         let had_heading_before = self.pending_scroll_heading;
         let mut close_overlay = false;
-        let card_id = ui.id().with((&self.id_salt, "toc-overlay-card"));
-        let area_resp = egui::Area::new(card_id)
-            .order(parent_layer.order)
-            .fixed_pos(card_pos)
-            .movable(false)
-            .interactable(true)
-            .fade_in(false)
-            .constrain_to(vis)
-            .show(ui.ctx(), |ui| {
+        let popup_resp = egui::Popup::new(card_id, ui.ctx().clone(), global_card_pos, parent_layer)
+            .align(egui::RectAlign::BOTTOM_START)
+            .align_alternatives(&[])
+            .frame(egui::Frame::new())
+            .width(card_w)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .open_memory(Option::<egui::SetOpenCommand>::None)
+            .show(|ui| {
                 let card = egui::Frame::new()
                     .fill(card_bg)
                     .stroke(Stroke::new(1.0_f32, p.border))
@@ -536,39 +586,19 @@ impl MarkdownDocView {
                     p,
                     dark,
                 );
-                card.response.rect
             });
-        if ui
-            .ctx()
-            .memory(|m| m.areas().parent_layer(parent_layer).is_none())
-        {
-            ui.ctx()
-                .set_sublayer(parent_layer, area_resp.response.layer_id);
-        }
 
-        let card_rect = area_resp.inner;
         let clicked_heading = self.pending_scroll_heading != had_heading_before;
-        let has_higher_overlay = ui.ctx().memory(|m| {
-            m.areas()
-                .visible_layer_ids()
-                .iter()
-                .any(|l| l.order > parent_layer.order && l.order <= egui::Order::Foreground)
-        });
-        let pressed_escape = !has_higher_overlay
-            && ui
+        let still_open = popup_resp.is_some() && egui::Popup::is_id_open(ui.ctx(), card_id);
+        if popup_resp.is_some() && !still_open {
+            // Consume Escape when the popup just dismissed itself so enclosing sheets stay open.
+            let _ = ui
                 .ctx()
                 .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        let clicked_outside = ui.input(|i| {
-            if !i.pointer.primary_pressed() {
-                return false;
-            }
-            let Some(pos) = i.pointer.interact_pos() else {
-                return false;
-            };
-            !card_rect.contains(pos) && !pill_rect.is_some_and(|r| r.contains(pos))
-        });
+        }
 
-        if close_overlay || clicked_heading || pressed_escape || clicked_outside {
+        if close_overlay || clicked_heading || !still_open {
+            egui::Popup::close_id(ui.ctx(), card_id);
             self.toc_override = Some(false);
             ui.ctx().request_repaint();
         }
@@ -782,15 +812,26 @@ impl RenderedView for MarkdownDocView {
             ui.ctx().request_repaint();
         }
 
+        let toc_popup_id = self.toc_popup_id(ui);
         if show_floating_pill {
             let (pill_clicked, pill_rect) =
                 self.render_floating_outline_pill(ui, plate_rect, show_toc, p, dark);
             if pill_clicked {
-                self.toc_override = Some(!show_toc);
+                let next_show = !show_toc;
+                self.toc_override = Some(next_show);
+                if next_show && !wide_rail {
+                    egui::Popup::open_id(ui.ctx(), toc_popup_id);
+                } else {
+                    egui::Popup::close_id(ui.ctx(), toc_popup_id);
+                }
                 ui.ctx().request_repaint();
             } else if show_toc && !wide_rail {
                 self.render_toc_overlay_card(ui, plate_rect, pill_rect, p, dark);
+            } else if egui::Popup::is_id_open(ui.ctx(), toc_popup_id) {
+                egui::Popup::close_id(ui.ctx(), toc_popup_id);
             }
+        } else if egui::Popup::is_id_open(ui.ctx(), toc_popup_id) {
+            egui::Popup::close_id(ui.ctx(), toc_popup_id);
         }
     }
 }

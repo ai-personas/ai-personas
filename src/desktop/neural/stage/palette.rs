@@ -574,6 +574,59 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                         } else {
                             clip(&n.detail, 48)
                         }
+                    } else if n.kind == NeedKind::Review {
+                        let summary = if let Some(d) = model.delivery(&n.reference) {
+                            if !d.artifacts.is_empty() {
+                                let file_word = if d.artifacts.len() == 1 {
+                                    "file"
+                                } else {
+                                    "files"
+                                };
+                                if d.remaining.is_empty() {
+                                    format!("{} {file_word}", d.artifacts.len())
+                                } else {
+                                    format!(
+                                        "{} {file_word} · {} left",
+                                        d.artifacts.len(),
+                                        d.remaining.len()
+                                    )
+                                }
+                            } else if !d.remaining.is_empty() {
+                                format!("{} left", d.remaining.len())
+                            } else if d.scope == "claimed_complete" || d.scope == "complete" {
+                                "complete".to_owned()
+                            } else {
+                                d.scope.replace('_', " ")
+                            }
+                        } else {
+                            let compact = n
+                                .detail
+                                .split(" · ")
+                                .filter(|part| *part != "0 remaining")
+                                .map(|part| {
+                                    if let Some(num) = part
+                                        .strip_suffix(" artifacts")
+                                        .or_else(|| part.strip_suffix(" artifact"))
+                                    {
+                                        if num == "1" {
+                                            Cow::Borrowed("1 file")
+                                        } else {
+                                            Cow::Owned(format!("{num} files"))
+                                        }
+                                    } else {
+                                        Cow::Borrowed(part)
+                                    }
+                                })
+                                .collect::<Vec<Cow<'_, str>>>()
+                                .join(" · ");
+                            clip(&compact, 40)
+                        };
+                        match (who, summary.is_empty()) {
+                            (Some(who), false) => format!("{who} · {summary}"),
+                            (Some(who), true) => who.to_owned(),
+                            (None, false) => summary,
+                            (None, true) => String::new(),
+                        }
                     } else {
                         match (who, n.detail.is_empty()) {
                             (Some(who), false) => format!("{who} · {}", clip(&n.detail, 40)),
@@ -1211,7 +1264,6 @@ pub(super) fn show(
             let reset_scroll = just_opened || query_changed || (moved && cursor == 0);
             let slot_h = 28.0_f32;
             let raw_max_h = 384.0_f32.min((screen.height() - 210.0_f32).max(140.0_f32));
-            let scroll_max_h = (raw_max_h / slot_h).floor().max(4.0_f32) * slot_h;
 
             let (rows_len, total_matches, next_scroll_metrics) = {
                 let query_tokens: Vec<&str> = state.query.trim().split_whitespace().collect();
@@ -1230,9 +1282,33 @@ pub(super) fn show(
                     None => (&[], &[], &[], 0),
                 };
 
+                let base_max_h = (raw_max_h / slot_h).floor().max(4.0_f32) * slot_h;
+                let content_h = items.len() as f32 * slot_h;
+                let mut target_h = content_h.min(base_max_h);
+                let visible_slots = (target_h / slot_h).floor() as usize;
+                if visible_slots > 1
+                    && matches!(
+                        items.get(visible_slots - 1),
+                        Some(DisplayItem::Section { .. })
+                    )
+                {
+                    let adjusted_slots =
+                        if (visible_slots + 1) as f32 * slot_h <= screen.height() - 210.0_f32 {
+                            visible_slots + 1
+                        } else {
+                            visible_slots - 1
+                        };
+                    let scroll_max_h = adjusted_slots as f32 * slot_h;
+                    target_h = content_h.min(scroll_max_h);
+                }
+
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_salt("stage-palette-rows")
-                    .max_height(scroll_max_h)
+                    .min_scrolled_height(target_h)
+                    .max_height(target_h)
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
                     .auto_shrink([false, true]);
                 if reset_scroll {
                     scroll = scroll.vertical_scroll_offset(0.0_f32);
@@ -1243,11 +1319,14 @@ pub(super) fn show(
                         let vp_h = if last_viewport_h > slot_h {
                             last_viewport_h
                         } else {
-                            scroll_max_h
+                            target_h
                         };
                         if sel_top < last_scroll_y {
                             let target_y = if sel_slot > 0
-                                && matches!(items.get(sel_slot - 1), Some(DisplayItem::Section { .. }))
+                                && matches!(
+                                    items.get(sel_slot - 1),
+                                    Some(DisplayItem::Section { .. })
+                                )
                             {
                                 (sel_slot - 1) as f32 * slot_h
                             } else {
@@ -1325,6 +1404,44 @@ pub(super) fn show(
                                     }
                                 }
                             });
+                        // Subtle guarded 14px bottom fade when more items overflow below the viewport.
+                        let vp = scroll_out.inner_rect;
+                        let hidden_below = scroll_out.state.offset.y + vp.height()
+                            < scroll_out.content_size.y - 1.5_f32;
+                        if hidden_below
+                            && vp.is_finite()
+                            && vp.is_positive()
+                            && vp.height() >= slot_h
+                            && vp.width() >= 16.0_f32
+                        {
+                            let fade_h = 14.0_f32.min(vp.height() * 0.25_f32);
+                            let fade_r = Rect::from_min_max(
+                                Pos2::new(vp.left(), vp.bottom() - fade_h),
+                                vp.max,
+                            );
+                            if fade_r.is_finite() && fade_r.is_positive() {
+                                let (r, g, b) = (p.panel.r(), p.panel.g(), p.panel.b());
+                                let mid_y = fade_r.top() + fade_h * 0.5_f32;
+                                let mid_col = Color32::from_rgba_unmultiplied(r, g, b, 52);
+                                let bot_col = Color32::from_rgb(r, g, b);
+                                let mut mesh = egui::Mesh::default();
+                                mesh.reserve_vertices(6);
+                                mesh.reserve_triangles(4);
+                                mesh.colored_vertex(fade_r.left_top(), Color32::TRANSPARENT);
+                                mesh.colored_vertex(fade_r.right_top(), Color32::TRANSPARENT);
+                                mesh.colored_vertex(Pos2::new(fade_r.left(), mid_y), mid_col);
+                                mesh.colored_vertex(Pos2::new(fade_r.right(), mid_y), mid_col);
+                                mesh.colored_vertex(fade_r.left_bottom(), bot_col);
+                                mesh.colored_vertex(fade_r.right_bottom(), bot_col);
+                                mesh.add_triangle(0, 1, 3);
+                                mesh.add_triangle(0, 3, 2);
+                                mesh.add_triangle(2, 3, 5);
+                                mesh.add_triangle(2, 5, 4);
+                                ui.painter()
+                                    .with_clip_rect(ui.clip_rect().intersect(vp))
+                                    .add(Shape::mesh(mesh));
+                            }
+                        }
                         (scroll_out.state.offset.y, scroll_out.inner_rect.height())
                     })
                     .inner

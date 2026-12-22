@@ -13,7 +13,7 @@ impl App {
         let mut index = previous_slip.min(slips.len() - 1);
         let colors = theme::palette(ui);
         let issuer = s(&p.body, "owner");
-        let ink = colors.ink(persona_color(issuer));
+        let ink = colors.ink(self.color(issuer));
         let slip_checks: Vec<_> = (0..slips.len())
             .map(|i| self.check_summary_badge(&p.reference, Some((i + 1) as u64)))
             .collect();

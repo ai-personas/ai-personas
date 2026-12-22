@@ -1204,17 +1204,16 @@ impl History {
         if key_matches {
             return;
         }
-        if let compare::Content::Lines {
-            rows, shortened, ..
-        } = &comp.content
-        {
+        if let compare::Content::Lines { rows, .. } = &comp.content {
             let diff = DiffView::from_aligned_lines(
                 comp.after.path.clone(),
                 rows.iter().map(|l| (l.old, l.new, l.text.clone(), l.gap)),
             )
             .with_toolbar(false)
             .with_single_file_header(false)
-            .with_truncated(*shortened)
+            // Content::Lines compares complete files within INLINE_BYTES (1 MiB), never a 16 MiB
+            // byte-prefix truncated diff; per-line shortening (`shortened`) has its own muted note.
+            .with_truncated(false)
             .with_id_salt(format!(
                 "file-history-diff-{}-{}",
                 comp.before.reference, comp.after.reference
@@ -1621,7 +1620,38 @@ impl App {
         let inner_w = (sheet_w - 2.0_f32 * f32::from(margin)).max(180.0_f32);
         let inner_h = (sheet_h - 2.0_f32 * f32::from(margin)).max(180.0_f32);
 
-        let scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Middle);
+        let scrim_layer = egui::LayerId::new(egui::Order::Foreground, scrim_id);
+        let modal_layer = egui::LayerId::new(egui::Order::Foreground, id);
+        let scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(scrim_layer, modal_layer);
+        // Keep the scrim+modal pair above any open Studio tool sheet (e.g., when
+        // File History re-opens from an already-focused Files sheet on the same
+        // frame the sheet moved to top) without stealing z-order from higher modals.
+        let behind_tool_sheet = ctx.memory(|m| {
+            let areas = m.areas();
+            let mut seen_scrim = false;
+            m.layer_ids().any(|layer| {
+                if layer == scrim_layer {
+                    seen_scrim = true;
+                    false
+                } else {
+                    seen_scrim
+                        && layer.order == egui::Order::Foreground
+                        && areas.is_visible(&layer)
+                        && [
+                            "stage-tool-sheet",
+                            "stage-tool-sheet-canvas",
+                            "stage-tool-sheet-persona",
+                            "stage-tool-sheet-usage",
+                        ]
+                        .into_iter()
+                        .any(|sheet| layer.id == egui::Id::new(sheet))
+                }
+            })
+        });
+        if behind_tool_sheet {
+            ctx.move_to_top(scrim_layer);
+        }
         let p = theme::Palette::new(self.layout.dark);
         let dark = self.layout.dark;
         let mut closed = false;

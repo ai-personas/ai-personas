@@ -192,7 +192,7 @@ fn what_if_bipolar_fader(
     };
 
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.0_f32;
+        ui.spacing_mut().item_spacing.y = 2.0_f32;
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0_f32;
@@ -304,7 +304,7 @@ fn what_if_bipolar_fader(
         });
 
         let track_w = ui.available_width().max(80.0_f32);
-        let track_h = 22.0_f32;
+        let track_h = 18.0_f32;
         let (track_rect, _) =
             ui.allocate_exact_size(egui::vec2(track_w, track_h), egui::Sense::hover());
         let interact_id = ui.id().with(("what-if-bipolar-fader", id));
@@ -454,18 +454,21 @@ fn what_if_bipolar_fader(
             } else if hovered {
                 p.muted.gamma_multiply(0.92_f32)
             } else if p.dark {
-                p.border
+                Color32::from_rgb(104, 112, 132)
             } else {
                 p.border.lerp_to_gamma(p.muted, 0.58_f32)
             };
+            let trough_w = if p.dark { 1.5_f32 } else { 1.25_f32 };
             let tick_col = if hovered {
                 p.muted.gamma_multiply(0.90_f32)
+            } else if p.dark {
+                Color32::from_rgb(116, 124, 144)
             } else {
                 p.muted.gamma_multiply(0.68_f32)
             };
             painter.extend(egui::Shape::dashed_line(
                 &[egui::pos2(x_min, cy), egui::pos2(x_max, cy)],
-                Stroke::new(1.25_f32, trough_col),
+                Stroke::new(trough_w, trough_col),
                 4.0_f32,
                 3.0_f32,
             ));
@@ -658,243 +661,512 @@ impl App {
             .collect();
 
         let scroll_id = egui::Id::new(("mind-what-if-synth", &self.persona));
-        scroll_or_inline(
-            ui,
-            scroll_id,
-            split,
-            Some((avail_h - 34.0_f32).max(200.0_f32)),
-            |ui| {
-                // Interactive 2D Valence × Arousal Circumplex Pad wired live to valence & arousal channels
-                if render_affective_circumplex_pad(
-                    ui,
-                    &mut synth.values,
-                    hue,
-                    &va_coupled_outputs,
-                    epoch,
-                ) {
-                    dirty = true;
-                }
-                ui.add_space(6.0_f32);
+        let what_if_cache_id =
+            egui::Id::new(("what-if-eval-cache", &self.root, &self.persona));
+        let render_body = |ui: &mut Ui| {
+            // Interactive 2D Valence × Arousal Circumplex Pad wired live to valence & arousal channels
+            if render_affective_circumplex_pad(
+                ui,
+                &mut synth.values,
+                hue,
+                &va_coupled_outputs,
+                epoch,
+            ) {
+                dirty = true;
+            }
+            ui.add_space(5.0_f32);
 
-                // Partition 18 inputs cleanly from contract: 6 Epistemic/Risk, 9 Work/Social, 3 VAD
-                let mut epistemic = Vec::new();
-                let mut work_social = Vec::new();
-                let mut vad_axes = Vec::new();
-                for axis in &contract.inputs {
-                    if matches!(axis.id.as_str(), "valence" | "arousal" | "dominance") {
-                        vad_axes.push(axis);
-                    } else if matches!(
-                        axis.id.as_str(),
-                        "uncertainty"
-                            | "ambiguity"
-                            | "novelty"
-                            | "evidence_conflict"
-                            | "consequence"
-                            | "reversibility"
-                    ) {
-                        epistemic.push(axis);
+            // Live 12-Axis Forward Response (memoized when synth values & model are unchanged!)
+            let cached_eval = resolve_what_if_eval(
+                ui,
+                what_if_cache_id,
+                character,
+                contract,
+                &synth.values,
+            );
+            let comparison_eval = &cached_eval.comparison;
+            let (cmp_short, cmp_full) = (cached_eval.cmp_short, cached_eval.cmp_full);
+
+            struct WhatIfShift<'a> {
+                axis: &'a ai_personas::persona_model::Axis,
+                old: f64,
+                val: f64,
+                delta: f64,
+                reversed: bool,
+            }
+
+            // Compact Forward Inclination Response strip ABOVE the 18-channel racks so live shifts
+            // and top active-vs-base/prior deltas stay 100% visible above the fold.
+            match &cached_eval.current {
+                Ok(current) => {
+                    let mut all_shifts: Vec<WhatIfShift<'_>> = contract
+                        .outputs
+                        .iter()
+                        .filter_map(|ax| {
+                            let val = current.outputs.get(&ax.id)?.value;
+                            let old = comparison_eval.outputs.get(&ax.id)?.value;
+                            if !val.is_finite() || !old.is_finite() {
+                                return None;
+                            }
+                            let delta = val - old;
+                            let reversed = val * old < 0.0_f64 && delta.abs() > 1e-4_f64;
+                            (delta.abs() >= 0.01_f64 || reversed).then_some(WhatIfShift {
+                                axis: ax,
+                                old,
+                                val,
+                                delta,
+                                reversed,
+                            })
+                        })
+                        .collect();
+                    let reversals = all_shifts.iter().filter(|sh| sh.reversed).count();
+                    all_shifts.sort_by(|a, b| {
+                        b.reversed
+                            .cmp(&a.reversed)
+                            .then_with(|| b.delta.abs().total_cmp(&a.delta.abs()))
+                            .then_with(|| a.axis.id.cmp(&b.axis.id))
+                    });
+                    all_shifts.truncate(3);
+
+                    let summary_rows: Vec<WhatIfShift<'_>> = if !all_shifts.is_empty() {
+                        all_shifts
+                            .iter()
+                            .map(|sh| WhatIfShift {
+                                axis: sh.axis,
+                                old: sh.old,
+                                val: sh.val,
+                                delta: sh.delta,
+                                reversed: sh.reversed,
+                            })
+                            .collect()
                     } else {
-                        work_social.push(axis);
-                    }
-                }
+                        let mut rest_top: Vec<WhatIfShift<'_>> = contract
+                            .outputs
+                            .iter()
+                            .filter_map(|ax| {
+                                let val = current.outputs.get(&ax.id)?.value;
+                                let old = comparison_eval.outputs.get(&ax.id)?.value;
+                                if !val.is_finite() || !old.is_finite() {
+                                    return None;
+                                }
+                                Some(WhatIfShift {
+                                    axis: ax,
+                                    old,
+                                    val,
+                                    delta: val - old,
+                                    reversed: false,
+                                })
+                            })
+                            .collect();
+                        rest_top.sort_by(|a, b| {
+                            b.val
+                                .abs()
+                                .total_cmp(&a.val.abs())
+                                .then_with(|| a.axis.id.cmp(&b.axis.id))
+                        });
+                        rest_top.truncate(3);
+                        rest_top
+                    };
 
-                let render_rack = |ui: &mut Ui,
-                                   rack_title: &str,
-                                   rack_accent: Color32,
-                                   axes: &[&ai_personas::persona_model::Axis],
-                                   values: &mut BTreeMap<String, f64>,
-                                   changed_flag: &mut bool| {
                     card(ui)
-                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 2.0_f32;
-                            let active_cnt = axes
-                                .iter()
-                                .filter(|a| values.contains_key(&a.id))
-                                .count();
-                            ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0_f32;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                eyebrow(ui, "Forward inclination response");
                                 ui.label(
-                                    design::mono_bold(rack_title.to_uppercase(), 10.0_f32)
-                                        .color(p.ink(rack_accent)),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{active_cnt}/{}", axes.len()))
-                                                .monospace()
-                                                .size(10.0_f32)
-                                                .color(p.muted),
-                                        );
-                                    },
-                                );
-                            });
-                            ui.add_space(4.0_f32);
-                            for axis in axes {
-                                let mut opt_val: Option<f32> = values
-                                    .get(&axis.id)
-                                    .copied()
-                                    .filter(|v| v.is_finite())
-                                    .map(|v| v as f32);
-                                let fader_tone = match opt_val {
-                                    Some(v)
-                                        if matches!(
-                                            axis.id.as_str(),
-                                            "valence" | "arousal" | "dominance"
-                                        ) =>
-                                    {
-                                        vad_semantic_hue(&axis.id, f64::from(v))
-                                    }
-                                    Some(v) if v < 0.0_f32 => theme::ACCENT,
-                                    _ => rack_accent,
-                                };
-                                let axis_title = title(&axis.id);
-                                let wired_outs = input_wiring
-                                    .get(&axis.id)
-                                    .map(Vec::as_slice)
-                                    .unwrap_or(&[]);
-                                if what_if_bipolar_fader(
-                                    ui,
-                                    ("what-if-fader", &axis.id),
-                                    &mut opt_val,
-                                    &axis_title,
-                                    &axis.meaning,
-                                    wired_outs,
-                                    fader_tone,
-                                ) {
-                                    match opt_val {
-                                        Some(v) => {
-                                            values.insert(axis.id.clone(), f64::from(v));
-                                        }
-                                        None => {
-                                            values.remove(&axis.id);
-                                        }
-                                    }
-                                    *changed_flag = true;
+                                    RichText::new("● Active")
+                                        .size(10.5_f32)
+                                        .color(p.ink(hue)),
+                                )
+                                .on_hover_text("Active model evaluated on the live fader channels");
+                                ui.label(
+                                    RichText::new(cmp_short)
+                                        .size(10.5_f32)
+                                        .color(p.ink(PURPLE)),
+                                )
+                                .on_hover_text(cmp_full);
+                                if reversals > 0 {
+                                    let rev_tip = format!(
+                                        "{} across zero between active and comparison",
+                                        counted(
+                                            reversals as u64,
+                                            "polarity reversal",
+                                            "polarity reversals"
+                                        )
+                                    );
+                                    tip_badge(
+                                        ui,
+                                        &format!("↔ {reversals} rev"),
+                                        theme::ACCENT,
+                                        Some(&rev_tip),
+                                    );
                                 }
-                                ui.add_space(2.0_f32);
+                                if all_shifts.is_empty() {
+                                    ui.label(
+                                        RichText::new("Move faders to preview top-3 shifts")
+                                            .size(10.2_f32)
+                                            .color(p.muted),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("TOP SHIFTS")
+                                            .monospace()
+                                            .size(10.0_f32)
+                                            .color(p.muted),
+                                    );
+                                    for (idx, sh) in all_shifts.iter().enumerate() {
+                                        let rank = idx + 1;
+                                        let col = if sh.reversed {
+                                            theme::ACCENT
+                                        } else if sh.delta >= 0.0_f64 {
+                                            TEAL
+                                        } else {
+                                            p.amber
+                                        };
+                                        let pill = if sh.reversed {
+                                            format!(
+                                                "#{rank} ↔ {} {:+.2}",
+                                                widgets::short_axis_label(&sh.axis.id),
+                                                sh.delta
+                                            )
+                                        } else {
+                                            format!(
+                                                "#{rank} {} {:+.2}",
+                                                widgets::short_axis_label(&sh.axis.id),
+                                                sh.delta
+                                            )
+                                        };
+                                        let tip = format!(
+                                            "Top behavioral shift #{rank} · {}\n{}\nComparison: {:+.4} → Active: {:+.4} (Δ {:+.4}){}",
+                                            title(&sh.axis.id),
+                                            sh.axis.meaning,
+                                            sh.old,
+                                            sh.val,
+                                            sh.delta,
+                                            if sh.reversed {
+                                                "\n↔ Polarity reversal across zero"
+                                            } else {
+                                                ""
+                                            }
+                                        );
+                                        tip_badge(ui, &pill, col, Some(&tip));
+                                    }
+                                }
+                            });
+
+                            if !summary_rows.is_empty() {
+                                let paint_mini = |ui: &mut Ui, sh: &WhatIfShift<'_>| {
+                                    let active_col = p.ink(if sh.val >= 0.0_f64 {
+                                        hue
+                                    } else {
+                                        theme::ACCENT
+                                    });
+                                    let cmp_col = p.ink(PURPLE);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                        ui.add(
+                                            egui::Label::new(
+                                                design::semibold(
+                                                    widgets::short_axis_label(&sh.axis.id),
+                                                    10.8_f32,
+                                                )
+                                                .color(if sh.reversed {
+                                                    p.ink(theme::ACCENT)
+                                                } else {
+                                                    p.text
+                                                }),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{}\n{}\nActive: {:+.4} · Comparison: {:+.4} (Δ {:+.4})",
+                                            title(&sh.axis.id),
+                                            sh.axis.meaning,
+                                            sh.val,
+                                            sh.old,
+                                            sh.delta
+                                        ));
+                                        let reserve = if sh.delta.abs() >= 0.01_f64 {
+                                            78.0_f32
+                                        } else {
+                                            42.0_f32
+                                        };
+                                        let bar_w = (ui.available_width() - reserve).max(34.0_f32);
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            egui::vec2(bar_w, 14.0_f32),
+                                            egui::Sense::hover(),
+                                        );
+                                        let y = rect.center().y;
+                                        let x = |v: f64| {
+                                            egui::lerp(
+                                                (rect.left() + 3.0_f32)..=(rect.right() - 3.0_f32),
+                                                0.5_f32
+                                                    + (v.clamp(-1.0_f64, 1.0_f64) as f32) * 0.5_f32,
+                                            )
+                                        };
+                                        let painter = ui.painter();
+                                        painter.line_segment(
+                                            [egui::pos2(x(-1.0_f64), y), egui::pos2(x(1.0_f64), y)],
+                                            Stroke::new(
+                                                1.0_f32,
+                                                if p.dark {
+                                                    p.border
+                                                } else {
+                                                    p.border.lerp_to_gamma(p.muted, 0.58_f32)
+                                                },
+                                            ),
+                                        );
+                                        painter.line_segment(
+                                            [
+                                                egui::pos2(x(0.0_f64), y - 3.0_f32),
+                                                egui::pos2(x(0.0_f64), y + 3.0_f32),
+                                            ],
+                                            Stroke::new(0.9_f32, p.muted),
+                                        );
+                                        painter.line_segment(
+                                            [egui::pos2(x(sh.old), y), egui::pos2(x(sh.val), y)],
+                                            Stroke::new(
+                                                1.8_f32,
+                                                if sh.reversed {
+                                                    p.ink(theme::ACCENT)
+                                                } else {
+                                                    active_col
+                                                },
+                                            ),
+                                        );
+                                        painter.circle_stroke(
+                                            egui::pos2(x(sh.old), y),
+                                            3.6_f32,
+                                            Stroke::new(1.25_f32, cmp_col),
+                                        );
+                                        painter.circle_filled(
+                                            egui::pos2(x(sh.val), y),
+                                            2.6_f32,
+                                            active_col,
+                                        );
+                                        resp.on_hover_text(format!(
+                                            "{}\nActive: {:+.4}\nComparison: {:+.4} (Δ {:+.4}){}",
+                                            title(&sh.axis.id),
+                                            sh.val,
+                                            sh.old,
+                                            sh.delta,
+                                            if sh.reversed {
+                                                "\n↔ Polarity reversal"
+                                            } else {
+                                                ""
+                                            }
+                                        ));
+                                        ui.label(
+                                            design::mono_bold(format!("{:+.2}", sh.val), 10.5_f32)
+                                                .color(active_col),
+                                        );
+                                        if sh.delta.abs() >= 0.01_f64 {
+                                            let tag = if sh.reversed {
+                                                format!("↔{:+.2}", sh.delta)
+                                            } else {
+                                                format!("{:+.2}", sh.delta)
+                                            };
+                                            ui.label(
+                                                RichText::new(tag)
+                                                    .monospace()
+                                                    .size(9.5_f32)
+                                                    .color(if sh.reversed {
+                                                        p.ink(theme::ACCENT)
+                                                    } else {
+                                                        p.muted
+                                                    }),
+                                            );
+                                        }
+                                    });
+                                };
+                                if ui.available_width() >= 580.0_f32 {
+                                    ui.columns(summary_rows.len(), |cols| {
+                                        for (idx, sh) in summary_rows.iter().enumerate() {
+                                            paint_mini(&mut cols[idx], sh);
+                                        }
+                                    });
+                                } else {
+                                    for sh in &summary_rows {
+                                        paint_mini(ui, sh);
+                                    }
+                                }
                             }
                         });
-                };
+                    ui.add_space(5.0_f32);
+                }
+                Err(e) => {
+                    ui.colored_label(p.ink(theme::ACCENT), e);
+                    ui.add_space(5.0_f32);
+                }
+            }
 
-                // Two-column balanced rack layout when wide enough (>= 720px) for full fader tracks:
-                // Left column: Epistemic & Risk (6) + Affective VAD (3) = 9 rows
-                // Right column: Work & Social (9) = 9 rows!
-                if ui.available_width() >= 720.0_f32 {
-                    ui.columns(2, |cols| {
-                        render_rack(
-                            &mut cols[0],
-                            "Epistemic & Risk",
-                            TEAL,
-                            &epistemic,
-                            &mut synth.values,
-                            &mut dirty,
-                        );
-                        cols[0].add_space(6.0_f32);
-                        render_rack(
-                            &mut cols[0],
-                            "Affective (VAD)",
-                            VAD_WARM_ROSE,
-                            &vad_axes,
-                            &mut synth.values,
-                            &mut dirty,
-                        );
-                        render_rack(
-                            &mut cols[1],
-                            "Work & Social",
-                            PURPLE,
-                            &work_social,
-                            &mut synth.values,
-                            &mut dirty,
-                        );
-                    });
+            // Partition 18 inputs cleanly from contract: 6 Epistemic/Risk, 9 Work/Social, 3 VAD
+            let mut epistemic = Vec::new();
+            let mut work_social = Vec::new();
+            let mut vad_axes = Vec::new();
+            for axis in &contract.inputs {
+                if matches!(axis.id.as_str(), "valence" | "arousal" | "dominance") {
+                    vad_axes.push(axis);
+                } else if matches!(
+                    axis.id.as_str(),
+                    "uncertainty"
+                        | "ambiguity"
+                        | "novelty"
+                        | "evidence_conflict"
+                        | "consequence"
+                        | "reversibility"
+                ) {
+                    epistemic.push(axis);
                 } else {
+                    work_social.push(axis);
+                }
+            }
+
+            let render_rack = |ui: &mut Ui,
+                               rack_title: &str,
+                               rack_accent: Color32,
+                               axes: &[&ai_personas::persona_model::Axis],
+                               values: &mut BTreeMap<String, f64>,
+                               changed_flag: &mut bool| {
+                card(ui)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 2.0_f32;
+                        let active_cnt = axes
+                            .iter()
+                            .filter(|a| values.contains_key(&a.id))
+                            .count();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                design::mono_bold(rack_title.to_uppercase(), 10.0_f32)
+                                    .color(p.ink(rack_accent)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{active_cnt}/{}", axes.len()))
+                                            .monospace()
+                                            .size(10.0_f32)
+                                            .color(p.muted),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(3.0_f32);
+                        for axis in axes {
+                            let mut opt_val: Option<f32> = values
+                                .get(&axis.id)
+                                .copied()
+                                .filter(|v| v.is_finite())
+                                .map(|v| v as f32);
+                            let fader_tone = match opt_val {
+                                Some(v)
+                                    if matches!(
+                                        axis.id.as_str(),
+                                        "valence" | "arousal" | "dominance"
+                                    ) =>
+                                {
+                                    vad_semantic_hue(&axis.id, f64::from(v))
+                                }
+                                Some(v) if v < 0.0_f32 => theme::ACCENT,
+                                _ => rack_accent,
+                            };
+                            let axis_title = title(&axis.id);
+                            let wired_outs = input_wiring
+                                .get(&axis.id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            if what_if_bipolar_fader(
+                                ui,
+                                ("what-if-fader", &axis.id),
+                                &mut opt_val,
+                                &axis_title,
+                                &axis.meaning,
+                                wired_outs,
+                                fader_tone,
+                            ) {
+                                match opt_val {
+                                    Some(v) => {
+                                        values.insert(axis.id.clone(), f64::from(v));
+                                    }
+                                    None => {
+                                        values.remove(&axis.id);
+                                    }
+                                }
+                                *changed_flag = true;
+                            }
+                            ui.add_space(1.5_f32);
+                        }
+                    });
+            };
+
+            // Two-column balanced rack layout when wide enough (>= 720px) for full fader tracks:
+            // Left column: Epistemic & Risk (6) + Affective VAD (3) = 9 rows
+            // Right column: Work & Social (9) = 9 rows!
+            if ui.available_width() >= 720.0_f32 {
+                ui.columns(2, |cols| {
                     render_rack(
-                        ui,
+                        &mut cols[0],
                         "Epistemic & Risk",
                         TEAL,
                         &epistemic,
                         &mut synth.values,
                         &mut dirty,
                     );
-                    ui.add_space(6.0_f32);
+                    cols[0].add_space(6.0_f32);
                     render_rack(
-                        ui,
-                        "Work & Social",
-                        PURPLE,
-                        &work_social,
-                        &mut synth.values,
-                        &mut dirty,
-                    );
-                    ui.add_space(6.0_f32);
-                    render_rack(
-                        ui,
+                        &mut cols[0],
                         "Affective (VAD)",
                         VAD_WARM_ROSE,
                         &vad_axes,
                         &mut synth.values,
                         &mut dirty,
                     );
-                }
-
-                ui.add_space(6.0_f32);
-
-                // Live 12-Axis Forward Response (memoized when synth values & model are unchanged!)
-                let what_if_cache_id =
-                    egui::Id::new(("what-if-eval-cache", &self.root, &self.persona));
-                let cached_eval = resolve_what_if_eval(
-                    ui,
-                    what_if_cache_id,
-                    character,
-                    contract,
-                    &synth.values,
-                );
-                let current = match &cached_eval.current {
-                    Ok(v) => v,
-                    Err(e) => {
-                        ui.colored_label(p.ink(theme::ACCENT), e);
-                        return;
-                    }
-                };
-                let comparison_eval = &cached_eval.comparison;
-                let (cmp_short, cmp_full) = (cached_eval.cmp_short, cached_eval.cmp_full);
-                struct WhatIfShift<'a> {
-                    axis: &'a ai_personas::persona_model::Axis,
-                    old: f64,
-                    val: f64,
-                    delta: f64,
-                    reversed: bool,
-                }
-                let mut all_shifts: Vec<WhatIfShift<'_>> = contract
-                    .outputs
-                    .iter()
-                    .filter_map(|ax| {
-                        let val = current.outputs.get(&ax.id)?.value;
-                        let old = comparison_eval.outputs.get(&ax.id)?.value;
-                        if !val.is_finite() || !old.is_finite() {
-                            return None;
-                        }
-                        let delta = val - old;
-                        let reversed = val * old < 0.0_f64 && delta.abs() > 1e-4_f64;
-                        (delta.abs() >= 0.01_f64 || reversed).then_some(WhatIfShift {
-                            axis: ax,
-                            old,
-                            val,
-                            delta,
-                            reversed,
-                        })
-                    })
-                    .collect();
-                let reversals = all_shifts.iter().filter(|sh| sh.reversed).count();
-                all_shifts.sort_by(|a, b| {
-                    b.reversed
-                        .cmp(&a.reversed)
-                        .then_with(|| b.delta.abs().total_cmp(&a.delta.abs()))
-                        .then_with(|| a.axis.id.cmp(&b.axis.id))
+                    render_rack(
+                        &mut cols[1],
+                        "Work & Social",
+                        PURPLE,
+                        &work_social,
+                        &mut synth.values,
+                        &mut dirty,
+                    );
                 });
-                all_shifts.truncate(3);
+            } else {
+                render_rack(
+                    ui,
+                    "Epistemic & Risk",
+                    TEAL,
+                    &epistemic,
+                    &mut synth.values,
+                    &mut dirty,
+                );
+                ui.add_space(6.0_f32);
+                render_rack(
+                    ui,
+                    "Work & Social",
+                    PURPLE,
+                    &work_social,
+                    &mut synth.values,
+                    &mut dirty,
+                );
+                ui.add_space(6.0_f32);
+                render_rack(
+                    ui,
+                    "Affective (VAD)",
+                    VAD_WARM_ROSE,
+                    &vad_axes,
+                    &mut synth.values,
+                    &mut dirty,
+                );
+            }
 
+            if let Ok(current) = &cached_eval.current {
+                ui.add_space(6.0_f32);
                 card(ui)
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
@@ -902,7 +1174,7 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 2.0_f32;
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                            eyebrow(ui, "Forward inclination response");
+                            eyebrow(ui, "All 12 inclinations · active vs comparison");
                             ui.label(
                                 RichText::new("● Active")
                                     .size(10.8_f32)
@@ -915,73 +1187,6 @@ impl App {
                                     .color(p.ink(PURPLE)),
                             )
                             .on_hover_text(cmp_full);
-                            if reversals > 0 {
-                                let rev_tip = format!(
-                                    "{} across zero between active and comparison",
-                                    counted(
-                                        reversals as u64,
-                                        "polarity reversal",
-                                        "polarity reversals"
-                                    )
-                                );
-                                tip_badge(
-                                    ui,
-                                    &format!("↔ {reversals} rev"),
-                                    theme::ACCENT,
-                                    Some(&rev_tip),
-                                );
-                            }
-                            if all_shifts.is_empty() {
-                                ui.label(
-                                    RichText::new("Move faders to preview top-3 shifts")
-                                        .size(10.2_f32)
-                                        .color(p.muted),
-                                );
-                            } else {
-                                ui.label(
-                                    RichText::new("TOP SHIFTS")
-                                        .monospace()
-                                        .size(10.0_f32)
-                                        .color(p.muted),
-                                );
-                                for (idx, sh) in all_shifts.iter().enumerate() {
-                                    let rank = idx + 1;
-                                    let col = if sh.reversed {
-                                        theme::ACCENT
-                                    } else if sh.delta >= 0.0_f64 {
-                                        TEAL
-                                    } else {
-                                        p.amber
-                                    };
-                                    let pill = if sh.reversed {
-                                        format!(
-                                            "#{rank} ↔ {} {:+.2}",
-                                            widgets::short_axis_label(&sh.axis.id),
-                                            sh.delta
-                                        )
-                                    } else {
-                                        format!(
-                                            "#{rank} {} {:+.2}",
-                                            widgets::short_axis_label(&sh.axis.id),
-                                            sh.delta
-                                        )
-                                    };
-                                    let tip = format!(
-                                        "Top behavioral shift #{rank} · {}\n{}\nComparison: {:+.4} → Active: {:+.4} (Δ {:+.4}){}",
-                                        title(&sh.axis.id),
-                                        sh.axis.meaning,
-                                        sh.old,
-                                        sh.val,
-                                        sh.delta,
-                                        if sh.reversed {
-                                            "\n↔ Polarity reversal across zero"
-                                        } else {
-                                            ""
-                                        }
-                                    );
-                                    tip_badge(ui, &pill, col, Some(&tip));
-                                }
-                            }
                         });
                         ui.add_space(4.0_f32);
 
@@ -999,7 +1204,8 @@ impl App {
                                     .unwrap_or(0.0_f64);
                                 let delta = val - old;
                                 let reversed = val * old < 0.0_f64 && delta.abs() > 1e-4_f64;
-                                let active_col = p.ink(if val >= 0.0_f64 { hue } else { theme::ACCENT });
+                                let active_col =
+                                    p.ink(if val >= 0.0_f64 { hue } else { theme::ACCENT });
                                 let cmp_col = p.ink(PURPLE);
 
                                 ui.horizontal(|ui| {
@@ -1065,7 +1271,11 @@ impl App {
                                         4.2_f32,
                                         Stroke::new(1.4_f32, cmp_col),
                                     );
-                                    painter.circle_filled(egui::pos2(x(val), y), 3.0_f32, active_col);
+                                    painter.circle_filled(
+                                        egui::pos2(x(val), y),
+                                        3.0_f32,
+                                        active_col,
+                                    );
                                     resp.on_hover_text(format!(
                                         "{}\nActive: {val:+.4}\nComparison: {old:+.4} (Δ {delta:+.4}){}",
                                         title(&axis.id),
@@ -1111,9 +1321,60 @@ impl App {
                             }
                         }
                     });
-                ui.add_space(10.0_f32);
-            },
-        );
+            }
+            ui.add_space(10.0_f32);
+        };
+
+        if split {
+            let scroll_out = egui::ScrollArea::vertical()
+                .id_salt(scroll_id)
+                .max_height((avail_h - 34.0_f32).max(200.0_f32))
+                .show(ui, render_body);
+            let overflows_bottom = scroll_out.state.offset.y
+                + scroll_out.inner_rect.height()
+                + 2.0_f32
+                < scroll_out.content_size.y;
+            let vp = scroll_out.inner_rect;
+            if overflows_bottom && vp.is_finite() && vp.is_positive() {
+                let fade_h = 28.0_f32.min(vp.height() * 0.35_f32);
+                let fade_rect = egui::Rect::from_min_max(
+                    egui::pos2(vp.left(), vp.bottom() - fade_h),
+                    vp.max,
+                );
+                if fade_h.is_finite()
+                    && fade_h > 1.0_f32
+                    && vp.width() > 1.0_f32
+                    && fade_rect.is_finite()
+                    && fade_rect.is_positive()
+                {
+                    let clip = ui.clip_rect().intersect(vp);
+                    if clip.is_positive() {
+                        let mut mesh = egui::Mesh::default();
+                        let top_c = Color32::from_rgba_unmultiplied(
+                            p.canvas.r(),
+                            p.canvas.g(),
+                            p.canvas.b(),
+                            0,
+                        );
+                        let bot_c = Color32::from_rgba_unmultiplied(
+                            p.canvas.r(),
+                            p.canvas.g(),
+                            p.canvas.b(),
+                            245,
+                        );
+                        mesh.colored_vertex(fade_rect.left_top(), top_c);
+                        mesh.colored_vertex(fade_rect.right_top(), top_c);
+                        mesh.colored_vertex(fade_rect.right_bottom(), bot_c);
+                        mesh.colored_vertex(fade_rect.left_bottom(), bot_c);
+                        mesh.add_triangle(0, 1, 2);
+                        mesh.add_triangle(0, 2, 3);
+                        ui.painter().with_clip_rect(clip).add(mesh);
+                    }
+                }
+            }
+        } else {
+            ui.push_id(scroll_id, render_body);
+        }
 
         if dirty {
             ui.data_mut(|d| d.insert_temp(synth_id, synth));

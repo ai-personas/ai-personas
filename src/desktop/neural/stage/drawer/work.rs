@@ -87,6 +87,29 @@ fn paint_rounded_dashed_outline(
     painter.extend(egui::Shape::dashed_line(&pts, stroke, dash_len, gap_len));
 }
 
+fn brief_matches_title_stem(title: &str, brief: &str) -> bool {
+    let b = brief.trim();
+    if b.is_empty() || b.contains('\n') || b.chars().count() > 160 {
+        return false;
+    }
+    let t_stem = title
+        .trim()
+        .trim_end_matches("...")
+        .trim_end_matches('…')
+        .trim();
+    if t_stem.is_empty() {
+        return false;
+    }
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let nt = norm(t_stem);
+    !nt.is_empty() && norm(b).starts_with(&nt)
+}
+
 fn brief_duplicates_title(title: &str, brief: &str) -> bool {
     let b = brief.trim();
     if b.is_empty() {
@@ -94,6 +117,9 @@ fn brief_duplicates_title(title: &str, brief: &str) -> bool {
     }
     if b.contains('\n') {
         return false;
+    }
+    if brief_matches_title_stem(title, b) {
+        return true;
     }
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     norm(title.trim()).eq_ignore_ascii_case(&norm(b))
@@ -275,6 +301,12 @@ pub(super) fn work(
     } else {
         w.title.as_str()
     };
+    let brief_trimmed = w.need.trim();
+    let heading_title = if brief_matches_title_stem(work_title, brief_trimmed) {
+        brief_trimmed
+    } else {
+        work_title
+    };
     let header_w = ui.available_width().max(80.0_f32);
     ui.allocate_ui_with_layout(
         vec2(header_w, 0.0_f32),
@@ -282,16 +314,24 @@ pub(super) fn work(
         |ui| {
             ui.set_width(header_w);
             ui.set_max_width(header_w);
-            heading(
-                ui,
-                &eyebrow,
-                phase_tone,
-                None,
-                work_title,
-                focus,
-                actions,
-                true,
-            );
+            if heading_title.chars().count() > 60 {
+                heading(ui, &eyebrow, phase_tone, None, "", focus, actions, true);
+                ui.add(
+                    egui::Label::new(design::safe_display(heading_title, 18.8_f32, p.text)).wrap(),
+                );
+                ui.add_space(6.0_f32);
+            } else {
+                heading(
+                    ui,
+                    &eyebrow,
+                    phase_tone,
+                    None,
+                    heading_title,
+                    focus,
+                    actions,
+                    true,
+                );
+            }
             hairline_divider(ui);
         },
     );
@@ -334,7 +374,6 @@ pub(super) fn work(
     }
 
     drawer_scroll_body(ui, ("stage-drawer-work", id), 4, 16, |ui| {
-    let brief_trimmed = w.need.trim();
     let brief_duplicates_heading = brief_duplicates_title(work_title, brief_trimmed);
 
     // Compact summary pills + work-scoped / global scheduling breaker controls
@@ -371,7 +410,7 @@ pub(super) fn work(
                     status_pill(
                         ui,
                         if is_canceled { "Canceled" } else { "Paused" },
-                        CORAL,
+                        if is_canceled { CORAL } else { p.amber },
                         false,
                     );
                     if compact_action_button(ui, "Resume", theme::GREEN, !view.busy)
@@ -396,7 +435,7 @@ pub(super) fn work(
                         } else {
                             "Globally paused"
                         },
-                        CORAL,
+                        if is_canceled { CORAL } else { p.amber },
                         false,
                     );
                     if compact_action_button(ui, "Resume workspace", theme::GREEN, !view.busy)
@@ -871,7 +910,11 @@ pub(super) fn work(
                                     let tgt = e.target.trim();
                                     if !tgt.is_empty() && tgt != "*" && tgt != e.actor {
                                         let (tgt_lbl, tgt_col) = if tgt.eq_ignore_ascii_case("user") {
-                                            ("You", p.ink(p.accent))
+                                            if !is_user && e.kind == "reply" {
+                                                ("Room", p.ink(p.amber))
+                                            } else {
+                                                ("You", p.ink(p.accent))
+                                            }
                                         } else if model.persona(tgt).is_some() {
                                             (model.label(tgt), p.ink(view.color(tgt)))
                                         } else {

@@ -15,7 +15,7 @@ use super::{
 use super::super::{
     canvas::StageDeltaView,
     chip, clock,
-    model::{clip, NeedKind, Node, NowState, PersonaNow, StageModel},
+    model::{clip, outcome_is_withdrawn, EntryKind, NeedKind, Node, NowState, PersonaNow, StageModel},
     state_color,
     stream::{self, StreamMonitorState},
     Action, Actions, Focus, Tool, View,
@@ -173,7 +173,8 @@ fn is_peer_exchange_relay(relay: &FlowRelay, person_id: &str) -> bool {
     if relay.from_actor == person_id {
         !relay.from_is_operator
             && relay.kind != FlowRelayKind::Delivery
-            && matches!(relay.to, RelayTarget::Peer(_) | RelayTarget::Team(_))
+            && (matches!(&relay.to, RelayTarget::Peer(t) if is_persona_actor(t, false) && t != person_id)
+                || matches!(&relay.to, RelayTarget::Team(_)))
     } else {
         is_persona_actor(&relay.from_actor, relay.from_is_operator)
             && relay.kind != FlowRelayKind::Delivery
@@ -274,6 +275,56 @@ fn resolve_paused_scope(model: &StageModel, person: &PersonaNow) -> String {
     persona_scope
 }
 
+fn paint_persona_epoch_badge(
+    ui: &mut Ui,
+    epoch: u64,
+    hue: Color32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let lbl = if epoch == 0 {
+        "E0".to_owned()
+    } else {
+        format!("M{}", epoch - 1)
+    };
+    let tone = if epoch == 0 || epoch > 1 { p.amber } else { hue };
+    let fill = dual_wash(p, dark, tone);
+    let ink = p.ink_on(tone, fill);
+    let galley = egui::WidgetText::from(design::mono_bold(&lbl, 10.0_f32).color(ink))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+    let sz = galley.size();
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2((sz.x + 9.0_f32).ceil(), (sz.y + 3.0_f32).max(16.0_f32).ceil()),
+        Sense::hover(),
+    );
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(5),
+        fill,
+        Stroke::new(0.75_f32, ink.gamma_multiply(0.32_f32)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(
+            rect.center().x - sz.x * 0.5_f32,
+            rect.center().y - sz.y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    let tip = if epoch == 0 {
+        "Unborn seed (Epoch 0) — compass not yet adopted".to_owned()
+    } else {
+        format!("Adopted compass M{} (Epoch {})", epoch - 1, epoch)
+    };
+    resp.on_hover_text(tip);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn persona(
     ui: &mut Ui,
@@ -367,9 +418,7 @@ pub(super) fn persona(
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0_f32, 2.0_f32);
                         ui.label(design::safe_display(&person.label, 22.0_f32, p.text));
-                        if person.epoch > 1 {
-                            design::epoch_pill(ui, person.epoch, p.amber);
-                        }
+                        paint_persona_epoch_badge(ui, person.epoch, hue, p, dark);
                     });
                     let route = person.provider_route.trim();
                     let model_id = person.model.trim();
@@ -507,7 +556,11 @@ pub(super) fn persona(
                             })
                             .response
                             .rect;
-                        if let Some(tip) = person.state.tooltip() {
+                        if let Some(tip) = person.state.tooltip().or_else(|| {
+                            matches!(person.state, NowState::Paused | NowState::Canceled)
+                                .then_some(raw_pause_reason)
+                                .flatten()
+                        }) {
                             ui.interact(
                                 pill_rect,
                                 ui.make_persistent_id(("persona-state-pill", id)),
@@ -571,14 +624,19 @@ pub(super) fn persona(
                 paint_hero_stance_line(ui, quote, hue, p);
             }
 
-            // Crisp 1-line hero ribbon for routine operator pauses (reclaiming ~68px of body
-            // height across every tab instead of stacking a coral box inside each tab body).
+            // Crisp 1-line hero ribbon for routine operator pauses (calm amber on pause,
+            // coral only on explicit cancel) reclaiming ~68px of body height across tabs.
             if let Some((ref ribbon_text, raw_reason)) = routine_pause_ribbon {
                 ui.add_space(5.0_f32);
+                let r_tone = if person.state == NowState::Canceled {
+                    CORAL
+                } else {
+                    p.amber
+                };
                 let r_fill = p
                     .canvas
-                    .lerp_to_gamma(CORAL, if dark { 0.10_f32 } else { 0.055_f32 });
-                let r_ink = p.ink_on(CORAL, r_fill);
+                    .lerp_to_gamma(r_tone, if dark { 0.10_f32 } else { 0.055_f32 });
+                let r_ink = p.ink_on(r_tone, r_fill);
                 let tag = if person.state == NowState::Canceled {
                     "CANCELED"
                 } else {
@@ -682,7 +740,7 @@ pub(super) fn persona(
                 + if person.state == NowState::Stopped {
                     58.0_f32
                 } else if matches!(person.state, NowState::Paused | NowState::Canceled) {
-                    30.0_f32
+                    18.0_f32
                 } else {
                     0.0_f32
                 }
@@ -796,7 +854,9 @@ pub(super) fn persona(
         }
     }
 
-    let banner_pause_reason = if routine_pause_ribbon.is_some() {
+    let banner_pause_reason = if routine_pause_ribbon.is_some()
+        || state.persona_chapter != PersonaChapter::VoiceNow
+    {
         None
     } else {
         raw_pause_reason
@@ -833,6 +893,7 @@ pub(super) fn persona(
                 tone,
                 trace,
                 time,
+                focus,
                 actions,
                 p,
                 dark,
@@ -890,7 +951,8 @@ fn paint_persona_alert_banner(
         return;
     }
 
-    let strip_tone = if has_uncertain || shown_pause_reason.is_some() || has_rejections {
+    let is_canceled_pause = shown_pause_reason.is_some() && person.state == NowState::Canceled;
+    let strip_tone = if has_uncertain || is_canceled_pause || has_rejections {
         CORAL
     } else {
         p.amber
@@ -1430,6 +1492,7 @@ fn paint_persona_chapter_voice_now(
     tone: Color32,
     trace: Option<&stream::PersonaStreamTrace>,
     time: f64,
+    focus: &mut Focus,
     actions: &mut Actions,
     p: theme::Palette,
     dark: bool,
@@ -1467,7 +1530,13 @@ fn paint_persona_chapter_voice_now(
                 && hero_stance.is_none_or(|st| !d.eq_ignore_ascii_case(st))
         });
         let next_step = person.next_step.as_deref().and_then(non_empty);
-        let has_context = !person.remaining.is_empty()
+        let remaining_steps: Vec<&str> = person
+            .remaining
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let has_context = !remaining_steps.is_empty()
             || next_step.is_some()
             || distinct_waiting.is_some()
             || distinct_draft.is_some()
@@ -1499,25 +1568,33 @@ fn paint_persona_chapter_voice_now(
                         .wrap(),
                     );
                 }
-                if !person.remaining.is_empty() {
-                    let title = format!("Next steps ({})", person.remaining.len());
-                    egui::CollapsingHeader::new(
-                        RichText::new(title)
-                            .monospace()
-                            .size(10.5_f32)
-                            .color(p.muted),
-                    )
-                    .id_salt(("persona-next-steps", id, true))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        let list = person
-                            .remaining
+                if !remaining_steps.is_empty() {
+                    if remaining_steps.len() <= 3 {
+                        let list = remaining_steps
                             .iter()
-                            .map(|s| format!("- {}", s.trim()))
+                            .map(|s| format!("- {s}"))
                             .collect::<Vec<_>>()
                             .join("\n");
                         drawer_message_markdown(ui, &list, 11.8_f32);
-                    });
+                    } else {
+                        let title = format!("Next steps ({})", remaining_steps.len());
+                        egui::CollapsingHeader::new(
+                            RichText::new(title)
+                                .monospace()
+                                .size(10.5_f32)
+                                .color(p.muted),
+                        )
+                        .id_salt(("persona-next-steps", id, true))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            let list = remaining_steps
+                                .iter()
+                                .map(|s| format!("- {s}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            drawer_message_markdown(ui, &list, 11.8_f32);
+                        });
+                    }
                 } else if let Some(next) = next_step {
                     let next_excerpt = document::excerpt(next, 180);
                     ui.add(
@@ -1895,34 +1972,54 @@ fn paint_persona_chapter_voice_now(
                     actions.push(Action::OpenMindStream);
                 }
             }
-            if !person.remaining.is_empty() {
+            let remaining_steps: Vec<&str> = person
+                .remaining
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !remaining_steps.is_empty() {
                 ui.add_space(6.0_f32);
-                let stopped_or_idle = matches!(
-                    person.state,
-                    NowState::Stopped
-                        | NowState::Idle
-                        | NowState::Declined
-                        | NowState::Departed
-                        | NowState::Retired
-                );
-                let title = format!("Next steps ({})", person.remaining.len());
-                egui::CollapsingHeader::new(
-                    RichText::new(title)
-                        .monospace()
-                        .size(10.5_f32)
-                        .color(p.muted),
-                )
-                .id_salt(("persona-next-steps", id, stopped_or_idle))
-                .default_open(!stopped_or_idle && person.remaining.len() <= 3)
-                .show(ui, |ui| {
-                    let list = person
-                        .remaining
+                if remaining_steps.len() <= 3 {
+                    ui.label(
+                        RichText::new("Next steps")
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted),
+                    );
+                    let list = remaining_steps
                         .iter()
-                        .map(|s| format!("- {}", s.trim()))
+                        .map(|s| format!("- {s}"))
                         .collect::<Vec<_>>()
                         .join("\n");
                     drawer_message_markdown(ui, &list, 11.8_f32);
-                });
+                } else {
+                    let stopped_or_idle = matches!(
+                        person.state,
+                        NowState::Stopped
+                            | NowState::Idle
+                            | NowState::Declined
+                            | NowState::Departed
+                            | NowState::Retired
+                    );
+                    let title = format!("Next steps ({})", remaining_steps.len());
+                    egui::CollapsingHeader::new(
+                        RichText::new(title)
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(p.muted),
+                    )
+                    .id_salt(("persona-next-steps", id, stopped_or_idle))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let list = remaining_steps
+                            .iter()
+                            .map(|s| format!("- {s}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        drawer_message_markdown(ui, &list, 11.8_f32);
+                    });
+                }
             } else if let Some(next) =
                 person.next_step.as_deref().filter(|s| !s.trim().is_empty())
             {
@@ -1941,7 +2038,331 @@ fn paint_persona_chapter_voice_now(
     }
 
     // In-Place Last Response & Command Output (rendered markdown + terminal + ↻ Next turn)
-    paint_persona_last_response_and_output(ui, view, person, hue, state, actions, p, dark);
+    let painted_substantive =
+        paint_persona_last_response_and_output(ui, view, person, hue, state, actions, p, dark);
+    if !person.state.is_live() && !painted_substantive {
+        paint_persona_idle_voice_fallback(ui, view, person, hue, focus, actions, p);
+    }
+}
+
+fn paint_persona_idle_voice_fallback(
+    ui: &mut Ui,
+    view: &View,
+    person: &PersonaNow,
+    hue: Color32,
+    focus: &mut Focus,
+    actions: &mut Actions,
+    p: theme::Palette,
+) {
+    let model = view.model;
+    let eff_work = view.scope_work.or(person.work.as_deref());
+    let hero_stance = person
+        .stance
+        .as_deref()
+        .and_then(non_empty)
+        .filter(|q| !is_runtime_bookkeeping_quote(q));
+    let is_already_shown = |text: &str| {
+        let t = text.trim();
+        t.is_empty()
+            || is_runtime_bookkeeping_quote(t)
+            || hero_stance.is_some_and(|st| t.eq_ignore_ascii_case(st))
+            || (!person.doing.trim().is_empty() && t.eq_ignore_ascii_case(person.doing.trim()))
+            || person
+                .waiting_on
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|w| !w.is_empty() && t.eq_ignore_ascii_case(w))
+    };
+
+    let find_relay = |scoped_only: bool, outbound: bool| {
+        view.flow
+            .persona_relay_indices(&person.id)
+            .iter()
+            .rev()
+            .filter_map(|&idx| view.flow.relays.get(idx))
+            .filter(|r| !scoped_only || eff_work.is_none_or(|wid| r.work_id == wid))
+            .filter(|r| {
+                !r.is_self_loop
+                    && !r.from_is_operator
+                    && r.kind != FlowRelayKind::Command
+                    && if outbound {
+                        r.from_actor == person.id
+                    } else {
+                        r.from_actor != person.id && is_peer_exchange_relay(r, &person.id)
+                    }
+            })
+            .find(|r| {
+                let body = r
+                    .full_body
+                    .as_deref()
+                    .and_then(non_empty)
+                    .or_else(|| non_empty(&r.body_preview))
+                    .or_else(|| non_empty(&r.headline));
+                body.is_some_and(|b| !is_already_shown(b))
+            })
+    };
+    let latest_relay = find_relay(true, true).or_else(|| find_relay(false, true));
+
+    let find_dialogue = |scoped_only: bool| {
+        model.recent_by_persona.get(&person.id).and_then(|seqs| {
+            seqs.iter()
+                .filter_map(|&seq| model.entry(seq))
+                .filter(|e| !scoped_only || eff_work.is_none_or(|wid| e.work == wid))
+                .filter(|e| {
+                    e.actor == person.id && e.kind_group == EntryKind::Dialogue && !e.is_quiet()
+                })
+                .find(|e| {
+                    let body = non_empty(&e.full_text).or_else(|| non_empty(&e.summary));
+                    body.is_some_and(|b| !is_already_shown(b))
+                })
+        })
+    };
+    let latest_entry = find_dialogue(true).or_else(|| find_dialogue(false));
+
+    enum VoiceSnippet<'a> {
+        Relay(&'a FlowRelay, bool),
+        Dialogue(&'a super::super::model::Entry),
+    }
+    let chosen_voice: Option<VoiceSnippet<'_>> = match (latest_relay, latest_entry) {
+        (Some(r), Some(e)) => {
+            if e.created > r.created {
+                Some(VoiceSnippet::Dialogue(e))
+            } else {
+                Some(VoiceSnippet::Relay(r, true))
+            }
+        }
+        (Some(r), None) => Some(VoiceSnippet::Relay(r, true)),
+        (None, Some(e)) => Some(VoiceSnippet::Dialogue(e)),
+        (None, None) => find_relay(true, false)
+            .or_else(|| find_relay(false, false))
+            .map(|r| VoiceSnippet::Relay(r, false)),
+    };
+
+    let mut painted_voice_chars = 0usize;
+    if let Some(voice) = chosen_voice {
+        match voice {
+            VoiceSnippet::Relay(relay, is_outbound) => {
+                let body_raw = relay
+                    .full_body
+                    .as_deref()
+                    .and_then(non_empty)
+                    .or_else(|| non_empty(&relay.body_preview))
+                    .or_else(|| non_empty(&relay.headline))
+                    .unwrap_or("");
+                let (cleaned, had_noise) = sanitize_diagnostic_text(body_raw);
+                let body_src = if had_noise && !cleaned.is_empty() {
+                    cleaned.as_str()
+                } else {
+                    body_raw
+                };
+                let (excerpt, _) = preview_response_prose(body_src, 5, 320);
+                if !excerpt.is_empty() {
+                    painted_voice_chars = excerpt.chars().count();
+                    let section_title = if is_outbound {
+                        "Latest voice"
+                    } else {
+                        "Latest exchange"
+                    };
+                    let eyebrow = if is_outbound {
+                        match relay.kind {
+                            FlowRelayKind::Delivery => "LATEST DELIVERY NOTE",
+                            FlowRelayKind::Review => "LATEST REVIEW",
+                            _ => "LATEST MESSAGE",
+                        }
+                    } else {
+                        "RECEIVED EXCHANGE"
+                    };
+                    let (dir_lbl, dir_tone) = if is_outbound {
+                        let is_social = model.work(&relay.work_id).is_some_and(|w| w.is_social());
+                        if is_social
+                            && (matches!(relay.to, RelayTarget::Team(_))
+                                || (relay.kind == FlowRelayKind::Message
+                                    && relay.kind_badge.eq_ignore_ascii_case("reply")
+                                    && matches!(relay.to, RelayTarget::User)))
+                        {
+                            ("→ Room".to_owned(), p.amber)
+                        } else {
+                            relay_target_badge(&relay.to, view, p)
+                        }
+                    } else {
+                        (
+                            format!("← {}", clip(model.label(&relay.from_actor), 16)),
+                            view.color(&relay.from_actor),
+                        )
+                    };
+                    let card_tone = if is_outbound { hue } else { dir_tone };
+                    ui.add_space(12.0_f32);
+                    egui::Sides::new()
+                        .height(22.0_f32)
+                        .spacing(6.0_f32)
+                        .shrink_left()
+                        .show(
+                            ui,
+                            |ui| {
+                                design::quiet_section_label(ui, section_title);
+                            },
+                            |ui| {
+                                if delta_pill_button(ui, "Flow ↗", p.blue, true, true)
+                                    .on_hover_text("Inspect this exchange in Flow & Outputs")
+                                    .clicked()
+                                {
+                                    actions.push(Action::InspectFlowRelay {
+                                        relay_id: relay.id,
+                                        expand: false,
+                                    });
+                                }
+                            },
+                        );
+                    ui.add_space(4.0_f32);
+                    editorial_card(ui, Some(card_tone), |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0_f32;
+                        egui::Sides::new()
+                            .height(18.0_f32)
+                            .spacing(6.0_f32)
+                            .shrink_left()
+                            .show(
+                                ui,
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                    ui.add(
+                                        egui::Label::new(
+                                            design::mono_bold(eyebrow, 9.5_f32)
+                                                .color(p.ink(card_tone)),
+                                        )
+                                        .truncate(),
+                                    );
+                                    mini_mono_pill(ui, &dir_lbl, dir_tone, 16.0_f32);
+                                },
+                                |ui| {
+                                    if relay.created > 0 {
+                                        ui.label(
+                                            RichText::new(format!("{} UTC", clock(relay.created)))
+                                                .monospace()
+                                                .size(9.5_f32)
+                                                .color(p.muted),
+                                        );
+                                    }
+                                },
+                            );
+                        drawer_message_markdown(ui, &excerpt, 12.0_f32);
+                    });
+                }
+            }
+            VoiceSnippet::Dialogue(entry) => {
+                let body_raw = non_empty(&entry.full_text)
+                    .or_else(|| non_empty(&entry.summary))
+                    .unwrap_or("");
+                let (cleaned, had_noise) = sanitize_diagnostic_text(body_raw);
+                let body_src = if had_noise && !cleaned.is_empty() {
+                    cleaned.as_str()
+                } else {
+                    body_raw
+                };
+                let (excerpt, _) = preview_response_prose(body_src, 5, 320);
+                if !excerpt.is_empty() {
+                    painted_voice_chars = excerpt.chars().count();
+                    let is_social = model.work(&entry.work).is_some_and(|w| w.is_social());
+                    let tgt = entry.target.trim();
+                    let tgt_pill: Option<(String, Color32)> =
+                        if tgt.is_empty() || tgt == entry.actor {
+                            None
+                        } else if tgt == "*"
+                            || (is_social
+                                && entry.kind == "reply"
+                                && tgt.eq_ignore_ascii_case("user"))
+                        {
+                            Some(("→ Room".to_owned(), p.amber))
+                        } else if tgt.eq_ignore_ascii_case("user") {
+                            Some(("→ You".to_owned(), p.blue))
+                        } else if model.persona(tgt).is_some() {
+                            Some((
+                                format!("→ {}", clip(model.label(tgt), 16)),
+                                view.color(tgt),
+                            ))
+                        } else {
+                            None
+                        };
+                    ui.add_space(12.0_f32);
+                    egui::Sides::new()
+                        .height(22.0_f32)
+                        .spacing(6.0_f32)
+                        .shrink_left()
+                        .show(
+                            ui,
+                            |ui| {
+                                design::quiet_section_label(ui, "Latest voice");
+                            },
+                            |ui| {
+                                if secondary_link(ui, "Activity ↗")
+                                    .on_hover_text("Open Activity board")
+                                    .clicked()
+                                {
+                                    actions.push(Action::OpenTool(Tool::Activity));
+                                }
+                            },
+                        );
+                    ui.add_space(4.0_f32);
+                    editorial_card(ui, Some(hue), |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0_f32;
+                        egui::Sides::new()
+                            .height(18.0_f32)
+                            .spacing(6.0_f32)
+                            .shrink_left()
+                            .show(
+                                ui,
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                    ui.add(
+                                        egui::Label::new(
+                                            design::mono_bold("LATEST VOICE", 9.5_f32)
+                                                .color(p.ink(hue)),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if let Some((ref lbl, col)) = tgt_pill {
+                                        mini_mono_pill(ui, lbl, col, 16.0_f32);
+                                    }
+                                },
+                                |ui| {
+                                    if entry.created > 0 {
+                                        ui.label(
+                                            RichText::new(format!("{} UTC", clock(entry.created)))
+                                                .monospace()
+                                                .size(9.5_f32)
+                                                .color(p.muted),
+                                        );
+                                    }
+                                },
+                            );
+                        drawer_message_markdown(ui, &excerpt, 12.0_f32);
+                    });
+                }
+            }
+        }
+    }
+
+    if painted_voice_chars < 140 {
+        let latest_delivery = person
+            .deliveries
+            .iter()
+            .filter_map(|r| model.delivery(r).map(|d| (r.as_str(), d)))
+            .max_by_key(|(_, d)| d.issued_seq.unwrap_or(-1))
+            .map(|(r, _)| r);
+        if let Some(del_ref) = latest_delivery {
+            section(ui, "Latest delivery");
+            delivery_card(ui, view, del_ref, focus, false);
+        } else if painted_voice_chars == 0 {
+            let latest_outcome = person
+                .outcomes
+                .iter()
+                .find(|r| model.outcome(r).is_some_and(|o| !outcome_is_withdrawn(o)))
+                .map(String::as_str);
+            if let Some(out_ref) = latest_outcome {
+                section(ui, "Active outcome");
+                outcome_row(ui, view, out_ref, focus, false, true);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3340,7 +3761,7 @@ fn paint_persona_last_response_and_output(
     actions: &mut Actions,
     p: theme::Palette,
     dark: bool,
-) {
+) -> bool {
     let eff_work = view.scope_work.or(person.work.as_deref());
     let flow_persona: Option<&PersonaFlowSummary> =
         view.flow.persona_for_scope(&person.id, eff_work);
@@ -3365,7 +3786,7 @@ fn paint_persona_last_response_and_output(
     }
 
     if last_response.is_none() && commands.is_empty() {
-        return;
+        return false;
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3637,8 +4058,14 @@ fn paint_persona_last_response_and_output(
     });
 
     if prepared_card.is_none() && commands.is_empty() {
-        return;
+        return false;
     }
+
+    let painted_substantive = !commands.is_empty()
+        || matches!(
+            prepared_card.as_ref().map(|c| c.kind),
+            Some(TurnCardKind::Reply | TurnCardKind::PeerMessage)
+        );
 
     let section_heading = match (prepared_card.as_ref().map(|c| c.kind), commands.is_empty()) {
         (Some(TurnCardKind::Reply | TurnCardKind::PeerMessage), false) => "Last response & output",
@@ -3646,7 +4073,7 @@ fn paint_persona_last_response_and_output(
         (Some(TurnCardKind::WaitingOn | TurnCardKind::Status), false) => "Status & output",
         (Some(TurnCardKind::WaitingOn | TurnCardKind::Status), true) => "Latest status",
         (None, false) => "Command output",
-        (None, true) => return,
+        (None, true) => return false,
     };
 
     let total_cmds = commands.len();
@@ -3920,6 +4347,7 @@ fn paint_persona_last_response_and_output(
             state.cmd_index_by_persona.insert(person.id.clone(), new_idx);
         }
     }
+    painted_substantive
 }
 
 fn cached_mind_peers(
@@ -3953,27 +4381,19 @@ fn cached_mind_peers(
             |p| p.peers.as_slice(),
         );
 
-    let mut peer_map: BTreeMap<String, DirectionalPeerRow> = BTreeMap::new();
+    let mut snippet_by_peer: BTreeMap<&str, &str> = BTreeMap::new();
     for peer in scoped_peers {
         if peer.peer == person.id {
             continue;
         }
-        let snippet = peer
+        if let Some(snippet) = peer
             .last_outbound
             .as_deref()
             .and_then(non_empty)
             .or_else(|| peer.last_snippet.as_deref().and_then(non_empty))
-            .map(str::to_owned);
-        peer_map.insert(
-            peer.peer.clone(),
-            DirectionalPeerRow {
-                id: peer.peer.clone(),
-                sent: peer.sent_count,
-                recv: peer.recv_count,
-                fallback_total: peer.count,
-                snippet,
-            },
-        );
+        {
+            snippet_by_peer.insert(peer.peer.as_str(), snippet);
+        }
     }
 
     let is_persona_actor = |actor: &str, from_is_operator: bool| -> bool {
@@ -3985,10 +4405,10 @@ fn cached_mind_peers(
             && !actor.starts_with("operator:")
     };
 
-    // Partition genuine peer-to-peer / room / self relays only — NEVER count or list
-    // `→ You | DELIV` under `PASSED WITH PEERS`.
-    let mut relay_sent_by_peer: BTreeMap<&str, u32> = BTreeMap::new();
-    let mut relay_recv_by_peer: BTreeMap<&str, u32> = BTreeMap::new();
+    // Derive BOTH per-peer chip counts (`→sent ←recv`) AND filter totals (`All`,
+    // `Sent →`, `Recv ←`, `↻ Self`) strictly from the single canonical relay list
+    // so chip counts and totals ALWAYS reconcile 100%.
+    let mut peer_map: BTreeMap<String, DirectionalPeerRow> = BTreeMap::new();
     let mut total_relays = 0usize;
     let mut sent_relays = 0usize;
     let mut recv_relays = 0usize;
@@ -4003,13 +4423,27 @@ fn cached_mind_peers(
             continue;
         }
         total_relays = total_relays.saturating_add(1);
+        let relay_snip = non_empty(&relay.body_preview).or_else(|| non_empty(&relay.headline));
         if relay.is_self_loop {
             self_relays = self_relays.saturating_add(1);
         } else if relay.from_actor == person.id {
             sent_relays = sent_relays.saturating_add(1);
             if let Some(peer) = relay.to.peer_id() {
                 if is_persona_actor(peer, false) && peer != person.id {
-                    *relay_sent_by_peer.entry(peer).or_insert(0) += 1;
+                    let entry = peer_map
+                        .entry(peer.to_owned())
+                        .or_insert_with(|| DirectionalPeerRow {
+                            id: peer.to_owned(),
+                            sent: 0,
+                            recv: 0,
+                            fallback_total: 0,
+                            snippet: snippet_by_peer.get(peer).map(|s| (*s).to_owned()),
+                        });
+                    entry.sent = entry.sent.saturating_add(1);
+                    entry.fallback_total = entry.fallback_total.saturating_add(1);
+                    if let Some(s) = relay_snip {
+                        entry.snippet = Some(s.to_owned());
+                    }
                 }
             }
         } else {
@@ -4017,35 +4451,25 @@ fn cached_mind_peers(
             if is_persona_actor(&relay.from_actor, relay.from_is_operator)
                 && relay.from_actor != person.id
             {
-                *relay_recv_by_peer
-                    .entry(relay.from_actor.as_str())
-                    .or_insert(0) += 1;
+                let pid = relay.from_actor.as_str();
+                let entry = peer_map
+                    .entry(pid.to_owned())
+                    .or_insert_with(|| DirectionalPeerRow {
+                        id: pid.to_owned(),
+                        sent: 0,
+                        recv: 0,
+                        fallback_total: 0,
+                        snippet: snippet_by_peer.get(pid).map(|s| (*s).to_owned()),
+                    });
+                entry.recv = entry.recv.saturating_add(1);
+                entry.fallback_total = entry.fallback_total.saturating_add(1);
+                if entry.snippet.is_none() {
+                    if let Some(s) = relay_snip {
+                        entry.snippet = Some(s.to_owned());
+                    }
+                }
             }
         }
-    }
-    for (pid, cnt) in relay_sent_by_peer {
-        let entry = peer_map
-            .entry(pid.to_owned())
-            .or_insert_with(|| DirectionalPeerRow {
-                id: pid.to_owned(),
-                sent: 0,
-                recv: 0,
-                fallback_total: 0,
-                snippet: None,
-            });
-        entry.sent = entry.sent.max(cnt);
-    }
-    for (pid, cnt) in relay_recv_by_peer {
-        let entry = peer_map
-            .entry(pid.to_owned())
-            .or_insert_with(|| DirectionalPeerRow {
-                id: pid.to_owned(),
-                sent: 0,
-                recv: 0,
-                fallback_total: 0,
-                snippet: None,
-            });
-        entry.recv = entry.recv.max(cnt);
     }
 
     let mut peers: Vec<DirectionalPeerRow> = peer_map.into_values().collect();
@@ -4217,7 +4641,9 @@ fn paint_persona_passed_with_peers(
     ui.add_space(4.0_f32);
 
     // Directional peer chip strip (self-loop filtering lives solely in the directional bar below)
-    if !peers.is_empty() {
+    let direct_sent: usize = peers.iter().map(|dp| dp.sent as usize).sum();
+    let team_sent = sent_relays.saturating_sub(direct_sent);
+    if !peers.is_empty() || team_sent > 0 {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0_f32, 5.0_f32);
             for dp in peers {
@@ -4239,6 +4665,16 @@ fn paint_persona_passed_with_peers(
                 });
                 if resp.clicked() {
                     *focus = Focus::Persona(dp.id.clone());
+                }
+            }
+            if team_sent > 0 {
+                let team_chip = format!("Team  →{team_sent}");
+                let resp = chip(ui, &team_chip, TEAL, false).on_hover_ui(|ui| {
+                    ui.label(format!("Team / room broadcasts: sent {team_sent}"));
+                    ui.weak("Click to filter Sent relays");
+                });
+                if resp.clicked() {
+                    state.pass_filter = DrawerPassFilter::Sent;
                 }
             }
         });
@@ -5012,13 +5448,39 @@ fn paint_persona_visual_deltas(
                             step_to_rev = Some(next_rev.id);
                         }
                     }
-                    let live_label = if follow_live { "Live ●" } else { "Live" };
-                    if delta_pill_button(ui, live_label, TEAL, follow_live, true)
-                        .on_hover_text(if follow_live {
-                            "Following newest revision automatically"
+                    let live_streaming = person.state.is_live() && total_revs > 1;
+                    let (live_label, live_tone, live_active, live_enabled, live_tip) =
+                        if live_streaming {
+                            (
+                                if follow_live { "Live ●" } else { "Live" },
+                                TEAL,
+                                follow_live,
+                                true,
+                                if follow_live {
+                                    "Following newest revision automatically"
+                                } else {
+                                    "Jump to newest revision and follow live updates"
+                                },
+                            )
                         } else {
-                            "Jump to newest revision and follow live updates"
-                        })
+                            let can_jump_latest = total_revs > 1 && !follow_live;
+                            (
+                                "Latest",
+                                p.muted,
+                                false,
+                                can_jump_latest,
+                                if total_revs <= 1 {
+                                    "Showing the only recorded revision"
+                                } else if follow_live {
+                                    "Showing newest revision"
+                                } else {
+                                    "Jump to newest revision"
+                                },
+                            )
+                        };
+                    if delta_pill_button(ui, live_label, live_tone, live_active, live_enabled)
+                        .on_hover_text(live_tip)
+                        .on_disabled_hover_text(live_tip)
                         .clicked()
                     {
                         toggle_live = true;
@@ -5401,11 +5863,11 @@ fn paint_compact_radar(
 ) {
     const MAX_SPOKES: usize = 16;
     let dark = palette_is_dark(p);
-    let side = 122.0_f32;
+    let side = 130.0_f32;
     let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let center = rect.center();
-    let radius = 36.0_f32;
+    let radius = 35.0_f32;
     let display_pts = if is_contextual {
         live
     } else if !base.is_empty() {

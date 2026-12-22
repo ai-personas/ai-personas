@@ -990,7 +990,10 @@ fn paint_delta_surface(
 
     let folio_resp = egui::Frame::new()
         .fill(p.panel)
-        .stroke(Stroke::new(1.0_f32, p.border))
+        .stroke(Stroke::new(
+            1.0_f32,
+            if dark { p.border } else { light_ui_stroke(p) },
+        ))
         .corner_radius(CornerRadius::same(10))
         .shadow(widgets::folio_shadow(dark))
         .inner_margin(inner_margin)
@@ -3115,6 +3118,217 @@ fn paint_filmstrip_code_or_meta_thumb(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FilmstripWindow {
+    start_idx: usize,
+    visible_count: usize,
+    hidden_left: usize,
+    hidden_right: usize,
+    card_w: f32,
+    left_rail_reserved: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FilmstripWindowSpec {
+    total: usize,
+    avail_w: f32,
+    desired_start: usize,
+    anchor_to_end: bool,
+    min_card_w: f32,
+    max_card_w: f32,
+    gap: f32,
+    edge_pad_x: f32,
+    left_rail_w: f32,
+    right_rail_w: f32,
+}
+
+/// Compute an exact integer whole-card window for the delta filmstrip that reserves
+/// non-overlapping left/right rail width when overflowing and sizes ONLY whole cards
+/// that fit 100% unclipped inside the remaining card viewport.
+fn solve_filmstrip_window(spec: FilmstripWindowSpec) -> FilmstripWindow {
+    if spec.total == 0 {
+        return FilmstripWindow {
+            start_idx: 0,
+            visible_count: 0,
+            hidden_left: 0,
+            hidden_right: 0,
+            card_w: 0.0_f32,
+            left_rail_reserved: 0.0_f32,
+        };
+    }
+    let gap = if spec.gap.is_finite() {
+        spec.gap.max(0.0_f32)
+    } else {
+        DELTA_STEP_GAP
+    };
+    let min_w = if spec.min_card_w.is_finite() {
+        spec.min_card_w.max(1.0_f32)
+    } else {
+        160.0_f32
+    };
+    let max_w = if spec.max_card_w.is_finite() {
+        spec.max_card_w.max(min_w)
+    } else {
+        280.0_f32.max(min_w)
+    };
+    let avail_w = if spec.avail_w.is_finite() {
+        spec.avail_w.max(1.0_f32)
+    } else {
+        160.0_f32
+    };
+    let edge_pad_x = if spec.edge_pad_x.is_finite() {
+        spec.edge_pad_x.max(0.0_f32)
+    } else {
+        4.0_f32
+    };
+    let full_inner_w = (avail_w - edge_pad_x * 2.0_f32).max(1.0_f32);
+    let fit_count = |cards_w: f32| -> usize {
+        let raw = ((cards_w + gap) / (min_w + gap)).floor();
+        let n = if raw.is_finite() {
+            raw.max(1.0_f32) as usize
+        } else {
+            1
+        };
+        n.max(1).min(spec.total)
+    };
+
+    let fit_all = fit_count(full_inner_w);
+    if spec.total <= fit_all {
+        let vis = spec.total;
+        let raw_w = ((full_inner_w - gap * vis.saturating_sub(1) as f32) / vis as f32).floor();
+        let card_w = if raw_w.is_finite() {
+            raw_w
+                .clamp(min_w.min(full_inner_w), max_w)
+                .min(full_inner_w)
+                .max(1.0_f32)
+        } else {
+            164.0_f32
+        };
+        return FilmstripWindow {
+            start_idx: 0,
+            visible_count: vis,
+            hidden_left: 0,
+            hidden_right: 0,
+            card_w,
+            left_rail_reserved: 0.0_f32,
+        };
+    }
+
+    let left_r = if spec.left_rail_w.is_finite() {
+        spec.left_rail_w.max(0.0_f32)
+    } else {
+        0.0_f32
+    };
+    let right_r = if spec.right_rail_w.is_finite() {
+        spec.right_rail_w.max(0.0_f32)
+    } else {
+        0.0_f32
+    };
+    let cards_w_left_only = (full_inner_w - left_r).max(1.0_f32);
+    let vis_left_only = fit_count(cards_w_left_only);
+    let max_start = spec.total.saturating_sub(vis_left_only);
+
+    let (start_idx, vis, cards_w, left_rail_reserved) =
+        if spec.anchor_to_end || spec.desired_start >= max_start {
+            (max_start, vis_left_only, cards_w_left_only, left_r)
+        } else if spec.desired_start == 0 {
+            let cards_w_right_only = (full_inner_w - right_r).max(1.0_f32);
+            let vis_right_only = fit_count(cards_w_right_only);
+            (0, vis_right_only, cards_w_right_only, 0.0_f32)
+        } else {
+            let cards_w_both = (full_inner_w - left_r - right_r).max(1.0_f32);
+            let vis_both = fit_count(cards_w_both);
+            (spec.desired_start, vis_both, cards_w_both, left_r)
+        };
+
+    let raw_w = ((cards_w - gap * vis.saturating_sub(1) as f32) / vis as f32).floor();
+    let card_w = if raw_w.is_finite() {
+        raw_w.clamp(1.0_f32, cards_w.max(1.0_f32))
+    } else {
+        164.0_f32
+    };
+    let hidden_left = start_idx;
+    let hidden_right = spec.total.saturating_sub(start_idx.saturating_add(vis));
+    FilmstripWindow {
+        start_idx,
+        visible_count: vis,
+        hidden_left,
+        hidden_right,
+        card_w,
+        left_rail_reserved: if hidden_left > 0 {
+            left_rail_reserved
+        } else {
+            0.0_f32
+        },
+    }
+}
+
+fn measure_filmstrip_rail_w(ui: &Ui, label: &str) -> f32 {
+    let g = WidgetText::from(design::mono_bold(label, 9.8_f32)).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    );
+    let pill_w = (g.size().x + 14.0_f32).ceil();
+    if pill_w.is_finite() {
+        (6.0_f32 + pill_w + 6.0_f32).max(48.0_f32)
+    } else {
+        56.0_f32
+    }
+}
+
+fn consume_filmstrip_hwheel_step(
+    ui: &Ui,
+    strip_rect: Rect,
+    acc_id: egui::Id,
+    can_left: bool,
+    can_right: bool,
+) -> isize {
+    if (!can_left && !can_right)
+        || !strip_rect.is_finite()
+        || !strip_rect.is_positive()
+        || !ui.rect_contains_pointer(strip_rect)
+    {
+        return 0;
+    }
+    let dx = ui.input(|i| {
+        if i.smooth_scroll_delta.x.abs() >= 0.1_f32 {
+            i.smooth_scroll_delta.x
+        } else if i.modifiers.shift && i.smooth_scroll_delta.y.abs() >= 0.1_f32 {
+            i.smooth_scroll_delta.y
+        } else {
+            0.0_f32
+        }
+    });
+    if !dx.is_finite() || dx.abs() < 0.1_f32 {
+        return 0;
+    }
+    let prev_acc = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(acc_id).unwrap_or(0.0_f32));
+    let mut acc = if prev_acc.is_finite() {
+        prev_acc - dx
+    } else {
+        -dx
+    };
+    const STEP_PX: f32 = 36.0_f32;
+    let mut step: isize = 0;
+    while acc >= STEP_PX {
+        step += 1;
+        acc -= STEP_PX;
+    }
+    while acc <= -STEP_PX {
+        step -= 1;
+        acc += STEP_PX;
+    }
+    if (!can_right && acc > 0.0_f32) || (!can_left && acc < 0.0_f32) {
+        acc = 0.0_f32;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(acc_id, acc));
+    step
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_delta_filmstrip(
     ui: &mut Ui,
@@ -3131,42 +3345,103 @@ fn paint_delta_filmstrip(
 ) {
     let total = filtered_indices.len();
     let frame_margin = Margin::symmetric(6, 4);
-    let inner_w =
-        (surface_w - f32::from(frame_margin.left + frame_margin.right) - 2.0_f32).max(160.0_f32);
+    let raw_inner_w = surface_w - f32::from(frame_margin.left + frame_margin.right) - 2.0_f32;
+    let inner_w = if raw_inner_w.is_finite() {
+        raw_inner_w.max(160.0_f32)
+    } else {
+        160.0_f32
+    };
     let scroll_h = DELTA_STEP_H;
-
-    // P0-4: Responsive step card width computed from available width so `<= 4` cards fill width evenly
     let edge_pad_x = 4.0_f32;
-    let usable_w = if inner_w.is_finite() {
-        (inner_w - edge_pad_x * 2.0_f32).max(150.0_f32)
+
+    // P1-2: Reserve dedicated non-overlapping left/right overflow rail slots so
+    // `‹ +N` / `+M more ›` pills never overlap any card border or diff preview text,
+    // and size strictly whole cards that render 100% unclipped.
+    let max_hidden = total.saturating_sub(1).max(1);
+    let left_rail_lbl = format!("‹ +{max_hidden}");
+    let right_rail_lbl = if inner_w < 220.0_f32 {
+        format!("+{max_hidden} ›")
     } else {
-        150.0_f32
+        format!("+{max_hidden} more ›")
     };
-    let step_w = if total == 0 {
-        164.0_f32
-    } else if total <= 4 {
-        let gaps = (total.saturating_sub(1) as f32) * DELTA_STEP_GAP;
-        let raw = (usable_w - gaps) / total as f32;
-        if raw.is_finite() {
-            raw.clamp(152.0_f32, 280.0_f32)
-        } else {
-            164.0_f32
-        }
-    } else {
-        let raw_slots = (usable_w / 192.0_f32).floor();
-        let visible_slots = if raw_slots.is_finite() {
-            raw_slots.clamp(2.0_f32, 6.0_f32)
-        } else {
-            2.0_f32
-        };
-        let gaps = (visible_slots - 1.0_f32) * DELTA_STEP_GAP;
-        let raw = (usable_w - gaps) / visible_slots;
-        if raw.is_finite() {
-            raw.clamp(160.0_f32, 220.0_f32)
-        } else {
-            164.0_f32
-        }
+    let left_rail_w = measure_filmstrip_rail_w(ui, &left_rail_lbl);
+    let right_rail_w = measure_filmstrip_rail_w(ui, &right_rail_lbl);
+
+    let win_id = egui::Id::new((
+        "stage-delta-filmstrip-win-start",
+        delta_view.persona_filter.as_deref(),
+        delta_view.file_filter.as_deref(),
+    ));
+    let nudge_id = egui::Id::new((
+        "stage-delta-filmstrip-nudge",
+        delta_view.persona_filter.as_deref(),
+        delta_view.file_filter.as_deref(),
+    ));
+    let saved_start = ui.ctx().data(|d| d.get_temp::<usize>(win_id).unwrap_or(0));
+
+    let min_card_w = if total <= 4 { 152.0_f32 } else { 172.0_f32 };
+    let solve = |desired_start: usize, anchor_to_end: bool| {
+        solve_filmstrip_window(FilmstripWindowSpec {
+            total,
+            avail_w: inner_w,
+            desired_start,
+            anchor_to_end,
+            min_card_w,
+            max_card_w: 280.0_f32,
+            gap: DELTA_STEP_GAP,
+            edge_pad_x,
+            left_rail_w,
+            right_rail_w,
+        })
     };
+
+    let active_rev_id = filtered_indices
+        .get(*selected_idx)
+        .and_then(|&idx| ledger.revisions.get(idx))
+        .map(|r| r.id);
+    let selection_changed =
+        !state.last_filmstrip_expanded || state.last_filmstrip_rev_id != active_rev_id;
+
+    let mut desired_start = saved_start;
+    let mut anchor_to_end = false;
+    let mut ensure_sel: Option<usize> = None;
+
+    if total > 0 {
+        if delta_view.follow_live && !delta_view.playing {
+            anchor_to_end = true;
+            state.last_filmstrip_expanded = true;
+            state.last_filmstrip_rev_id = active_rev_id;
+        } else if selection_changed {
+            state.last_filmstrip_expanded = true;
+            state.last_filmstrip_rev_id = active_rev_id;
+            let sel = (*selected_idx).min(total.saturating_sub(1));
+            ensure_sel = Some(sel);
+            let prov = solve(saved_start, false);
+            let in_view =
+                sel >= prov.start_idx && sel < prov.start_idx.saturating_add(prov.visible_count);
+            if !in_view {
+                if sel.saturating_add(1) >= total {
+                    anchor_to_end = true;
+                } else if sel < prov.start_idx {
+                    desired_start = sel;
+                } else {
+                    desired_start = sel
+                        .saturating_add(1)
+                        .saturating_sub(prov.visible_count.max(1));
+                }
+            }
+        }
+    }
+
+    let mut win = solve(desired_start, anchor_to_end);
+    if let Some(sel) = ensure_sel {
+        let vis_end = win.start_idx.saturating_add(win.visible_count);
+        if sel >= vis_end {
+            win = solve(sel, sel.saturating_add(1) >= total);
+        } else if sel < win.start_idx {
+            win = solve(sel, false);
+        }
+    }
 
     // Recessed filmstrip tray with crisp border + full-width author-hue scrubber
     egui::Frame::new()
@@ -3182,317 +3457,321 @@ fn paint_delta_filmstrip(
             ui.set_min_height((DELTA_FILMSTRIP_H - 10.0_f32).max(scroll_h + DELTA_SCRUBBER_H));
             ui.spacing_mut().item_spacing.y = 4.0_f32;
 
+            let (row_rect, _) = ui.allocate_exact_size(vec2(inner_w, scroll_h), Sense::hover());
+            let step_w = win.card_w;
             let stride = step_w + DELTA_STEP_GAP;
-            let total_w = if total == 0 {
-                1.0_f32
-            } else {
-                edge_pad_x * 2.0_f32
-                    + (total as f32) * step_w
-                    + (total.saturating_sub(1) as f32) * DELTA_STEP_GAP
-            };
+            let cards_left = row_rect.left() + edge_pad_x + win.left_rail_reserved;
 
-            let nudge_id = egui::Id::new((
-                "stage-delta-filmstrip-nudge",
-                delta_view.persona_filter.as_deref(),
-                delta_view.file_filter.as_deref(),
-            ));
-            let mut film_scroll = egui::ScrollArea::horizontal()
-                .id_salt((
-                    "stage-delta-filmstrip",
-                    delta_view.persona_filter.as_deref(),
-                    delta_view.file_filter.as_deref(),
-                ))
-                .max_height(scroll_h)
-                .min_scrolled_height(scroll_h)
-                .auto_shrink([false, false]);
-            if let Some(off) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(nudge_id)) {
-                film_scroll = film_scroll.horizontal_scroll_offset(off);
+            let mut next_start: Option<usize> =
+                (win.start_idx != saved_start).then_some(win.start_idx);
+            let mut manual_nav = false;
+
+            for slot_i in 0..win.visible_count {
+                let i = win.start_idx.saturating_add(slot_i);
+                if i >= total {
+                    break;
+                }
+                let Some(rev) = ledger.revisions.get(filtered_indices[i]) else {
+                    continue;
+                };
+                // Chronological left-to-right numbering: `#1 -> #2 -> #3 -> #4`
+                let chrono_step = i + 1;
+                let card_x = cards_left + (slot_i as f32) * stride;
+                let card_rect = Rect::from_min_size(
+                    pos2(card_x, row_rect.top()),
+                    vec2(step_w, DELTA_STEP_H),
+                );
+                let is_selected = i == *selected_idx;
+                let person_col = if rev.persona_id.is_empty() {
+                    p.teal
+                } else {
+                    view.color(&rev.persona_id)
+                };
+                let hovered = ui.rect_contains_pointer(card_rect);
+                let card_fill = if is_selected {
+                    p.panel.lerp_to_gamma(
+                        person_col,
+                        if dark { 0.16_f32 } else { 0.09_f32 },
+                    )
+                } else if hovered {
+                    p.panel.lerp_to_gamma(p.hover, if dark { 0.50_f32 } else { 0.55_f32 })
+                } else {
+                    p.panel
+                };
+                let card_border = if is_selected {
+                    p.ink_on(person_col, card_fill)
+                } else if hovered {
+                    let base_border = if dark { p.border } else { light_ui_stroke(p) };
+                    base_border.lerp_to_gamma(p.ink_on(person_col, card_fill), 0.5_f32)
+                } else if dark {
+                    p.border
+                } else {
+                    light_ui_stroke(p)
+                };
+
+                let painter = ui.painter().with_clip_rect(card_rect.intersect(ui.clip_rect()));
+                painter.rect_filled(card_rect, CornerRadius::same(7), card_fill);
+                painter.rect_stroke(
+                    card_rect,
+                    CornerRadius::same(7),
+                    Stroke::new(if is_selected { 1.45_f32 } else { 0.85_f32 }, card_border),
+                    StrokeKind::Inside,
+                );
+
+                // Row 1 (top 20px): `#k · rev_badge` | full untruncated clock `HH:MM`
+                let row1_cy = card_rect.top() + 10.0_f32;
+                let time_txt = clock(rev.created);
+                let time_g = WidgetText::from(
+                    RichText::new(&time_txt)
+                        .monospace()
+                        .size(9.8_f32)
+                        .color(p.muted),
+                )
+                .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+                let time_w = time_g.size().x.ceil();
+                let time_h = time_g.size().y;
+                let left_max = (step_w - 14.0_f32 - time_w - 6.0_f32).max(40.0_f32);
+                let step_hdr = format!("#{chrono_step} · {}", rev.rev_badge());
+                let step_col = if is_selected {
+                    p.ink_on(person_col, card_fill)
+                } else {
+                    p.muted
+                };
+                let hdr_g = WidgetText::from(
+                    design::mono_bold(&step_hdr, 9.8_f32).color(step_col),
+                )
+                .into_galley(ui, Some(TextWrapMode::Truncate), left_max, TextStyle::Small);
+                let hdr_h = hdr_g.size().y;
+                painter.galley(
+                    pos2(card_rect.left() + 6.0_f32, row1_cy - hdr_h * 0.5_f32),
+                    hdr_g,
+                    step_col,
+                );
+                painter.galley(
+                    pos2(card_rect.right() - 6.0_f32 - time_w, row1_cy - time_h * 0.5_f32),
+                    time_g,
+                    p.muted,
+                );
+
+                // Row 2 (middle responsive width × 46px): visual media thumb OR zero-clipping code/meta thumb
+                let thumb_rect = Rect::from_min_size(
+                    pos2(card_rect.left() + 6.0_f32, card_rect.top() + 20.0_f32),
+                    vec2((step_w - 12.0_f32).max(40.0_f32), 46.0_f32),
+                );
+                let delta = delta_service.get_or_request_for_rev(rev, Priority::Visible);
+                if delta_is_visual(delta.as_deref()) {
+                    delta_ui::paint_delta_mini_thumb(
+                        ui,
+                        thumb_rect,
+                        rev,
+                        delta.as_deref(),
+                        delta_service,
+                        person_col,
+                        p,
+                        dark,
+                    );
+                } else {
+                    paint_filmstrip_code_or_meta_thumb(
+                        ui,
+                        thumb_rect,
+                        rev,
+                        delta.as_deref(),
+                        p,
+                        dark,
+                    );
+                }
+
+                // Row 3 (bottom 20px): persona dot + filename | right-aligned untruncated diff stat
+                let row3_cy = card_rect.bottom() - 10.5_f32;
+                let dot_col = p.ink_on(person_col, card_fill);
+                painter.circle_filled(pos2(card_rect.left() + 8.5_f32, row3_cy), 2.3_f32, dot_col);
+
+                let mut right_edge = card_rect.right() - 6.0_f32;
+                if let Some((added, removed)) = revision_line_counts(delta.as_deref()) {
+                    let add_col = p.ink_on(p.green, card_fill);
+                    let rem_col = p.ink_on(p.coral, card_fill);
+                    if removed > 0 {
+                        let rg = WidgetText::from(
+                            design::mono_bold(format!("−{removed}"), 9.2_f32).color(rem_col),
+                        )
+                        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+                        let rw = rg.size().x.ceil();
+                        painter.galley(pos2(right_edge - rw, row3_cy - rg.size().y * 0.5_f32), rg, rem_col);
+                        right_edge -= rw + 4.0_f32;
+                    }
+                    if added > 0 {
+                        let ag = WidgetText::from(
+                            design::mono_bold(format!("+{added}"), 9.2_f32).color(add_col),
+                        )
+                        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+                        let aw = ag.size().x.ceil();
+                        painter.galley(pos2(right_edge - aw, row3_cy - ag.size().y * 0.5_f32), ag, add_col);
+                        right_edge -= aw + 5.0_f32;
+                    }
+                } else if let Some((stat_txt, stat_tone)) =
+                    revision_compact_stat(rev, delta.as_deref(), p)
+                {
+                    let stat_ink = if stat_tone == p.muted {
+                        p.muted
+                    } else {
+                        p.ink_on(stat_tone, card_fill)
+                    };
+                    let sg = WidgetText::from(design::mono_bold(&stat_txt, 9.0_f32).color(stat_ink))
+                        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+                    let sw = sg.size().x.ceil();
+                    if right_edge - sw - (card_rect.left() + 14.0_f32) >= 40.0_f32 {
+                        painter.galley(pos2(right_edge - sw, row3_cy - sg.size().y * 0.5_f32), sg, stat_ink);
+                        right_edge -= sw + 5.0_f32;
+                    }
+                }
+
+                let name_x = card_rect.left() + 14.0_f32;
+                let name_max_w = (right_edge - name_x).max(24.0_f32);
+                let fitted_name = theme::elide_filename_to_width(
+                    ui,
+                    rev.short_name(),
+                    name_max_w,
+                    |s| {
+                        if is_selected {
+                            design::semibold(s, 10.2_f32).color(p.text)
+                        } else {
+                            design::medium(s, 10.2_f32).color(p.text)
+                        }
+                    },
+                );
+                let name_rt = if is_selected {
+                    design::semibold(fitted_name.as_ref(), 10.2_f32).color(p.text)
+                } else {
+                    design::medium(fitted_name.as_ref(), 10.2_f32).color(p.text)
+                };
+                let name_g = WidgetText::from(name_rt).into_galley(
+                    ui,
+                    Some(TextWrapMode::Truncate),
+                    name_max_w,
+                    TextStyle::Small,
+                );
+                painter.galley(
+                    pos2(name_x, row3_cy - name_g.size().y * 0.5_f32),
+                    name_g,
+                    p.text,
+                );
+
+                // Clickable step interaction (lazy hover tooltip — zero idle formatting)
+                let mut resp = ui
+                    .interact(
+                        card_rect,
+                        ui.id().with(("delta-filmstrip-step", rev.id)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if resp.hovered() && tooltips_allowed(ui, view) {
+                    let who = if rev.persona_id.is_empty() {
+                        "Workspace"
+                    } else {
+                        view.model.label(&rev.persona_id)
+                    };
+                    let source_desc = match &rev.source {
+                        RevisionSource::Workspace { .. } => "Workspace",
+                        RevisionSource::Asset { .. } => "Asset",
+                    };
+                    let headline = revision_headline(rev, delta.as_deref());
+                    let tip = format!(
+                        "#{chrono_step} {} ({} · {source_desc})\nBy {who} · {time_txt}\n{headline}",
+                        rev.current.path,
+                        rev.rev_badge(),
+                    );
+                    resp = resp.on_hover_text(tip);
+                }
+                if resp.clicked() {
+                    *selected_idx = i;
+                    delta_view.selected_rev_id = Some(rev.id);
+                    delta_view.follow_live = false;
+                    delta_view.playing = false;
+                    state.last_filmstrip_rev_id = Some(rev.id);
+                }
             }
 
-            let scroll_out = film_scroll.show_viewport(ui, |ui, viewport| {
-                let (content_rect, _) =
-                    ui.allocate_exact_size(vec2(total_w, DELTA_STEP_H), Sense::hover());
-
-                // Auto-scroll to latest (`#N` at right) on initial open or selection change (0.0 Hz idle)
-                let active_rev_id = filtered_indices
-                    .get(*selected_idx)
-                    .and_then(|&idx| ledger.revisions.get(idx))
-                    .map(|r| r.id);
-                let selection_changed = !state.last_filmstrip_expanded
-                    || state.last_filmstrip_rev_id != active_rev_id;
-                if selection_changed {
-                    state.last_filmstrip_expanded = true;
-                    state.last_filmstrip_rev_id = active_rev_id;
-                    if total > 0 {
-                        let sel_x =
-                            content_rect.left() + edge_pad_x + (*selected_idx as f32) * stride;
-                        let sel_rect = Rect::from_min_size(
-                            pos2(sel_x, content_rect.top()),
-                            vec2(step_w, DELTA_STEP_H),
-                        );
-                        let align = if delta_view.follow_live {
-                            Some(Align::Max)
+            if (win.hidden_left > 0 || win.hidden_right > 0)
+                && row_rect.is_finite()
+                && row_rect.is_positive()
+            {
+                let v_stride = row_rect.width() / (win.visible_count.max(1) as f32);
+                let ctrl_offset_x = (win.start_idx as f32) * v_stride;
+                let ctrl_content_w = (total as f32) * v_stride;
+                let ctrl_clip = row_rect
+                    .expand2(vec2(2.0_f32, 2.0_f32))
+                    .intersect(ui.clip_rect());
+                let mut rail_ui = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt("stage-delta-filmstrip-rails")
+                        .max_rect(row_rect),
+                );
+                rail_ui.set_clip_rect(ctrl_clip);
+                paint_hscroll_overflow_controls(
+                    &mut rail_ui,
+                    HScrollOverflowSpec {
+                        viewport: row_rect,
+                        offset_x: ctrl_offset_x,
+                        content_w: ctrl_content_w,
+                        item_count: total,
+                        card_w: v_stride,
+                        gap: 0.0_f32,
+                        edge_pad_x: 0.0_f32,
+                        nudge_id,
+                        tone: p.teal,
+                        bg: p.plinth,
+                        top_lane_h: None,
+                    },
+                    p,
+                    dark,
+                );
+                if let Some(next_off) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(nudge_id)) {
+                    if next_off.is_finite() && v_stride > 0.0_f32 {
+                        let target_start = if next_off < ctrl_offset_x - 1.0_f32 {
+                            let step = solve(win.start_idx.saturating_sub(1), false)
+                                .visible_count
+                                .max(1);
+                            win.start_idx.saturating_sub(step)
+                        } else if next_off > ctrl_offset_x + 1.0_f32 {
+                            win.start_idx.saturating_add(win.visible_count.max(1))
                         } else {
-                            None
+                            (next_off / v_stride).round().max(0.0_f32) as usize
                         };
-                        ui.scroll_to_rect(sel_rect.expand2(vec2(edge_pad_x, 0.0_f32)), align);
+                        next_start = Some(target_start.min(total.saturating_sub(1)));
+                        manual_nav = true;
                     }
                 }
+            }
 
-                let raw_start = ((viewport.min.x - edge_pad_x) / stride).floor();
-                let vis_start = if raw_start.is_finite() {
-                    (raw_start.max(0.0_f32) as usize)
-                        .saturating_sub(1)
-                        .min(total)
-                } else {
-                    0
-                };
-                let raw_end = ((viewport.max.x - edge_pad_x) / stride).ceil();
-                let vis_end = if raw_end.is_finite() {
-                    ((raw_end.max(0.0_f32) as usize).saturating_add(2))
-                        .max(vis_start)
-                        .min(total)
-                } else {
-                    total
-                };
-
-                for i in vis_start..vis_end {
-                    let Some(rev) = ledger.revisions.get(filtered_indices[i]) else {
-                        continue;
-                    };
-                    // Chronological left-to-right numbering: `#1 -> #2 -> #3 -> #4`
-                    let chrono_step = i + 1;
-                    let card_x = content_rect.left() + edge_pad_x + (i as f32) * stride;
-                    let card_rect = Rect::from_min_size(
-                        pos2(card_x, content_rect.top()),
-                        vec2(step_w, DELTA_STEP_H),
-                    );
-                    let is_selected = i == *selected_idx;
-                    let person_col = if rev.persona_id.is_empty() {
-                        p.teal
-                    } else {
-                        view.color(&rev.persona_id)
-                    };
-                    let hovered = ui.rect_contains_pointer(card_rect);
-                    let card_fill = if is_selected {
-                        p.panel.lerp_to_gamma(
-                            person_col,
-                            if dark { 0.16_f32 } else { 0.09_f32 },
-                        )
-                    } else if hovered {
-                        p.panel.lerp_to_gamma(p.hover, if dark { 0.50_f32 } else { 0.55_f32 })
-                    } else {
-                        p.panel
-                    };
-                    let card_border = if is_selected {
-                        p.ink_on(person_col, card_fill)
-                    } else if hovered {
-                        p.border.lerp_to_gamma(p.ink_on(person_col, card_fill), 0.5_f32)
-                    } else {
-                        p.border
-                    };
-
-                    let painter = ui.painter().with_clip_rect(card_rect.intersect(ui.clip_rect()));
-                    painter.rect_filled(card_rect, CornerRadius::same(7), card_fill);
-                    painter.rect_stroke(
-                        card_rect,
-                        CornerRadius::same(7),
-                        Stroke::new(if is_selected { 1.45_f32 } else { 0.85_f32 }, card_border),
-                        StrokeKind::Inside,
-                    );
-
-                    // Row 1 (top 20px): `#k · rev_badge` | full untruncated clock `HH:MM`
-                    let row1_cy = card_rect.top() + 10.0_f32;
-                    let time_txt = clock(rev.created);
-                    let time_g = WidgetText::from(
-                        RichText::new(&time_txt)
-                            .monospace()
-                            .size(9.8_f32)
-                            .color(p.muted),
-                    )
-                    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
-                    let time_w = time_g.size().x.ceil();
-                    let time_h = time_g.size().y;
-                    let left_max = (step_w - 14.0_f32 - time_w - 6.0_f32).max(40.0_f32);
-                    let step_hdr = format!("#{chrono_step} · {}", rev.rev_badge());
-                    let step_col = if is_selected {
-                        p.ink_on(person_col, card_fill)
-                    } else {
-                        p.muted
-                    };
-                    let hdr_g = WidgetText::from(
-                        design::mono_bold(&step_hdr, 9.8_f32).color(step_col),
-                    )
-                    .into_galley(ui, Some(TextWrapMode::Truncate), left_max, TextStyle::Small);
-                    let hdr_h = hdr_g.size().y;
-                    painter.galley(
-                        pos2(card_rect.left() + 6.0_f32, row1_cy - hdr_h * 0.5_f32),
-                        hdr_g,
-                        step_col,
-                    );
-                    painter.galley(
-                        pos2(card_rect.right() - 6.0_f32 - time_w, row1_cy - time_h * 0.5_f32),
-                        time_g,
-                        p.muted,
-                    );
-
-                    // Row 2 (middle responsive width × 46px): visual media thumb OR zero-clipping code/meta thumb
-                    let thumb_rect = Rect::from_min_size(
-                        pos2(card_rect.left() + 6.0_f32, card_rect.top() + 20.0_f32),
-                        vec2((step_w - 12.0_f32).max(40.0_f32), 46.0_f32),
-                    );
-                    let delta = delta_service.get_or_request_for_rev(rev, Priority::Visible);
-                    if delta_is_visual(delta.as_deref()) {
-                        delta_ui::paint_delta_mini_thumb(
-                            ui,
-                            thumb_rect,
-                            rev,
-                            delta.as_deref(),
-                            delta_service,
-                            person_col,
-                            p,
-                            dark,
-                        );
-                    } else {
-                        paint_filmstrip_code_or_meta_thumb(
-                            ui,
-                            thumb_rect,
-                            rev,
-                            delta.as_deref(),
-                            p,
-                            dark,
-                        );
-                    }
-
-                    // Row 3 (bottom 20px): persona dot + filename | right-aligned untruncated diff stat
-                    let row3_cy = card_rect.bottom() - 10.5_f32;
-                    let dot_col = p.ink_on(person_col, card_fill);
-                    painter.circle_filled(pos2(card_rect.left() + 8.5_f32, row3_cy), 2.3_f32, dot_col);
-
-                    let mut right_edge = card_rect.right() - 6.0_f32;
-                    if let Some((added, removed)) = revision_line_counts(delta.as_deref()) {
-                        let add_col = p.ink_on(p.green, card_fill);
-                        let rem_col = p.ink_on(p.coral, card_fill);
-                        if removed > 0 {
-                            let rg = WidgetText::from(
-                                design::mono_bold(format!("−{removed}"), 9.2_f32).color(rem_col),
-                            )
-                            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
-                            let rw = rg.size().x.ceil();
-                            painter.galley(pos2(right_edge - rw, row3_cy - rg.size().y * 0.5_f32), rg, rem_col);
-                            right_edge -= rw + 4.0_f32;
-                        }
-                        if added > 0 {
-                            let ag = WidgetText::from(
-                                design::mono_bold(format!("+{added}"), 9.2_f32).color(add_col),
-                            )
-                            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
-                            let aw = ag.size().x.ceil();
-                            painter.galley(pos2(right_edge - aw, row3_cy - ag.size().y * 0.5_f32), ag, add_col);
-                            right_edge -= aw + 5.0_f32;
-                        }
-                    } else if let Some((stat_txt, stat_tone)) =
-                        revision_compact_stat(rev, delta.as_deref(), p)
-                    {
-                        let stat_ink = if stat_tone == p.muted {
-                            p.muted
-                        } else {
-                            p.ink_on(stat_tone, card_fill)
-                        };
-                        let sg = WidgetText::from(design::mono_bold(&stat_txt, 9.0_f32).color(stat_ink))
-                            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
-                        let sw = sg.size().x.ceil();
-                        if right_edge - sw - (card_rect.left() + 14.0_f32) >= 40.0_f32 {
-                            painter.galley(pos2(right_edge - sw, row3_cy - sg.size().y * 0.5_f32), sg, stat_ink);
-                            right_edge -= sw + 5.0_f32;
-                        }
-                    }
-
-                    let name_x = card_rect.left() + 14.0_f32;
-                    let name_max_w = (right_edge - name_x).max(24.0_f32);
-                    let fitted_name = theme::elide_filename_to_width(
-                        ui,
-                        rev.short_name(),
-                        name_max_w,
-                        |s| {
-                            if is_selected {
-                                design::semibold(s, 10.2_f32).color(p.text)
-                            } else {
-                                design::medium(s, 10.2_f32).color(p.text)
-                            }
-                        },
-                    );
-                    let name_rt = if is_selected {
-                        design::semibold(fitted_name.as_ref(), 10.2_f32).color(p.text)
-                    } else {
-                        design::medium(fitted_name.as_ref(), 10.2_f32).color(p.text)
-                    };
-                    let name_g = WidgetText::from(name_rt).into_galley(
-                        ui,
-                        Some(TextWrapMode::Truncate),
-                        name_max_w,
-                        TextStyle::Small,
-                    );
-                    painter.galley(
-                        pos2(name_x, row3_cy - name_g.size().y * 0.5_f32),
-                        name_g,
-                        p.text,
-                    );
-
-                    // Clickable step interaction (lazy hover tooltip — zero idle formatting)
-                    let mut resp = ui
-                        .interact(
-                            card_rect,
-                            ui.id().with(("delta-filmstrip-step", rev.id)),
-                            Sense::click(),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    if resp.hovered() && tooltips_allowed(ui, view) {
-                        let who = if rev.persona_id.is_empty() {
-                            "Workspace"
-                        } else {
-                            view.model.label(&rev.persona_id)
-                        };
-                        let source_desc = match &rev.source {
-                            RevisionSource::Workspace { .. } => "Workspace",
-                            RevisionSource::Asset { .. } => "Asset",
-                        };
-                        let headline = revision_headline(rev, delta.as_deref());
-                        let tip = format!(
-                            "#{chrono_step} {} ({} · {source_desc})\nBy {who} · {time_txt}\n{headline}",
-                            rev.current.path,
-                            rev.rev_badge(),
-                        );
-                        resp = resp.on_hover_text(tip);
-                    }
-                    if resp.clicked() {
-                        *selected_idx = i;
-                        delta_view.selected_rev_id = Some(rev.id);
-                        delta_view.follow_live = false;
-                        delta_view.playing = false;
-                        state.last_filmstrip_rev_id = Some(rev.id);
-                    }
-                }
-            });
-
-            paint_hscroll_overflow_controls(
+            let wheel_step = consume_filmstrip_hwheel_step(
                 ui,
-                HScrollOverflowSpec {
-                    viewport: scroll_out.inner_rect,
-                    offset_x: scroll_out.state.offset.x,
-                    content_w: scroll_out.content_size.x,
-                    item_count: total,
-                    card_w: step_w,
-                    gap: DELTA_STEP_GAP,
-                    edge_pad_x,
-                    nudge_id,
-                    tone: p.teal,
-                    bg: p.plinth,
-                    top_lane_h: None,
-                },
-                p,
-                dark,
+                row_rect,
+                win_id.with("wheel"),
+                win.hidden_left > 0,
+                win.hidden_right > 0,
             );
+            if wheel_step < 0 && win.hidden_left > 0 {
+                let delta = (-wheel_step) as usize;
+                next_start = Some(win.start_idx.saturating_sub(delta));
+                manual_nav = true;
+                ui.ctx().request_repaint();
+            } else if wheel_step > 0 && win.hidden_right > 0 {
+                let delta = wheel_step as usize;
+                next_start = Some(
+                    win.start_idx
+                        .saturating_add(delta)
+                        .min(total.saturating_sub(1)),
+                );
+                manual_nav = true;
+                ui.ctx().request_repaint();
+            }
+
+            if let Some(ns) = next_start {
+                ui.ctx().data_mut(|d| d.insert_temp(win_id, ns));
+            }
+            if manual_nav {
+                delta_view.follow_live = false;
+            }
 
             // P0-2: Full-width chronological scrubber matching active author hue
             paint_delta_author_scrubber(
@@ -3549,7 +3828,7 @@ fn paint_delta_author_scrubber(
                     *selected_idx = target;
                     if let Some(rev) = ledger.revisions.get(filtered_indices[target]) {
                         delta_view.selected_rev_id = Some(rev.id);
-                        state.last_filmstrip_rev_id = Some(rev.id);
+                        state.last_filmstrip_rev_id = None;
                     }
                     delta_view.follow_live = false;
                     delta_view.playing = false;
@@ -3648,7 +3927,10 @@ fn paint_delta_empty_surface(
     let inner_w = (surface_w - 32.0_f32).max(160.0_f32);
     egui::Frame::new()
         .fill(p.panel)
-        .stroke(Stroke::new(1.0_f32, p.border))
+        .stroke(Stroke::new(
+            1.0_f32,
+            if dark { p.border } else { light_ui_stroke(p) },
+        ))
         .corner_radius(CornerRadius::same(10))
         .shadow(widgets::folio_shadow(dark))
         .inner_margin(Margin::symmetric(16, 20))

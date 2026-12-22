@@ -777,7 +777,7 @@ fn paint_radial_aura_mesh(
 }
 
 /// Watchmaker's moonphase crescent ribbon hugging the upper-left bezel (`-3π/4`).
-/// Transparent-background-safe, 0.0 Hz static when idle/asleep (`10` tris sw_gl, `18` tris HW GL).
+/// Transparent-background-safe, 0.0 Hz static when idle/asleep (`10` tris sw_gl when `inner_r < 20`, else `18` tris).
 fn paint_moonlit_crescent(
     painter: &egui::Painter,
     center: Pos2,
@@ -791,7 +791,7 @@ fn paint_moonlit_crescent(
     }
     let center_a = -2.356_194_5_f32; // -3π/4 (~10:30 o'clock)
     let half_span = 0.72_f32;
-    let steps: usize = if sw_gl { 6 } else { 10 };
+    let steps: usize = if sw_gl && inner_r < 20.0_f32 { 6 } else { 10 };
     paint_pooled_mesh(painter, (steps + 1) * 2, steps * 2 - 2, |mesh| {
         for i in 0..=steps {
             let u = (i as f32) / (steps as f32);
@@ -1543,7 +1543,7 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
 
     // Layer 1b: Miniature 12-axis live Character Compass ring OR legacy calibration vernier bezel.
     if size >= 36.0_f32 {
-        if spec.compass_ring {
+        if spec.compass_ring && spec.epoch > 0 {
             paint_character_compass_ring(
                 &painter,
                 dctx,
@@ -1553,7 +1553,7 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
                 spec.baseline,
                 spec.contextual,
             );
-        } else {
+        } else if !medallion {
             let max_outer_r = (size * 0.475_f32)
                 .min(size * 0.5_f32 - 1.45_f32)
                 .max(well_r + 0.8_f32);
@@ -3043,61 +3043,73 @@ pub fn search_field(
     } else {
         Stroke::new(1.0_f32, p.border)
     };
-    egui::Frame::new()
+    let raw_w = ui.available_width();
+    let total_w = if raw_w.is_finite() {
+        raw_w.max(80.0_f32)
+    } else {
+        220.0_f32
+    };
+    let frame = egui::Frame::new()
         .fill(p.field)
         .stroke(stroke)
         .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                let (icon_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(13.0_f32, 13.0_f32),
-                    egui::Sense::hover(),
+        .inner_margin(egui::Margin::symmetric(8, 4));
+    let frame_margin_x = frame.total_margin().sum().x.max(18.0_f32);
+    let inner_w = (total_w - frame_margin_x).max(40.0_f32);
+    frame.show(ui, |ui| {
+        ui.set_min_width(inner_w);
+        ui.set_max_width(inner_w);
+        ui.horizontal(|ui| {
+            ui.set_min_height(18.0_f32);
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            let (icon_rect, _) = ui.allocate_exact_size(
+                egui::vec2(13.0_f32, 13.0_f32),
+                egui::Sense::hover(),
+            );
+            theme::paint_icon(
+                ui.painter(),
+                icon_rect,
+                Icon::Search,
+                if focused { p.accent } else { p.muted },
+            );
+            let clear_reserve = if has_text { 26.0_f32 } else { 0.0_f32 };
+            let edit_w = (ui.available_width() - clear_reserve).max(16.0_f32);
+            let resp = ui.add(
+                egui::TextEdit::singleline(query)
+                    .id(edit_id)
+                    .frame(false)
+                    .margin(egui::Margin::ZERO)
+                    .hint_text(hint)
+                    .desired_width(edit_w),
+            );
+            if resp.changed() {
+                changed = true;
+            }
+            if has_text {
+                let (clear_rect, clear_resp) = ui.allocate_exact_size(
+                    egui::vec2(18.0_f32, 18.0_f32),
+                    egui::Sense::click(),
                 );
+                let clear_resp = clear_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Clear search");
+                if clear_resp.hovered() || clear_resp.has_focus() {
+                    ui.painter().rect_filled(clear_rect, 4.0_f32, p.hover);
+                }
                 theme::paint_icon(
                     ui.painter(),
-                    icon_rect,
-                    Icon::Search,
-                    if focused { p.accent } else { p.muted },
+                    clear_rect.shrink(4.0_f32),
+                    Icon::Close,
+                    if clear_resp.hovered() { p.text } else { p.muted },
                 );
-                let clear_reserve = if has_text { 22.0_f32 } else { 0.0_f32 };
-                let edit_w = (ui.available_width() - clear_reserve).max(40.0_f32);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(query)
-                        .id(edit_id)
-                        .frame(false)
-                        .hint_text(hint)
-                        .desired_width(edit_w),
-                );
-                if resp.changed() {
+                if clear_resp.clicked() {
+                    query.clear();
                     changed = true;
+                    ui.memory_mut(|m| m.request_focus(edit_id));
                 }
-                if has_text {
-                    let (clear_rect, clear_resp) = ui.allocate_exact_size(
-                        egui::vec2(18.0_f32, 18.0_f32),
-                        egui::Sense::click(),
-                    );
-                    let clear_resp = clear_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Clear search");
-                    if clear_resp.hovered() || clear_resp.has_focus() {
-                        ui.painter().rect_filled(clear_rect, 4.0_f32, p.hover);
-                    }
-                    theme::paint_icon(
-                        ui.painter(),
-                        clear_rect.shrink(4.0_f32),
-                        Icon::Close,
-                        if clear_resp.hovered() { p.text } else { p.muted },
-                    );
-                    if clear_resp.clicked() {
-                        query.clear();
-                        changed = true;
-                        ui.memory_mut(|m| m.request_focus(edit_id));
-                    }
-                }
-            });
+            }
         });
+    });
     changed
 }
 

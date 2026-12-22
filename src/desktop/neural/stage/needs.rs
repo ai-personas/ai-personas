@@ -124,10 +124,11 @@ struct PreparedNeed<'a> {
 /// Paint the strip as a bottom panel (sits above the timeline).
 pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions: &mut Actions) {
     let scope_work = view.scope_work;
+    let any_live = view.model.pulse.live > 0;
     let mut visible: Vec<&Need> = view
         .model
         .urgent_needs()
-        .filter(move |need| match scope_work {
+        .filter(|need| match scope_work {
             Some(w) => need.work.as_deref() == Some(w) || need.work.is_none(),
             None => true,
         })
@@ -135,7 +136,29 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
 
     if !visible.is_empty() {
         visible.sort_by_key(|n| need_urgency_rank(n.kind));
-        let total_urgent = visible.len();
+        let urgent_count = visible.len();
+        let partial_included = if !any_live {
+            let mut partial_reviews: Vec<&Need> = view
+                .model
+                .needs
+                .iter()
+                .filter(|need| {
+                    !need.urgent
+                        && need.kind == NeedKind::Review
+                        && match scope_work {
+                            Some(w) => need.work.as_deref() == Some(w),
+                            None => true,
+                        }
+                })
+                .collect();
+            partial_reviews.sort_by_key(|n| std::cmp::Reverse(n.seq));
+            let count = partial_reviews.len();
+            visible.extend(partial_reviews);
+            count
+        } else {
+            0
+        };
+        let total_needs = visible.len();
         visible.truncate(MAX_VISIBLE);
 
         let dark = ctx.style().visuals.dark_mode;
@@ -173,9 +196,9 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
 
                     // Clickable `• NEEDS YOU · N ↗` header opening Tool::Inbox
                     let heading_txt = if compact_needs {
-                        format!("NEEDS · {total_urgent} ↗")
+                        format!("NEEDS · {total_needs} ↗")
                     } else {
-                        format!("NEEDS YOU · {total_urgent} ↗")
+                        format!("NEEDS YOU · {total_needs} ↗")
                     };
                     let hdr_galley = WidgetText::from(
                         design::semibold(&heading_txt, 10.5_f32)
@@ -215,7 +238,14 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
                     );
                     hdr_resp = hdr_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     if allow_tooltips {
-                        hdr_resp = hdr_resp.on_hover_text("Open Needs you inbox");
+                        let tip = if partial_included > 0 {
+                            format!(
+                                "Open Needs you inbox ({urgent_count} urgent + {partial_included} partial awaiting review)"
+                            )
+                        } else {
+                            "Open Needs you inbox".to_owned()
+                        };
+                        hdr_resp = hdr_resp.on_hover_text(tip);
                     }
                     if hdr_resp.clicked() {
                         actions.push(Action::OpenTool(Tool::Inbox));
@@ -238,8 +268,10 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
                         let view_w = viewport.width().max(strip_clip.width());
                         let max_pill_w = if visible.len() == 1 {
                             (view_w - 4.0_f32).clamp(150.0_f32, 520.0_f32)
+                        } else if view_w >= 680.0_f32 {
+                            ((view_w - 118.0_f32) * 0.5_f32).clamp(240.0_f32, 360.0_f32)
                         } else {
-                            (view_w - 28.0_f32).clamp(160.0_f32, 460.0_f32)
+                            (view_w - 28.0_f32).clamp(160.0_f32, 360.0_f32)
                         };
 
                         // Deterministic single-pass measurement: shape each visible pill once,
@@ -265,7 +297,7 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
                             local_x += item_p.pill_w;
                             prepared.push(item_p);
                         }
-                        let overflow = total_urgent.saturating_sub(MAX_VISIBLE);
+                        let overflow = total_needs.saturating_sub(MAX_VISIBLE);
                         let more_galley = (overflow > 0).then(|| {
                             let more_ink = p.ink_on(p.muted, bg);
                             WidgetText::from(
@@ -534,7 +566,14 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
             Pos2::new(r.left(), r.top() + 0.5_f32),
             Pos2::new(r.right(), r.top() + 0.5_f32),
         ],
-        Stroke::new(1.0_f32, if dark { p.hairline } else { p.border }),
+        Stroke::new(
+            1.0_f32,
+            if dark {
+                p.hairline
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.55_f32)
+            },
+        ),
     );
 }
 
@@ -741,7 +780,14 @@ fn separator(ui: &mut egui::Ui, p: theme::Palette) {
             Pos2::new(sep.center().x, sep.top() + 2.0_f32),
             Pos2::new(sep.center().x, sep.bottom() - 2.0_f32),
         ],
-        Stroke::new(0.75_f32, if p.dark { p.hairline } else { p.border }),
+        Stroke::new(
+            0.75_f32,
+            if p.dark {
+                p.hairline
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.55_f32)
+            },
+        ),
     );
 }
 
@@ -852,7 +898,8 @@ fn prepare_item<'a>(
         },
         NeedKind::Review => match who {
             Some(who) => format!(
-                "{who} delivered · {}",
+                "{who} {} · {}",
+                if need.urgent { "delivered" } else { "partial" },
                 clip(&need.title, title_cap.saturating_sub(4).max(20))
             ),
             None => clip(&need.title, title_cap + 4),

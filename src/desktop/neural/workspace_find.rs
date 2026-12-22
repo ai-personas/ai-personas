@@ -676,6 +676,19 @@ impl Finder {
                                 let entry_idx = self.hits[position];
                                 let entry = &self.index.entries[entry_idx];
                                 let active = position == self.cursor;
+                                let matched_work_title = (!entry.work.is_empty())
+                                    .then(|| {
+                                        app.stage
+                                            .model
+                                            .work(&entry.work)
+                                            .map(|w| w.title.as_str())
+                                            .or_else(|| {
+                                                app.home_index
+                                                    .activity(&entry.work)
+                                                    .map(|a| a.title.as_str())
+                                            })
+                                    })
+                                    .flatten();
                                 let row_resp = render_result_row(
                                     ui,
                                     app,
@@ -687,6 +700,7 @@ impl Finder {
                                     &entry.badge,
                                     &entry.members,
                                     &query_tokens,
+                                    matched_work_title,
                                     active,
                                     false,
                                     wide_row_h,
@@ -727,6 +741,19 @@ impl Finder {
                         for (position, &entry_idx) in self.hits.iter().enumerate() {
                             let entry = &self.index.entries[entry_idx];
                             let active = position == self.cursor;
+                            let matched_work_title = (!entry.work.is_empty())
+                                .then(|| {
+                                    app.stage
+                                        .model
+                                        .work(&entry.work)
+                                        .map(|w| w.title.as_str())
+                                        .or_else(|| {
+                                            app.home_index
+                                                .activity(&entry.work)
+                                                .map(|a| a.title.as_str())
+                                        })
+                                })
+                                .flatten();
                             let row_resp = render_result_row(
                                 ui,
                                 app,
@@ -738,6 +765,7 @@ impl Finder {
                                 &entry.badge,
                                 &entry.members,
                                 &query_tokens,
+                                matched_work_title,
                                 active,
                                 true,
                                 narrow_row_h,
@@ -1145,7 +1173,7 @@ fn elide_around_match<'a>(
     font_size: f32,
     max_width: f32,
 ) -> std::borrow::Cow<'a, str> {
-    if tokens.is_empty() || text.len() < 32 {
+    if tokens.is_empty() || text.len() < 16 {
         return std::borrow::Cow::Borrowed(text);
     }
     let spans = match_spans(text, tokens);
@@ -1199,13 +1227,24 @@ fn elide_around_match<'a>(
             }
         }
     }
+    let tail_raw = &text[tail_start..];
+    let tail_trimmed = tail_raw.trim_start();
     if tail_start <= prefix_end {
-        return std::borrow::Cow::Borrowed(text);
+        return if tail_start > 0 {
+            std::borrow::Cow::Owned(format!("…{tail_trimmed}"))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
     }
-    let candidate = format!("{}… {}", text[..prefix_end].trim_end(), text[tail_start..].trim_start());
-    let cand_match_end = candidate.len().min(
-        text[..prefix_end].trim_end().len() + "… ".len() + (m_end - tail_start),
-    );
+    let prefix_trimmed = text[..prefix_end].trim_end();
+    let trimmed_ws = tail_raw.len() - tail_trimmed.len();
+    let candidate = format!("{prefix_trimmed}… {tail_trimmed}");
+    let rel_match_end = m_end.saturating_sub(tail_start + trimmed_ws);
+    let mut cand_match_end =
+        (prefix_trimmed.len() + "… ".len() + rel_match_end).min(candidate.len());
+    while cand_match_end < candidate.len() && !candidate.is_char_boundary(cand_match_end) {
+        cand_match_end += 1;
+    }
     let cand_w = ui
         .painter()
         .layout_no_wrap(
@@ -1218,7 +1257,7 @@ fn elide_around_match<'a>(
     if cand_w <= max_width - 4.0_f32 {
         std::borrow::Cow::Owned(candidate)
     } else {
-        std::borrow::Cow::Owned(format!("…{}", text[tail_start..].trim_start()))
+        std::borrow::Cow::Owned(format!("…{tail_trimmed}"))
     }
 }
 
@@ -1262,6 +1301,7 @@ fn result_row(
         meta.badge,
         meta.members,
         meta.tokens,
+        None,
         selected,
         narrow,
         row_h,
@@ -1282,6 +1322,7 @@ fn render_result_row(
     badge: &str,
     members: &[String],
     tokens: &[&str],
+    matched_work_title: Option<&str>,
     selected: bool,
     narrow: bool,
     row_h: f32,
@@ -1503,12 +1544,82 @@ fn render_result_row(
     } else {
         None
     };
-    let display_detail: std::borrow::Cow<'_, str> = match matched_delivery_file {
+    let sub_max_w = (width - left_inset - 10.0_f32).max(40.0_f32);
+    let base_detail: std::borrow::Cow<'_, str> = match matched_delivery_file {
         Some(ref fname) if !norm_detail.contains(fname.as_str()) => {
             std::borrow::Cow::Owned(format!("{norm_detail}  ·  File: {fname}"))
         }
         _ => norm_detail,
     };
+    let display_detail: std::borrow::Cow<'_, str> =
+        if resolved_reason == Some(MatchReason::Activity) && !tokens.is_empty() {
+            if let Some(work_title) = matched_work_title.map(str::trim).filter(|s| !s.is_empty()) {
+                let heading_folded = raw_heading.to_lowercase();
+                let detail_folded = base_detail.to_lowercase();
+                let visible_has_tokens = tokens.iter().all(|t| {
+                    t.is_empty() || heading_folded.contains(t) || detail_folded.contains(t)
+                });
+                if !visible_has_tokens {
+                    if base_detail.trim().is_empty() {
+                        let prefix_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                "Work: ".to_owned(),
+                                FontId::proportional(12.0_f32),
+                                Color32::PLACEHOLDER,
+                            )
+                            .size()
+                            .x;
+                        let elided_work_title = elide_around_match(
+                            ui,
+                            work_title,
+                            tokens,
+                            12.0_f32,
+                            (sub_max_w - prefix_w - 8.0_f32).max(60.0_f32),
+                        );
+                        std::borrow::Cow::Owned(format!("Work: {elided_work_title}"))
+                    } else {
+                        let prefix = format!("{base_detail}  ·  Work: ");
+                        let prefix_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                prefix.clone(),
+                                FontId::proportional(12.0_f32),
+                                Color32::PLACEHOLDER,
+                            )
+                            .size()
+                            .x;
+                        let avail_for_work = sub_max_w - prefix_w - 8.0_f32;
+                        if avail_for_work >= 120.0_f32 {
+                            let elided_work_title = elide_around_match(
+                                ui,
+                                work_title,
+                                tokens,
+                                12.0_f32,
+                                avail_for_work,
+                            );
+                            std::borrow::Cow::Owned(format!("{prefix}{elided_work_title}"))
+                        } else {
+                            let raw_combined = format!("{prefix}{work_title}");
+                            let elided_combined = elide_around_match(
+                                ui,
+                                &raw_combined,
+                                tokens,
+                                12.0_f32,
+                                (sub_max_w - 8.0_f32).max(40.0_f32),
+                            );
+                            std::borrow::Cow::Owned(elided_combined.into_owned())
+                        }
+                    }
+                } else {
+                    base_detail
+                }
+            } else {
+                base_detail
+            }
+        } else {
+            base_detail
+        };
     let display_heading: std::borrow::Cow<'_, str> = if narrow {
         std::borrow::Cow::Borrowed(raw_heading)
     } else {
@@ -1533,7 +1644,7 @@ fn render_result_row(
         sub_base,
         match_fg,
         match_bg,
-        (width - left_inset - 10.0_f32).max(40.0_f32),
+        sub_max_w,
         if narrow { 2 } else { 1 },
     );
     let clipped = title.elided || subtitle.elided;
@@ -1942,9 +2053,14 @@ fn highlighted_galley(
 
 fn keycap_hint(ui: &mut Ui, key: &str, action: &str) {
     let p = theme::palette(ui);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0_f32;
-        design::paint_keycap(ui, key, p);
+    if ui.layout().main_dir() == egui::Direction::RightToLeft {
         ui.label(design::medium(action, 10.5_f32).color(p.muted));
-    });
+        design::paint_keycap(ui, key, p);
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0_f32;
+            design::paint_keycap(ui, key, p);
+            ui.label(design::medium(action, 10.5_f32).color(p.muted));
+        });
+    }
 }

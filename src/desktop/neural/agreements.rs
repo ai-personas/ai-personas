@@ -172,8 +172,9 @@ pub(super) struct Book {
     report: Option<Report>,
     report_serial: u64,
     error: Option<String>,
-    snapshot_cache_key: Option<(u64, String)>,
+    snapshot_cache_key: Option<(u64, u64, String)>,
     persona_labels: HashMap<String, String>,
+    persona_colors: HashMap<String, Color32>,
     base_sigils: BTreeMap<String, design::PersonaSigilSpec>,
     participants: Vec<String>,
     participant_count: usize,
@@ -370,6 +371,12 @@ impl Book {
             return action;
         };
         let selected = report.detail.as_ref().and_then(|v| v["reference"].as_str());
+        let roster = AuthorRoster {
+            labels: &self.persona_labels,
+            colors: &self.persona_colors,
+            sigils: &self.base_sigils,
+            active_in_work,
+        };
         let total = report.index["total"].as_u64().unwrap_or(0);
         let ended = report.index["ended"] == true;
         // Avoid duplicate giant CTA when empty state already renders "Propose first edition…".
@@ -467,8 +474,7 @@ impl Book {
                                                 pid,
                                                 label,
                                                 18.0_f32,
-                                                &self.base_sigils,
-                                                active_in_work,
+                                                roster,
                                             );
                                             ui.label(
                                                 design::semibold(label, theme::SMALL_TEXT)
@@ -539,9 +545,7 @@ impl Book {
                                     &report.index,
                                     &report.positions,
                                     selected,
-                                    &self.persona_labels,
-                                    &self.base_sigils,
-                                    active_in_work,
+                                    roster,
                                     self.participant_count,
                                     &mut action,
                                 );
@@ -576,10 +580,8 @@ impl Book {
                                         detail,
                                         &report.clause_ranges,
                                         operator,
-                                        &self.persona_labels,
                                         &self.stances,
-                                        &self.base_sigils,
-                                        active_in_work,
+                                        roster,
                                         self.participant_count,
                                         self.history,
                                         &mut action,
@@ -613,10 +615,8 @@ impl Book {
                                 detail,
                                 &report.clause_ranges,
                                 operator,
-                                &self.persona_labels,
                                 &self.stances,
-                                &self.base_sigils,
-                                active_in_work,
+                                roster,
                                 self.participant_count,
                                 self.history,
                                 &mut action,
@@ -628,9 +628,7 @@ impl Book {
                             &report.index,
                             &report.positions,
                             selected,
-                            &self.persona_labels,
-                            &self.base_sigils,
-                            active_in_work,
+                            roster,
                             self.participant_count,
                             &mut action,
                         );
@@ -720,11 +718,14 @@ impl App {
     }
     fn ensure_agreements_snapshot_cache(&mut self) {
         let generation = self.home_index.generation;
+        let stage_generation = self.stage.model.records_generation;
         if self
             .agreement_book
             .snapshot_cache_key
             .as_ref()
-            .is_some_and(|(g, w)| *g == generation && w == &self.work)
+            .is_some_and(|(g, sg, w)| {
+                *g == generation && *sg == stage_generation && w == &self.work
+            })
         {
             return;
         }
@@ -743,6 +744,19 @@ impl App {
                     build_base_sigil(self, id, epoch, Some(&self.work)),
                 );
             }
+        }
+        let fallback_cohort =
+            theme::cohort_persona_colors(persona_labels.keys().map(String::as_str));
+        let mut persona_colors = HashMap::with_capacity(persona_labels.len());
+        for id in persona_labels.keys() {
+            let hue = self
+                .stage
+                .model
+                .persona(id)
+                .map(|p| p.color)
+                .or_else(|| fallback_cohort.get(id).copied())
+                .unwrap_or_else(|| persona_color(id));
+            persona_colors.insert(id.clone(), hue);
         }
         let mut participants = Vec::new();
         let mut seen_participants = HashSet::new();
@@ -763,10 +777,12 @@ impl App {
         });
         let participant_count = participants.len();
         self.agreement_book.persona_labels = persona_labels;
+        self.agreement_book.persona_colors = persona_colors;
         self.agreement_book.base_sigils = base_sigils;
         self.agreement_book.participants = participants;
         self.agreement_book.participant_count = participant_count;
-        self.agreement_book.snapshot_cache_key = Some((generation, self.work.clone()));
+        self.agreement_book.snapshot_cache_key =
+            Some((generation, stage_generation, self.work.clone()));
     }
     pub(super) fn agreements(&mut self, ui: &mut Ui) {
         if self.work.is_empty() {
@@ -854,21 +870,35 @@ fn paint_operator_sigil(ui: &mut Ui, mark_size: f32) -> Color32 {
     palette.ink(theme::ACCENT)
 }
 
+#[derive(Clone, Copy)]
+struct AuthorRoster<'a, 'b> {
+    labels: &'a HashMap<String, String>,
+    colors: &'a HashMap<String, Color32>,
+    sigils: &'a BTreeMap<String, design::PersonaSigilSpec>,
+    active_in_work: &'a HashSet<&'b str>,
+}
+
+fn resolved_persona_color(id: &str, persona_colors: &HashMap<String, Color32>) -> Color32 {
+    persona_colors
+        .get(id)
+        .copied()
+        .unwrap_or_else(|| persona_color(id))
+}
+
 fn paint_persona_sigil(
     ui: &mut Ui,
     id: &str,
     label: &str,
     mark_size: f32,
-    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
-    active_in_work: &HashSet<&str>,
+    roster: AuthorRoster<'_, '_>,
 ) -> Color32 {
     let palette = theme::palette(ui);
-    let hue = persona_color(id);
+    let hue = resolved_persona_color(id, roster.colors);
     let (mark, _) = ui.allocate_exact_size(egui::vec2(mark_size, mark_size), egui::Sense::hover());
     if ui.is_rect_visible(mark) {
-        if let Some(&base) = sigils.get(id) {
+        if let Some(&base) = roster.sigils.get(id) {
             let mut spec = base;
-            spec.active = active_in_work.contains(id);
+            spec.active = roster.active_in_work.contains(id);
             design::persona_sigil(ui, mark, label, hue, &spec);
         } else {
             let seeded = design::PersonaSigilSpec::seeded(id);
@@ -883,13 +913,12 @@ fn paint_sigil_for_author(
     author: &Value,
     label: &str,
     mark_size: f32,
-    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
-    active_in_work: &HashSet<&str>,
+    roster: AuthorRoster<'_, '_>,
 ) -> Color32 {
     if author["kind"] == "operator" {
         paint_operator_sigil(ui, mark_size)
     } else {
-        paint_persona_sigil(ui, s(author, "id"), label, mark_size, sigils, active_in_work)
+        paint_persona_sigil(ui, s(author, "id"), label, mark_size, roster)
     }
 }
 
@@ -909,16 +938,14 @@ fn name<'a>(author: &'a Value, persona_labels: &'a HashMap<String, String>) -> C
 fn author_chip_inline(
     ui: &mut Ui,
     author: &Value,
-    persona_labels: &HashMap<String, String>,
-    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
-    active_in_work: &HashSet<&str>,
+    roster: AuthorRoster<'_, '_>,
     mark_size: f32,
     small: bool,
     hover_id: bool,
 ) {
-    let label = name(author, persona_labels);
+    let label = name(author, roster.labels);
     let id = s(author, "id");
-    let color = paint_sigil_for_author(ui, author, label.as_ref(), mark_size, sigils, active_in_work);
+    let color = paint_sigil_for_author(ui, author, label.as_ref(), mark_size, roster);
     let styled = design::semibold(
         label.as_ref(),
         if small {
@@ -937,25 +964,14 @@ fn author_chip_inline(
 fn author_chip(
     ui: &mut Ui,
     author: &Value,
-    persona_labels: &HashMap<String, String>,
-    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
-    active_in_work: &HashSet<&str>,
+    roster: AuthorRoster<'_, '_>,
     mark_size: f32,
     small: bool,
     hover_id: bool,
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0_f32;
-        author_chip_inline(
-            ui,
-            author,
-            persona_labels,
-            sigils,
-            active_in_work,
-            mark_size,
-            small,
-            hover_id,
-        );
+        author_chip_inline(ui, author, roster, mark_size, small, hover_id);
     });
 }
 
@@ -1276,9 +1292,7 @@ fn index(
     report: &Value,
     positions: &BTreeMap<String, PositionCounts>,
     selected: Option<&str>,
-    persona_labels: &HashMap<String, String>,
-    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
-    active_in_work: &HashSet<&str>,
+    roster: AuthorRoster<'_, '_>,
     participant_count: usize,
     action: &mut Option<Action>,
 ) {
@@ -1376,9 +1390,7 @@ fn index(
                     author_chip(
                         ui,
                         &row["author"],
-                        persona_labels,
-                        sigils,
-                        active_in_work,
+                        roster,
                         20.0_f32,
                         true,
                         false,
@@ -1595,10 +1607,8 @@ fn signatory_seal_strip(
     ui: &mut Ui,
     detail: &Value,
     counts: PositionCounts,
-    persona_labels: &HashMap<String, String>,
     stances: &HashMap<String, StanceCue>,
-    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
-    active_in_work: &HashSet<&str>,
+    roster: AuthorRoster<'_, '_>,
     participant_count: usize,
     action: &mut Option<Action>,
 ) {
@@ -1696,11 +1706,11 @@ fn signatory_seal_strip(
                         };
                         let seal_ink = palette.ink_on(seal_col, rest_fill);
                         let author = &item["author"];
-                        let who = name(author, persona_labels);
+                        let who = name(author, roster.labels);
                         let author_hue = if author["kind"] == "operator" {
                             theme::ACCENT
                         } else {
-                            persona_color(s(author, "id"))
+                            resolved_persona_color(s(author, "id"), roster.colors)
                         };
                         let who_col = palette.ink_on(author_hue, rest_fill);
                         let reason = s(item, "reason");
@@ -1725,8 +1735,7 @@ fn signatory_seal_strip(
                                             author,
                                             who.as_ref(),
                                             22.0_f32,
-                                            sigils,
-                                            active_in_work,
+                                            roster,
                                         );
                                         ui.add(
                                             egui::Label::new(
@@ -1806,10 +1815,8 @@ fn reader(
     detail: &Value,
     clause_ranges: &[(usize, usize)],
     operator: &str,
-    persona_labels: &HashMap<String, String>,
     stances: &HashMap<String, StanceCue>,
-    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
-    active_in_work: &HashSet<&str>,
+    roster: AuthorRoster<'_, '_>,
     participant_count: usize,
     history: bool,
     action: &mut Option<Action>,
@@ -1995,9 +2002,7 @@ fn reader(
                 author_chip_inline(
                     ui,
                     &record["author"],
-                    persona_labels,
-                    sigils,
-                    active_in_work,
+                    roster,
                     22.0_f32,
                     true,
                     true,
@@ -2008,10 +2013,8 @@ fn reader(
                 ui,
                 detail,
                 counts,
-                persona_labels,
                 stances,
-                sigils,
-                active_in_work,
+                roster,
                 participant_count,
                 action,
             );
@@ -2168,9 +2171,7 @@ fn reader(
                         author_chip_inline(
                             ui,
                             &item["author"],
-                            persona_labels,
-                            sigils,
-                            active_in_work,
+                            roster,
                             22.0_f32,
                             false,
                             true,

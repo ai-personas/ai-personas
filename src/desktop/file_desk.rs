@@ -616,7 +616,7 @@ impl Desk {
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 5.0_f32;
                             // Right-to-left order in Sides right closure -> visual left-to-right:
-                            // [Open…]  [Path…]  [⋯]  [Theme]
+                            // [Open…]  [By path…]  [⋯]  [Theme]
                             if theme_toggle_button(ui, &p, dark) {
                                 toggle_theme = true;
                             }
@@ -706,7 +706,7 @@ impl Desk {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Path…").size(12.0_f32).color(path_ink),
+                                        RichText::new("By path…").size(12.0_f32).color(path_ink),
                                     )
                                     .small()
                                     .fill(path_fill)

@@ -90,21 +90,44 @@ pub(super) fn show_poles_strip(
             if !dominant.is_empty() {
                 ui.add_space(1.5_f32);
             }
+            let all_relative_low = restrained.iter().all(|(_, v)| *v > -0.20_f64);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
-                ui.label(design::semibold("Restrained", theme::SMALL_TEXT).color(p.ink(p.amber)));
+                ui.label(
+                    design::semibold(
+                        if all_relative_low {
+                            "Relative low"
+                        } else {
+                            "Restrained"
+                        },
+                        theme::SMALL_TEXT,
+                    )
+                    .color(if all_relative_low {
+                        p.muted
+                    } else {
+                        p.ink(p.amber)
+                    }),
+                );
                 for (axis, val) in &restrained {
-                    let tint = if *val <= -0.20 { p.amber } else { p.muted };
-                    let tip = match output_meaning(contract, axis) {
-                        Some(meaning) => format!("{meaning}\nRestrained pole: {val:+.3}"),
-                        None => format!("Restrained pole: {val:+.3}"),
+                    let is_relative_low = *val > -0.20_f64;
+                    let tint = if is_relative_low { p.muted } else { p.amber };
+                    let badge_label = if is_relative_low {
+                        format!("{} {:+.2} · rel", title(axis), val)
+                    } else {
+                        format!("{} {:+.2}", title(axis), val)
                     };
-                    tip_badge(
-                        ui,
-                        &format!("{} {:+.2}", title(axis), val),
-                        tint,
-                        Some(&tip),
-                    );
+                    let pole_desc = if is_relative_low {
+                        format!(
+                            "Relative low (lowest in profile, not negative restraint): {val:+.3}"
+                        )
+                    } else {
+                        format!("Restrained pole: {val:+.3}")
+                    };
+                    let tip = match output_meaning(contract, axis) {
+                        Some(meaning) => format!("{meaning}\n{pole_desc}"),
+                        None => pole_desc,
+                    };
+                    tip_badge(ui, &badge_label, tint, Some(&tip));
                 }
             });
         }
@@ -678,7 +701,7 @@ fn paint_stance_causal_strip(
                 (tag, primary, tip, clickable, latest.has_character_use, r)
             }
             None => (
-                "Idle".to_owned(),
+                String::new(),
                 "Idle".to_owned(),
                 "4. STANCE / ACTION · No accepted decision or behavioral stance recorded for this activity yet".to_owned(),
                 false,
@@ -844,7 +867,7 @@ fn paint_stance_causal_strip(
             accent_on_plate,
         );
         let text_x = badge_x + eyebrow_sz.x + 6.0_f32;
-        let tag_g = show_tag.then(|| {
+        let tag_g = (show_tag && !stage.tag.is_empty()).then(|| {
             egui::WidgetText::from(RichText::new(&stage.tag).monospace().size(10.0_f32))
                 .into_galley(
                     ui,
@@ -1925,7 +1948,7 @@ impl App {
                                 ui.style_mut()
                                     .text_styles
                                     .insert(egui::TextStyle::Body, FontId::proportional(13.0_f32));
-                                egui::ScrollArea::vertical()
+                                let scroll_out = egui::ScrollArea::vertical()
                                     .id_salt(("authored-intent-scroll", &self.persona))
                                     .max_height(150.0_f32)
                                     .scroll_bar_visibility(
@@ -1934,6 +1957,48 @@ impl App {
                                     .show(ui, |ui| {
                                         document::message_markdown(ui, &character.model.intent);
                                     });
+                                let overflows_bottom = scroll_out.state.offset.y
+                                    + scroll_out.inner_rect.height()
+                                    + 2.0_f32
+                                    < scroll_out.content_size.y;
+                                let vp = scroll_out.inner_rect;
+                                if overflows_bottom && vp.is_finite() && vp.is_positive() {
+                                    let fade_h = 20.0_f32.min(vp.height() * 0.30_f32);
+                                    let fade_rect = egui::Rect::from_min_max(
+                                        egui::pos2(vp.left(), vp.bottom() - fade_h),
+                                        vp.max,
+                                    );
+                                    if fade_h.is_finite()
+                                        && fade_h > 1.0_f32
+                                        && vp.width() > 1.0_f32
+                                        && fade_rect.is_finite()
+                                        && fade_rect.is_positive()
+                                    {
+                                        let clip = ui.clip_rect().intersect(vp);
+                                        if clip.is_positive() {
+                                            let mut mesh = egui::Mesh::default();
+                                            let top_c = Color32::from_rgba_unmultiplied(
+                                                p.field.r(),
+                                                p.field.g(),
+                                                p.field.b(),
+                                                0,
+                                            );
+                                            let bot_c = Color32::from_rgba_unmultiplied(
+                                                p.field.r(),
+                                                p.field.g(),
+                                                p.field.b(),
+                                                238,
+                                            );
+                                            mesh.colored_vertex(fade_rect.left_top(), top_c);
+                                            mesh.colored_vertex(fade_rect.right_top(), top_c);
+                                            mesh.colored_vertex(fade_rect.right_bottom(), bot_c);
+                                            mesh.colored_vertex(fade_rect.left_bottom(), bot_c);
+                                            mesh.add_triangle(0, 1, 2);
+                                            mesh.add_triangle(0, 2, 3);
+                                            ui.painter().with_clip_rect(clip).add(mesh);
+                                        }
+                                    }
+                                }
                             });
                         });
                     ui.add_space(8.0_f32);

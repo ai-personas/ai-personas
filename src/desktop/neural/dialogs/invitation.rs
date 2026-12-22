@@ -56,7 +56,7 @@ impl PersonaAvailability {
             Self::Idle => theme::GREEN,
             Self::OnWork => p.amber,
             Self::Busy => TEAL,
-            Self::Paused => theme::CORAL,
+            Self::Paused => p.amber,
         }
     }
 }
@@ -808,8 +808,12 @@ impl Roster {
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
-                        "{uninvited} undisturbed {} stay quiet in the studio until invited (0 compulsory calls).",
-                        if uninvited == 1 { "neighbor" } else { "neighbors" }
+                        "{uninvited} undisturbed {} quiet in the studio until invited (0 compulsory calls).",
+                        if uninvited == 1 {
+                            "neighbor stays"
+                        } else {
+                            "neighbors stay"
+                        }
                     ))
                     .size(12.0_f32)
                     .color(p.muted_subtle()),
@@ -1065,7 +1069,7 @@ pub(super) fn show_body(
     } else {
         sources.picker.show(ui, &mut sources.files);
     }
-    ui.add_space(10.0_f32);
+    ui.add_space(7.0_f32);
     design::divider_h(ui);
     ui.add_space(8.0_f32);
     roster.show(ui, app, is_social);

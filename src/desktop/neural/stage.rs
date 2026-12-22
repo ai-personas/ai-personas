@@ -294,6 +294,12 @@ pub(crate) struct Stage {
     pub(super) artifacts_sidebar_open: bool,
     pub(super) artifacts_sidebar_init: bool,
     last_sheet_tool: Option<Tool>,
+    /// Non-modal sublayers attached directly to the active tool sheet (e.g., `MarkdownDocView` /
+    /// `OfficeView` outline pill & TOC card). `egui-0.33.3` clears `areas.sublayers` inside
+    /// `end_pass()` while keeping those IDs in `visible_areas_last_frame`, so capturing
+    /// `areas.child_layers(sheet_layer)` right after `win.show` prevents false-positive
+    /// `higher_modal_open` deadlocks on the next frame.
+    sheet_owned_sublayers: std::collections::HashSet<egui::LayerId>,
     pub canvas: canvas::State,
     pub(crate) delta_view: canvas::StageDeltaView,
     dock_size_before_delta_expand: Option<stream::DockSize>,
@@ -1306,14 +1312,14 @@ impl App {
                         let expanded_threshold = 640.0_f32
                             + if has_scope_switcher {
                                 if is_scoped {
-                                    150.0_f32
+                                    110.0_f32
                                 } else {
                                     100.0_f32
                                 }
                             } else {
                                 0.0_f32
                             }
-                            + if has_route_pill { 115.0_f32 } else { 0.0_f32 };
+                            + if has_route_pill { 65.0_f32 } else { 0.0_f32 };
                         let studio_mode = if ui.available_width() >= expanded_threshold + 210.0_f32
                         {
                             StudioNavMode::Expanded
@@ -2067,6 +2073,8 @@ impl App {
                         matches!(layer.order, egui::Order::Middle | egui::Order::Foreground)
                             && layer != scrim_layer
                             && Some(layer) != sheet_layer
+                            && !is_tool_sheet_layer(layer)
+                            && !self.stage.sheet_owned_sublayers.contains(&layer)
                             && sheet_layer.is_none_or(|sl| areas.parent_layer(layer) != Some(sl))
                     })
             })
@@ -2720,6 +2728,12 @@ impl App {
     fn tool_sheet(&mut self, ctx: &egui::Context) {
         let Some(tool) = self.tool else {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("studio_tool_sheet_occluded"), false));
+            if !self.stage.sheet_owned_sublayers.is_empty() {
+                ctx.memory(|m| {
+                    let visible = m.areas().visible_layer_ids();
+                    self.stage.sheet_owned_sublayers.retain(|l| visible.contains(l));
+                });
+            }
             return;
         };
         if tool == Tool::Delivery
@@ -2782,6 +2796,8 @@ impl App {
                     matches!(layer.order, egui::Order::Middle | egui::Order::Foreground)
                         && layer != scrim_layer
                         && layer != sheet_layer
+                        && !is_tool_sheet_layer(layer)
+                        && !self.stage.sheet_owned_sublayers.contains(&layer)
                         && areas.parent_layer(layer) != Some(sheet_layer)
                 })
                 .collect();
@@ -2875,7 +2891,7 @@ impl App {
         } else {
             egui::vec2(
                 (bounds.width() * 0.74_f32).min(1200.0_f32).clamp(min_size.x, max_size.x),
-                (bounds.height() * 0.82_f32).clamp(min_size.y, max_size.y),
+                (bounds.height() * 0.92_f32).clamp(min_size.y, max_size.y),
             )
         };
         let default_pos = bounds.center() - default_size * 0.5_f32;
@@ -3149,6 +3165,8 @@ impl App {
                 });
             ui.expand_to_include_rect(body_rect);
         });
+        self.stage.sheet_owned_sublayers =
+            ctx.memory(|m| m.areas().child_layers(sheet_layer).collect());
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("studio_tool_sheet_occluded"), false));
 
         let sheet_rect = win_resp.as_ref().map(|r| r.response.rect);
@@ -3428,7 +3446,7 @@ impl App {
     }
 }
 
-/// Distinct window ID per tool size tier so opening a standard 74%×82% tool
+/// Distinct window ID per tool size tier so opening a standard 74%×92% tool
 /// (e.g. Responsibilities) never shrinks 92%×92% canvas tools (Files / Delivery),
 /// the 1360px Persona Observatory family (Profile / Character Lab / Atlas),
 /// or the 88%×88% Usage console via egui's persisted window size.
@@ -3439,6 +3457,18 @@ fn tool_sheet_id(tool: Tool) -> &'static str {
         Tool::Usage => "stage-tool-sheet-usage",
         _ => TOOL_SHEET_ID,
     }
+}
+
+fn is_tool_sheet_layer(layer: egui::LayerId) -> bool {
+    layer.order == egui::Order::Foreground
+        && [
+            TOOL_SHEET_ID,
+            "stage-tool-sheet-canvas",
+            "stage-tool-sheet-persona",
+            "stage-tool-sheet-usage",
+        ]
+        .into_iter()
+        .any(|id| layer.id == egui::Id::new(id))
 }
 
 /// Hue for a persona's live state.
@@ -6388,6 +6418,8 @@ fn paint_route_pill(
             "Local · Live".to_owned()
         };
         (label, p.green, false, false)
+    } else if model.personas.iter().any(|pr| pr.state.is_live()) {
+        ("Local · Live".to_owned(), p.green, false, false)
     } else {
         ("Local · Stopped".to_owned(), p.amber, true, false)
     };
@@ -6541,6 +6573,14 @@ fn paint_route_pill(
             }
         } else if let Some(ls) = state.live_local {
             build_local_live_tooltip(ls)
+        } else if model.personas.iter().any(|pr| pr.state.is_live()) {
+            let mut tip =
+                String::from("Local LLM · Live (external local /v1 endpoint serving active turns)");
+            if let Some(cfg_model) = configured_route_model(model, route) {
+                tip.push_str(&format!("\nConfigured model: {cfg_model}"));
+            }
+            tip.push_str("\nClick to open Connection Settings");
+            tip
         } else {
             let mut tip =
                 String::from("Local LLM · Stopped (no active local server running)");

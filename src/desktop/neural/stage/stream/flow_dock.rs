@@ -1675,6 +1675,35 @@ fn paint_micro_tag_with_tip(
     }
 }
 
+fn humanize_verdict_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "accepted" => "Accepted".to_owned(),
+        "rejected" => "Rejected".to_owned(),
+        "declined" => "Declined".to_owned(),
+        "endorse" | "endorsed" => "Endorsed".to_owned(),
+        "dissent" | "dissented" => "Dissented".to_owned(),
+        "withdraw" | "withdrawn" => "Withdrawn".to_owned(),
+        "supported" => "Supported".to_owned(),
+        "concern" | "concerning" => "Concern".to_owned(),
+        "inconclusive" => "Inconclusive".to_owned(),
+        "needs_revision" => "Needs revision".to_owned(),
+        "pass" => "Pass".to_owned(),
+        "fail" => "Fail".to_owned(),
+        _ => {
+            let cleaned = trimmed.replace('_', " ");
+            let mut chars = cleaned.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
 fn flow_card_footer_meta(view: &View, relay: &FlowRelay) -> String {
     if let Some(cmd) = &relay.command {
         let mut parts = Vec::new();
@@ -1700,19 +1729,49 @@ fn flow_card_footer_meta(view: &View, relay: &FlowRelay) -> String {
         }
     }
     let mut parts = Vec::new();
-    if let Some(v) = relay.verdict.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(clip(v, 22));
-    }
-    if let Some(first_file) = relay.file_paths.first() {
+    let verdict_label = relay
+        .verdict
+        .as_deref()
+        .map(humanize_verdict_label)
+        .filter(|s| !s.is_empty());
+    let first_file_label = relay.file_paths.first().map(|first_file| {
         let leaf = elide_filename_middle_chars(short_target_leaf(first_file), 24);
         if relay.file_paths.len() > 1 {
-            parts.push(format!("{leaf} +{}", relay.file_paths.len().saturating_sub(1)));
+            format!("{leaf} +{}", relay.file_paths.len().saturating_sub(1))
         } else {
-            parts.push(leaf);
+            leaf
         }
-    }
-    if parts.is_empty() && !relay.work_id.is_empty() {
-        parts.push(clip(view.model.work_title(&relay.work_id), 24));
+    });
+    match (verdict_label, first_file_label) {
+        (Some(v), Some(f)) => {
+            parts.push(clip(&v, 22));
+            parts.push(f);
+        }
+        (Some(v), None) => {
+            let v_clipped = clip(&v, 22);
+            if !relay.work_id.is_empty() {
+                if let Some(wt) = view
+                    .model
+                    .work(&relay.work_id)
+                    .map(|w| w.title.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    let wt_cap = 28usize
+                        .saturating_sub(v_clipped.chars().count().saturating_add(3))
+                        .clamp(12, 20);
+                    parts.push(clip(wt, wt_cap));
+                }
+            }
+            parts.push(v_clipped);
+        }
+        (None, Some(f)) => {
+            parts.push(f);
+        }
+        (None, None) => {
+            if !relay.work_id.is_empty() {
+                parts.push(clip(view.model.work_title(&relay.work_id), 24));
+            }
+        }
     }
     if parts.is_empty() {
         if relay.kind == FlowRelayKind::Message
@@ -4063,11 +4122,27 @@ fn humanize_maintenance_summary(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "no_change" | "unchanged" | "none"
+    ) {
+        return "Workbench & compass unchanged (healthy exit)".to_owned();
+    }
     let (kv_part, note_part) = if let Some((head, tail)) = trimmed.split_once(':') {
         if head.contains('=') {
             (head.trim(), Some(tail.trim()).filter(|s| !s.is_empty()))
         } else {
-            return trimmed.to_owned();
+            let head_lower = head.trim().to_ascii_lowercase();
+            let note = tail.trim();
+            return match head_lower.as_str() {
+                "no_change" | "unchanged" | "none" if !note.is_empty() => {
+                    format!("Workbench & compass unchanged — {note}")
+                }
+                "no_change" | "unchanged" | "none" => {
+                    "Workbench & compass unchanged (healthy exit)".to_owned()
+                }
+                _ => trimmed.to_owned(),
+            };
         }
     } else if trimmed.contains('=') {
         (trimmed, None)
@@ -4136,6 +4211,34 @@ fn humanize_next_model_summary(raw: &str) -> String {
         }
         "initialize" | "init" => "Forging initial M0 character compass".to_owned(),
         _ => {
+            let cleaned = trimmed.replace('_', " ");
+            let mut chars = cleaned.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+fn humanize_appraisal_choice(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (head, note) = match trimmed.split_once(':') {
+        Some((h, t)) => (h.trim(), Some(t.trim()).filter(|s| !s.is_empty())),
+        None => (trimmed, None),
+    };
+    let head_human = match head.to_ascii_lowercase().as_str() {
+        "keep" | "preserve" | "retain" => Some("Kept active weather reading"),
+        "refresh" | "reappraise" | "update" | "revise" => Some("Refreshed weather appraisal"),
+        _ => None,
+    };
+    match (head_human, note) {
+        (Some(label), Some(reason)) => format!("{label} — {reason}"),
+        (Some(label), None) => label.to_owned(),
+        (None, _) => {
             let cleaned = trimmed.replace('_', " ");
             let mut chars = cleaned.chars();
             match chars.next() {
@@ -4228,7 +4331,10 @@ fn paint_exchange_response_inspector(
                             ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
                             if let Some(v) = relay.verdict.as_deref().filter(|s| !s.trim().is_empty()) {
                                 let v_tone = if relay.problem { CORAL } else { theme::GREEN };
-                                paint_micro_tag(ui, v, v_tone, 10.0_f32, p, dark);
+                                let v_label = humanize_verdict_label(v);
+                                if !v_label.is_empty() {
+                                    paint_micro_tag(ui, &v_label, v_tone, 10.0_f32, p, dark);
+                                }
                             }
                             if let Some(rt) = reply_to.filter(|s| !s.trim().is_empty()) {
                                 ui.label(
@@ -4386,7 +4492,10 @@ fn paint_exchange_response_inspector(
                         let reply_to_val = ti
                             .reply_to
                             .filter(|s| Some(*s) != reply_to.map(str::trim));
-                        let appraisal_val = ti.appraisal_choice;
+                        let appraisal_human = ti
+                            .appraisal_choice
+                            .map(humanize_appraisal_choice)
+                            .filter(|s| !s.is_empty());
                         let maintenance_human = ti
                             .maintenance_summary
                             .map(humanize_maintenance_summary)
@@ -4408,7 +4517,7 @@ fn paint_exchange_response_inspector(
                                 && (!show_cont || !normalized_text_match(cont, wn))
                         });
 
-                        let has_bench_receipt = appraisal_val.is_some()
+                        let has_bench_receipt = appraisal_human.is_some()
                             || maintenance_human.is_some()
                             || next_model_human.is_some()
                             || stance_eff.is_some()
@@ -4442,7 +4551,7 @@ fn paint_exchange_response_inspector(
                             let paint_bench_check_sections = |ui: &mut Ui| {
                                 ui.spacing_mut().item_spacing.y = 4.0_f32;
                                 let mut need_gap = false;
-                                if let Some(app) = appraisal_val {
+                                if let Some(ref app) = appraisal_human {
                                     ui.label(
                                         design::mono_bold("COMPASS APPRAISAL", 9.6_f32)
                                             .extra_letter_spacing(0.6_f32)
@@ -4643,18 +4752,22 @@ fn paint_exchange_response_inspector(
                                         ui.set_width(left_w);
                                         paint_craft_and_ops(ui);
                                     });
-                                    let card_fill = p
-                                        .panel
-                                        .lerp_to_gamma(p.purple, if dark { 0.055_f32 } else { 0.03_f32 });
-                                    egui::Frame::new()
-                                        .fill(card_fill)
-                                        .stroke(Stroke::new(0.75_f32, p.hairline))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(Margin::symmetric(10, 8))
-                                        .show(ui, |ui| {
-                                            ui.set_width((right_w - 22.0_f32).max(180.0_f32));
-                                            paint_bench_check_sections(ui);
-                                        });
+                                    ui.vertical(|ui| {
+                                        ui.set_width(right_w);
+                                        let card_fill = p.panel.lerp_to_gamma(
+                                            p.purple,
+                                            if dark { 0.055_f32 } else { 0.03_f32 },
+                                        );
+                                        egui::Frame::new()
+                                            .fill(card_fill)
+                                            .stroke(Stroke::new(0.75_f32, p.hairline))
+                                            .corner_radius(CornerRadius::same(7))
+                                            .inner_margin(Margin::symmetric(10, 8))
+                                            .show(ui, |ui| {
+                                                ui.set_width((right_w - 22.0_f32).max(180.0_f32));
+                                                paint_bench_check_sections(ui);
+                                            });
+                                    });
                                 });
                             } else {
                                 ui.vertical(|ui| {

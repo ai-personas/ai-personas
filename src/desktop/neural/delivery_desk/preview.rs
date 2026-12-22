@@ -578,6 +578,27 @@ fn hex_page_text(bytes: &[u8], end: usize, page: u64, bom: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[start.min(end)..end + continuation]).into_owned()
 }
 
+fn is_plain_text_prose(path: &str, display_lang: Option<&str>) -> bool {
+    let leaf = Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path);
+    if leaf.eq_ignore_ascii_case("cmakelists.txt") {
+        return false;
+    }
+    if display_lang.is_some_and(|l| l.eq_ignore_ascii_case("TEXT")) {
+        return true;
+    }
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt" | "text" | "rst" | "adoc"
+    )
+}
+
 struct TextDoc {
     body: String,
     line_starts: Vec<usize>,
@@ -585,10 +606,17 @@ struct TextDoc {
     offers: Vec<RendererOffer>,
     is_large_markdown: bool,
     markdown_reading: bool,
+    wrap: bool,
 }
 
 impl TextDoc {
-    fn new(body: String, bytes: usize, offers: Vec<RendererOffer>, is_large_markdown: bool) -> Self {
+    fn new(
+        body: String,
+        bytes: usize,
+        offers: Vec<RendererOffer>,
+        is_large_markdown: bool,
+        path: &str,
+    ) -> Self {
         let mut line_starts = Vec::with_capacity((body.len() / 48).clamp(1, 65_536));
         line_starts.push(0);
         for (idx, &b) in body.as_bytes().iter().enumerate() {
@@ -598,6 +626,7 @@ impl TextDoc {
         }
         let total_lines = body.lines().count();
         let can_read_md = is_large_markdown && body.len() <= LARGE_MARKDOWN_READ_LIMIT;
+        let wrap = is_plain_text_prose(path, None);
         Self {
             body,
             line_starts,
@@ -605,6 +634,7 @@ impl TextDoc {
             offers,
             is_large_markdown,
             markdown_reading: can_read_md,
+            wrap,
         }
     }
 }
@@ -1117,6 +1147,9 @@ impl Inline {
                                 .or_insert_with(|| listing.has_cam());
                         }
                     }
+                    if let View::Text(ref doc) = cached.view {
+                        self.source_wrap = doc.wrap;
+                    }
                     self.view = cached.view;
                     self.identity = cached.identity;
                     self.active_key = Some(entry_key);
@@ -1496,6 +1529,10 @@ impl Inline {
         self.last_sync_pass = Some(pass_nr);
         let member_key = self.member.as_ref().map(|m| m.key(&file.reference));
         let reference = member_key.as_deref().unwrap_or(&file.reference);
+        let active_path = self
+            .member
+            .as_ref()
+            .map_or(file.path.as_str(), |m| m.path.as_str());
         let kind = self.member.as_ref().map_or(file.format.kind, |m| m.kind);
         if let Some(worker) = &self.worker {
             for (serial, result) in worker.rx.try_iter() {
@@ -1542,12 +1579,18 @@ impl Inline {
                         self.active_key = arrived_key;
                         self.resolved_renderer = Some(BUILTIN_SOURCE_ID.to_owned());
                         self.is_default_renderer = self.preferred_renderer.is_none();
+                        self.source_wrap = doc.wrap;
                         View::Text(doc)
                     }
                     Ok(Content::Registry {
                         outcome,
                         has_text_source,
                     }) => {
+                        let chips = outcome.view.metadata_chips();
+                        let display_lang = chips.first().map(|c| c.label.as_str());
+                        let wrap_on = outcome.active_id == "builtin.code"
+                            && outcome.view.capabilities().wrappable
+                            && is_plain_text_prose(active_path, display_lang);
                         self.active_key = arrived_key;
                         self.resolved_renderer = Some(outcome.active_id.clone());
                         self.is_default_renderer = self.preferred_renderer.is_none();
@@ -1557,7 +1600,7 @@ impl Inline {
                             find_query: String::new(),
                             find_open: false,
                             find_just_opened: false,
-                            wrap_on: false,
+                            wrap_on,
                             toast: None,
                         })
                     }
@@ -2289,6 +2332,7 @@ impl Inline {
                 let in_source = !(doc.is_large_markdown && doc.markdown_reading);
                 let has_body = !doc.body.is_empty();
                 let mut copy_clicked = false;
+                let mut toggle_wrap = false;
                 let bar_top = ui.cursor().top();
                 let picked = view_bar(ui, &pills, active_id, in_source, |ui| {
                     if in_source {
@@ -2298,12 +2342,16 @@ impl Inline {
                             copy_clicked = true;
                         }
                         if hairline_action_btn(ui, "Wrap", self.source_wrap, "Toggle soft line wrapping") {
-                            self.source_wrap = !self.source_wrap;
+                            toggle_wrap = true;
                         }
                     }
                 });
                 let bar_used = (ui.cursor().top() - bar_top).max(0.0_f32);
                 drop(pills);
+                if toggle_wrap {
+                    self.source_wrap = !self.source_wrap;
+                    doc.wrap = self.source_wrap;
+                }
                 if copy_clicked {
                     ui.ctx().copy_text(doc.body.clone());
                 }
@@ -3355,6 +3403,7 @@ fn render_via_registry(
                 bytes_arc.len(),
                 offers,
                 is_large_markdown,
+                &job.path,
             )));
         }
         return Ok(Content::Hex(HexData::from_arc(
@@ -3390,6 +3439,7 @@ fn render_via_registry(
             bytes_arc.len(),
             Vec::new(),
             is_large_markdown,
+            &job.path,
         )));
     }
     Ok(Content::Hex(HexData::from_arc(

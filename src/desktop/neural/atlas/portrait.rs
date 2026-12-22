@@ -302,6 +302,8 @@ pub(super) fn show(
                             spec.contextual = true;
                         }
                     }
+                } else {
+                    spec = spec.into_medallion();
                 }
                 design::persona_sigil(ui, mark_rect, display_name, hue, &spec);
                 if mark_resp
@@ -355,8 +357,22 @@ pub(super) fn show(
                 ui.add_space(4.0_f32);
                 epoch_ring_badge(ui, epochs, first, active, chosen, hue, &mut pinned);
             }
+        } else if ui.available_width() >= 320.0_f32 {
+            egui::Sides::new()
+                .height(44.0_f32)
+                .shrink_left()
+                .spacing(8.0_f32)
+                .show(
+                    ui,
+                    |ui| render_identity(ui, &mut action),
+                    |ui| {
+                        design::pill_tag(ui, "E0 · BEHIND CURTAIN", p.muted, true, false);
+                    },
+                );
         } else {
             render_identity(ui, &mut action);
+            ui.add_space(4.0_f32);
+            design::pill_tag(ui, "E0 · BEHIND CURTAIN", p.muted, true, false);
         }
 
         let Some((first, active)) = first_and_active else {

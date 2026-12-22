@@ -275,6 +275,67 @@ pub(super) fn fmt_market_equiv_usd_short(
     }
 }
 
+fn fmt_bytes_tight(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= TIB {
+        let t = b / TIB;
+        if t >= 100.0 {
+            format!("{t:.0}T")
+        } else {
+            format!("{t:.1}T")
+        }
+    } else if b >= GIB {
+        let g = b / GIB;
+        if g >= 100.0 {
+            format!("{g:.0}G")
+        } else if g >= 10.0 {
+            format!("{g:.1}G")
+        } else {
+            format!("{g:.2}G")
+        }
+    } else if b >= MIB {
+        let m = b / MIB;
+        if m >= 999.95 {
+            format!("{m:.0}M")
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if b >= KIB {
+        let k = b / KIB;
+        if k >= 999.95 {
+            format!("{k:.0}K")
+        } else {
+            format!("{k:.1}K")
+        }
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+pub(super) fn fmt_raw_bytes_compact(m: &MetricBucket) -> Option<String> {
+    if !m.has_raw_bytes() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(4);
+    if m.prompt_bytes > 0 {
+        parts.push(format!("{} pr", fmt_bytes_tight(m.prompt_bytes)));
+    }
+    if m.request_bytes > 0 {
+        parts.push(format!("{} req", fmt_bytes_tight(m.request_bytes)));
+    }
+    if m.schema_bytes > 0 {
+        parts.push(format!("{} sch", fmt_bytes_tight(m.schema_bytes)));
+    }
+    if m.stream_bytes > 0 {
+        parts.push(format!("{} str", fmt_bytes_tight(m.stream_bytes)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 pub(super) fn fmt_raw_bytes_summary(m: &MetricBucket) -> Option<String> {
     if !m.has_raw_bytes() {
         return None;
@@ -1054,22 +1115,24 @@ pub(super) fn responsive_two_col(
     }
 }
 
-pub(super) fn responsive_two_col_mut<T>(
+pub(super) fn responsive_two_col_mut<T, R>(
     ui: &mut Ui,
     state: &mut T,
     min_two_col_width: f32,
-    left: impl FnOnce(&mut Ui, &mut T),
-    right: impl FnOnce(&mut Ui, &mut T),
-) {
+    left: impl FnOnce(&mut Ui, &mut T) -> R,
+    right: impl FnOnce(&mut Ui, &mut T) -> R,
+) -> (R, R) {
     if ui.available_width() >= min_two_col_width {
         ui.columns(2, |cols| {
-            left(&mut cols[0], state);
-            right(&mut cols[1], state);
-        });
+            let l = left(&mut cols[0], state);
+            let r = right(&mut cols[1], state);
+            (l, r)
+        })
     } else {
-        left(ui, state);
+        let l = left(ui, state);
         ui.add_space(8.0);
-        right(ui, state);
+        let r = right(ui, state);
+        (l, r)
     }
 }
 
@@ -1177,14 +1240,19 @@ pub(super) fn mini_metric_bar(
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(
                         egui::Label::new(RichText::new(caption).size(11.0).color(p.muted))
-                            .truncate(),
-                    );
+                            .truncate()
+                            .show_tooltip_when_elided(false),
+                    )
+                    .on_hover_text(caption);
                 });
             });
         } else {
             ui.add(
-                egui::Label::new(RichText::new(caption).size(11.0).color(p.muted)).truncate(),
-            );
+                egui::Label::new(RichText::new(caption).size(11.0).color(p.muted))
+                    .truncate()
+                    .show_tooltip_when_elided(false),
+            )
+            .on_hover_text(caption);
         }
     });
 }

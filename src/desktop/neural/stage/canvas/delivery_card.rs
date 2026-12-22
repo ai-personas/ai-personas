@@ -321,73 +321,117 @@ fn paint_delivery_filters(
     changed
 }
 
-/// Paint a smooth bottom gradient fade (`Shape::mesh`, >= 16px) + subtle `▾ N earlier` cue
-/// over a vertical scroll viewport so the last visible card never terminates as a sliced line.
-fn paint_scroll_bottom_fade_cue(
+const SCROLL_FOOTER_H: f32 = 20.0_f32;
+
+/// Paint a 4-stop opaque ease-in `p.canvas` gradient fade strictly inside the bottom edge of
+/// `scroll_rect` (above the dedicated footer strip), followed by a dedicated non-overlapping
+/// `20px` bottom footer strip strictly below `scroll_rect` with a crisp painted `7×4px` vector
+/// chevron so zero card text EVER passes behind `▾ N earlier`.
+fn paint_scroll_bottom_fade_and_footer(
     ui: &Ui,
     scroll_rect: Rect,
+    footer_rect: Rect,
     remaining_count: usize,
+    show_cue: bool,
     p: theme::Palette,
     dark: bool,
 ) {
-    if !scroll_rect.is_finite() || !scroll_rect.is_positive() {
+    if !show_cue
+        || !scroll_rect.is_finite()
+        || !scroll_rect.is_positive()
+        || !footer_rect.is_finite()
+        || !footer_rect.is_positive()
+    {
         return;
     }
-    let fade_h = 24.0_f32.min((scroll_rect.height() * 0.25_f32).max(16.0_f32));
-    if scroll_rect.height() < fade_h + 12.0_f32 || scroll_rect.width() < 40.0_f32 {
-        return;
+
+    // 1. 4-stop opaque ease-in `p.canvas` fade strictly above the footer strip (inside `scroll_rect`)
+    let fade_h = 22.0_f32.min((scroll_rect.height() * 0.24_f32).max(14.0_f32));
+    if scroll_rect.height() >= fade_h + 12.0_f32 && scroll_rect.width() >= 40.0_f32 {
+        let fade_top = scroll_rect.bottom() - fade_h;
+        let fade_bot = scroll_rect.bottom();
+        let (r, g, b) = (p.canvas.r(), p.canvas.g(), p.canvas.b());
+        let stops: [(f32, u8); 4] = [
+            (0.00_f32, 0),
+            (0.35_f32, 36),
+            (0.72_f32, 158),
+            (1.00_f32, 255),
+        ];
+        let mut mesh = egui::Mesh::default();
+        for &(t, a) in &stops {
+            let y = fade_top + (fade_bot - fade_top) * t;
+            let col = Color32::from_rgba_unmultiplied(r, g, b, a);
+            mesh.colored_vertex(pos2(scroll_rect.left(), y), col);
+            mesh.colored_vertex(pos2(scroll_rect.right(), y), col);
+        }
+        for band in 0..3u32 {
+            let i0 = band * 2;
+            let i1 = i0 + 1;
+            let i2 = i0 + 2;
+            let i3 = i0 + 3;
+            mesh.add_triangle(i0, i1, i3);
+            mesh.add_triangle(i0, i3, i2);
+        }
+        let fade_painter = ui
+            .painter()
+            .with_clip_rect(ui.clip_rect().intersect(scroll_rect));
+        fade_painter.add(Shape::mesh(mesh));
     }
-    let fade_rect = Rect::from_min_max(
-        pos2(scroll_rect.left(), scroll_rect.bottom() - fade_h),
-        scroll_rect.max,
-    );
-    let solid = Color32::from_rgb(p.canvas.r(), p.canvas.g(), p.canvas.b());
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(fade_rect.left_top(), Color32::TRANSPARENT);
-    mesh.colored_vertex(fade_rect.right_top(), Color32::TRANSPARENT);
-    mesh.colored_vertex(fade_rect.right_bottom(), solid);
-    mesh.colored_vertex(fade_rect.left_bottom(), solid);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(scroll_rect));
-    painter.add(Shape::mesh(mesh));
+
+    // 2. Dedicated non-overlapping `20px` bottom footer strip strictly below `scroll_rect`
+    let painter = ui
+        .painter()
+        .with_clip_rect(ui.clip_rect().intersect(footer_rect));
+    let solid_canvas = Color32::from_rgb(p.canvas.r(), p.canvas.g(), p.canvas.b());
+    painter.rect_filled(footer_rect, CornerRadius::ZERO, solid_canvas);
 
     let label = if remaining_count > 0 {
-        format!("▾ {remaining_count} earlier")
+        format!("{remaining_count} earlier")
     } else {
-        "▾ earlier".to_owned()
+        "earlier".to_owned()
     };
+    let text_col = p.muted;
     let galley = WidgetText::from(
         RichText::new(label)
             .monospace()
-            .size(9.4_f32)
-            .color(p.muted),
+            .size(9.6_f32)
+            .color(text_col),
     )
     .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
     let gsz = galley.size();
-    let pill_w = gsz.x + 12.0_f32;
-    let pill_h = (gsz.y + 3.0_f32).max(15.0_f32);
-    let pill_rect = Rect::from_center_size(
-        pos2(scroll_rect.center().x, scroll_rect.bottom() - pill_h * 0.5_f32 - 2.0_f32),
-        vec2(pill_w, pill_h),
-    );
+
+    let chev_w = 7.0_f32;
+    let chev_h = 4.0_f32;
+    let chev_gap = 5.0_f32;
+    let pad_x = 8.0_f32;
+    let pill_w = (pad_x * 2.0_f32 + chev_w + chev_gap + gsz.x).ceil();
+    let pill_h = (gsz.y + 4.0_f32).clamp(16.0_f32, SCROLL_FOOTER_H - 2.0_f32);
+    let pill_rect = Rect::from_center_size(footer_rect.center(), vec2(pill_w, pill_h));
     let pill_fill = p
         .panel
-        .lerp_to_gamma(p.canvas, if dark { 0.30_f32 } else { 0.25_f32 });
+        .lerp_to_gamma(p.canvas, if dark { 0.28_f32 } else { 0.22_f32 });
+    let pill_border = if dark { p.hairline } else { p.border };
     painter.rect_filled(pill_rect, CornerRadius::same(8), pill_fill);
     painter.rect_stroke(
         pill_rect,
         CornerRadius::same(8),
-        Stroke::new(0.75_f32, p.hairline),
+        Stroke::new(0.75_f32, pill_border),
         StrokeKind::Inside,
     );
+
+    let content_x = pill_rect.left() + pad_x;
+    let cy = pill_rect.center().y;
+    let chev_top = cy - chev_h * 0.5_f32 + 0.5_f32;
+    let chev_pts = vec![
+        pos2(content_x, chev_top),
+        pos2(content_x + chev_w * 0.5_f32, chev_top + chev_h),
+        pos2(content_x + chev_w, chev_top),
+    ];
+    painter.add(Shape::line(chev_pts, Stroke::new(1.35_f32, text_col)));
     painter.galley(
-        pos2(
-            pill_rect.center().x - gsz.x * 0.5_f32,
-            pill_rect.center().y - gsz.y * 0.5_f32,
-        ),
+        pos2(content_x + chev_w + chev_gap, cy - gsz.y * 0.5_f32),
         galley,
-        p.muted,
+        text_col,
     );
 }
 
@@ -616,84 +660,126 @@ pub(super) fn paint_deliveries_column<'a>(
     } else {
         let hovered_node = state.hovered.as_ref();
         let list_top_y = ui.cursor().min.y;
-        let list_bottom_y = match del_max_h {
-            Some(mh) => (list_top_y + mh).min(col_rect.bottom()),
-            None => col_rect.bottom(),
+        let total_del_h = del_max_h
+            .unwrap_or_else(|| (col_rect.bottom() - list_top_y).max(48.0_f32));
+        let del_overflow_key = ui.id().with((
+            "stage-deliveries-content-h",
+            total_del_h.round() as i32,
+            ordered_indices.len(),
+            has_mixed_tea,
+        ));
+        let est_del_h = (ordered_indices.len() as f32) * (card_metrics.card_h + 8.0_f32) + 4.0_f32;
+        let prev_del_h = ui.ctx().data(|d| d.get_temp::<f32>(del_overflow_key));
+        let reserve_del_footer = prev_del_h.unwrap_or(est_del_h) > total_del_h + 2.0_f32;
+        let scroll_h = if reserve_del_footer {
+            (total_del_h - SCROLL_FOOTER_H).max(48.0_f32)
+        } else {
+            total_del_h
         };
+        let list_bottom_y = (list_top_y + scroll_h).min(col_rect.bottom());
         let list_viewport = Rect::from_min_max(
             pos2(col_rect.left(), list_top_y),
             pos2(col_rect.right(), list_bottom_y.max(list_top_y + 20.0_f32)),
         );
         let mut rendered_end = 0usize;
         let mut hidden_below_in_range = 0usize;
-        let scroll_out = ui
-            .scope(|ui| {
-                ui.spacing_mut().item_spacing.y = 8.0_f32;
-                let mut scroll = egui::ScrollArea::vertical()
-                    .id_salt("stage-deliveries")
-                    .auto_shrink([false, has_mixed_tea]);
-                if let Some(mh) = del_max_h {
-                    scroll = scroll.max_height(mh);
-                }
-                if reset_scroll {
-                    scroll = scroll.vertical_scroll_offset(0.0_f32);
-                }
-                scroll.show_rows(ui, card_metrics.card_h, ordered_indices.len(), |ui, row_range| {
-                    egui::Frame::new()
-                        .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
-                        .show(ui, |ui| {
-                            ui.set_min_width(card_w);
-                            let start = row_range.start.min(ordered_indices.len());
-                            let end = row_range.end.min(ordered_indices.len()).max(start);
-                            rendered_end = end;
-                            for &del_idx in &ordered_indices[start..end] {
-                                let Some(d) = view.model.deliveries.get(del_idx) else {
-                                    continue;
-                                };
-                                let card_rect = paint_delivery_card(
-                                    ui,
-                                    view,
-                                    ledger,
-                                    delta_service,
-                                    delta_view,
-                                    d,
-                                    card_w,
-                                    card_metrics,
-                                    active_lit,
-                                    has_focus,
-                                    hovered_node,
-                                    focus,
-                                    next_hovered,
-                                    p,
-                                    dark,
-                                );
-                                let cy = card_rect.center().y;
-                                if cy >= list_viewport.top() && cy <= list_viewport.bottom() {
-                                    delivery_rects.push((
-                                        d.reference.as_str(),
-                                        d.work.as_str(),
-                                        d.owner.as_str(),
-                                        card_rect,
-                                    ));
-                                } else if card_rect.top() >= list_viewport.bottom() - 4.0_f32 {
-                                    hidden_below_in_range += 1;
-                                }
-                            }
-                        });
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0_f32;
+            let scroll_out = ui
+                .scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0_f32;
+                    let mut scroll = egui::ScrollArea::vertical()
+                        .id_salt("stage-deliveries")
+                        .auto_shrink([false, has_mixed_tea]);
+                    if has_mixed_tea || reserve_del_footer {
+                        scroll = scroll.max_height(scroll_h);
+                    }
+                    if reset_scroll {
+                        scroll = scroll.vertical_scroll_offset(0.0_f32);
+                    }
+                    scroll.show_rows(
+                        ui,
+                        card_metrics.card_h,
+                        ordered_indices.len(),
+                        |ui, row_range| {
+                            egui::Frame::new()
+                                .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(card_w);
+                                    let start = row_range.start.min(ordered_indices.len());
+                                    let end = row_range.end.min(ordered_indices.len()).max(start);
+                                    rendered_end = end;
+                                    for &del_idx in &ordered_indices[start..end] {
+                                        let Some(d) = view.model.deliveries.get(del_idx) else {
+                                            continue;
+                                        };
+                                        let card_rect = paint_delivery_card(
+                                            ui,
+                                            view,
+                                            ledger,
+                                            delta_service,
+                                            delta_view,
+                                            d,
+                                            card_w,
+                                            card_metrics,
+                                            active_lit,
+                                            has_focus,
+                                            hovered_node,
+                                            focus,
+                                            next_hovered,
+                                            p,
+                                            dark,
+                                        );
+                                        let cy = card_rect.center().y;
+                                        if cy >= list_viewport.top() && cy <= list_viewport.bottom()
+                                        {
+                                            delivery_rects.push((
+                                                d.reference.as_str(),
+                                                d.work.as_str(),
+                                                d.owner.as_str(),
+                                                card_rect,
+                                            ));
+                                        } else if card_rect.top() >= list_viewport.bottom() - 4.0_f32
+                                        {
+                                            hidden_below_in_range += 1;
+                                        }
+                                    }
+                                });
+                        },
+                    )
                 })
-            })
-            .inner;
+                .inner;
 
-        let can_scroll_down = scroll_out.content_size.y > scroll_out.inner_rect.height() + 4.0_f32
-            && scroll_out.state.offset.y + scroll_out.inner_rect.height()
-                < scroll_out.content_size.y - 6.0_f32;
-        if can_scroll_down {
-            let remaining = ordered_indices
-                .len()
-                .saturating_sub(rendered_end)
-                .saturating_add(hidden_below_in_range);
-            paint_scroll_bottom_fade_cue(ui, scroll_out.inner_rect, remaining, p, dark);
-        }
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(del_overflow_key, scroll_out.content_size.y));
+            if (scroll_out.content_size.y > total_del_h + 2.0_f32) != reserve_del_footer {
+                ui.ctx().request_repaint();
+            }
+
+            let can_scroll_down =
+                scroll_out.content_size.y > scroll_out.inner_rect.height() + 4.0_f32
+                    && scroll_out.state.offset.y + scroll_out.inner_rect.height()
+                        < scroll_out.content_size.y - 6.0_f32;
+            if reserve_del_footer {
+                let (footer_rect, _) = ui.allocate_exact_size(
+                    vec2(col_rect.width().max(card_w), SCROLL_FOOTER_H),
+                    Sense::hover(),
+                );
+                let remaining = ordered_indices
+                    .len()
+                    .saturating_sub(rendered_end)
+                    .saturating_add(hidden_below_in_range);
+                paint_scroll_bottom_fade_and_footer(
+                    ui,
+                    scroll_out.inner_rect,
+                    footer_rect,
+                    remaining,
+                    can_scroll_down,
+                    p,
+                    dark,
+                );
+            }
+        });
     }
 
     if has_mixed_tea {
@@ -1845,92 +1931,138 @@ fn paint_mixed_evening_tea_section<'a>(
     let mut prev_clock: Option<String> = None;
     let mut hidden_below = 0usize;
     let tea_scroll_top = ui.cursor().min.y;
-    let scroll_out = egui::ScrollArea::vertical()
-        .id_salt("stage-mixed-social-exchanges")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Frame::new()
-                .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
-                .show(ui, |ui| {
-                    ui.set_min_width(card_w);
-                    ui.set_max_width(card_w);
-                    ui.add_space(2.0_f32);
-                    ui.spacing_mut().item_spacing.y = 6.0_f32;
+    let total_tea_h = (col_rect.bottom() - tea_scroll_top).max(48.0_f32);
+    let tea_overflow_key = ui.id().with((
+        "stage-mixed-tea-content-h",
+        total_tea_h.round() as i32,
+        live_speakers.len(),
+        exchanges.len(),
+    ));
+    let est_tea_h =
+        (live_speakers.len() as f32) * 76.0_f32 + (exchanges.len() as f32) * 62.0_f32 + 12.0_f32;
+    let prev_tea_h = ui.ctx().data(|d| d.get_temp::<f32>(tea_overflow_key));
+    let reserve_tea_footer = prev_tea_h.unwrap_or(est_tea_h) > total_tea_h + 2.0_f32;
+    let scroll_max_h = if reserve_tea_footer {
+        (total_tea_h - SCROLL_FOOTER_H).max(48.0_f32)
+    } else {
+        total_tea_h
+    };
+    let scroll_clip_bottom = (tea_scroll_top + scroll_max_h).min(col_rect.bottom());
 
-                    for &(sw, speaker) in live_speakers {
-                        let rect = paint_live_composing_table_card(
-                            ui,
-                            view,
-                            sw,
-                            speaker,
-                            card_w,
-                            true,
-                            time,
-                            animating,
-                            allow_tooltips,
-                            focus,
-                            next_hovered,
-                            p,
-                            dark,
-                        );
-                        let cy = rect.center().y;
-                        if cy >= tea_scroll_top && cy <= col_rect.bottom() {
-                            social_exchange_rects.push((sw.id.as_str(), speaker.id.as_str(), -1, rect));
-                        }
-                    }
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0_f32;
+        let scroll_out = egui::ScrollArea::vertical()
+            .id_salt("stage-mixed-social-exchanges")
+            .max_height(scroll_max_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(card_w);
+                        ui.set_max_width(card_w);
+                        ui.add_space(2.0_f32);
+                        ui.spacing_mut().item_spacing.y = 6.0_f32;
 
-                    for (idx, &entry) in exchanges.iter().enumerate() {
-                        let cur_clock = (entry.created > 0).then(|| clock(entry.created));
-                        let show_clock = cur_clock.is_some() && cur_clock != prev_clock;
-                        if cur_clock.is_some() {
-                            prev_clock = cur_clock;
+                        for &(sw, speaker) in live_speakers {
+                            let rect = paint_live_composing_table_card(
+                                ui,
+                                view,
+                                sw,
+                                speaker,
+                                card_w,
+                                true,
+                                time,
+                                animating,
+                                allow_tooltips,
+                                focus,
+                                next_hovered,
+                                p,
+                                dark,
+                            );
+                            let cy = rect.center().y;
+                            if cy >= tea_scroll_top && cy <= scroll_clip_bottom {
+                                social_exchange_rects.push((
+                                    sw.id.as_str(),
+                                    speaker.id.as_str(),
+                                    -1,
+                                    rect,
+                                ));
+                            }
                         }
-                        let reacting_peer =
-                            find_reacting_live_peer(view, entry, idx == 0, live_speakers);
-                        let rect = paint_social_exchange_card(
-                            ui,
-                            view,
-                            entry,
-                            show_work_tag,
-                            true,
-                            show_clock,
-                            reacting_peer,
-                            card_w,
-                            active_lit,
-                            has_focus,
-                            time,
-                            animating,
-                            allow_tooltips,
-                            focus,
-                            next_hovered,
-                            p,
-                            dark,
-                        );
-                        let cy = rect.center().y;
-                        if cy >= tea_scroll_top && cy <= col_rect.bottom() {
-                            social_exchange_rects.push((
-                                entry.work.as_str(),
-                                entry.actor.as_str(),
-                                entry.seq,
-                                rect,
-                            ));
-                        } else if rect.top() >= col_rect.bottom() - 4.0_f32 {
-                            hidden_below += 1;
-                        }
-                    }
-                    ui.add_space(10.0_f32);
-                });
-        });
 
-    let can_scroll_down = scroll_out.content_size.y > scroll_out.inner_rect.height() + 4.0_f32
-        && scroll_out.state.offset.y + scroll_out.inner_rect.height()
-            < scroll_out.content_size.y - 6.0_f32;
-    if can_scroll_down {
-        let earlier = total_exchanges
-            .saturating_sub(exchanges.len())
-            .saturating_add(hidden_below);
-        paint_scroll_bottom_fade_cue(ui, scroll_out.inner_rect, earlier, p, dark);
-    }
+                        for (idx, &entry) in exchanges.iter().enumerate() {
+                            let cur_clock = (entry.created > 0).then(|| clock(entry.created));
+                            let show_clock = cur_clock.is_some() && cur_clock != prev_clock;
+                            if cur_clock.is_some() {
+                                prev_clock = cur_clock;
+                            }
+                            let reacting_peer =
+                                find_reacting_live_peer(view, entry, idx == 0, live_speakers);
+                            let rect = paint_social_exchange_card(
+                                ui,
+                                view,
+                                entry,
+                                show_work_tag,
+                                true,
+                                show_clock,
+                                reacting_peer,
+                                card_w,
+                                active_lit,
+                                has_focus,
+                                time,
+                                animating,
+                                allow_tooltips,
+                                focus,
+                                next_hovered,
+                                p,
+                                dark,
+                            );
+                            let cy = rect.center().y;
+                            if cy >= tea_scroll_top && cy <= scroll_clip_bottom {
+                                social_exchange_rects.push((
+                                    entry.work.as_str(),
+                                    entry.actor.as_str(),
+                                    entry.seq,
+                                    rect,
+                                ));
+                            } else if rect.top() >= scroll_clip_bottom - 4.0_f32 {
+                                hidden_below += 1;
+                            }
+                        }
+                        ui.add_space(10.0_f32);
+                    });
+            });
+
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(tea_overflow_key, scroll_out.content_size.y));
+        if (scroll_out.content_size.y > total_tea_h + 2.0_f32) != reserve_tea_footer {
+            ui.ctx().request_repaint();
+        }
+
+        let can_scroll_down =
+            scroll_out.content_size.y > scroll_out.inner_rect.height() + 4.0_f32
+                && scroll_out.state.offset.y + scroll_out.inner_rect.height()
+                    < scroll_out.content_size.y - 6.0_f32;
+        if reserve_tea_footer {
+            let (footer_rect, _) = ui.allocate_exact_size(
+                vec2(col_rect.width().max(card_w), SCROLL_FOOTER_H),
+                Sense::hover(),
+            );
+            let earlier = total_exchanges
+                .saturating_sub(exchanges.len())
+                .saturating_add(hidden_below);
+            paint_scroll_bottom_fade_and_footer(
+                ui,
+                scroll_out.inner_rect,
+                footer_rect,
+                earlier,
+                can_scroll_down,
+                p,
+                dark,
+            );
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2012,97 +2144,141 @@ fn paint_social_room_exchanges_column<'a>(
 
     let mut prev_clock: Option<String> = None;
     let mut hidden_below = 0usize;
-    let scroll_out = egui::ScrollArea::vertical()
-        .id_salt("stage-social-exchanges")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Frame::new()
-                .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
-                .show(ui, |ui| {
-                    ui.set_min_width(card_w);
-                    ui.set_max_width(card_w);
-                    ui.add_space(2.0_f32);
-                    ui.spacing_mut().item_spacing.y = 7.0_f32;
+    let social_scroll_top = ui.cursor().min.y;
+    let total_social_h = (col_rect.bottom() - social_scroll_top).max(48.0_f32);
+    let social_overflow_key = ui.id().with((
+        "stage-social-content-h",
+        total_social_h.round() as i32,
+        live_speakers.len(),
+        exchanges.len(),
+    ));
+    let est_social_h =
+        (live_speakers.len() as f32) * 82.0_f32 + (exchanges.len() as f32) * 78.0_f32 + 18.0_f32;
+    let prev_social_h = ui.ctx().data(|d| d.get_temp::<f32>(social_overflow_key));
+    let reserve_social_footer = prev_social_h.unwrap_or(est_social_h) > total_social_h + 2.0_f32;
+    let scroll_max_h = if reserve_social_footer {
+        (total_social_h - SCROLL_FOOTER_H).max(48.0_f32)
+    } else {
+        total_social_h
+    };
+    let scroll_clip_bottom = (social_scroll_top + scroll_max_h).min(col_rect.bottom());
 
-                    // Live "Composing at the table…" breathing card(s) pinned at top of Col 3
-                    for &(sw, speaker) in &live_speakers {
-                        let live_rect = paint_live_composing_table_card(
-                            ui,
-                            view,
-                            sw,
-                            speaker,
-                            card_w,
-                            false,
-                            time,
-                            animating,
-                            allow_tooltips,
-                            focus,
-                            next_hovered,
-                            p,
-                            dark,
-                        );
-                        if live_rect.intersects(col_rect) {
-                            social_exchange_rects.push((
-                                sw.id.as_str(),
-                                speaker.id.as_str(),
-                                -1,
-                                live_rect,
-                            ));
-                        }
-                    }
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0_f32;
+        let scroll_out = egui::ScrollArea::vertical()
+            .id_salt("stage-social-exchanges")
+            .max_height(scroll_max_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(card_w);
+                        ui.set_max_width(card_w);
+                        ui.add_space(2.0_f32);
+                        ui.spacing_mut().item_spacing.y = 7.0_f32;
 
-                    for (idx, &entry) in exchanges.iter().enumerate() {
-                        let cur_clock = (entry.created > 0).then(|| clock(entry.created));
-                        let show_clock = cur_clock.is_some() && cur_clock != prev_clock;
-                        if cur_clock.is_some() {
-                            prev_clock = cur_clock;
+                        // Live "Composing at the table…" breathing card(s) pinned at top of Col 3
+                        for &(sw, speaker) in &live_speakers {
+                            let live_rect = paint_live_composing_table_card(
+                                ui,
+                                view,
+                                sw,
+                                speaker,
+                                card_w,
+                                false,
+                                time,
+                                animating,
+                                allow_tooltips,
+                                focus,
+                                next_hovered,
+                                p,
+                                dark,
+                            );
+                            if live_rect.top() < scroll_clip_bottom
+                                && live_rect.bottom() > social_scroll_top
+                            {
+                                social_exchange_rects.push((
+                                    sw.id.as_str(),
+                                    speaker.id.as_str(),
+                                    -1,
+                                    live_rect,
+                                ));
+                            }
                         }
-                        let reacting_peer =
-                            find_reacting_live_peer(view, entry, idx == 0, &live_speakers);
-                        let card_rect = paint_social_exchange_card(
-                            ui,
-                            view,
-                            entry,
-                            show_work_tag,
-                            false,
-                            show_clock,
-                            reacting_peer,
-                            card_w,
-                            active_lit,
-                            has_focus,
-                            time,
-                            animating,
-                            allow_tooltips,
-                            focus,
-                            next_hovered,
-                            p,
-                            dark,
-                        );
-                        let cy = card_rect.center().y;
-                        if cy >= col_rect.top() && cy <= col_rect.bottom() {
-                            social_exchange_rects.push((
-                                entry.work.as_str(),
-                                entry.actor.as_str(),
-                                entry.seq,
-                                card_rect,
-                            ));
-                        } else if card_rect.top() >= col_rect.bottom() - 4.0_f32 {
-                            hidden_below += 1;
-                        }
-                    }
-                    ui.add_space(16.0_f32);
-                });
-        });
 
-    let can_scroll_down = scroll_out.content_size.y > scroll_out.inner_rect.height() + 4.0_f32
-        && scroll_out.state.offset.y + scroll_out.inner_rect.height()
-            < scroll_out.content_size.y - 6.0_f32;
-    if can_scroll_down {
-        let earlier = total_exchanges
-            .saturating_sub(exchanges.len())
-            .saturating_add(hidden_below);
-        paint_scroll_bottom_fade_cue(ui, scroll_out.inner_rect, earlier, p, dark);
-    }
+                        for (idx, &entry) in exchanges.iter().enumerate() {
+                            let cur_clock = (entry.created > 0).then(|| clock(entry.created));
+                            let show_clock = cur_clock.is_some() && cur_clock != prev_clock;
+                            if cur_clock.is_some() {
+                                prev_clock = cur_clock;
+                            }
+                            let reacting_peer =
+                                find_reacting_live_peer(view, entry, idx == 0, &live_speakers);
+                            let card_rect = paint_social_exchange_card(
+                                ui,
+                                view,
+                                entry,
+                                show_work_tag,
+                                false,
+                                show_clock,
+                                reacting_peer,
+                                card_w,
+                                active_lit,
+                                has_focus,
+                                time,
+                                animating,
+                                allow_tooltips,
+                                focus,
+                                next_hovered,
+                                p,
+                                dark,
+                            );
+                            let cy = card_rect.center().y;
+                            if cy >= social_scroll_top && cy <= scroll_clip_bottom {
+                                social_exchange_rects.push((
+                                    entry.work.as_str(),
+                                    entry.actor.as_str(),
+                                    entry.seq,
+                                    card_rect,
+                                ));
+                            } else if card_rect.top() >= scroll_clip_bottom - 4.0_f32 {
+                                hidden_below += 1;
+                            }
+                        }
+                        ui.add_space(16.0_f32);
+                    });
+            });
+
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(social_overflow_key, scroll_out.content_size.y));
+        if (scroll_out.content_size.y > total_social_h + 2.0_f32) != reserve_social_footer {
+            ui.ctx().request_repaint();
+        }
+
+        let can_scroll_down =
+            scroll_out.content_size.y > scroll_out.inner_rect.height() + 4.0_f32
+                && scroll_out.state.offset.y + scroll_out.inner_rect.height()
+                    < scroll_out.content_size.y - 6.0_f32;
+        if reserve_social_footer {
+            let (footer_rect, _) = ui.allocate_exact_size(
+                vec2(col_rect.width().max(card_w), SCROLL_FOOTER_H),
+                Sense::hover(),
+            );
+            let earlier = total_exchanges
+                .saturating_sub(exchanges.len())
+                .saturating_add(hidden_below);
+            paint_scroll_bottom_fade_and_footer(
+                ui,
+                scroll_out.inner_rect,
+                footer_rect,
+                earlier,
+                can_scroll_down,
+                p,
+                dark,
+            );
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2136,8 +2312,12 @@ fn paint_social_exchange_card<'a>(
         p.amber
     };
     let is_invite_resp = entry.kind == "invitation_response";
+    // Align with `work_card.rs::format_tea_exchange_tooltip`: in Evening Tea / social works,
+    // a top-level `reply` with `target == "user"` is a room-wide table exchange, not a private
+    // direct-to-you message — render `· Tea Table` instead of gold `[→ You]` styling.
     let is_direct_to_you = !entry.actor.eq_ignore_ascii_case("user")
-        && entry.target.eq_ignore_ascii_case("user");
+        && entry.target.eq_ignore_ascii_case("user")
+        && entry.kind != "reply";
     let target_is_persona = !entry.target.is_empty()
         && entry.target != entry.actor
         && model.persona(&entry.target).is_some();

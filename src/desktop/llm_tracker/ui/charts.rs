@@ -5,7 +5,7 @@ use super::{
     fmt::{
         badge, billing_color, cache_color, clip_str, fmt_billed_or_mode, fmt_market_equiv_usd,
         fmt_tokens_with_unknown, layout_truncated, legend_dot, legend_line, persona_hue,
-        persona_key, plural, show_instrument_card, HERO_CARD_INNER_MIN_H,
+        persona_key, plural, show_instrument_card,
     },
     fmt_duration_ms, fmt_int, fmt_usd, fmt_usd_short,
 };
@@ -168,8 +168,9 @@ pub(super) fn paint_sparkline(
 pub(super) fn paint_cache_arc_dial_instrument(
     ui: &mut Ui,
     t: &MetricBucket,
+    min_h: f32,
     p: theme::Palette,
-) {
+) -> f32 {
     let ratio_opt = t.cache_hit_ratio();
     let ratio = ratio_opt.unwrap_or(0.0);
     let tone = ratio_opt.map(|v| cache_color(v, p)).unwrap_or(p.muted);
@@ -183,15 +184,17 @@ pub(super) fn paint_cache_arc_dial_instrument(
     };
 
     show_instrument_card(ui, p, Some(tone), |ui| {
-        ui.set_min_height(HERO_CARD_INNER_MIN_H);
-        ui.horizontal(|ui| {
-            ui.label(design::caption("PROMPT CACHE VERNIER", p.muted));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                badge(ui, &reuse_str, tone, p);
+        ui.set_min_height(min_h);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(design::caption("PROMPT CACHE VERNIER", p.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    badge(ui, &reuse_str, tone, p);
+                });
             });
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
             // Optical Vernier 240° Cache-Hit Gauge (25-mark watchmaker vernier: 5 major + 20 minor ticks)
             let dial_sz = 94.0_f32;
             let (rect, resp) = ui.allocate_exact_size(vec2(dial_sz, dial_sz), Sense::hover());
@@ -468,20 +471,29 @@ pub(super) fn paint_cache_arc_dial_instrument(
                         .truncate(),
                     );
                 } else if prompt_denom > 0 {
+                    let sub_short = format!(
+                        "{} / {} prompt · {} fresh",
+                        compact_tokens(cached_tok),
+                        compact_tokens(prompt_denom),
+                        compact_tokens(fresh_tok),
+                    );
+                    let sub_full = format!(
+                        "{} cached / {} prompt · {} fresh",
+                        fmt_int(cached_tok),
+                        fmt_int(prompt_denom),
+                        fmt_int(fresh_tok),
+                    );
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!(
-                                "{} cached / {} prompt · {} fresh",
-                                compact_tokens(cached_tok),
-                                compact_tokens(prompt_denom),
-                                compact_tokens(fresh_tok),
-                            ))
-                            .monospace()
-                            .size(10.5)
-                            .color(p.muted),
+                            RichText::new(sub_short)
+                                .monospace()
+                                .size(10.5)
+                                .color(p.muted),
                         )
-                        .truncate(),
-                    );
+                        .truncate()
+                        .show_tooltip_when_elided(false),
+                    )
+                    .on_hover_text(sub_full);
                 } else if t.wasted_rejected_tokens > 0 {
                     ui.label(
                         RichText::new(format!(
@@ -501,7 +513,12 @@ pub(super) fn paint_cache_arc_dial_instrument(
                 }
             });
         });
-    });
+        })
+        .response
+        .rect
+        .height()
+    })
+    .inner
 }
 
 fn paint_arc(
@@ -947,23 +964,25 @@ pub(super) fn show_sankey_flow_ribbon_card(
                     }
                 }
 
-                // Paint luminous Bézier ribbons (or dashed coral lines for 0-token failed paths!)
+                // Pass 1: paint all solid Bézier ribbons and dashed coral failure polylines,
+                // collecting failure pill placements per column gap so Pass 2 draws them on top of ALL ribbons.
+                let mut am_fail_pills: Vec<(Pos2, u64, bool)> = Vec::new();
+                let mut mp_fail_pills: Vec<(Pos2, u64, bool)> = Vec::new();
                 let paint_links = |links: &[FlowLink],
                                    from_nodes: &[FlowNode],
                                    curves: &[Vec<Pos2>],
                                    thicks: &[f32],
-                                   lit_links: &[bool]| {
+                                   lit_links: &[bool],
+                                   fail_pills: &mut Vec<(Pos2, u64, bool)>| {
                     for (i, l) in links.iter().enumerate() {
                         let lit = !any_hover || lit_links[i];
                         let pts = &curves[i];
                         if l.tokens == 0 && l.failed_calls > 0 {
-                            paint_failed_dashed_link(
-                                ui.painter(),
-                                pts,
-                                l.failed_calls,
-                                lit,
-                                p,
-                            );
+                            if let Some(mid) =
+                                paint_failed_dashed_polyline(ui.painter(), pts, lit, p)
+                            {
+                                fail_pills.push((mid, l.failed_calls, lit));
+                            }
                             continue;
                         }
                         if l.tokens == 0 {
@@ -1016,13 +1035,11 @@ pub(super) fn show_sankey_flow_ribbon_card(
                             let dy = (thicks[i] * 0.5 + 3.0_f32).min(11.0_f32);
                             let fail_pts: Vec<Pos2> =
                                 pts.iter().map(|pt| pos2(pt.x, pt.y + dy)).collect();
-                            paint_failed_dashed_link(
-                                ui.painter(),
-                                &fail_pts,
-                                l.failed_calls,
-                                lit,
-                                p,
-                            );
+                            if let Some(mid) =
+                                paint_failed_dashed_polyline(ui.painter(), &fail_pts, lit, p)
+                            {
+                                fail_pills.push((mid, l.failed_calls, lit));
+                            }
                         }
                     }
                 };
@@ -1032,6 +1049,7 @@ pub(super) fn show_sankey_flow_ribbon_card(
                     &am_curves,
                     &am_thicks,
                     &lit_am,
+                    &mut am_fail_pills,
                 );
                 paint_links(
                     &flow.model_to_purpose,
@@ -1039,7 +1057,13 @@ pub(super) fn show_sankey_flow_ribbon_card(
                     &mp_curves,
                     &mp_thicks,
                     &lit_mp,
+                    &mut mp_fail_pills,
                 );
+                // Pass 2: draw all failure pills with opaque `p.plinth` fills above EVERY ribbon,
+                // sorted by `y` and nudged >= 16px apart per column gap.
+                let pill_y_bounds = (body_top + 8.0, (rect.bottom() - 10.0).max(body_top + 8.0));
+                paint_failed_link_pills(ui.painter(), am_fail_pills, pill_y_bounds, p);
+                paint_failed_link_pills(ui.painter(), mp_fail_pills, pill_y_bounds, p);
 
                 // Direct ribbon hover tooltip
                 if let Some((is_am, li)) = hovered_link {
@@ -1467,13 +1491,12 @@ fn compute_link_port_ys(
     from_ys.into_iter().zip(to_ys).collect()
 }
 
-fn paint_failed_dashed_link(
+fn paint_failed_dashed_polyline(
     painter: &egui::Painter,
     center_pts: &[Pos2],
-    failed_calls: u64,
     lit: bool,
     p: theme::Palette,
-) {
+) -> Option<Pos2> {
     let col = p.coral.gamma_multiply(if lit { 0.90 } else { 0.22 });
     painter.extend(Shape::dashed_line(
         center_pts,
@@ -1481,34 +1504,74 @@ fn paint_failed_dashed_link(
         5.0_f32,
         4.0_f32,
     ));
-    if let Some(&mid) = center_pts.get(center_pts.len() / 2) {
-        let lbl = format!("{failed_calls} failed");
-        let font = FontId::monospace(10.0);
-        let ink = p
-            .ink_on(p.coral, p.plinth)
-            .gamma_multiply(if lit { 0.95 } else { 0.35 });
-        let galley = painter.layout_no_wrap(lbl, font, ink);
-        let pad = vec2(5.0, 1.5);
-        let pill_r = Rect::from_center_size(mid, galley.size() + pad * 2.0);
-        painter.rect_filled(
-            pill_r,
-            CornerRadius::same(4),
-            p.plinth.gamma_multiply(if lit { 0.96 } else { 0.72 }),
-        );
-        painter.rect_stroke(
-            pill_r,
-            CornerRadius::same(4),
-            Stroke::new(0.75_f32, col.gamma_multiply(0.75)),
-            StrokeKind::Inside,
-        );
-        painter.galley(
-            pos2(
-                pill_r.center().x - galley.size().x * 0.5,
-                pill_r.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            ink,
-        );
+    center_pts.get(center_pts.len() / 2).copied()
+}
+
+fn paint_failed_link_pills(
+    painter: &egui::Painter,
+    mut pills: Vec<(Pos2, u64, bool)>,
+    y_bounds: (f32, f32),
+    p: theme::Palette,
+) {
+    if pills.is_empty() {
+        return;
+    }
+    pills.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+    let (y_min, y_max) = y_bounds;
+    let min_sep = 18.5_f32;
+    let mut ys: Vec<f32> = pills
+        .iter()
+        .map(|(pos, _, _)| pos.y.clamp(y_min, y_max))
+        .collect();
+    for i in 1..ys.len() {
+        if ys[i] - ys[i - 1] < min_sep {
+            ys[i] = ys[i - 1] + min_sep;
+        }
+    }
+    if let Some(&last) = ys.last() {
+        if last > y_max {
+            let shift = last - y_max;
+            for y in &mut ys {
+                *y = (*y - shift).max(y_min);
+            }
+            for i in (1..ys.len()).rev() {
+                if ys[i] - ys[i - 1] < min_sep {
+                    ys[i - 1] = (ys[i] - min_sep).max(y_min);
+                }
+            }
+        }
+    }
+    for pass_lit in [false, true] {
+        for (&(mid, failed_calls, lit), &y) in pills.iter().zip(&ys) {
+            if lit != pass_lit {
+                continue;
+            }
+            let center = pos2(mid.x, y);
+            let col = p.coral.gamma_multiply(if lit { 0.90 } else { 0.22 });
+            let lbl = format!("{failed_calls} failed");
+            let font = FontId::monospace(10.0);
+            let ink = p
+                .ink_on(p.coral, p.plinth)
+                .gamma_multiply(if lit { 0.95 } else { 0.35 });
+            let galley = painter.layout_no_wrap(lbl, font, ink);
+            let pad = vec2(5.0, 1.5);
+            let pill_r = Rect::from_center_size(center, galley.size() + pad * 2.0);
+            painter.rect_filled(pill_r, CornerRadius::same(4), p.plinth);
+            painter.rect_stroke(
+                pill_r,
+                CornerRadius::same(4),
+                Stroke::new(0.85_f32, col.gamma_multiply(if lit { 0.85 } else { 0.75 })),
+                StrokeKind::Inside,
+            );
+            painter.galley(
+                pos2(
+                    pill_r.center().x - galley.size().x * 0.5,
+                    pill_r.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                ink,
+            );
+        }
     }
 }
 

@@ -228,8 +228,6 @@ impl App {
                         && ((!call.is_empty() && a["decision"].as_str() == Some(call))
                             || (!to_pkg.is_empty() && a["model"].as_str() == Some(to_pkg)))
                 });
-                let restored_from_epoch = matching_restore
-                    .and_then(|a| a["restored_from_epoch"].as_u64());
                 let new_epoch = matching_restore.and_then(|a| a["epoch"].as_u64());
                 let matching_event = self.events.iter().rev().find(|e| {
                     e["kind"] == "model_changed"
@@ -244,8 +242,56 @@ impl App {
                     .or(new_epoch);
                 let restored_weight_digest: Option<String> = matching_event
                     .and_then(|e| e["body"]["numerical"].as_str())
-                    .filter(|v| !v.trim().is_empty())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
                     .map(str::to_owned);
+                let restored_from_epoch = matching_restore
+                    .and_then(|a| a["restored_from_epoch"].as_u64())
+                    .filter(|&ep| ep > 0)
+                    .or_else(|| {
+                        let target_pkg = if !to_pkg.is_empty() {
+                            to_pkg
+                        } else {
+                            matching_event
+                                .and_then(|e| e["body"]["model"].as_str())
+                                .unwrap_or("")
+                        };
+                        let norm_pkg = target_pkg
+                            .trim()
+                            .strip_prefix("object:")
+                            .unwrap_or(target_pkg.trim());
+                        if norm_pkg.is_empty() && restored_weight_digest.is_none() {
+                            return None;
+                        }
+                        self.events
+                            .iter()
+                            .filter(|e| e["kind"] == "model_changed" && e["actor"] == owner)
+                            .filter_map(|e| {
+                                let eb = &e["body"];
+                                let ep = eb["epoch"].as_u64().filter(|&ep| ep > 0)?;
+                                if let Some(cur_ep) = event_epoch {
+                                    if ep >= cur_ep {
+                                        return None;
+                                    }
+                                }
+                                let ev_model = s(eb, "model")
+                                    .trim()
+                                    .strip_prefix("object:")
+                                    .unwrap_or(s(eb, "model").trim());
+                                let model_match = !norm_pkg.is_empty() && ev_model == norm_pkg;
+                                let weight_match = restored_weight_digest.as_deref().is_some_and(
+                                    |wd| {
+                                        eb["numerical"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|v| !v.is_empty())
+                                            == Some(wd)
+                                    },
+                                );
+                                (model_match || weight_match).then_some(ep)
+                            })
+                            .min()
+                    });
                 let event_reason: Option<String> = matching_event
                     .and_then(|e| e["body"]["choice"]["reason"].as_str())
                     .map(str::trim)

@@ -205,6 +205,32 @@ fn revision(reference: &str) -> &str {
     reference.rsplit_once('@').map_or("?", |(_, n)| n)
 }
 
+fn compact_asset_ref(reference: &str) -> std::borrow::Cow<'_, str> {
+    let body = reference.strip_prefix("asset:").unwrap_or(reference);
+    if let Some((id, rev)) = body.rsplit_once('@') {
+        if let Some(suffix) = id.strip_prefix("asset-") {
+            if suffix.len() > 10
+                && suffix.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            {
+                let head: String = suffix.chars().take(8).collect();
+                return std::borrow::Cow::Owned(format!("asset-{head}…@{rev}"));
+            }
+        }
+        if id.len() > 12
+            && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            && id.bytes().any(|b| b.is_ascii_digit())
+        {
+            let head: String = id.chars().take(8).collect();
+            return std::borrow::Cow::Owned(format!("asset:{head}…@{rev}"));
+        }
+        if id.chars().count() > 24 {
+            let head: String = id.chars().take(16).collect();
+            return std::borrow::Cow::Owned(format!("asset:{head}…@{rev}"));
+        }
+    }
+    std::borrow::Cow::Borrowed(reference)
+}
+
 fn verb(tool: &str) -> &'static str {
     match tool {
         "asset.save" => "Saved",
@@ -656,7 +682,7 @@ impl App {
                                         );
                                     }
                                     let who_col = if is_persona {
-                                        p.ink_on(persona_color(who), highlight)
+                                        p.ink_on(self.color(who), highlight)
                                     } else {
                                         text_ink
                                     };
@@ -928,22 +954,32 @@ impl App {
                                     .color(p.ink(p.amber)),
                             );
                         }
-                        let ref_btn = egui::Button::new(
-                            RichText::new(reference)
-                                .monospace()
-                                .size(10.0_f32)
-                                .color(p.muted),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE)
-                        .frame(false);
-                        if ui
-                            .add(ref_btn)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Click to copy exact retained file reference")
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(reference.to_owned());
+                        if !reference.is_empty() {
+                            ui.label(
+                                RichText::new("·")
+                                    .size(11.0_f32)
+                                    .color(p.muted_subtle()),
+                            );
+                            let short_ref = compact_asset_ref(reference);
+                            let ref_btn = egui::Button::new(
+                                RichText::new(short_ref.into_owned())
+                                    .monospace()
+                                    .size(10.0_f32)
+                                    .color(p.muted),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .frame(false);
+                            if ui
+                                .add(ref_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "Exact retained file reference (click to copy)\n{reference}"
+                                ))
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(reference.to_owned());
+                            }
                         }
                     });
                 });
@@ -1188,7 +1224,7 @@ impl App {
                             self.paint_persona_sigil(ui, sig_rect, who, editor["work"].as_str());
                         }
                         let who_col = if is_persona {
-                            p.ink_on(persona_color(who), p.canvas)
+                            p.ink_on(self.color(who), p.canvas)
                         } else {
                             p.text
                         };
@@ -1335,37 +1371,78 @@ impl App {
         } else {
             "Summary"
         };
-        let mut tab_changed = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
-            tab_changed = toolbar_segmented_pair(
-                ui,
-                ("file-history-detail-tab", reference),
-                &mut self.file_history.detail_tab,
-                (DetailTab::Changes, changes_tab_label),
-                (DetailTab::Preview, "Inline preview"),
-                p,
-                dark,
-            );
-            if self.file_history.detail_tab == DetailTab::Changes {
-                if let Some(prev_ref) = previous {
-                    if self.file_history.comparison.matches(prev_ref, reference) {
-                        if let Some(Ok(comp)) = self.file_history.comparison.result.as_ref() {
-                            paint_inline_comparison_summary(ui, comp, p, action);
-                        }
-                    }
-                    let changed_meta = fields(row);
-                    if !changed_meta.is_empty() {
-                        ui.label(RichText::new("·").size(11.0_f32).color(p.muted_subtle()));
-                        ui.label(
-                            RichText::new(format!("Meta: {}", changed_meta.join(", ")))
-                                .size(11.0_f32)
-                                .color(p.muted),
-                        );
-                    }
-                }
+        let active_comparison: Option<Arc<compare::Comparison>> = previous.and_then(|prev_ref| {
+            if self.file_history.comparison.matches(prev_ref, reference) {
+                self.file_history
+                    .comparison
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .cloned()
+            } else {
+                None
             }
         });
+        let changed_meta = if previous.is_some() {
+            fields(row)
+        } else {
+            Vec::new()
+        };
+        let mut tab_changed = false;
+        let row3_w = ui.available_width().max(1.0_f32);
+        let row3_inline = row3_w >= 460.0_f32;
+        ui.allocate_ui_with_layout(
+            egui::vec2(row3_w, DIFF_TOOLBAR_ROW_H),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_height(DIFF_TOOLBAR_ROW_H);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 0.0_f32);
+                ui.spacing_mut().interact_size.y = DIFF_TOOLBAR_H;
+                tab_changed = toolbar_segmented_pair(
+                    ui,
+                    ("file-history-detail-tab", reference),
+                    &mut self.file_history.detail_tab,
+                    (DetailTab::Changes, changes_tab_label),
+                    (DetailTab::Preview, "Inline preview"),
+                    p,
+                    dark,
+                );
+                if row3_inline
+                    && self.file_history.detail_tab == DetailTab::Changes
+                    && previous.is_some()
+                {
+                    paint_row3_summary_and_meta(
+                        ui,
+                        active_comparison.as_deref(),
+                        &changed_meta,
+                        p,
+                        action,
+                    );
+                }
+            },
+        );
+        if !row3_inline
+            && self.file_history.detail_tab == DetailTab::Changes
+            && previous.is_some()
+            && (active_comparison.is_some() || !changed_meta.is_empty())
+        {
+            ui.add_space(3.0_f32);
+            ui.allocate_ui_with_layout(
+                egui::vec2(row3_w, 22.0_f32),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_height(22.0_f32);
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 0.0_f32);
+                    paint_row3_summary_and_meta(
+                        ui,
+                        active_comparison.as_deref(),
+                        &changed_meta,
+                        p,
+                        action,
+                    );
+                },
+            );
+        }
         if tab_changed {
             self.file_history.tab_user_chosen = true;
             if self.file_history.detail_tab == DetailTab::Preview {
@@ -1419,9 +1496,8 @@ impl App {
                 match result {
                     Ok(comparison) => {
                         if let compare::Content::KicadDiff { text_diff, .. } = &comparison.content {
-                            if let Some(compare::Content::Lines {
-                                rows, shortened, ..
-                            }) = (**text_diff).as_ref()
+                            if let Some(compare::Content::Lines { rows, .. }) =
+                                (**text_diff).as_ref()
                             {
                                 let key_matches =
                                     self.file_history.diff_view.as_ref().is_some_and(|(a, b, _)| {
@@ -1435,7 +1511,9 @@ impl App {
                                     )
                                     .with_toolbar(false)
                                     .with_single_file_header(false)
-                                    .with_truncated(*shortened)
+                                    // Content::Lines compares complete files within INLINE_BYTES
+                                    // (1 MiB), never a 16 MiB byte-prefix truncated diff.
+                                    .with_truncated(false)
                                     .with_id_salt(format!(
                                         "file-history-diff-{}-{}",
                                         comparison.before.reference, comparison.after.reference
@@ -1680,6 +1758,7 @@ impl App {
     }
 }
 
+const DIFF_TOOLBAR_ROW_H: f32 = 28.0_f32;
 const DIFF_TOOLBAR_H: f32 = 26.0_f32;
 
 fn toolbar_chip_btn(
@@ -1786,63 +1865,62 @@ fn toolbar_segmented_pair<T: Copy + PartialEq>(
         egui::StrokeKind::Inside,
     );
     let mut x = outer_rect.left() + pad;
-    ui.push_id(id, |ui| {
-        for (i, (val, label)) in items.iter().enumerate() {
-            let w = seg_widths[i];
-            let seg_rect = egui::Rect::from_min_size(
-                egui::pos2(x, outer_rect.top() + pad),
-                egui::vec2(w, (DIFF_TOOLBAR_H - pad * 2.0_f32).max(16.0_f32)),
+    let base_id = ui.make_persistent_id(id);
+    for (i, (val, label)) in items.iter().enumerate() {
+        let w = seg_widths[i];
+        let seg_rect = egui::Rect::from_min_size(
+            egui::pos2(x, outer_rect.top() + pad),
+            egui::vec2(w, (DIFF_TOOLBAR_H - pad * 2.0_f32).max(16.0_f32)),
+        );
+        x += w;
+        let active = *val == *value;
+        let resp = ui
+            .interact(seg_rect, base_id.with(i), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if active {
+            let fill = p
+                .panel
+                .lerp_to_gamma(p.accent, if dark { 0.22_f32 } else { 0.14_f32 });
+            let stroke = p
+                .border
+                .lerp_to_gamma(p.accent, if dark { 0.45_f32 } else { 0.35_f32 });
+            ui.painter().rect(
+                seg_rect,
+                3.5_f32,
+                fill,
+                Stroke::new(0.75_f32, stroke),
+                egui::StrokeKind::Inside,
             );
-            x += w;
-            let active = *val == *value;
-            let resp = ui
-                .interact(seg_rect, ui.id().with(i), egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if active {
-                let fill = p
-                    .panel
-                    .lerp_to_gamma(p.accent, if dark { 0.22_f32 } else { 0.14_f32 });
-                let stroke = p
-                    .border
-                    .lerp_to_gamma(p.accent, if dark { 0.45_f32 } else { 0.35_f32 });
-                ui.painter().rect(
-                    seg_rect,
-                    3.5_f32,
-                    fill,
-                    Stroke::new(0.75_f32, stroke),
-                    egui::StrokeKind::Inside,
-                );
-            } else if resp.hovered() {
-                ui.painter()
-                    .rect_filled(seg_rect, 3.5_f32, p.panel.gamma_multiply(0.55_f32));
-            }
-            let ink = if active {
-                p.ink_on(p.accent, p.panel)
-            } else if resp.hovered() {
-                p.text
-            } else {
-                p.muted
-            };
-            let galley = ui.painter().layout_no_wrap(
-                (*label).to_owned(),
-                if active {
-                    font_active.clone()
-                } else {
-                    font_idle.clone()
-                },
-                ink,
-            );
-            let pos = egui::pos2(
-                seg_rect.center().x - galley.size().x * 0.5_f32,
-                seg_rect.center().y - galley.size().y * 0.5_f32,
-            );
-            ui.painter().galley(pos, galley, ink);
-            if resp.clicked() && !active {
-                *value = *val;
-                changed = true;
-            }
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(seg_rect, 3.5_f32, p.panel.gamma_multiply(0.55_f32));
         }
-    });
+        let ink = if active {
+            p.ink_on(p.accent, p.panel)
+        } else if resp.hovered() {
+            p.text
+        } else {
+            p.muted
+        };
+        let galley = ui.painter().layout_no_wrap(
+            (*label).to_owned(),
+            if active {
+                font_active.clone()
+            } else {
+                font_idle.clone()
+            },
+            ink,
+        );
+        let pos = egui::pos2(
+            seg_rect.center().x - galley.size().x * 0.5_f32,
+            seg_rect.center().y - galley.size().y * 0.5_f32,
+        );
+        ui.painter().galley(pos, galley, ink);
+        if resp.clicked() && !active {
+            *value = *val;
+            changed = true;
+        }
+    }
     changed
 }
 
@@ -1939,6 +2017,34 @@ fn toolbar_icon_btn(ui: &mut Ui, glyph: &str, p: theme::Palette) -> egui::Respon
     resp
 }
 
+fn paint_row3_summary_and_meta(
+    ui: &mut Ui,
+    comparison: Option<&compare::Comparison>,
+    changed_meta: &[String],
+    p: theme::Palette,
+    action: &mut Option<Action>,
+) {
+    if let Some(comp) = comparison {
+        paint_inline_comparison_summary(ui, comp, p, action);
+    }
+    if !changed_meta.is_empty() {
+        let prev_spacing = ui.spacing().item_spacing.x;
+        let meta_text = format!("Meta: {}", changed_meta.join(", "));
+        if comparison.is_some() {
+            ui.add_space(2.0_f32);
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            ui.label(RichText::new("·").size(11.0_f32).color(p.muted_subtle()));
+        }
+        ui.add(
+            egui::Label::new(RichText::new(&meta_text).size(11.0_f32).color(p.muted))
+                .truncate()
+                .selectable(false),
+        )
+        .on_hover_text(meta_text);
+        ui.spacing_mut().item_spacing.x = prev_spacing;
+    }
+}
+
 fn paint_inline_comparison_summary(
     ui: &mut Ui,
     comparison: &compare::Comparison,
@@ -1960,66 +2066,80 @@ fn paint_inline_comparison_summary(
     } else {
         ("±0 B".to_owned(), p.muted)
     };
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0_f32;
-        if prev_probed.tag != curr_probed.tag {
-            design::pill_tag(ui, prev_probed.tag, prev_probed.color, true, false);
-            ui.label(RichText::new("→").size(11.0_f32).color(p.muted));
-            design::pill_tag(ui, curr_probed.tag, curr_probed.color, true, false);
-        }
-        link(
-            ui,
-            &format!("Rev {}", revision(&previous.reference)),
-            Some(&previous.reference),
-            action,
-        );
+    let prev_spacing = ui.spacing().item_spacing.x;
+    ui.spacing_mut().item_spacing.x = 4.0_f32;
+    if prev_probed.tag != curr_probed.tag {
+        design::pill_tag(ui, prev_probed.tag, prev_probed.color, true, false);
+        ui.label(RichText::new("→").size(11.0_f32).color(p.muted));
+        design::pill_tag(ui, curr_probed.tag, curr_probed.color, true, false);
+    }
+    evidence_link(
+        ui.link(RichText::new(format!("Rev {}", revision(&previous.reference))).size(12.0_f32)),
+        &previous.reference,
+        action,
+    );
+    ui.label(
+        RichText::new(format!("({})", size(previous.bytes)))
+            .monospace()
+            .size(11.0_f32)
+            .color(p.muted),
+    )
+    .on_hover_text(counted(previous.bytes, "byte", "bytes"));
+    ui.label(RichText::new("→").size(11.5_f32).color(p.muted));
+    evidence_link(
+        ui.link(RichText::new(format!("Rev {}", revision(&current.reference))).size(12.0_f32)),
+        &current.reference,
+        action,
+    );
+    ui.label(
+        RichText::new(format!("({},", size(current.bytes)))
+            .monospace()
+            .size(11.0_f32)
+            .color(p.muted),
+    )
+    .on_hover_text(counted(current.bytes, "byte", "bytes"));
+    ui.label(
+        RichText::new(format!("{delta_str})"))
+            .monospace()
+            .size(11.0_f32)
+            .color(delta_col),
+    );
+    if previous.format != current.format {
         ui.label(
-            RichText::new(format!("({})", size(previous.bytes)))
-                .monospace()
+            RichText::new(format!("· {} → {}", previous.format, current.format))
                 .size(11.0_f32)
                 .color(p.muted),
-        )
-        .on_hover_text(counted(previous.bytes, "byte", "bytes"));
-        ui.label(RichText::new("→").size(11.5_f32).color(p.muted));
-        link(
-            ui,
-            &format!("Rev {}", revision(&current.reference)),
-            Some(&current.reference),
-            action,
         );
-        ui.label(
-            RichText::new(format!("({},", size(current.bytes)))
-                .monospace()
-                .size(11.0_f32)
-                .color(p.muted),
-        )
-        .on_hover_text(counted(current.bytes, "byte", "bytes"));
-        ui.label(
-            RichText::new(format!("{delta_str})"))
-                .monospace()
-                .size(11.0_f32)
-                .color(delta_col),
-        );
-        if previous.format != current.format {
-            ui.label(
-                RichText::new(format!("· {} → {}", previous.format, current.format))
-                    .size(11.0_f32)
-                    .color(p.muted),
-            );
-        }
-    });
+    }
+    ui.spacing_mut().item_spacing.x = prev_spacing;
 }
 
-fn paint_diff_bottom_fade(painter: &egui::Painter, rect: egui::Rect, bg: Color32) {
-    let fade_h = 18.0_f32.min(rect.height() * 0.25_f32);
-    if fade_h <= 1.0_f32 || rect.width() <= 24.0_f32 {
+fn paint_diff_bottom_fade(ui: &Ui, vp: egui::Rect, bg: Color32) {
+    if !vp.is_finite() || !vp.is_positive() || vp.height() < 28.0_f32 || vp.width() <= 24.0_f32 {
+        return;
+    }
+    let fade_h = 16.0_f32.min(vp.height() * 0.25_f32);
+    if !fade_h.is_finite() || fade_h <= 1.0_f32 {
         return;
     }
     let fade_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 1.0_f32, rect.bottom() - fade_h - 1.0_f32),
-        egui::pos2(rect.right() - 12.0_f32, rect.bottom() - 1.0_f32),
+        egui::pos2(vp.left() + 2.0_f32, vp.bottom() - fade_h),
+        egui::pos2(vp.right() - 2.0_f32, vp.bottom()),
     );
-    let stops: [(f32, u8); 4] = [(0.0, 0), (0.45, 76), (0.80, 178), (1.0, 232)];
+    if !fade_rect.is_finite() || !fade_rect.is_positive() {
+        return;
+    }
+    let clip = ui.clip_rect().intersect(vp);
+    if !clip.is_finite() || !clip.is_positive() {
+        return;
+    }
+    let stops: [(f32, u8); 5] = [
+        (0.0_f32, 0),
+        (0.50_f32, 68),
+        (0.82_f32, 192),
+        (0.92_f32, 255),
+        (1.0_f32, 255),
+    ];
     let mut mesh = egui::Mesh::default();
     for (t, alpha) in stops {
         let y = egui::lerp(fade_rect.top()..=fade_rect.bottom(), t);
@@ -2027,12 +2147,14 @@ fn paint_diff_bottom_fade(painter: &egui::Painter, rect: egui::Rect, bg: Color32
         mesh.colored_vertex(egui::pos2(fade_rect.left(), y), c);
         mesh.colored_vertex(egui::pos2(fade_rect.right(), y), c);
     }
-    for i in 0..3u32 {
+    for i in 0..4u32 {
         let base = i * 2;
         mesh.add_triangle(base, base + 1, base + 2);
         mesh.add_triangle(base + 1, base + 3, base + 2);
     }
-    painter.add(egui::Shape::mesh(mesh));
+    ui.painter()
+        .with_clip_rect(clip)
+        .add(egui::Shape::mesh(mesh));
 }
 
 fn fields(row: &Value) -> Vec<String> {
@@ -2231,10 +2353,19 @@ fn show_comparison_content(
             shortened,
         } => {
             let dark = ui.visuals().dark_mode;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                ui.spacing_mut().interact_size.y = DIFF_TOOLBAR_H;
-                toolbar_stat_pill(ui, &format!("+{}", number(*added as u64)), theme::GREEN, p, dark);
+            let row4_w = ui.available_width().max(1.0_f32);
+            let has_query = diff_view
+                .as_deref()
+                .is_some_and(|panel| !panel.query.is_empty());
+            let single_row = row4_w >= if has_query { 680.0_f32 } else { 580.0_f32 };
+            let render_left_controls = |ui: &mut Ui, panel: Option<&mut DiffPanelState>| {
+                toolbar_stat_pill(
+                    ui,
+                    &format!("+{}", number(*added as u64)),
+                    theme::GREEN,
+                    p,
+                    dark,
+                );
                 toolbar_stat_pill(
                     ui,
                     &format!("−{}", number(*removed as u64)),
@@ -2242,7 +2373,7 @@ fn show_comparison_content(
                     p,
                     dark,
                 );
-                if let Some(panel) = diff_view.as_deref_mut() {
+                if let Some(panel) = panel {
                     let mut compact = panel.view.is_compact();
                     if toolbar_segmented_pair(
                         ui,
@@ -2275,6 +2406,10 @@ fn show_comparison_content(
                     {
                         panel.view.toggle_wrap();
                     }
+                }
+            };
+            let render_right_controls = |ui: &mut Ui, panel: Option<&mut DiffPanelState>| {
+                if let Some(panel) = panel {
                     let find_id = ui.make_persistent_id((
                         "file-history-diff-find",
                         &previous.reference,
@@ -2292,7 +2427,7 @@ fn show_comparison_content(
                             .id(find_id)
                             .hint_text("Find in diff…")
                             .font(FontId::proportional(11.5_f32))
-                            .margin(egui::Margin::symmetric(8, 5))
+                            .margin(egui::Margin::symmetric(8, 4))
                             .vertical_align(egui::Align::Center)
                             .min_size(egui::vec2(132.0_f32, DIFF_TOOLBAR_H))
                             .desired_width(132.0_f32),
@@ -2361,7 +2496,44 @@ fn show_comparison_content(
                         ui.ctx().request_repaint();
                     }
                 }
-            });
+            };
+            if single_row {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(row4_w, DIFF_TOOLBAR_ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_height(DIFF_TOOLBAR_ROW_H);
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 0.0_f32);
+                        ui.spacing_mut().interact_size.y = DIFF_TOOLBAR_H;
+                        render_left_controls(ui, diff_view.as_deref_mut());
+                        render_right_controls(ui, diff_view.as_deref_mut());
+                    },
+                );
+            } else {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(row4_w, DIFF_TOOLBAR_ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_height(DIFF_TOOLBAR_ROW_H);
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 0.0_f32);
+                        ui.spacing_mut().interact_size.y = DIFF_TOOLBAR_H;
+                        render_left_controls(ui, diff_view.as_deref_mut());
+                    },
+                );
+                if diff_view.is_some() {
+                    ui.add_space(4.0_f32);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(row4_w, DIFF_TOOLBAR_ROW_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_height(DIFF_TOOLBAR_ROW_H);
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 0.0_f32);
+                            ui.spacing_mut().interact_size.y = DIFF_TOOLBAR_H;
+                            render_right_controls(ui, diff_view.as_deref_mut());
+                        },
+                    );
+                }
+            }
             ui.add_space(5.0_f32);
             if *shortened {
                 ui.label(
@@ -2385,8 +2557,20 @@ fn show_comparison_content(
                         panel.view.ui(ui);
                     },
                 );
-                if rows.len() > 8 {
-                    paint_diff_bottom_fade(ui.painter(), diff_resp.response.rect, p.canvas);
+                let vp = diff_resp.response.rect.shrink(1.0_f32);
+                let row_h = (ui
+                    .text_style_height(&egui::TextStyle::Monospace)
+                    .max(17.0_f32)
+                    + 4.0_f32)
+                    .round();
+                let hunk_headers = 1usize.saturating_add(rows.iter().filter(|l| l.gap).count());
+                let est_rows = if panel.view.is_split() {
+                    rows.len().div_ceil(2).saturating_add(hunk_headers)
+                } else {
+                    rows.len().saturating_add(hunk_headers)
+                };
+                if (est_rows as f32) * row_h > vp.height() + 2.0_f32 {
+                    paint_diff_bottom_fade(ui, vp, p.canvas);
                 }
             }
         }

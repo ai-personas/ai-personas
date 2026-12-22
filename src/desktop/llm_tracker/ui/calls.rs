@@ -1,6 +1,7 @@
 //! Tab 5: Calls & Quotas Ledger (exact UTC timestamps, account, persona & purpose).
 
 use super::{
+    compact_tokens,
     fmt::{
         badge, billing_color, fmt_call_raw_bytes, fmt_market_equiv_usd, fmt_tok_s,
         format_colab_accelerator_headline, format_colab_compact_badge, format_colab_memory_spec,
@@ -11,6 +12,7 @@ use super::{
 };
 use super::super::{
     hardware::{remote_hardware_tier_badge, RemoteAcceleratorKind},
+    pricing::BillingMode,
     store::{fmt_utc_datetime_sec, CostObservation, EnrichedCall, TrackerRollup},
     CallFilter, TrackerController,
 };
@@ -90,7 +92,7 @@ pub(super) fn show_calls_tab(
             &filter_tabs,
             Some(p.teal),
         );
-        let search_w = ui.available_width().clamp(200.0, 320.0);
+        let search_w = ui.available_width().clamp(200.0, 360.0);
         ui.allocate_ui_with_layout(
             vec2(search_w, ui.spacing().interact_size.y),
             Layout::left_to_right(Align::Center),
@@ -99,7 +101,7 @@ pub(super) fn show_calls_tab(
                 design::search_field(
                     ui,
                     &mut ctrl.call_search,
-                    "Search persona, model, purpose, error…",
+                    "Search persona, model, error…",
                     "llm-tracker-calls-search",
                 );
             },
@@ -271,6 +273,36 @@ pub(super) fn show_calls_tab(
                 ui.ctx().request_repaint();
             }
         });
+}
+
+fn fmt_nonzero_cache_usd(usd: f64) -> String {
+    let abs = usd.abs();
+    if abs < 0.0001 {
+        if usd < 0.0 {
+            "-<$0.0001".to_owned()
+        } else {
+            "<$0.0001".to_owned()
+        }
+    } else {
+        fmt_usd(usd)
+    }
+}
+
+fn fmt_est_cache_value_usd(usd: f64) -> String {
+    let abs = usd.abs();
+    if abs <= 1e-9 {
+        "$0".to_owned()
+    } else if abs < 0.0001 {
+        if usd < 0.0 {
+            "-<$0.0001".to_owned()
+        } else {
+            "<$0.0001".to_owned()
+        }
+    } else if usd < 0.0 {
+        format!("-~{}", fmt_usd(abs))
+    } else {
+        format!("~{}", fmt_usd(abs))
+    }
 }
 
 fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
@@ -578,20 +610,29 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
                 );
             }
             if c.tokens_reported {
+                let is_direct_usd = item.billing_mode == BillingMode::PayPerToken;
                 let cache_part = if c.cache_reported && c.input_tokens > 0 {
                     let cache_pct =
                         (c.cached_input_tokens as f64 / c.input_tokens as f64) * 100.0;
                     let write_note = if c.cache_write_tokens > 0 {
-                        format!(", {} write", fmt_int(c.cache_write_tokens))
+                        format!(", {} write", compact_tokens(c.cache_write_tokens))
                     } else {
                         String::new()
                     };
-                    format!(
-                        "{} cached [{:.0}%{write_note}, net {}]",
-                        fmt_int(c.cached_input_tokens),
-                        cache_pct,
-                        fmt_usd(item.net_cache_savings_usd)
-                    )
+                    if is_direct_usd && item.net_cache_savings_usd.abs() > 1e-9 {
+                        format!(
+                            "{} cached [{:.0}%{write_note}, est. cache {}]",
+                            fmt_int(c.cached_input_tokens),
+                            cache_pct,
+                            fmt_nonzero_cache_usd(item.net_cache_savings_usd),
+                        )
+                    } else {
+                        format!(
+                            "{} cached [{:.0}%{write_note}]",
+                            fmt_int(c.cached_input_tokens),
+                            cache_pct,
+                        )
+                    }
                 } else if c.cache_reported {
                     format!("{} cached [—]", fmt_int(c.cached_input_tokens))
                 } else {
@@ -610,16 +651,33 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
                     .size(11.0)
                     .color(p.muted),
                 );
-                if item.gross_cache_read_savings_usd > 1e-6
-                    || item.cache_write_surcharge_usd > 1e-6
-                {
+                let has_cache_econ = item.gross_cache_read_savings_usd > 1e-9
+                    || item.cache_write_surcharge_usd > 1e-9
+                    || item.net_cache_savings_usd.abs() > 1e-9;
+                if has_cache_econ {
                     tok_resp.on_hover_ui(|ui| {
-                        ui.label(format!(
-                            "Cache economics: gross read savings {} minus cache write surcharge {} = net {}",
-                            fmt_usd(item.gross_cache_read_savings_usd),
-                            fmt_usd(item.cache_write_surcharge_usd),
-                            fmt_usd(item.net_cache_savings_usd),
-                        ));
+                        if is_direct_usd {
+                            ui.label(format!(
+                                "Est. cache economics: gross read savings {} minus cache write surcharge {} = net {}",
+                                fmt_est_cache_value_usd(item.gross_cache_read_savings_usd),
+                                fmt_est_cache_value_usd(item.cache_write_surcharge_usd),
+                                fmt_est_cache_value_usd(item.net_cache_savings_usd),
+                            ));
+                        } else if item.cache_write_surcharge_usd > 1e-9 {
+                            ui.label(format!(
+                                "Est. API cache value: {} (read {} − write {})\nHypothetical commercial API benchmark — no direct USD charge on {}.",
+                                fmt_est_cache_value_usd(item.net_cache_savings_usd),
+                                fmt_est_cache_value_usd(item.gross_cache_read_savings_usd),
+                                fmt_est_cache_value_usd(item.cache_write_surcharge_usd),
+                                item.billing_mode.short_badge(),
+                            ));
+                        } else {
+                            ui.label(format!(
+                                "Est. API cache value: {}\nHypothetical commercial API benchmark — no direct USD charge on {}.",
+                                fmt_est_cache_value_usd(item.net_cache_savings_usd),
+                                item.billing_mode.short_badge(),
+                            ));
+                        }
                     });
                 }
             } else if !is_uncertain && is_abandoned && c.error_message.is_none() {

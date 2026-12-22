@@ -808,7 +808,11 @@ impl App {
                                                                 ));
                                                         }
                                                         let time_disp = if !time_part.is_empty() {
-                                                            format!("{time_part} UTC")
+                                                            if time_part.ends_with("UTC") {
+                                                                time_part.to_owned()
+                                                            } else {
+                                                                format!("{time_part} UTC")
+                                                            }
                                                         } else {
                                                             created_utc.to_owned()
                                                         };
@@ -832,24 +836,26 @@ impl App {
                                                 );
                                             if !text.is_empty() {
                                                 let humanized = humanize_life_text(&text);
-                                                let budget = ((ui.available_width() / 6.8_f32)
-                                                    * 1.9_f32)
-                                                    .clamp(96.0_f32, 220.0_f32)
-                                                    as usize;
-                                                let preview =
-                                                    word_boundary_excerpt(&humanized, budget);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&preview)
-                                                            .size(12.5_f32)
-                                                            .color(p.text),
+                                                if !humanized.trim().is_empty() {
+                                                    let budget = ((ui.available_width() / 6.8_f32)
+                                                        * 1.9_f32)
+                                                        .clamp(96.0_f32, 220.0_f32)
+                                                        as usize;
+                                                    let preview =
+                                                        word_boundary_excerpt(&humanized, budget);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&preview)
+                                                                .size(12.5_f32)
+                                                                .color(p.text),
+                                                        )
+                                                        .wrap(),
                                                     )
-                                                    .wrap(),
-                                                )
-                                                .on_hover_ui(|ui| {
-                                                    ui.set_max_width(440.0_f32);
-                                                    ui.label(document::excerpt(&text, 520));
-                                                });
+                                                    .on_hover_ui(|ui| {
+                                                        ui.set_max_width(440.0_f32);
+                                                        ui.label(document::excerpt(&text, 520));
+                                                    });
+                                                }
                                             }
                                             if let Some(effect) = stance_quote {
                                                 ui.add(
@@ -978,24 +984,35 @@ impl App {
         let overflows_bottom =
             scroll_out.state.offset.y + scroll_out.inner_rect.height() + 2.0_f32
                 < scroll_out.content_size.y;
-        if overflows_bottom {
-            let vp = scroll_out.inner_rect;
-            let fade_h = 16.0_f32.min(vp.height() * 0.25_f32);
+        let vp = scroll_out.inner_rect;
+        if overflows_bottom && vp.is_finite() && vp.is_positive() {
+            let fade_h = 30.0_f32.min(vp.height() * 0.25_f32);
             let fade_rect = egui::Rect::from_min_max(
                 egui::pos2(vp.left(), vp.bottom() - fade_h),
                 vp.max,
             );
-            let mut mesh = egui::Mesh::default();
-            let top_c = Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 0);
-            let bot_c =
-                Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 228);
-            mesh.colored_vertex(fade_rect.left_top(), top_c);
-            mesh.colored_vertex(fade_rect.right_top(), top_c);
-            mesh.colored_vertex(fade_rect.right_bottom(), bot_c);
-            mesh.colored_vertex(fade_rect.left_bottom(), bot_c);
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(0, 2, 3);
-            ui.painter().with_clip_rect(vp).add(mesh);
+            if fade_rect.is_finite() && fade_rect.is_positive() {
+                let ramp_h = 6.0_f32.min(fade_h * 0.35_f32);
+                let mid_y = (fade_rect.bottom() - ramp_h).max(fade_rect.top());
+                let mut mesh = egui::Mesh::default();
+                let top_c =
+                    Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 0);
+                let mid_c =
+                    Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 245);
+                let bot_c =
+                    Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 255);
+                mesh.colored_vertex(fade_rect.left_top(), top_c);
+                mesh.colored_vertex(fade_rect.right_top(), top_c);
+                mesh.colored_vertex(egui::pos2(fade_rect.right(), mid_y), mid_c);
+                mesh.colored_vertex(egui::pos2(fade_rect.left(), mid_y), mid_c);
+                mesh.colored_vertex(fade_rect.right_bottom(), bot_c);
+                mesh.colored_vertex(fade_rect.left_bottom(), bot_c);
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                mesh.add_triangle(3, 2, 4);
+                mesh.add_triangle(3, 4, 5);
+                ui.painter().with_clip_rect(vp).add(mesh);
+            }
         }
 
         self.life_filter = next_filter;
@@ -1274,22 +1291,81 @@ fn life_filter_rail(
 
 fn split_utc_date_time(utc: &str) -> (&str, &str) {
     let trimmed = utc.trim();
-    if let Some((date, rest)) = trimmed.split_once('T').or_else(|| trimmed.split_once(' ')) {
-        let hhmm = rest.strip_suffix('Z').unwrap_or(rest);
+    let split = if trimmed.as_bytes().get(10) == Some(&b'T') {
+        trimmed.split_once('T')
+    } else {
+        trimmed.split_once(' ')
+    };
+    if let Some((date, rest)) = split {
+        let rest = rest.trim();
+        let hhmm = rest
+            .strip_suffix(" UTC")
+            .or_else(|| rest.strip_suffix("UTC"))
+            .or_else(|| rest.strip_suffix('Z'))
+            .unwrap_or(rest)
+            .trim();
         let short_time = hhmm.get(..5).unwrap_or(hhmm);
-        if date.len() == 10 && date.as_bytes().get(4) == Some(&b'-') {
+        if date.len() == 10
+            && date.as_bytes().get(4) == Some(&b'-')
+            && date.as_bytes().get(7) == Some(&b'-')
+        {
             return (date, short_time);
         }
     }
-    ("", trimmed)
+    let clean = trimmed
+        .strip_suffix(" UTC")
+        .or_else(|| trimmed.strip_suffix('Z'))
+        .unwrap_or(trimmed)
+        .trim();
+    ("", clean)
+}
+
+fn strip_life_markdown(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, line) in raw.lines().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let mut l = line.trim_start();
+        let hashes = l.bytes().take_while(|&b| b == b'#').count();
+        if hashes > 0 && hashes <= 6 && l.as_bytes().get(hashes) == Some(&b' ') {
+            l = l[hashes + 1..].trim_start();
+        }
+        while let Some(rest) = l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")) {
+            l = rest.trim_start();
+        }
+        let bytes = l.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len()
+                && ((bytes[i] == b'*' && bytes[i + 1] == b'*')
+                    || (bytes[i] == b'_' && bytes[i + 1] == b'_'))
+            {
+                i += 2;
+                continue;
+            }
+            if let Some(ch) = l[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn humanize_life_text(raw: &str) -> String {
-    if !raw.contains("object:") && !raw.contains('/') {
-        return raw.to_owned();
+    let cleaned = strip_life_markdown(raw);
+    if !cleaned.contains("object:") && !cleaned.contains('/') {
+        return cleaned;
     }
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
+    let mut out = String::with_capacity(cleaned.len());
+    let mut rest = cleaned.as_str();
     while !rest.is_empty() {
         let ws_end = rest
             .find(|c: char| !c.is_whitespace())
@@ -1314,10 +1390,13 @@ fn humanize_life_text(raw: &str) -> String {
         out.push_str(lead);
         if let Some(hex) = core.strip_prefix("object:") {
             let hex_prefix_len = hex.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
-            if hex_prefix_len >= 16 {
-                out.push_str("object:");
+            if hex_prefix_len >= 8 {
+                let dup_artifact = out.len() >= 9
+                    && out.as_bytes()[out.len() - 9..].eq_ignore_ascii_case(b"artifact ");
+                if !dup_artifact {
+                    out.push_str("artifact ");
+                }
                 out.push_str(&hex[..8]);
-                out.push('…');
                 if hex_prefix_len < hex.len() {
                     out.push_str(&hex[hex_prefix_len..]);
                 }

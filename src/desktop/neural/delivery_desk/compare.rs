@@ -1262,7 +1262,6 @@ fn render_member_diff_panel(ui: &mut Ui, path: &str, state: &mut MemberDiffState
                 DiffView::from_aligned_lines(path.to_owned(), rows.iter().cloned())
                     .with_toolbar(false)
                     .with_single_file_header(false)
-                    .with_truncated(*shortened)
                     .with_id_salt(format!("zip-member-diff-{path}"))
             });
 
@@ -1352,6 +1351,16 @@ fn render_member_diff_panel(ui: &mut Ui, path: &str, state: &mut MemberDiffState
                             });
                     });
             } else {
+                if *shortened {
+                    ui.label(
+                        RichText::new(
+                            "Long lines are shortened here. Open the file to inspect complete lines.",
+                        )
+                        .small()
+                        .color(p.muted),
+                    );
+                    ui.add_space(2.0_f32);
+                }
                 let diff_h = 260.0_f32;
                 let avail_w = ui.available_width().max(200.0_f32);
                 ui.allocate_ui_with_layout(

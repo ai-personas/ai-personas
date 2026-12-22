@@ -245,6 +245,65 @@ fn set_latest_changes_collapsed(ctx: &egui::Context, collapsed: bool) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(LATEST_CHANGES_COLLAPSED_ID), collapsed));
 }
 
+/// Strip raw inline Markdown delimiters (`**`, `__`, `` ` ``) from single-line
+/// previews so ticker & relay snippets like `Issued **`EC1-SMT-five-board.zip`**`
+/// render cleanly as `Issued EC1-SMT-five-board.zip`.
+fn strip_inline_markdown_markers(s: &str) -> String {
+    if !s.contains(['*', '_', '`']) {
+        return s.to_owned();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < n {
+        let c = chars[i];
+        if c == '`' {
+            i += 1;
+            continue;
+        }
+        if c == '*' && i + 1 < n && chars[i + 1] == '*' {
+            if i + 2 < n && chars[i + 2] == '*' {
+                i += 3;
+            } else {
+                i += 2;
+            }
+            continue;
+        }
+        if c == '_' && i + 1 < n && chars[i + 1] == '_' {
+            let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
+            let next_alnum = i + 2 < n && chars[i + 2].is_alphanumeric();
+            if !prev_alnum || !next_alnum {
+                i += 2;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    if out.contains("  ") {
+        let mut collapsed = String::with_capacity(out.len());
+        let mut prev_space = false;
+        for ch in out.chars() {
+            if ch == ' ' {
+                if !prev_space {
+                    collapsed.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                collapsed.push(ch);
+                prev_space = false;
+            }
+        }
+        return collapsed.trim().to_owned();
+    }
+    out.trim().to_owned()
+}
+
+pub(super) fn sanitize_plain_single_line_preview(raw: &str) -> String {
+    strip_inline_markdown_markers(&sanitize_single_line_preview(raw))
+}
+
 /// Stationary 3-state Dock size segmented control rendered in invariant left-to-right
 /// order (`Ticker | Dock | Full`), highlighting ONLY the currently active mode.
 /// Note: callers lay out right-to-left (`Layout::right_to_left` or `Sides` right slot),
@@ -670,7 +729,7 @@ fn show_ticker_bar(
                     } else if let Some((chip_txt, _)) = format_tool_activity_chip(person, 240) {
                         strip_workspace_prefixes(&chip_txt, view.root)
                     } else if !person.doing.trim().is_empty() {
-                        sanitize_single_line_preview(&strip_workspace_prefixes(
+                        sanitize_plain_single_line_preview(&strip_workspace_prefixes(
                             person.doing.trim(),
                             view.root,
                         ))
@@ -753,7 +812,7 @@ fn show_ticker_bar(
                         ui.painter()
                             .circle_filled(dot_r.center(), 2.8_f32, p.ink_on(from_hue, bg));
                         let route_txt = format!("{from_lbl} → {to_lbl}");
-                        let clean_snip = sanitize_single_line_preview(
+                        let clean_snip = sanitize_plain_single_line_preview(
                             &strip_workspace_prefixes(&hh.snippet, view.root),
                         );
                         let ts_prefix = if hh.created > 0 {
@@ -786,7 +845,7 @@ fn show_ticker_bar(
                             .on_hover_ui(|ui| {
                                 ui.label(format!(
                                     "{route_txt} ({})\n{}\nClick to inspect in Flow & Outputs",
-                                    hh.kind_badge, hh.snippet
+                                    hh.kind_badge, clean_snip
                                 ));
                             });
                         if r1.clicked() || r2.clicked() {
@@ -847,7 +906,7 @@ fn show_ticker_bar(
                         );
                         presp.on_hover_cursor(CursorIcon::PointingHand).clicked()
                     };
-                    let headline = sanitize_single_line_preview(&strip_workspace_prefixes(
+                    let headline = sanitize_plain_single_line_preview(&strip_workspace_prefixes(
                         &revision_headline_text(rev, delta.as_deref()),
                         view.root,
                     ));
@@ -1882,7 +1941,7 @@ fn paint_shared_pause_pill(
     p: theme::Palette,
     dark: bool,
 ) {
-    let cleaned = sanitize_single_line_preview(&strip_workspace_prefixes(reason, root));
+    let cleaned = sanitize_plain_single_line_preview(&strip_workspace_prefixes(reason, root));
     let pill_txt = match ts {
         Some(t) => format!("Paused · {} · {}", clip(&cleaned, 44), clock(t)),
         None => format!("Paused · {}", clip(&cleaned, 48)),
@@ -2630,7 +2689,7 @@ fn show_mode_live_and_changes(
         } else {
             let card_count = visible.len().max(live_n);
             let left_frac = if card_count >= 4 {
-                0.76_f32
+                0.79_f32
             } else if card_count == 3 {
                 if live_n >= 3 {
                     0.70_f32
@@ -2650,17 +2709,13 @@ fn show_mode_live_and_changes(
                 256.0_f32
             };
             let target_cols = card_count.clamp(1, 4);
-            let per_card_target = if target_cols >= 4 { 184.0_f32 } else { 204.0_f32 };
+            let per_card_target = if target_cols >= 4 { 198.0_f32 } else { 204.0_f32 };
             let cards_min_left = (target_cols as f32) * per_card_target
                 + (target_cols.saturating_sub(1) as f32) * 8.0_f32
                 + 4.0_f32;
             let max_left = (usable_split_w - right_min).max(320.0_f32);
             let base_left = usable_split_w * left_frac;
-            let desired_left = if cards_min_left <= max_left {
-                base_left.max(cards_min_left)
-            } else {
-                base_left
-            };
+            let desired_left = base_left.max(cards_min_left);
             let lw = desired_left.floor().clamp(320.0_f32, max_left);
             let rw = (usable_split_w - lw).max(180.0_f32);
             (lw, rw)

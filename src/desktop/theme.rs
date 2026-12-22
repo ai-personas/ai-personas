@@ -427,11 +427,11 @@ impl Palette {
         let mut p = if dark {
             Self {
                 dark: true,
-                canvas: Color32::from_rgb(18, 19, 25),
-                panel: Color32::from_rgb(26, 28, 36),
-                header: Color32::from_rgb(34, 37, 48),
+                canvas: Color32::from_rgb(20, 19, 23),
+                panel: Color32::from_rgb(28, 28, 33),
+                header: Color32::from_rgb(36, 36, 43),
                 field: Color32::from_rgb(15, 16, 22),
-                border: Color32::from_rgb(54, 60, 78),
+                border: Color32::from_rgb(58, 59, 70),
                 text: Color32::from_rgb(243, 238, 228),
                 muted: Color32::from_rgb(178, 180, 192),
                 hover: Color32::from_rgb(42, 46, 60),
@@ -458,7 +458,7 @@ impl Palette {
                 panel: Color32::from_rgb(252, 250, 245),
                 header: Color32::from_rgb(234, 227, 214),
                 field: Color32::from_rgb(246, 242, 234),
-                border: Color32::from_rgb(198, 189, 172),
+                border: Color32::from_rgb(154, 144, 128),
                 text: Color32::from_rgb(33, 30, 26),
                 muted: Color32::from_rgb(82, 77, 68),
                 hover: Color32::from_rgb(224, 216, 202),
@@ -1186,7 +1186,8 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
         },
     };
     v.disabled_alpha = 0.62_f32;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    v.widgets.noninteractive.bg_stroke =
+        Stroke::new(1.0_f32, if dark { p.border } else { p.hairline });
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
     v.widgets.noninteractive.bg_fill = p.panel;
     v.widgets.noninteractive.weak_bg_fill = p.header;

@@ -1,7 +1,6 @@
 use super::super::*;
 use super::{
-    disposition_color, paint_identity_triptych, scroll_or_inline, ADOPTION_ANTIQUE_BRASS,
-    ROLLBACK_CORAL_CRIMSON,
+    disposition_color, paint_identity_triptych, ADOPTION_ANTIQUE_BRASS, ROLLBACK_CORAL_CRIMSON,
 };
 
 #[derive(Clone)]
@@ -597,6 +596,88 @@ fn paint_causal_evolution_arc(
     clicked_tab
 }
 
+fn scroll_or_inline_with_fade<R>(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    split: bool,
+    max_height: Option<f32>,
+    p: theme::Palette,
+    draw: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    if split {
+        let width = ui.available_width();
+        let mut area = egui::ScrollArea::vertical().id_salt(id);
+        if let Some(h) = max_height {
+            area = area.max_height(h);
+        }
+        let scroll_out = area.show(ui, |ui| {
+            ui.set_max_width(width.min(ui.available_width()));
+            let inner = egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 0,
+                    right: 10,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, draw)
+                .inner;
+            ui.add_space(24.0_f32);
+            inner
+        });
+        let vp = scroll_out.inner_rect;
+        let clip = ui.clip_rect().intersect(vp);
+        let overflows_bottom =
+            scroll_out.state.offset.y + clip.height() + 2.0_f32 < scroll_out.content_size.y;
+        if overflows_bottom
+            && vp.is_finite()
+            && vp.is_positive()
+            && clip.is_finite()
+            && clip.is_positive()
+        {
+            let fade_h = 36.0_f32.min(clip.height() * 0.35_f32);
+            if fade_h.is_finite() && fade_h > 1.0_f32 {
+                let y0 = clip.bottom() - fade_h;
+                let y1 = clip.bottom() - fade_h * 0.45_f32;
+                let y2 = (clip.bottom() - 5.0_f32.min(fade_h * 0.25_f32)).max(y1);
+                let y3 = clip.bottom();
+                let mut mesh = egui::Mesh::default();
+                let c0 =
+                    Color32::from_rgba_unmultiplied(p.canvas.r(), p.canvas.g(), p.canvas.b(), 0);
+                let c1 = Color32::from_rgba_unmultiplied(
+                    p.canvas.r(),
+                    p.canvas.g(),
+                    p.canvas.b(),
+                    185,
+                );
+                let c2 = Color32::from_rgba_unmultiplied(
+                    p.canvas.r(),
+                    p.canvas.g(),
+                    p.canvas.b(),
+                    255,
+                );
+                mesh.colored_vertex(egui::pos2(clip.left(), y0), c0);
+                mesh.colored_vertex(egui::pos2(clip.right(), y0), c0);
+                mesh.colored_vertex(egui::pos2(clip.right(), y1), c1);
+                mesh.colored_vertex(egui::pos2(clip.left(), y1), c1);
+                mesh.colored_vertex(egui::pos2(clip.right(), y2), c2);
+                mesh.colored_vertex(egui::pos2(clip.left(), y2), c2);
+                mesh.colored_vertex(egui::pos2(clip.right(), y3), c2);
+                mesh.colored_vertex(egui::pos2(clip.left(), y3), c2);
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                mesh.add_triangle(3, 2, 4);
+                mesh.add_triangle(3, 4, 5);
+                mesh.add_triangle(5, 4, 6);
+                mesh.add_triangle(5, 6, 7);
+                ui.painter().with_clip_rect(clip).add(mesh);
+            }
+        }
+        scroll_out.inner
+    } else {
+        ui.push_id(id, draw).inner
+    }
+}
+
 impl App {
     pub(in crate::desktop::neural) fn six_rung_proof_summary(
         &self,
@@ -1184,11 +1265,13 @@ impl App {
                 let mut jump_tab: Option<usize> = None;
                 let mut open_gen_ref: Option<String> = None;
                 let scroll_id = egui::Id::new(("mind-evolution-overview", &self.persona));
-                scroll_or_inline(
+                let max_h = ui.available_height().max(120.0_f32);
+                scroll_or_inline_with_fade(
                     ui,
                     scroll_id,
                     split,
-                    Some((avail_h - 102.0_f32).max(200.0_f32)),
+                    Some(max_h),
+                    p,
                     |ui| {
                         // 1. Active Development Question Highlight
                         let questions: Vec<Value> = self
@@ -1494,7 +1577,8 @@ impl App {
             self.development_scope = scope;
             self.development_anchor.clear();
         }
-        let width = ui.available_width();
+        let p = theme::palette(ui);
+        let max_h = ui.available_height().max(120.0_f32);
         let scroll_id = egui::Id::new((
             "character-development",
             &self.persona,
@@ -1503,20 +1587,25 @@ impl App {
             self.development_filter,
             self.development_all_work,
         ));
-        scroll_or_inline(ui, scroll_id, split, None, |ui| {
-            ui.set_max_width(width.min(ui.available_width()));
+        scroll_or_inline_with_fade(ui, scroll_id, split, Some(max_h), p, |ui| {
             self.character_development_contents(ui);
         });
     }
 
     fn character_development_contents(&mut self, ui: &mut Ui) {
         let p = theme::palette(ui);
-        let questions: Vec<_> = self
+        let mut questions: Vec<_> = self
             .records("development")
             .iter()
             .filter(|q| q["body"]["owner"] == self.persona)
             .cloned()
             .collect();
+        // Keep rollback-bearing questions first so Rollback Cords and follow-ups sit above the fold.
+        questions.sort_by_key(|q| {
+            !q["body"]["rollbacks"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        });
         section(ui, "Development questions", &format!("{}", questions.len()));
         if questions.is_empty() {
             card(ui).show(ui, |ui| {
@@ -1573,10 +1662,15 @@ impl App {
                         }
                     });
                     ui.add_space(4.0_f32);
-                    let heading = document::excerpt(
-                        text,
-                        if ui.available_width() < 510.0_f32 { 54 } else { 88 },
-                    );
+                    let heading = if has_rollbacks {
+                        text.trim().to_owned()
+                    } else {
+                        document::excerpt(
+                            text,
+                            if ui.available_width() < 510.0_f32 { 54 } else { 88 },
+                        )
+                    };
+                    let heading_matches_body = heading.trim() == text.trim();
                     // CollapsingHeader's default single-line text otherwise widens the entire scroll area.
                     let wrap = (ui.available_width()
                         - ui.spacing().indent
@@ -1595,7 +1689,9 @@ impl App {
                         .id_salt("question")
                         .default_open(has_rollbacks)
                         .show(ui, |ui| {
-                            document::message_markdown(ui, text);
+                            if !heading_matches_body {
+                                document::message_markdown(ui, text);
+                            }
                             if let Some(status) = &disposition {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.small("Recorded disposition");

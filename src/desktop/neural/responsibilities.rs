@@ -167,6 +167,7 @@ fn parse_control_hold(ctrl: Value) -> Option<MemberControl> {
 
 struct PreparedBoard {
     member_labels: HashMap<String, String>,
+    asset_names: HashMap<String, String>,
     member_controls: BTreeMap<String, MemberControl>,
     member_dispositions: HashMap<String, MemberDisposition>,
     cohort_colors: BTreeMap<String, Color32>,
@@ -284,6 +285,37 @@ fn asset_stem(reference: &str) -> &str {
         .map_or(reference, |(stem, _)| stem)
 }
 
+fn asset_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(path)
+}
+
+fn resolve_asset_name<'a>(
+    asset_names: &'a HashMap<String, String>,
+    item: &str,
+) -> Option<&'a str> {
+    if let Some(name) = asset_names.get(item) {
+        return Some(name.as_str());
+    }
+    let stem = asset_stem(item);
+    if let Some(name) = asset_names.get(stem) {
+        return Some(name.as_str());
+    }
+    if let Some(bare) = item.strip_prefix("asset:") {
+        if let Some(name) = asset_names.get(bare) {
+            return Some(name.as_str());
+        }
+    }
+    if let Some(bare_stem) = stem.strip_prefix("asset:") {
+        if let Some(name) = asset_names.get(bare_stem) {
+            return Some(name.as_str());
+        }
+    }
+    None
+}
+
 fn build_linked_deliveries(
     report: &Value,
     deliveries: &[store::Record],
@@ -386,6 +418,7 @@ fn prepare_board(
     cohort_colors: BTreeMap<String, Color32>,
     undisturbed_neighbors: Vec<(String, String)>,
     all_deliveries_accepted: bool,
+    asset_names: HashMap<String, String>,
 ) -> PreparedBoard {
     let members = items(report, "members");
     let mut member_labels: HashMap<String, String> = HashMap::with_capacity(members.len());
@@ -657,6 +690,10 @@ fn prepare_board(
             let tip = artifacts
                 .iter()
                 .filter_map(Value::as_str)
+                .map(|item| match resolve_asset_name(&asset_names, item) {
+                    Some(name) => format!("{name} ({item})"),
+                    None => item.to_owned(),
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             (!tip.is_empty()).then_some(tip)
@@ -935,6 +972,7 @@ fn prepare_board(
 
     PreparedBoard {
         member_labels,
+        asset_names,
         member_controls,
         member_dispositions,
         cohort_colors,
@@ -1432,6 +1470,50 @@ impl Board {
                     let sigils = load_persona_sigils(&db, &work, &personas);
                     let deliveries = store::in_work(&db, "delivery", &work).unwrap_or_default();
                     let linked = build_linked_deliveries(&report, &deliveries);
+                    let mut asset_names: HashMap<String, String> = HashMap::new();
+                    for rec in store::in_work(&db, "asset", &work).unwrap_or_default() {
+                        let Some(path) = rec.body["path"].as_str().filter(|p| !p.is_empty()) else {
+                            continue;
+                        };
+                        let name = asset_basename(path).to_owned();
+                        let full = rec.reference.handle();
+                        let prefixed_stem = format!("asset:{}", rec.reference.id);
+                        asset_names.insert(full, name.clone());
+                        asset_names.entry(prefixed_stem).or_insert_with(|| name.clone());
+                        asset_names.entry(rec.reference.id).or_insert(name);
+                    }
+                    for outcome in items(&report, "outcomes") {
+                        for item in items(&outcome["body"], "artifacts")
+                            .iter()
+                            .chain(items(&outcome["body"], "evidence").iter())
+                            .filter_map(Value::as_str)
+                        {
+                            if !item.starts_with("asset:")
+                                || resolve_asset_name(&asset_names, item).is_some()
+                            {
+                                continue;
+                            }
+                            let stem = asset_stem(item);
+                            let bare_stem = stem.strip_prefix("asset:").unwrap_or(stem);
+                            if bare_stem.is_empty() {
+                                continue;
+                            }
+                            if let Ok(path) = db.query_row(
+                                "SELECT path FROM asset_index WHERE id=?1",
+                                [bare_stem],
+                                |r| r.get::<_, String>(0),
+                            ) {
+                                if !path.is_empty() {
+                                    let name = asset_basename(&path).to_owned();
+                                    asset_names.insert(item.to_owned(), name.clone());
+                                    asset_names
+                                        .entry(format!("asset:{bare_stem}"))
+                                        .or_insert_with(|| name.clone());
+                                    asset_names.entry(bare_stem.to_owned()).or_insert(name);
+                                }
+                            }
+                        }
+                    }
                     let global_hold = controls::current(&db, "global")
                         .ok()
                         .flatten()
@@ -1516,6 +1598,7 @@ impl Board {
                         cohort_colors,
                         undisturbed_neighbors,
                         all_deliveries_accepted,
+                        asset_names,
                     );
                     Ok((
                         report,
@@ -1642,8 +1725,9 @@ impl Board {
             );
             ui.add_space(8.0_f32);
         }
-        egui::ScrollArea::vertical()
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt(("responsibility-board", work))
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::new()
@@ -1651,7 +1735,7 @@ impl Board {
                         left: 0,
                         right: 0,
                         top: 0,
-                        bottom: 14,
+                        bottom: 12,
                     })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1735,7 +1819,7 @@ impl Board {
                 if ui.available_width() >= sides_min_w {
                     egui::Sides::new()
                         .shrink_left()
-                        .height(28.0_f32)
+                        .height(26.0_f32)
                         .spacing(8.0_f32)
                         .show(
                             ui,
@@ -1787,7 +1871,7 @@ impl Board {
                     || !members.is_empty()
                     || !prepared.undisturbed_neighbors.is_empty();
                 if has_secondary_meta {
-                    ui.add_space(3.0_f32);
+                    ui.add_space(2.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
                         let mut needs_sep = false;
@@ -1986,9 +2070,9 @@ impl Board {
                         }
                     });
                 }
-                ui.add_space(4.0_f32);
+                ui.add_space(2.0_f32);
                 design::divider_h(ui);
-                ui.add_space(5.0_f32);
+                ui.add_space(3.0_f32);
 
                 if let Some(a) = terms::show(
                     ui,
@@ -2006,7 +2090,7 @@ impl Board {
                 ) {
                     action = Some(a);
                 }
-                ui.add_space(5.0_f32);
+                ui.add_space(3.0_f32);
                 if report["kind"] != "social" {
                     let saving = self
                         .saving_role
@@ -2040,8 +2124,8 @@ impl Board {
                         .inner_margin(egui::Margin {
                             left: 10,
                             right: 10,
-                            top: 10,
-                            bottom: 10,
+                            top: 8,
+                            bottom: 8,
                         })
                         .show(ui, |ui| {
                             let inner_w = ui.available_width().max(1.0_f32);
@@ -2061,7 +2145,7 @@ impl Board {
                                     false,
                                 );
                             });
-                            ui.add_space(6.0_f32);
+                            ui.add_space(4.0_f32);
                             for &outcome_idx in &lanes[n] {
                                 let prep = &prepared.outcomes[outcome_idx];
                                 let outcome = &raw_outcomes[prep.report_index];
@@ -2079,7 +2163,7 @@ impl Board {
                                 ) {
                                     action = Some(a);
                                 }
-                                ui.add_space(6.0_f32);
+                                ui.add_space(4.0_f32);
                             }
                         });
                     design::specimen_card_chrome(
@@ -2655,9 +2739,28 @@ impl Board {
                         dark,
                     );
                 }
-                ui.add_space(14.0_f32);
+                ui.add_space(10.0_f32);
                     });
             });
+        let max_offset =
+            (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0_f32);
+        if max_offset > 4.0_f32 && scroll_out.state.offset.y < max_offset - 4.0_f32 {
+            let vp = scroll_out.inner_rect;
+            let p = theme::palette(ui);
+            let fade_h = 16.0_f32.min(vp.height() * 0.25_f32);
+            let fade_rect = egui::Rect::from_min_max(
+                egui::pos2(vp.left(), vp.bottom() - fade_h),
+                vp.max,
+            );
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(fade_rect.left_top(), Color32::TRANSPARENT);
+            mesh.colored_vertex(fade_rect.right_top(), Color32::TRANSPARENT);
+            mesh.colored_vertex(fade_rect.right_bottom(), p.canvas);
+            mesh.colored_vertex(fade_rect.left_bottom(), p.canvas);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            ui.painter().with_clip_rect(vp).add(mesh);
+        }
         if refresh {
             self.refresh(ui.ctx(), root, work, cursor);
         }
@@ -2801,8 +2904,8 @@ fn outcome_card(
         .inner_margin(egui::Margin {
             left: 14,
             right: 11,
-            top: 10,
-            bottom: 10,
+            top: 8,
+            bottom: 8,
         })
         .shadow(widgets::folio_shadow(dark))
         .show(ui, |ui| {
@@ -2810,7 +2913,7 @@ fn outcome_card(
             ui.set_width(card_width);
             ui.set_max_width(card_width);
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.spacing_mut().item_spacing.y = 5.0_f32;
+                ui.spacing_mut().item_spacing.y = 3.5_f32;
 
                 // Top row: painted 26px Semantic Status Emblem + wrapped headline
                 ui.horizontal_top(|ui| {
@@ -3242,7 +3345,7 @@ fn outcome_card(
                             scoped_markdown(ui, description, 13.5_f32);
                         }
                         if !remaining.is_empty() {
-                            ui.add_space(4.0_f32);
+                            ui.add_space(2.5_f32);
                             eyebrow(ui, "Remaining duties");
                             for duty in remaining.iter().filter_map(Value::as_str) {
                                 ui.horizontal_top(|ui| {
@@ -3256,13 +3359,17 @@ fn outcome_card(
                             }
                         }
                         if !artifacts.is_empty() {
-                            ui.add_space(4.0_f32);
+                            ui.add_space(2.5_f32);
                             eyebrow(ui, "Artifacts");
                             ui.horizontal_wrapped(|ui| {
                                 for item in artifacts.iter().filter_map(Value::as_str) {
-                                    let short = item.strip_prefix("asset:").unwrap_or(item);
+                                    let display = resolve_asset_name(&board.asset_names, item)
+                                        .unwrap_or_else(|| {
+                                            item.strip_prefix("asset:").unwrap_or(item)
+                                        });
                                     if ui
-                                        .small_button(format!("{} ↗", excerpt(short, 24)))
+                                        .small_button(format!("{} ↗", excerpt(display, 34)))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text(item)
                                         .clicked()
                                     {
@@ -3272,7 +3379,7 @@ fn outcome_card(
                             });
                         }
                         if !linked_deliveries.is_empty() {
-                            ui.add_space(4.0_f32);
+                            ui.add_space(2.5_f32);
                             eyebrow(ui, "Linked deliveries");
                             ui.horizontal_wrapped(|ui| {
                                 for deliv in linked_deliveries {
@@ -3292,7 +3399,7 @@ fn outcome_card(
                             });
                         }
                         if !dependencies.is_empty() {
-                            ui.add_space(4.0_f32);
+                            ui.add_space(2.5_f32);
                             eyebrow(ui, "Dependencies");
                             for dep in dependencies.iter().filter_map(Value::as_str) {
                                 ui.horizontal_top(|ui| {
@@ -3306,14 +3413,14 @@ fn outcome_card(
                             }
                         }
                         if !assumptions.is_empty() {
-                            ui.add_space(4.0_f32);
+                            ui.add_space(2.5_f32);
                             let amb_fill = palette.wash(palette.amber);
                             let amb_ink = palette.ink_on(palette.amber, amb_fill);
                             egui::Frame::new()
                                 .fill(amb_fill)
                                 .stroke(Stroke::new(0.85_f32, palette.border_for(palette.amber)))
                                 .corner_radius(6)
-                                .inner_margin(egui::Margin::symmetric(9, 6))
+                                .inner_margin(egui::Margin::symmetric(9, 5))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.label(
@@ -3337,12 +3444,15 @@ fn outcome_card(
                                 });
                         }
                         if !evidence.is_empty() {
-                            ui.add_space(4.0_f32);
+                            ui.add_space(2.5_f32);
                             eyebrow(ui, "Evidence");
                             ui.horizontal_wrapped(|ui| {
                                 for ev in evidence.iter().filter_map(Value::as_str).take(6) {
+                                    let display =
+                                        resolve_asset_name(&board.asset_names, ev).unwrap_or(ev);
                                     if ui
-                                        .small_button(format!("{} ↗", excerpt(ev, 24)))
+                                        .small_button(format!("{} ↗", excerpt(display, 34)))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text(ev)
                                         .clicked()
                                     {

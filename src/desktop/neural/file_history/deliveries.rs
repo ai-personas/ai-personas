@@ -250,7 +250,7 @@ impl App {
                                     );
                                 }
                                 let owner_col = if self.is_persona(owner) {
-                                    p.ink_on(persona_color(owner), p.field)
+                                    p.ink_on(self.color(owner), p.field)
                                 } else {
                                     p.muted
                                 };
