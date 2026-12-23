@@ -1000,6 +1000,70 @@ impl FabricRegistry {
         Ok(())
     }
 
+    pub fn upsert_discovered_pool(&self, pool: &EnrolledPool) -> Result<(), String> {
+        self.db
+            .execute(
+                "INSERT INTO enrolled_pools(
+                    pool_id, vendor, surface, role, label, account_hint, endpoint,
+                    default_model, plan_slug, monthly_list_usd, included_units, enabled, updated_unix
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                 ON CONFLICT(pool_id) DO UPDATE SET
+                    vendor=excluded.vendor,
+                    surface=excluded.surface,
+                    role=excluded.role,
+                    label=excluded.label,
+                    account_hint=excluded.account_hint,
+                    endpoint=excluded.endpoint,
+                    default_model=excluded.default_model,
+                    plan_slug=excluded.plan_slug,
+                    monthly_list_usd=excluded.monthly_list_usd,
+                    included_units=excluded.included_units,
+                    updated_unix=excluded.updated_unix",
+                params![
+                    pool.pool_id.as_str(),
+                    pool.vendor,
+                    pool.surface,
+                    pool.role.as_str(),
+                    pool.label,
+                    pool.account_hint,
+                    pool.endpoint,
+                    pool.default_model,
+                    pool.plan_slug,
+                    pool.monthly_list_usd,
+                    pool.included_units,
+                    if pool.enabled { 1i64 } else { 0i64 },
+                    pool.updated_unix as i64,
+                ],
+            )
+            .map_err(|e| format!("upsert_discovered_pool failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn set_surface_enabled(&self, surface: &str, enabled: bool) -> Result<usize, String> {
+        let updated = self
+            .db
+            .execute(
+                "UPDATE enrolled_pools SET enabled=?2, updated_unix=?3 WHERE surface=?1",
+                params![surface, if enabled { 1i64 } else { 0i64 }, now_unix_secs() as i64],
+            )
+            .map_err(|e| format!("set_surface_enabled failed: {e}"))?;
+        Ok(updated)
+    }
+
+    /// Returns `true` only when one or more pools exist for `surface` and every one of them
+    /// has been explicitly unselected (`enabled = 0`).
+    pub fn is_surface_explicitly_disabled(&self, surface: &str) -> bool {
+        let Ok((total, active)) = self.db.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN enabled != 0 THEN 1 ELSE 0 END), 0)
+             FROM enrolled_pools WHERE surface=?1",
+            params![surface],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        ) else {
+            return false;
+        };
+        total > 0 && active == 0
+    }
+
     pub fn list_pools(&self) -> Result<Vec<EnrolledPool>, String> {
         let mut stmt = self
             .db
@@ -1891,7 +1955,7 @@ fn enroll_discovered_pool(
         enabled: true,
         updated_unix: now_unix,
     };
-    if let Err(err) = registry.upsert_pool(&pool) {
+    if let Err(err) = registry.upsert_discovered_pool(&pool) {
         warnings.push(format!("failed to enroll {}: {err}", pool_id));
     }
     let window = QuotaWindow {
@@ -2156,7 +2220,7 @@ pub fn discover_and_enroll_logged_in_subscriptions(
                 enabled: true,
                 updated_unix: now_unix,
             };
-            let _ = registry.upsert_pool(&pool);
+            let _ = registry.upsert_discovered_pool(&pool);
             report.subscriptions.push(DiscoveredSubscription {
                 pool_id,
                 surface: PoolSurfaceKind::ColabCu,

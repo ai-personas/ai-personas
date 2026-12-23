@@ -6345,12 +6345,21 @@ impl Builder {
                 .or_else(|| mine.iter().filter_map(|p| p["turn"].as_u64()).max())
                 .unwrap_or(0)
         };
+        let workcell_progress = (call.is_none() && effect.is_none())
+            .then(|| streams.get(&format!("workcell:{id}")))
+            .flatten();
+        let workcell_meta: Option<(String, String)> = workcell_progress
+            .and_then(|wp| wp.invocation_tag())
+            .and_then(|tag| tag.strip_prefix("workcell:"))
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(tid, surf)| (tid.to_owned(), surf.to_owned()));
         let call_id = call
             .map(|c| s(c, "id"))
             .or_else(|| effect.map(|e| s(e, "id")))
             .or_else(|| uncertain_call.map(|c| s(c, "id")))
             .filter(|cid| !cid.is_empty())
-            .map(str::to_owned);
+            .map(str::to_owned)
+            .or_else(|| workcell_meta.as_ref().map(|(tid, _)| tid.clone()));
         let call_stage = if let Some(c) = call {
             let stage = s(c, "stage");
             if s(c, "state").starts_with("probe_") || stage == "assessment" {
@@ -6364,6 +6373,8 @@ impl Builder {
             }
         } else if effect.is_some() {
             "tool".to_owned()
+        } else if workcell_progress.is_some() {
+            "workcell".to_owned()
         } else if uncertain_call.is_some() {
             "uncertain".to_owned()
         } else if worker_work.is_some() {
@@ -6371,7 +6382,9 @@ impl Builder {
         } else {
             String::new()
         };
-        let progress = call.and_then(|c| streams.get(s(c, "id")));
+        let progress = call
+            .and_then(|c| streams.get(s(c, "id")))
+            .or(workcell_progress);
         let stream_bytes = progress.map_or(0, |p| p.stream_bytes);
         let stream_observed_at = progress.map(|p| p.observed_at).filter(|&ts| ts > 0);
         let call_started_at = if let Some(c) = call {
@@ -6391,6 +6404,8 @@ impl Builder {
                 .or_else(|| e["accepted_at"].as_i64().filter(|&ts| ts > 0))
                 .or_else(|| e["created"].as_i64().filter(|&ts| ts > 0))
                 .or_else(|| e["updated"].as_i64().filter(|&ts| ts > 0))
+        } else if let Some(wp) = workcell_progress {
+            (wp.observed_at > 0).then_some(wp.observed_at)
         } else {
             None
         };
@@ -6669,6 +6684,54 @@ impl Builder {
                     doing,
                 )
             }
+        } else if let Some(wp) = workcell_progress {
+            let surface_raw = workcell_meta
+                .as_ref()
+                .map(|(_, s)| s.as_str())
+                .unwrap_or("workcell");
+            let surface_label = match surface_raw {
+                "gemini_web_tasks" => "Gemini Browser Task",
+                "gemini_web_chat" => "Gemini Browser Chat",
+                "antigravity" => "ACP · Antigravity",
+                "codex" => "ACP · Codex",
+                "claude" => "ACP · Claude",
+                "opencode" => "ACP · OpenCode",
+                other => other,
+            };
+            tool = Some("workcell.dispatch".to_owned());
+            tool_target = Some(surface_label.to_owned());
+            live_kind = wp.live_kind.or(Some(LivePreviewKind::Decision));
+            if let Some(raw_r) = wp
+                .live_reasoning
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                live_reasoning = Some(raw_r.to_owned());
+            }
+            if let Some(raw_p) = wp
+                .live_preview
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                live_draft = Some(raw_p.to_owned());
+                let snippet = tail(raw_p, 220);
+                if !snippet.is_empty() {
+                    draft = Some(snippet);
+                }
+            } else if let Some(ref r) = live_reasoning {
+                live_draft = Some(r.clone());
+                let snippet = tail(r, 220);
+                if !snippet.is_empty() {
+                    draft = Some(snippet);
+                }
+            }
+            active_phase_detail = Some(surface_label.to_owned());
+            let doing = draft
+                .clone()
+                .unwrap_or_else(|| format!("Streaming via {surface_label}…"));
+            (NowState::Acting, doing)
         } else if let Some(uc) = uncertain_call {
             let stage = s(uc, "stage");
             let detail = match stage {

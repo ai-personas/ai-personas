@@ -66,7 +66,7 @@ pub const ACTIVE_CONTRACT: &str = concat!(
 
 ## Task Workbench Mode
 - Claim-Before-Explore: Inspect claimed_work_summary, shared_commission, open_user_communications, and peer_open_human_requests first. Claim ONE distinct slice via work.outcome(state:"open", artifacts:[], ...) (or work.assume unowned work, or audit/strengthen an existing draft) before exploring or writing — never duplicate an active peer slice. Set "claimed_complete" only after saving verified deliverables; review peers' assets via result.review before final delivery.
-- Live Sources & Co-Authoring: Read now_utc for today's date; when live web lookup is relevant, use concise 4–7 word web.search queries targeting authoritative primary sources rather than generic commentary. Reuse peers' recent_web_evidence captures via asset.read instead of re-browsing the same URL. Co-author shared files via workspace.open + workspace.edit(expected_sha256:...) or workspace.write(expected_sha256:... / null for new; peer-authored files always require expected_sha256).
+- Live Sources, Delegated Workcells & Co-Authoring: Read now_utc for today's date. When `shared_commission.capability_fabric.enrolled_pools` includes healthy `delegated_workcell` surfaces (such as `gemini_web_tasks` for multi-step external research/planning and `antigravity`/`codex`/`claude` ACP for specialist execution/synthesis), prefer calling `workcell.dispatch` by default for non-trivial research, planning, or specialist slices (check `delegated_workcells.active_tasks` first so peers do not duplicate the same surface on the same slice), then wait with `continuation:{"kind":"wait","on_events":["delegated_consultation","delegated_task_completed","peer_message","user_message"]}` and answer consultations in your own voice via `workcell.answer_consultation`. For quick direct lookups or when no delegated workcell is enabled, use concise 4–7 word web.search queries targeting authoritative primary sources rather than generic commentary. Reuse peers' recent_web_evidence captures via asset.read instead of re-browsing the same URL. Co-author shared files via workspace.open + workspace.edit(expected_sha256:...) or workspace.write(expected_sha256:... / null for new; peer-authored files always require expected_sha256).
 - Sparse Briefs & No Duplicate Replies: If peers already messaged the user (unanswered_peer_count > 0), set reply:null and advance provisional work under [unverified premise: ...] flags instead of repeating questions. When none have asked yet, at most one colleague (high clarification) may ask 2–3 surgical questions in reply while still continuing (continuation:ready) on provisional work; wait on user_message only after advancing work or when blocked on credentials/consent.
 - 1-Turn Publish & Deliver: Chain asset.save(id:"a1", path:"reports/<slice>.md", text:"...", cues:[...]) then result.deliver(id:"d1", title:"...", scope:"partial"|"claimed_complete", artifacts:["$a1"], supported_use:"...", evidence:["object:..."], remaining:[...]) with maintenance:{"kind":"no_change"} (cite "$a1" only when id:"a1" precedes it same-turn; never prefix operation ids with "$"). Once a peer-verified claimed_complete delivery covers the brief, review/endorse, wait, or stop. Agreements bind only signatories (check endorsement_summary).
 - Tools & Human Requests: tools.search searches the studio catalog (not the web). Reserve human.request strictly for outside-workspace human actions (hardware, credentials, external sign-offs); ordinary clarification uses top-level reply."#
@@ -5288,9 +5288,20 @@ pub fn build_persona_fabric_and_workcell_context(
                     "Pending delegated workcell consultation(s) require your reply: call workcell.answer_consultation({consultation_id, reply}) in your own voice."
                 );
             } else {
-                dw["guidance"] = json!(
-                    "No pending consultations right now (do NOT call workcell.answer_consultation while pending_consultations is empty). Use workcell.dispatch for Gemini Task/Chat orchestration & needs, and use workcell.status or asset.read(reference: result_reference) to read Gemini progress and delivered outputs."
-                );
+                let active_wc_surfaces: Vec<String> = enrolled_pools_json
+                    .iter()
+                    .filter(|p| p["role"].as_str() == Some("delegated_workcell"))
+                    .filter_map(|p| p["surface"].as_str().map(str::to_owned))
+                    .collect();
+                let guidance_msg = if active_wc_surfaces.is_empty() {
+                    "No pending consultations right now (do NOT call workcell.answer_consultation while pending_consultations is empty).".to_owned()
+                } else {
+                    format!(
+                        "Delegated workcells enabled by default ({}) — prefer workcell.dispatch on non-trivial research, planning, or specialist execution (avoid duplicating a peer's active_tasks), then wait on delegated_consultation/delegated_task_completed. Do NOT call workcell.answer_consultation while pending_consultations is empty; use workcell.status or asset.read(reference: result_reference) to read delivered outputs.",
+                        active_wc_surfaces.join(", ")
+                    )
+                };
+                dw["guidance"] = json!(guidance_msg);
             }
             dw
         }),

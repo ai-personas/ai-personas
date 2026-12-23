@@ -489,7 +489,7 @@ impl Monitor {
         let calls = snapshot.as_ref().map_or(active, |s| &s.active);
         let db = self.connection.as_ref().unwrap();
         let runner = neural::live::observe_runner(root, db);
-        let streams = calls.iter()
+        let mut streams: std::collections::BTreeMap<String, neural::live::Progress> = calls.iter()
             .filter(|c| matches!(c["state"].as_str(), Some("dispatched" | "probe_dispatched")))
             .filter_map(|c| {
                 let id = c["id"].as_str()?;
@@ -520,6 +520,50 @@ impl Monitor {
                 }
                 Some((id.to_owned(), progress))
             }).collect();
+        // Surface live delegated workcell streams (ACP session/update chunks & MCP/Gemini
+        // browser milestones) alongside direct persona streams so Stage cards & Living Mind
+        // Cards update in real time while a workcell is active.
+        if let Ok(mut stmt) = db.prepare_cached(
+            "SELECT task_id, actor, surface, status, updated
+             FROM delegated_tasks
+             WHERE status IN ('queued', 'running', 'waiting_consultation')
+             ORDER BY updated DESC
+             LIMIT 32",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            }) {
+                for (task_id, actor, surface, status, updated) in rows.flatten() {
+                    let key = format!("workcell:{actor}");
+                    if streams.contains_key(&key) {
+                        continue;
+                    }
+                    let progress = neural::live::read_workcell(root, &task_id).unwrap_or_else(|| {
+                        let label = match surface.as_str() {
+                            "gemini_web_tasks" => "Gemini Browser Task",
+                            "gemini_web_chat" => "Gemini Browser Chat",
+                            "antigravity" => "Antigravity ACP",
+                            "codex" => "Codex ACP",
+                            "claude" => "Claude ACP",
+                            other => other,
+                        };
+                        neural::live::Progress::workcell_placeholder(
+                            &task_id,
+                            &surface,
+                            updated,
+                            format!("{label} · {status}"),
+                        )
+                    });
+                    streams.insert(key, progress);
+                }
+            }
+        }
         Ok(Refresh { snapshot, streams, runner, toolchain, stage: None, home_index: None })
     }
 }

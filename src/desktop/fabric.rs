@@ -514,6 +514,51 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
         {
             state.set_confidential_workspace(confidential);
         }
+        let mut gemini_on = state.google_lanes.gemini_tasks_connected_app;
+        let mut acp_on = state.google_lanes.antigravity_acp
+            || state.pools.iter().any(|p| {
+                p.enabled && matches!(p.surface.as_str(), "codex" | "claude" | "opencode")
+            });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(&mut gemini_on, "Gemini Browser Tasks & Chat (default on)")
+                .changed()
+            {
+                state.google_lanes.gemini_tasks_connected_app = gemini_on;
+                for p in &mut state.pools {
+                    if matches!(p.surface.as_str(), "gemini_web_tasks" | "gemini_web_chat") {
+                        p.enabled = gemini_on;
+                    }
+                }
+                std::thread::spawn(move || {
+                    if let Ok(reg) = FabricRegistry::open_default() {
+                        let _ = reg.set_surface_enabled("gemini_web_tasks", gemini_on);
+                        let _ = reg.set_surface_enabled("gemini_web_chat", gemini_on);
+                    }
+                });
+            }
+            if ui
+                .checkbox(&mut acp_on, "ACP Specialist Harness (default on)")
+                .changed()
+            {
+                state.google_lanes.antigravity_acp = acp_on;
+                for p in &mut state.pools {
+                    if matches!(
+                        p.surface.as_str(),
+                        "antigravity" | "codex" | "claude" | "opencode"
+                    ) {
+                        p.enabled = acp_on;
+                    }
+                }
+                std::thread::spawn(move || {
+                    if let Ok(reg) = FabricRegistry::open_default() {
+                        for surf in ["antigravity", "codex", "claude", "opencode"] {
+                            let _ = reg.set_surface_enabled(surf, acp_on);
+                        }
+                    }
+                });
+            }
+        });
         let mcp_url = state
             .entitlements
             .as_ref()

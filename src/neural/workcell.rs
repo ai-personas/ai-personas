@@ -893,6 +893,9 @@ pub fn cancel_task_conn(
          VALUES(?1, ?2, ?3, 'delegated_task_cancelled', ?4, NULL, ?5)",
         params![work, actor, format!("workcell:{}", input.task_id), digest, ts],
     )?;
+    if let Some(root) = workspace_root_from_conn(db) {
+        super::live::remove_workcell(&root, &input.task_id);
+    }
     Ok(json!({
         "task_id": input.task_id,
         "status": "cancelled",
@@ -1202,14 +1205,33 @@ fn execute_workcell_actuation(
             target,
             item.companion_url.as_deref(),
         ) {
-            Ok(browser) => json!({
-                "state": "web_surface_launched",
-                "target": target.surface_key(),
-                "mode": item.effective_mode,
-                "model": item.effective_model,
-                "companion_url": item.companion_url,
-                "browser": browser,
-            }),
+            Ok(browser) => {
+                let target_hint = item
+                    .companion_url
+                    .as_deref()
+                    .unwrap_or_else(|| target.url());
+                let preview = format!(
+                    "Gemini Browser ({}) opened — awaiting claim/progress via MCP ({})",
+                    item.effective_mode, target_hint
+                );
+                super::live::write_workcell_progress(
+                    root,
+                    &item.task_id,
+                    &item.surface,
+                    preview.len() as u64,
+                    Some(preview),
+                    None,
+                    Some(super::live::LivePreviewKind::Decision),
+                );
+                json!({
+                    "state": "web_surface_launched",
+                    "target": target.surface_key(),
+                    "mode": item.effective_mode,
+                    "model": item.effective_model,
+                    "companion_url": item.companion_url,
+                    "browser": browser,
+                })
+            }
             Err(err) => json!({
                 "state": "web_surface_launch_failed",
                 "target": target.surface_key(),
@@ -1233,9 +1255,75 @@ fn execute_workcell_actuation(
                 let lease_owned = item.lease_token.clone();
                 let model_owned = item.effective_model.clone();
                 let task_id_owned = item.task_id.clone();
+                let surface_owned = item.surface.clone();
+                let init_msg = format!("ACP ({agent_id}) starting delegated session…");
+                super::live::write_workcell_progress(
+                    root,
+                    &item.task_id,
+                    &item.surface,
+                    init_msg.len() as u64,
+                    Some(init_msg),
+                    None,
+                    Some(super::live::LivePreviewKind::Thinking),
+                );
                 let thread_name = format!("workcell-{}", item.task_id);
                 let spawn_res =
                     std::thread::Builder::new().name(thread_name).spawn(move || {
+                        fn append_tail(buf: &mut String, delta: &str, max_chars: usize) {
+                            buf.push_str(delta);
+                            if buf.chars().count() > max_chars {
+                                let keep_from = buf
+                                    .char_indices()
+                                    .rev()
+                                    .nth(max_chars.saturating_sub(1))
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(0);
+                                buf.drain(..keep_from);
+                            }
+                        }
+
+                        let mut total_bytes: u64 = 0;
+                        let mut reasoning_buf = String::new();
+                        let mut message_buf = String::new();
+                        let mut last_flush = std::time::Instant::now()
+                            .checked_sub(std::time::Duration::from_secs(1))
+                            .unwrap_or_else(std::time::Instant::now);
+
+                        let mut emit_chunk = |is_thought: bool, delta: &str, force: bool| {
+                            if !delta.is_empty() {
+                                total_bytes = total_bytes.saturating_add(delta.len() as u64);
+                                if is_thought {
+                                    append_tail(&mut reasoning_buf, delta, 1800);
+                                } else {
+                                    append_tail(&mut message_buf, delta, 1800);
+                                }
+                            }
+                            if force
+                                || last_flush.elapsed() >= std::time::Duration::from_millis(150)
+                            {
+                                last_flush = std::time::Instant::now();
+                                let preview = (!message_buf.trim().is_empty())
+                                    .then(|| message_buf.clone());
+                                let reasoning = (!reasoning_buf.trim().is_empty())
+                                    .then(|| reasoning_buf.clone());
+                                let kind = if preview.is_some() {
+                                    Some(super::live::LivePreviewKind::Decision)
+                                } else {
+                                    Some(super::live::LivePreviewKind::Thinking)
+                                };
+                                super::live::write_workcell_progress(
+                                    &root_owned,
+                                    &task_id_owned,
+                                    &surface_owned,
+                                    total_bytes.max(1),
+                                    preview,
+                                    reasoning,
+                                    kind,
+                                );
+                            }
+                        };
+
+                        let mut acp_err: Option<String> = None;
                         if desc.transport == crate::protocol::acp::AcpTransport::ClaudeHeadless {
                             let task_mcp_cfg = json!({
                                 "mcpServers": {
@@ -1263,13 +1351,37 @@ fn execute_workcell_actuation(
                             if let Some(ref m) = model_owned {
                                 cmd.args(["--model", m]);
                             }
-                            let _ = cmd.output();
+                            match cmd.spawn() {
+                                Ok(mut child) => {
+                                    if let Some(stdout) = child.stdout.take() {
+                                        use std::io::BufRead;
+                                        let reader = std::io::BufReader::new(stdout);
+                                        for line in reader.lines().map_while(std::result::Result::ok) {
+                                            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                                                if let Some(txt) = val
+                                                    .get("result")
+                                                    .or_else(|| val.get("delta"))
+                                                    .and_then(Value::as_str)
+                                                {
+                                                    emit_chunk(false, txt, false);
+                                                } else if let Some((is_th, txt)) =
+                                                    crate::protocol::acp::extract_acp_update_preview(&val)
+                                                {
+                                                    emit_chunk(is_th, &txt, false);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let _ = child.wait();
+                                }
+                                Err(e) => acp_err = Some(e.to_string()),
+                            }
                         } else if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()
                         {
-                            let _ = rt.block_on(
-                                crate::protocol::acp::StdioAcpSession::run_single_turn(
+                            let run_res = rt.block_on(
+                                crate::protocol::acp::StdioAcpSession::run_single_turn_with_updates(
                                     &desc,
                                     &root_owned,
                                     &url,
@@ -1278,9 +1390,62 @@ fn execute_workcell_actuation(
                                     None,
                                     &agent_prompt,
                                     crate::protocol::acp::StdioAcpSessionConfig::default(),
+                                    |notif| {
+                                        if let Some((is_th, txt)) =
+                                            crate::protocol::acp::extract_acp_update_preview(notif)
+                                        {
+                                            emit_chunk(is_th, &txt, false);
+                                        }
+                                    },
                                 ),
                             );
+                            if let Err(e) = run_res {
+                                acp_err = Some(e);
+                            }
                         }
+
+                        emit_chunk(false, "", true);
+                        // If the ACP turn returned directly without calling `personas_complete_task`
+                        // over MCP, commit its streamed output (or error note) so the persona wakes.
+                        if let Ok(mut st) = super::store::Store::open(&root_owned) {
+                            let still_open: bool = st
+                                .db
+                                .query_row(
+                                    "SELECT status FROM delegated_tasks WHERE task_id=?1",
+                                    params![task_id_owned],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .ok()
+                                .is_some_and(|s| {
+                                    matches!(
+                                        s.as_str(),
+                                        "queued" | "running" | "waiting_consultation"
+                                    )
+                                });
+                            if still_open {
+                                let final_summary = if !message_buf.trim().is_empty() {
+                                    Some(message_buf.trim().to_owned())
+                                } else if !reasoning_buf.trim().is_empty() {
+                                    Some(reasoning_buf.trim().to_owned())
+                                } else {
+                                    acp_err.as_ref().map(|e| format!("ACP workcell error: {e}"))
+                                };
+                                if let Some(summary_text) = final_summary {
+                                    let _ = st.transaction(|tx| {
+                                        complete_task_via_mcp_with_auth(
+                                            tx,
+                                            &task_id_owned,
+                                            &lease_owned,
+                                            true,
+                                            &summary_text,
+                                            &[],
+                                        )
+                                    });
+                                    super::runner::notify_workspace_wakeup(&root_owned);
+                                }
+                            }
+                        }
+                        super::live::remove_workcell(&root_owned, &task_id_owned);
                     });
                 match spawn_res {
                     Ok(_) => {
@@ -1296,11 +1461,14 @@ fn execute_workcell_actuation(
                             "model": item.effective_model,
                         })
                     }
-                    Err(e) => json!({
-                        "state": "acp_spawn_failed",
-                        "agent": agent_id,
-                        "error": e.to_string(),
-                    }),
+                    Err(e) => {
+                        super::live::remove_workcell(root, &item.task_id);
+                        json!({
+                            "state": "acp_spawn_failed",
+                            "agent": agent_id,
+                            "error": e.to_string(),
+                        })
+                    }
                 }
             }
             (None, _, _) => json!({
@@ -1357,6 +1525,21 @@ pub fn dispatch_task_conn_with_root_deferred(
     let surface_lower = input.surface.trim().to_ascii_lowercase();
     let web_target = resolve_web_surface(&surface_lower);
     let acp_id = resolve_acp_surface_id(&surface_lower);
+    let canonical_surface = web_target
+        .map(|t| t.surface_key())
+        .or(acp_id)
+        .unwrap_or(surface_lower.as_str());
+    if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
+        let disabled = reg.is_surface_explicitly_disabled(canonical_surface)
+            || (canonical_surface == "gemini_web_chat"
+                && reg.is_surface_explicitly_disabled("gemini_web_tasks"));
+        if disabled {
+            return Err(failure(format!(
+                "delegated workcell surface '{}' is currently unselected in Studio Connection settings; proceed directly or use an enabled surface",
+                input.surface
+            )));
+        }
+    }
     let effective_mode = input
         .mode
         .as_deref()

@@ -68,6 +68,29 @@ impl Progress {
         self.live_peer_text = None;
         self.live_kind = None;
     }
+
+    pub fn invocation_tag(&self) -> Option<&str> {
+        self.invocation.as_deref()
+    }
+
+    pub fn workcell_placeholder(
+        task_id: &str,
+        surface: &str,
+        observed_at: i64,
+        preview: String,
+    ) -> Self {
+        Self {
+            stream_bytes: 0,
+            observed_at,
+            invocation: Some(format!("workcell:{task_id}:{surface}")),
+            reply_draft: None,
+            live_preview: Some(preview),
+            live_reasoning: None,
+            live_peer_target: None,
+            live_peer_text: None,
+            live_kind: Some(LivePreviewKind::Decision),
+        }
+    }
 }
 
 fn address(root: &Path, call: &str) -> PathBuf {
@@ -106,6 +129,59 @@ pub fn read(root: &Path, call: &str) -> Option<Progress> {
 
 pub(super) fn remove(root: &Path, call: &str) {
     remove_progress_files(&address(root, call));
+}
+
+fn workcell_address(root: &Path, task_id: &str) -> PathBuf {
+    root.join(format!(
+        ".stream-wc-{}",
+        crate::store::sha256_bytes(task_id.as_bytes())
+    ))
+}
+
+/// Best-effort ephemeral live progress file for an active delegated workcell
+/// (ACP session chunks or MCP / Gemini browser milestones).
+pub fn write_workcell_progress(
+    root: &Path,
+    task_id: &str,
+    surface: &str,
+    stream_bytes: u64,
+    live_preview: Option<String>,
+    live_reasoning: Option<String>,
+    live_kind: Option<LivePreviewKind>,
+) {
+    let path = workcell_address(root, task_id);
+    let progress = Progress {
+        stream_bytes,
+        observed_at: super::now(),
+        invocation: Some(format!("workcell:{task_id}:{surface}")),
+        reply_draft: None,
+        live_preview,
+        live_reasoning,
+        live_peer_target: None,
+        live_peer_text: None,
+        live_kind,
+    };
+    let Ok(encoded) = serde_json::to_vec(&progress) else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) {
+        if tmp.write_all(&encoded).is_ok() {
+            let _ = tmp.persist(&path);
+        }
+    }
+}
+
+pub fn read_workcell(root: &Path, task_id: &str) -> Option<Progress> {
+    let path = workcell_address(root, task_id);
+    let file = File::open(&path).ok()?;
+    serde_json::from_reader(&file).ok()
+}
+
+pub fn remove_workcell(root: &Path, task_id: &str) {
+    let _ = std::fs::remove_file(workcell_address(root, task_id));
 }
 
 mod message_receipt;

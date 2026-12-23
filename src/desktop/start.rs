@@ -507,6 +507,9 @@ pub struct App {
     local_llm: super::local_llm_ui::LocalLlmPanel,
     pending_create_after_local_llm: bool,
     colab: super::colab_ui::ColabPanel,
+    fabric: super::fabric::StudioFabricState,
+    enable_gemini_workcell: bool,
+    enable_acp_workcell: bool,
     personas: Vec<PersonaDraft>,
     initial_invitees: BTreeSet<String>,
     invitees_unassigned: bool,
@@ -2059,6 +2062,15 @@ impl App {
             local_llm,
             pending_create_after_local_llm: false,
             colab,
+            fabric: {
+                let mut f = super::fabric::StudioFabricState::default();
+                if explicit_new_state {
+                    f.refresh_async();
+                }
+                f
+            },
+            enable_gemini_workcell: true,
+            enable_acp_workcell: true,
             personas: initial_personas,
             initial_invitees,
             invitees_unassigned: false,
@@ -2105,6 +2117,9 @@ impl App {
         self.provider_route = detect_initial_provider_route(&self.colab, &self.local_llm);
         self.local_llm_needs_probe = true;
         self.colab_needs_probe = true;
+        self.enable_gemini_workcell = true;
+        self.enable_acp_workcell = true;
+        self.fabric.refresh_async();
         self.opening_kind = OpeningKind::Task;
         self.invitees_customized = false;
         self.invitees_unassigned = false;
@@ -2465,10 +2480,22 @@ impl App {
         } else {
             effort
         };
+        let enable_gemini_workcell = self.enable_gemini_workcell;
+        let enable_acp_workcell = self.enable_acp_workcell;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<(PathBuf, Option<String>), String> {
+                if let Ok(registry) = ai_personas::fabric::FabricRegistry::open_default() {
+                    let _ = ai_personas::fabric::discover_and_enroll_logged_in_subscriptions(
+                        &registry,
+                    );
+                    let _ = registry.set_surface_enabled("gemini_web_tasks", enable_gemini_workcell);
+                    let _ = registry.set_surface_enabled("gemini_web_chat", enable_gemini_workcell);
+                    for acp_surface in ["antigravity", "codex", "claude", "opencode"] {
+                        let _ = registry.set_surface_enabled(acp_surface, enable_acp_workcell);
+                    }
+                }
                 if root.exists()
                     && std::fs::read_dir(&root)
                         .map_err(|e| e.to_string())?
@@ -3389,6 +3416,16 @@ impl App {
                                                 }
                                             }
                                         };
+                                        let workcell_suffix = match (
+                                            self.enable_gemini_workcell,
+                                            self.enable_acp_workcell,
+                                        ) {
+                                            (true, true) => " + Gemini Tasks & ACP",
+                                            (true, false) => " + Gemini Tasks",
+                                            (false, true) => " + ACP",
+                                            (false, false) => "",
+                                        };
+                                        let route_label = format!("{route_label}{workcell_suffix}");
                                         let armed_summary = if has_opening {
                                             format!(
                                                 "{} studio · {invited_count} invited · {route_label}",
@@ -4230,7 +4267,9 @@ impl App {
                 ProviderRoute::Config | ProviderRoute::LocalLlm | ProviderRoute::ColabCli => {}
             }
         }
-        ui.add_space(10.0_f32);
+        ui.add_space(8.0_f32);
+        self.setup_workcell_delegation_card(ui);
+        ui.add_space(8.0_f32);
         match self.provider_route {
             ProviderRoute::ColabCli => {
                 if self.colab_needs_probe {
@@ -4816,6 +4855,132 @@ impl App {
                 });
             }
         }
+    }
+
+    fn sync_workcell_selection_to_fabric(&self) {
+        let gemini = self.enable_gemini_workcell;
+        let acp = self.enable_acp_workcell;
+        std::thread::spawn(move || {
+            if let Ok(registry) = ai_personas::fabric::FabricRegistry::open_default() {
+                let _ = ai_personas::fabric::discover_and_enroll_logged_in_subscriptions(&registry);
+                let _ = registry.set_surface_enabled("gemini_web_tasks", gemini);
+                let _ = registry.set_surface_enabled("gemini_web_chat", gemini);
+                for surf in ["antigravity", "codex", "claude", "opencode"] {
+                    let _ = registry.set_surface_enabled(surf, acp);
+                }
+            }
+        });
+    }
+
+    fn setup_workcell_delegation_card(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        let both_on = self.enable_gemini_workcell && self.enable_acp_workcell;
+        let any_on = self.enable_gemini_workcell || self.enable_acp_workcell;
+        let badge_text = if both_on {
+            "Default active"
+        } else if any_on {
+            "Partial"
+        } else {
+            "Off"
+        };
+        let badge_color = if any_on { theme::GREEN } else { p.muted };
+        let google_hint = self
+            .fabric
+            .entitlements
+            .as_ref()
+            .and_then(|e| e.google_oauth_email.as_deref())
+            .map(str::to_owned);
+        let installed_acp: Vec<String> = self
+            .fabric
+            .entitlements
+            .as_ref()
+            .map(|e| {
+                e.acp_agents
+                    .iter()
+                    .filter(|a| a.installed)
+                    .map(|a| a.display_name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let agy_pct = self
+            .fabric
+            .entitlements
+            .as_ref()
+            .and_then(|e| e.agy_remaining_fraction)
+            .map(|f| format!(" · {:.0}% quota", (f * 100.0).clamp(0.0, 100.0)))
+            .unwrap_or_default();
+
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                if any_on {
+                    p.border_for(theme::GREEN)
+                } else {
+                    p.hairline
+                },
+            ))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0_f32;
+                    ui.label(
+                        RichText::new("DELEGATED WORKCELLS")
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(p.ink(theme::GREEN)),
+                    );
+                    design::pill_tag(ui, badge_text, badge_color, true, false);
+                    design::pill_tag(ui, "MCP :18090 live stream", p.accent, false, false);
+                });
+                ui.add_space(4.0_f32);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Personas dispatch multi-step research & specialist work to Gemini Browser Tasks and ACP harnesses by default, streaming live progress onto the Stage.",
+                        )
+                        .size(12.0_f32)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0_f32);
+                let mut changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    let gemini_label = match &google_hint {
+                        Some(email) => format!("Gemini Browser Tasks & Chat ({email})"),
+                        None => "Gemini Browser Tasks & Chat (warm browser + MCP)".to_owned(),
+                    };
+                    if ui
+                        .checkbox(&mut self.enable_gemini_workcell, gemini_label)
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.add_space(2.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    let acp_label = if installed_acp.is_empty() {
+                        "ACP Specialist Harness (Antigravity / Codex / Claude)".to_owned()
+                    } else {
+                        format!(
+                            "ACP Specialist Harness ({}{agy_pct})",
+                            installed_acp.join(", ")
+                        )
+                    };
+                    if ui
+                        .checkbox(&mut self.enable_acp_workcell, acp_label)
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                if changed {
+                    self.sync_workcell_selection_to_fabric();
+                }
+            });
     }
 
     fn setup_brief_and_workspace(
@@ -6349,6 +6514,9 @@ impl eframe::App for App {
             || self.colab.is_busy()
         {
             let _ = self.colab.poll(ctx);
+        }
+        if self.create_mode && self.fabric.poll() {
+            ctx.request_repaint();
         }
         if self.pending_create_after_local_llm && !self.local_llm.busy_pulling {
             self.pending_create_after_local_llm = false;

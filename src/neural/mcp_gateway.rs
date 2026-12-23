@@ -1258,6 +1258,26 @@ async fn handle_consult_tool(
             )
         })
         .map_err(|e| e.to_string())?;
+    let surface: String = store
+        .db
+        .query_row(
+            "SELECT surface FROM delegated_tasks WHERE task_id = ?1",
+            rusqlite::params![task_id],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap_or_else(|_| "workcell".to_owned());
+    let prev_bytes = crate::neural::live::read_workcell(workspace_root, task_id)
+        .map_or(0, |p| p.stream_bytes);
+    let preview = format!("Consulting {resolved_target}: {question}");
+    crate::neural::live::write_workcell_progress(
+        workspace_root,
+        task_id,
+        &surface,
+        prev_bytes.saturating_add(preview.len() as u64).max(1),
+        Some(preview),
+        None,
+        Some(crate::neural::live::LivePreviewKind::Decision),
+    );
     crate::neural::runner::notify_workspace_wakeup(workspace_root);
 
     let deadline = tokio::time::Instant::now() + CONSULTATION_WAIT_BOUND;
@@ -1301,6 +1321,16 @@ fn handle_claim_tool(
     let view = store
         .transaction(|tx| workcell::claim_task_with_auth(tx, task_id, lease_token, gateway_verified))
         .map_err(|e| e.to_string())?;
+    let preview = format!("Claimed delegated task ({}) · executing…", view.surface);
+    crate::neural::live::write_workcell_progress(
+        workspace_root,
+        &view.task_id,
+        &view.surface,
+        preview.len() as u64,
+        Some(preview),
+        None,
+        Some(crate::neural::live::LivePreviewKind::Decision),
+    );
     serde_json::to_value(view).map_err(|e| e.to_string())
 }
 
@@ -1329,6 +1359,25 @@ fn handle_report_progress_tool(
             )
         })
         .map_err(|e| e.to_string())?;
+    let surface: String = store
+        .db
+        .query_row(
+            "SELECT surface FROM delegated_tasks WHERE task_id = ?1",
+            rusqlite::params![&receipt.task_id],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap_or_else(|_| "workcell".to_owned());
+    let prev_bytes = crate::neural::live::read_workcell(workspace_root, &receipt.task_id)
+        .map_or(0, |p| p.stream_bytes);
+    crate::neural::live::write_workcell_progress(
+        workspace_root,
+        &receipt.task_id,
+        &surface,
+        prev_bytes.saturating_add(receipt.milestone.len() as u64).max(1),
+        Some(receipt.milestone.clone()),
+        None,
+        Some(crate::neural::live::LivePreviewKind::Decision),
+    );
     serde_json::to_value(receipt).map_err(|e| e.to_string())
 }
 
@@ -1358,6 +1407,7 @@ fn handle_complete_task_tool(
             )
         })
         .map_err(|e| e.to_string())?;
+    crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
     crate::neural::runner::notify_workspace_wakeup(workspace_root);
     serde_json::to_value(receipt).map_err(|e| e.to_string())
 }
@@ -1449,6 +1499,7 @@ fn handle_workcell_envelope_submit(workspace_root: &Path, body: &[u8]) -> Result
     let mut store = Store::open(workspace_root).map_err(|e| e.to_string())?;
     let receipt = web_handoff::ingest_inbound_envelope(&mut store, &raw_envelope, lease_token)
         .map_err(|e| e.to_string())?;
+    crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
     crate::neural::runner::notify_workspace_wakeup(workspace_root);
     serde_json::to_value(receipt).map_err(|e| e.to_string())
 }

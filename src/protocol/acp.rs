@@ -446,8 +446,8 @@ pub fn build_initialize_request(id: u64, client_name: &str, client_version: &str
         "params": {
             "protocolVersion": 1,
             "clientCapabilities": {
-                "fs": { "readTextFile": true, "writeTextFile": true },
-                "terminal": true
+                "fs": { "readTextFile": false, "writeTextFile": false },
+                "terminal": false
             },
             "clientInfo": { "name": client_name, "version": client_version }
         }
@@ -671,6 +671,18 @@ impl StdioAcpSession {
         expected_id: u64,
         limit: std::time::Duration,
     ) -> Result<(Value, Vec<Value>), String> {
+        self.read_response_with_updates(expected_id, limit, |_| {}).await
+    }
+
+    async fn read_response_with_updates<F>(
+        &mut self,
+        expected_id: u64,
+        limit: std::time::Duration,
+        mut on_update: F,
+    ) -> Result<(Value, Vec<Value>), String>
+    where
+        F: FnMut(&Value),
+    {
         use tokio::io::AsyncBufReadExt;
         let max_bytes = self.config.max_line_bytes.max(1024);
         let mut notifications = Vec::new();
@@ -725,12 +737,84 @@ impl StdioAcpSession {
                 }
                 let msg: Value = serde_json::from_str(trimmed)
                     .map_err(|e| format!("invalid ACP JSON-RPC frame: {e}"))?;
-                if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                if msg.get("id").and_then(Value::as_u64) == Some(expected_id)
+                    && msg.get("method").is_none()
+                {
                     if let Some(err) = msg.get("error") {
                         return Err(format!("ACP RPC error (id={expected_id}): {err}"));
                     }
                     return Ok((msg.get("result").cloned().unwrap_or(Value::Null), notifications));
                 }
+                if let (Some(req_id), Some(method)) =
+                    (msg.get("id").cloned(), msg.get("method").and_then(Value::as_str))
+                {
+                    // Handle server->client ACP JSON-RPC requests so the agent never deadlocks.
+                    let reply = match method {
+                        "session/request_permission" => {
+                            let options = msg
+                                .get("params")
+                                .and_then(|p| p.get("options"))
+                                .and_then(Value::as_array);
+                            let chosen = options
+                                .and_then(|arr| {
+                                    arr.iter()
+                                        .find(|o| {
+                                            matches!(
+                                                o.get("kind").and_then(Value::as_str),
+                                                Some("allow_once" | "allow_always")
+                                            )
+                                        })
+                                        .or_else(|| arr.first())
+                                        .and_then(|o| {
+                                            o.get("optionId")
+                                                .or_else(|| o.get("option_id"))
+                                                .and_then(Value::as_str)
+                                        })
+                                })
+                                .unwrap_or("allow_once");
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "outcome": {
+                                        "outcome": "selected",
+                                        "optionId": chosen
+                                    }
+                                }
+                            })
+                        }
+                        "fs/read_text_file" => {
+                            let path_str = msg
+                                .get("params")
+                                .and_then(|p| p.get("path"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            match std::fs::read_to_string(path_str) {
+                                Ok(content) => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": { "content": content }
+                                }),
+                                Err(e) => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": { "code": -32000, "message": e.to_string() }
+                                }),
+                            }
+                        }
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": format!("unsupported ACP client method: {method}")
+                            }
+                        }),
+                    };
+                    self.write_frame(&reply).await?;
+                    continue;
+                }
+                on_update(&msg);
                 notifications.push(msg);
             }
         })
@@ -800,11 +884,24 @@ impl StdioAcpSession {
     }
 
     pub async fn prompt(&mut self, prompt: &str) -> Result<AcpPromptOutcome, String> {
+        self.prompt_with_updates(prompt, |_| {}).await
+    }
+
+    pub async fn prompt_with_updates<F>(
+        &mut self,
+        prompt: &str,
+        on_update: F,
+    ) -> Result<AcpPromptOutcome, String>
+    where
+        F: FnMut(&Value),
+    {
         let sid = self.session_id.clone().ok_or_else(|| "no active ACP session".to_owned())?;
         let id = self.alloc_id();
         let req = build_session_prompt_request(id, &sid, prompt);
         self.write_frame(&req).await?;
-        let (result, notifications) = self.read_response(id, self.config.prompt_timeout).await?;
+        let (result, notifications) = self
+            .read_response_with_updates(id, self.config.prompt_timeout, on_update)
+            .await?;
         Ok(AcpPromptOutcome {
             session_id: sid,
             result,
@@ -823,6 +920,35 @@ impl StdioAcpSession {
         prompt: &str,
         config: StdioAcpSessionConfig,
     ) -> Result<AcpPromptOutcome, String> {
+        Self::run_single_turn_with_updates(
+            descriptor,
+            worktree_dir,
+            local_mcp_url,
+            lease_token,
+            model,
+            effort,
+            prompt,
+            config,
+            |_| {},
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_single_turn_with_updates<F>(
+        descriptor: &AcpAgentDescriptor,
+        worktree_dir: &Path,
+        local_mcp_url: &str,
+        lease_token: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        prompt: &str,
+        config: StdioAcpSessionConfig,
+        on_update: F,
+    ) -> Result<AcpPromptOutcome, String>
+    where
+        F: FnMut(&Value),
+    {
         let mut session = Self::spawn(descriptor, worktree_dir, config)?;
         let outcome = async {
             session.initialize().await?;
@@ -833,7 +959,7 @@ impl StdioAcpSession {
             if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
                 session.set_effort_or_speed("effort", e).await?;
             }
-            session.prompt(prompt).await
+            session.prompt_with_updates(prompt, on_update).await
         }
         .await;
         session.shutdown().await;
@@ -849,5 +975,75 @@ impl StdioAcpSession {
             let _ = self.child.start_kill();
             let _ = self.child.wait().await;
         }
+    }
+}
+
+/// Extract `(is_thought, text_chunk)` from an ACP `session/update` JSON-RPC notification
+/// so Studio's live stream cards can render real-time ACP reasoning, tokens, and tool progress.
+pub fn extract_acp_update_preview(notification: &Value) -> Option<(bool, String)> {
+    let params = notification.get("params").unwrap_or(notification);
+    let update = params.get("update").unwrap_or(params);
+    let kind = update
+        .get("sessionUpdate")
+        .or_else(|| update.get("session_update"))
+        .or_else(|| update.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let extract_content_text = |obj: &Value| -> Option<String> {
+        if let Some(s) = obj.get("text").and_then(Value::as_str) {
+            if !s.is_empty() {
+                return Some(s.to_owned());
+            }
+        }
+        if let Some(c) = obj.get("content") {
+            if let Some(s) = c.get("text").and_then(Value::as_str) {
+                if !s.is_empty() {
+                    return Some(s.to_owned());
+                }
+            }
+            if let Some(arr) = c.as_array() {
+                let joined: String = arr
+                    .iter()
+                    .filter_map(|item| item.get("text").and_then(Value::as_str))
+                    .collect();
+                if !joined.is_empty() {
+                    return Some(joined);
+                }
+            }
+        }
+        None
+    };
+    match kind {
+        "agent_thought_chunk" | "thought_chunk" | "thinking" => {
+            extract_content_text(update).map(|t| (true, t))
+        }
+        "agent_message_chunk" | "message_chunk" | "text" => {
+            extract_content_text(update).map(|t| (false, t))
+        }
+        "tool_call" | "tool_call_update" => {
+            let title = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .or_else(|| update.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let status = update
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("running");
+            Some((false, format!("\n[{title}: {status}] ")))
+        }
+        "plan" => {
+            let summary = update
+                .get("entries")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find_map(|e| e.get("content").and_then(Value::as_str))
+                })
+                .map(str::to_owned)?;
+            Some((true, format!("\nPlan: {summary}\n")))
+        }
+        _ => extract_content_text(update).map(|t| (false, t)),
     }
 }
