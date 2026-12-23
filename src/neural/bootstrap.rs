@@ -79,6 +79,10 @@ pub struct AtomicBootstrapConfig {
     pub mcp_lease_token: Option<String>,
     pub prewarm_gemini_browser: bool,
     pub probe_workcells: bool,
+    /// Optional isolated `fabric.sqlite` path (used by `canary-verify` so shadow canaries
+    /// never mutate the user's live `~/.local/share/ai-personas/fabric.sqlite`).
+    #[serde(default)]
+    pub isolated_fabric_db: Option<PathBuf>,
 }
 
 impl AtomicBootstrapConfig {
@@ -95,6 +99,7 @@ impl AtomicBootstrapConfig {
             mcp_lease_token: None,
             prewarm_gemini_browser: false,
             probe_workcells: true,
+            isolated_fabric_db: None,
         }
     }
 }
@@ -205,12 +210,23 @@ impl PersonaBootstrapFsm {
         let reconciled = store
             .transaction(workcell::reconcile_delegated_tasks)
             .map_err(|e| e.to_string())?;
-        let pools = tokio::task::spawn_blocking(|| match FabricRegistry::open_default() {
-            Ok(registry) => {
-                let _ = crate::fabric::discover_and_enroll_logged_in_subscriptions(&registry);
-                registry.list_pools().unwrap_or_default()
+        let isolated_fabric_db = self.config.isolated_fabric_db.clone();
+        let pools = tokio::task::spawn_blocking(move || {
+            let reg_res = match isolated_fabric_db {
+                Some(ref path) => FabricRegistry::open(path),
+                None => FabricRegistry::open_default(),
+            };
+            match reg_res {
+                Ok(registry) => {
+                    if isolated_fabric_db.is_none() {
+                        let _ = crate::fabric::discover_and_enroll_logged_in_subscriptions(
+                            &registry,
+                        );
+                    }
+                    registry.list_pools().unwrap_or_default()
+                }
+                Err(_) => Vec::new(),
             }
-            Err(_) => Vec::new(),
         })
         .await
         .unwrap_or_default();

@@ -170,6 +170,7 @@ fn is_work_scoped_tool(tool: &str) -> bool {
             | "command.local"
             | "command.run"
             | "asset.import"
+            | "workcell.dispatch"
     ) || tool.starts_with("workspace.")
 }
 
@@ -633,6 +634,11 @@ pub(in crate::neural) fn object(db: &rusqlite::Connection, actor: Option<&str>, 
                 invocation.as_deref(),
                 actor,
             )? {
+                return Ok(None);
+            }
+            if kind == "delegated_task_completed"
+                && actor_authorized_for_work_object(db, ev_work, actor, *seq)?
+            {
                 return Ok(None);
             }
             if shared(db, ev_actor, actor, reference, digest)? {

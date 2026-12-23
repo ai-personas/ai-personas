@@ -522,9 +522,11 @@ impl Monitor {
             }).collect();
         // Surface live delegated workcell streams (ACP session/update chunks & MCP/Gemini
         // browser milestones) alongside direct persona streams so Stage cards & Living Mind
-        // Cards update in real time while a workcell is active.
+        // Cards update in real time while a workcell is active (strictly scoped by work + actor,
+        // preferring actively streaming workcells with the freshest observed_at and preserving
+        // each task's true `created` timestamp so the live elapsed timer never resets to 00:00).
         if let Ok(mut stmt) = db.prepare_cached(
-            "SELECT task_id, actor, surface, status, updated
+            "SELECT task_id, work, actor, surface, status, created, updated
              FROM delegated_tasks
              WHERE status IN ('queued', 'running', 'waiting_consultation')
              ORDER BY updated DESC
@@ -536,31 +538,42 @@ impl Monitor {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
                 ))
             }) {
-                for (task_id, actor, surface, status, updated) in rows.flatten() {
-                    let key = format!("workcell:{actor}");
-                    if streams.contains_key(&key) {
-                        continue;
+                for (task_id, work, actor, surface, status, created, updated) in rows.flatten() {
+                    let key = format!("workcell:{work}:{actor}");
+                    let progress = neural::live::read_workcell(root, &task_id)
+                        .unwrap_or_else(|| {
+                            let label = match surface.as_str() {
+                                "gemini_web_tasks" => "Gemini Browser Task",
+                                "gemini_web_chat" => "Gemini Browser Chat",
+                                "antigravity" => "Antigravity ACP",
+                                "codex" => "Codex ACP",
+                                "claude" | "claude_subscription" => "Claude ACP",
+                                "opencode" => "OpenCode ACP",
+                                other => other,
+                            };
+                            neural::live::Progress::workcell_placeholder(
+                                &task_id,
+                                &surface,
+                                updated,
+                                format!("{label} · {status}"),
+                            )
+                        })
+                        .with_workcell_created(&task_id, &surface, created);
+                    let should_insert = match streams.get(&key) {
+                        None => true,
+                        Some(existing) => {
+                            (progress.stream_bytes > 0 && existing.stream_bytes == 0)
+                                || progress.observed_at > existing.observed_at
+                        }
+                    };
+                    if should_insert {
+                        streams.insert(key, progress);
                     }
-                    let progress = neural::live::read_workcell(root, &task_id).unwrap_or_else(|| {
-                        let label = match surface.as_str() {
-                            "gemini_web_tasks" => "Gemini Browser Task",
-                            "gemini_web_chat" => "Gemini Browser Chat",
-                            "antigravity" => "Antigravity ACP",
-                            "codex" => "Codex ACP",
-                            "claude" => "Claude ACP",
-                            other => other,
-                        };
-                        neural::live::Progress::workcell_placeholder(
-                            &task_id,
-                            &surface,
-                            updated,
-                            format!("{label} · {status}"),
-                        )
-                    });
-                    streams.insert(key, progress);
                 }
             }
         }

@@ -331,9 +331,6 @@ fn is_unconditional_external_wait_event(kind: &str) -> bool {
             | "activity_reopened"
             | "human_request_progress"
             | "human_role_changed"
-            | "delegated_consultation"
-            | "delegated_task_completed"
-            | "tool_result"
             | "uncertain_effect"
             | "recovered_invocation"
     )
@@ -592,6 +589,36 @@ fn has_live_external_wait_event(
     for ev in on_events {
         if is_unconditional_external_wait_event(ev) {
             return Ok(true);
+        }
+        if ev == "tool_result" {
+            let actor_queues_external =
+                is_actor && ops.iter().any(|op| super::tools::is_external(&op.tool));
+            if actor_queues_external || cache.active_outbox_actors.contains(who) {
+                return Ok(true);
+            }
+            continue;
+        }
+        if matches!(ev.as_str(), "delegated_task_completed" | "delegated_consultation") {
+            let actor_dispatches =
+                is_actor && ops.iter().any(|op| op.tool == "workcell.dispatch");
+            let has_live_workcell = db
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM delegated_tasks
+                        WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation')
+                    ) OR EXISTS(
+                        SELECT 1 FROM delegated_consultations
+                        WHERE work=?1 AND target_actor=?2 AND status='pending'
+                    )",
+                    params![snapshot.work, who],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                != 0;
+            if actor_dispatches || has_live_workcell {
+                return Ok(true);
+            }
+            continue;
         }
         if let Some(alias) = ev.strip_prefix('$') {
             if is_actor

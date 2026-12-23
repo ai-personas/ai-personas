@@ -38,10 +38,31 @@ fn decode<T: DeserializeOwned>(value: &Value) -> Result<T> {
 }
 pub fn check_references(db: &Connection, refs: &[String]) -> Result<()> {
     for r in refs {
-        context::reference_exists(db, r)
-            .map_err(|error| failure(format!(
-                "Invalid exact reference {r:?}: {error}. Put ONLY exact retained handles (e.g. \"persona:<id>@1\", \"experience:event-<seq>@1\", \"asset:<id>@<rev>\", or \"object:<sha256>\") or [] — never prose sentences or JSON paths."
-            )))?;
+        context::reference_exists(db, r).map_err(|error| {
+            let persona_rev_hint = r
+                .strip_prefix("persona:")
+                .and_then(|rest| rest.rsplit_once('@'))
+                .filter(|(_, rev)| rev.parse::<i64>().is_ok_and(|n| n > 1))
+                .map(|(pid, _)| {
+                    format!(
+                        " Note: \"persona:{pid}@1\" is a character record; for a peer's activity revision use \"participation:<work>/{pid}@<rev>\"."
+                    )
+                })
+                .unwrap_or_default();
+            let sha_len_hint = r
+                .strip_prefix("object:")
+                .filter(|hex| hex.len() != 64 && hex.len() >= 12 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|hex| {
+                    format!(
+                        " Note: object digests are always exactly 64 hex characters (got {}); copy the exact 64-hex object:<sha256> verbatim without dropping characters.",
+                        hex.len()
+                    )
+                })
+                .unwrap_or_default();
+            failure(format!(
+                "Invalid exact reference {r:?}: {error}.{persona_rev_hint}{sha_len_hint} Put ONLY exact retained handles (e.g. \"persona:<id>@1\", \"experience:event-<seq>@1\", \"asset:asset-<12-hex>@<rev>\", or \"object:<sha256>\") or [] — never prose sentences or JSON paths."
+            ))
+        })?;
     }
     Ok(())
 }
@@ -186,31 +207,30 @@ fn object_as_asset_handle_hint(db: &Connection, reference: &str, for_base: bool)
 }
 
 fn invented_asset_handle_hint(reference: &str, aliasable_op_ids: &[&str]) -> Option<String> {
-    if aliasable_op_ids.is_empty() {
+    let rest = reference.trim().strip_prefix("asset:")?;
+    let (slug, rev_str) = rest.rsplit_once('@')?;
+    if slug.is_empty() || rev_str.is_empty() || !rev_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let rest = reference.trim().strip_prefix("asset:")?;
-    let slug = rest.strip_suffix("@1")?;
-    if slug.is_empty() {
-        return None;
+    if aliasable_op_ids.is_empty() {
+        return Some(format!(
+            "Do not invent \"asset:{slug}@{rev_str}\"; save a real deliverable in this turn with asset.save(id:\"a1\", path:\"reports/...\", base:null, text:..., cues:[...]) -> \"$a1\", register raw bytes with asset.register(reference:\"object:<sha256>\", ...), or import a disk file with asset.import."
+        ));
     }
     let op_id = slug.strip_prefix("asset-").unwrap_or(slug);
-    if op_id.is_empty() {
-        return None;
-    }
-    if aliasable_op_ids.contains(&op_id) {
+    if !op_id.is_empty() && aliasable_op_ids.contains(&op_id) {
         return Some(format!(
-            "To reference the asset saved in this turn by operation {op_id:?}, use \"${op_id}\" instead of inventing \"asset:{slug}@1\"."
+            "To reference the asset saved in this turn by operation {op_id:?}, use \"${op_id}\" instead of inventing \"asset:{slug}@{rev_str}\"."
         ));
     }
     if aliasable_op_ids.contains(&slug) {
         return Some(format!(
-            "To reference the asset saved in this turn by operation {slug:?}, use \"${slug}\" instead of inventing \"asset:{slug}@1\"."
+            "To reference the asset saved in this turn by operation {slug:?}, use \"${slug}\" instead of inventing \"asset:{slug}@{rev_str}\"."
         ));
     }
     let available: Vec<String> = aliasable_op_ids.iter().map(|id| format!("${id}")).collect();
     Some(format!(
-        "Do not invent \"asset:{slug}@1\"; available same-turn aliasable operation IDs in this decision are {} (or pass an exact existing asset:<id>@<rev> handle).",
+        "Do not invent \"asset:{slug}@{rev_str}\"; available same-turn aliasable operation IDs in this decision are {} (or pass an exact existing asset:asset-<12-hex>@<rev> handle).",
         available.join(", ")
     ))
 }
@@ -1063,7 +1083,7 @@ pub fn save_asset(
                 ))
             } else {
                 failure(format!(
-                    "Invalid asset base {base:?}: set base: null when creating a brand-new library asset; only pass an existing retained asset:<64-hex>@<rev> handle previously observed from asset.save/asset.search/asset.list when revising an existing library asset. ({error})"
+                    "Invalid asset base {base:?}: set base: null when creating a brand-new library asset; only pass an existing retained asset:asset-<12-hex>@<rev> handle previously observed from asset.save/asset.search/asset.list when revising an existing library asset. ({error})"
                 ))
             }
         })?;
@@ -1967,6 +1987,60 @@ fn collect_grounded_work_urls(
         }
     }
 
+    // 3b. Completed delegated workcell results & progress events in this work.
+    {
+        if let Ok(mut stmt) = db.prepare_cached(
+            "SELECT result_digest
+             FROM delegated_tasks
+             WHERE work = ?1 AND status = 'completed' AND result_digest IS NOT NULL
+             ORDER BY updated DESC",
+        ) {
+            if let Ok(rows) = stmt.query_map([work], |r| r.get::<_, String>(0)) {
+                for digest in rows.flatten() {
+                    scan_object_digest_urls(
+                        db,
+                        &digest,
+                        &mut seen_digests,
+                        &mut remaining_budget,
+                        &mut full_map,
+                        &mut base_set,
+                    );
+                }
+            }
+        }
+        if let Ok(mut stmt) = db.prepare_cached(
+            "SELECT o.bytes
+             FROM events e
+             JOIN objects o ON o.digest = e.digest
+             WHERE e.work = ?1
+               AND e.kind IN ('delegated_task_completed', 'delegated_task_progress')
+             ORDER BY e.seq DESC",
+        ) {
+            if let Ok(rows) = stmt.query_map([work], |r| r.get::<_, Vec<u8>>(0)) {
+                for raw in rows.flatten() {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
+                        collect_urls_from_json(&val, None, &mut full_map, &mut base_set);
+                        if let Some(arts) = val.get("artifacts").and_then(Value::as_array) {
+                            for art in arts {
+                                if let Some(r) = art.get("content_reference").and_then(Value::as_str)
+                                {
+                                    scan_object_digest_urls(
+                                        db,
+                                        r,
+                                        &mut seen_digests,
+                                        &mut remaining_budget,
+                                        &mut full_map,
+                                        &mut base_set,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 4. Fully-read cross-project archive assets (`asset:...` from earlier works)
     //    so verified URLs from previously saved archive assets count as grounded
     //    without allowing newly drafted assets in this work to self-ground URLs.
@@ -2275,6 +2349,14 @@ fn scan_snapshot_observations(
             if event["kind"] == "package_review" && event["body"]["published_record"].is_string() {
                 if let Some(r) = event["body"]["reference"].as_str() {
                     fully_observed.insert(r.to_owned());
+                }
+            }
+            if event["kind"] == "delegated_task_completed"
+                && event["omitted"] != true
+                && event["body"].is_object()
+            {
+                if let Some(digest) = event["digest"].as_str().filter(|s| !s.trim().is_empty()) {
+                    fully_observed.insert(format!("object:{digest}"));
                 }
             }
         }
@@ -2652,15 +2734,19 @@ fn validate_grounded_delivery(
     }
 
     // 2. Partial deliveries must state what remains; claimed_complete deliveries must not.
+    let is_substantive_remaining = |r: &str| {
+        let lower = r.trim().to_ascii_lowercase();
+        !matches!(lower.as_str(), "" | "none" | "n/a" | "na" | "null" | "nothing" | "-")
+    };
     if matches!(declared.scope, tools::DeliveryScope::Partial)
-        && !declared.remaining.iter().any(|r| !r.trim().is_empty())
+        && !declared.remaining.iter().any(|r| is_substantive_remaining(r))
     {
         return Err(failure(
             "A partial delivery (scope: \"partial\") must include at least one nonblank item in remaining describing what is still unfinished",
         ));
     }
     if matches!(declared.scope, tools::DeliveryScope::ClaimedComplete)
-        && declared.remaining.iter().any(|r| !r.trim().is_empty())
+        && declared.remaining.iter().any(|r| is_substantive_remaining(r))
     {
         return Err(failure(
             "A claimed_complete delivery (scope: \"claimed_complete\") must have an empty remaining list (use scope: \"partial\" while work remains)",
@@ -4132,15 +4218,25 @@ fn internal(
             super::workcell::assert_not_blind_twin_assessment(
                 super::workcell::is_blind_twin_assessment_invocation(db, call)?,
             )?;
-            let x: super::workcell::WorkcellDispatchInput = decode(input)?;
+            let mut x: super::workcell::WorkcellDispatchInput = decode(input)?;
+            let runtime_cfg = store::head(db, "config", "runtime").ok().flatten();
+            let cfg_confidential = runtime_cfg
+                .as_ref()
+                .and_then(|c| c.body["confidential_workspace"].as_bool())
+                .unwrap_or(false);
+            x.confidential_workspace |= cfg_confidential;
+            let working_dir = runtime_cfg
+                .as_ref()
+                .and_then(|c| c.body["working_directory"].as_str().map(PathBuf::from));
             let workspace_root = super::workcell::workspace_root_from_conn(db);
-            super::workcell::dispatch_task_conn_with_root_deferred(
+            super::workcell::dispatch_task_conn_with_root_and_workdir_deferred(
                 db,
                 work,
                 actor,
                 call,
                 &x,
                 workspace_root.as_deref(),
+                working_dir.as_deref(),
                 true,
             )
         }
@@ -4149,8 +4245,14 @@ fn internal(
                 super::workcell::is_blind_twin_assessment_invocation(db, call)?,
             )?;
             let x: super::workcell::WorkcellAnswerConsultationInput = decode(input)?;
-            let out =
-                super::workcell::answer_consultation_conn(db, &x.consultation_id, call, &x.reply)?;
+            let out = super::workcell::answer_consultation_conn_scoped(
+                db,
+                work,
+                actor,
+                &x.consultation_id,
+                call,
+                &x.reply,
+            )?;
             if let Some(root) = super::workcell::workspace_root_from_conn(db) {
                 super::workcell::stage_consultation_notification(call, root);
             }
@@ -5509,6 +5611,11 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                 }
             }
         }
+        let accepting_this_turn = decision
+            .operations
+            .iter()
+            .any(|op| op.tool == "peer.respond" && op.input["accept"].as_bool() == Some(true));
+        let mut auto_wait_after_claimed_complete = false;
         if snapshot.model.is_some() && matches!(decision.continuation, Continuation::Ready { .. }) {
             let has_external_turn_op = decision
                 .operations
@@ -5530,14 +5637,20 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                     op.tool == "result.deliver"
                         && op.input["scope"].as_str() == Some("claimed_complete")
                         && op.input["remaining"].as_array().is_none_or(|arr| {
-                            !arr.iter()
-                                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                            !arr.iter().any(|v| {
+                                v.as_str().is_some_and(|s| {
+                                    !matches!(
+                                        s.trim().to_ascii_lowercase().as_str(),
+                                        "" | "none" | "n/a" | "na" | "null" | "nothing" | "-"
+                                    )
+                                })
+                            })
                         })
                 });
                 if issues_claimed_complete_delivery {
-                    return Err(failure(
-                        "Cannot choose continuation \"ready\" after issuing a claimed_complete delivery with empty remaining and zero pending external operations; choose continuation \"wait\" (e.g. on_events: [\"user_message\", \"peer_message\"]) or \"stop\".",
-                    ));
+                    // Rather than rolling back an entire valid asset.save + claimed_complete delivery,
+                    // transition cleanly to waiting on operator/peer feedback after committing.
+                    auto_wait_after_claimed_complete = true;
                 }
                 let sufficient_with_empty_remaining = matches!(
                     decision.work.status,
@@ -5553,6 +5666,8 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                     .any(|op| tools::Channel::PersonaMaintenance.required(&op.tool));
                 if sufficient_with_empty_remaining
                     && !switching
+                    && !accepting_this_turn
+                    && !auto_wait_after_claimed_complete
                     && !has_character_op
                     && !matches!(decision.next_context.appraisal, AppraisalChoice::Refresh { .. })
                 {
@@ -5571,6 +5686,134 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
             ));
         }
         if let Continuation::Wait{wake_at_unix,on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
+            let has_async_or_workcell_or_reply = decision.reply.is_some()
+                || decision.operations.iter().any(|op| {
+                    tools::is_external(&op.tool)
+                        || matches!(
+                            op.tool.as_str(),
+                            "workcell.dispatch"
+                                | "human.request"
+                                | "human.issue_packet"
+                                | "work.request"
+                        )
+                });
+            if !is_social && accepting_this_turn && !has_async_or_workcell_or_reply {
+                return Err(failure(
+                    "After accepting a task with peer.respond(accept: true), choose continuation {\"kind\":\"ready\",\"purpose\":\"...\"} to start your active work immediately (or pair with workcell.dispatch, external tools, or a clarifying reply). Do not wait on peer.respond itself.",
+                ));
+            }
+            if on_events
+                .iter()
+                .any(|e| matches!(e.as_str(), "delegated_task_completed" | "delegated_consultation"))
+                && !decision.operations.iter().any(|op| op.tool == "workcell.dispatch")
+            {
+                let owns_live_workcell: bool = db
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM delegated_tasks
+                            WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation')
+                        ) OR EXISTS(
+                            SELECT 1 FROM delegated_consultations
+                            WHERE work=?1 AND target_actor=?2 AND status='pending'
+                        )",
+                        params![snapshot.work, snapshot.actor],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    != 0;
+                if !owns_live_workcell {
+                    return Err(failure(
+                        "delegated_task_completed / delegated_consultation only wakes the persona who owns an active delegated workcell — you currently own none. Fan out your own distinct slice onto an idle surface (e.g. workcell.dispatch on gemini_web_tasks or antigravity), do direct work with continuation:\"ready\", or wait on peer_message/delivery/room_update instead.",
+                    ));
+                }
+            }
+            let has_internal_read_query = decision.operations.iter().any(|op| {
+                matches!(
+                    op.tool.as_str(),
+                    "asset.read"
+                        | "persona.read"
+                        | "asset.find"
+                        | "asset.search"
+                        | "asset.list"
+                        | "asset.history"
+                        | "asset.deliveries"
+                        | "asset.zip_members"
+                        | "asset.read_zip_text"
+                        | "tools.search"
+                        | "tools.describe"
+                        | "history.search"
+                        | "experience.search"
+                        | "work.outcomes"
+                        | "work.deliveries"
+                        | "work.briefs"
+                        | "workcell.status"
+                )
+            });
+            if has_internal_read_query
+                && !has_async_or_workcell_or_reply
+                && !decision.operations.iter().any(|op| op.tool == "result.deliver")
+            {
+                let has_live_pending_outbox: bool = db
+                    .prepare_cached(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM outbox
+                            WHERE work = ?1 AND actor = ?2 AND state IN ('pending', 'dispatched')
+                        )",
+                    )?
+                    .query_row(params![snapshot.work, snapshot.actor], |r| r.get(0))?;
+                let has_live_owned_workcell: bool = db
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM delegated_tasks
+                            WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation')
+                        )",
+                        params![snapshot.work, snapshot.actor],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    != 0;
+                if !has_live_pending_outbox && !has_live_owned_workcell {
+                    return Err(failure(
+                        "Internal read/query tools return immediately on your next turn and do NOT wake a wait — choose continuation {\"kind\":\"ready\",\"purpose\":\"...\"} to inspect and act on the returned result.",
+                    ));
+                }
+            }
+            if !is_social
+                && snapshot.model.is_some()
+                && part.accepted
+                && decision.operations.is_empty()
+                && decision.reply.is_none()
+                && wake_at_unix.is_none()
+                && on_peer_settled.is_empty()
+                && on_peer_publication.is_empty()
+                && !on_events.is_empty()
+                && on_events.iter().all(|e| e == "user_message")
+            {
+                let has_any_progress_or_pending: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM outbox WHERE work=?1 AND actor=?2 AND state IN ('pending','dispatched'))
+                             OR EXISTS(SELECT 1 FROM delegated_tasks WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation'))
+                             OR EXISTS(
+                                 SELECT 1 FROM heads h JOIN objects o ON o.digest = h.digest
+                                 WHERE h.kind IN ('asset', 'delivery', 'human_request')
+                                   AND json_valid(CAST(o.bytes AS TEXT))
+                                   AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
+                                   AND (
+                                     json_extract(CAST(o.bytes AS TEXT), '$.owner') = ?2
+                                     OR json_extract(CAST(o.bytes AS TEXT), '$.requester') = ?2
+                                   )
+                             )",
+                        params![snapshot.work, snapshot.actor],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    != 0;
+                if !has_any_progress_or_pending {
+                    return Err(failure(
+                        "Do not silently wait on user_message with reply: null and zero provisional work. Advance provisional work now (continuation: ready, workcell.dispatch, or external tools), or send a concise clarifying reply while continuing.",
+                    ));
+                }
+            }
             if let Some(t) = *wake_at_unix {
                 let snapshot_now = snapshot.data["now_unix"].as_i64().unwrap_or(adopt_now);
                 if t <= snapshot_now.saturating_add(super::peer_wait::MIN_FUTURE_WAKE_SECS) {
@@ -5859,7 +6102,19 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
         let prior_context = std::mem::take(&mut part.context);
         if !initial_activation {
             let mut refs = serde_json::to_value(&decision.next_context.references)?;
-            resolve_with_diagnostics(&mut refs, &aliases, &decision.operations, None)?;
+            let mut context_aliases = aliases.clone();
+            for op in &decision.operations {
+                if matches!(op.tool.as_str(), "asset.read" | "persona.read") {
+                    if let Some(r) = op.input.get("reference").and_then(Value::as_str) {
+                        if !r.trim().is_empty() {
+                            context_aliases
+                                .entry(op.id.clone())
+                                .or_insert_with(|| r.to_owned());
+                        }
+                    }
+                }
+            }
+            resolve_with_diagnostics(&mut refs, &context_aliases, &decision.operations, None)?;
             let mut requested_context: Vec<ContextResource> = decode(&refs)?;
             for selection in &mut requested_context {
                 if let ContextResource::Considered { reference, considered } = selection {
@@ -5894,7 +6149,22 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
             }
         }
         part.cursor=snapshot.cursor;part.turn=part.turn.checked_add(1).ok_or_else(||failure("turn overflow"))?;
-        part.continuation=decision.continuation.clone();part.last_judgment=Some(decision.work.clone());
+        part.continuation = if auto_wait_after_claimed_complete {
+            let reason = match &decision.continuation {
+                Continuation::Ready { purpose } if !purpose.trim().is_empty() => purpose.clone(),
+                _ => "Awaiting user or peer feedback on claimed_complete delivery".to_owned(),
+            };
+            Continuation::Wait {
+                reason,
+                wake_at_unix: None,
+                on_events: vec!["user_message".to_owned(), "peer_message".to_owned()],
+                on_peer_settled: Vec::new(),
+                on_peer_publication: Vec::new(),
+            }
+        } else {
+            decision.continuation.clone()
+        };
+        part.last_judgment=Some(decision.work.clone());
         part.peer_request_cursors = match &mut part.continuation {
             Continuation::Wait { on_events, .. } => super::human_requests::bind_waits(db, snapshot, on_events, &aliases, &part.peer_request_cursors)?,
             _ => BTreeMap::new(),
@@ -5962,10 +6232,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
     match tx_result {
         Ok(retained) => {
             super::workcell::flush_staged_consultation_notifications(call);
-            let _ = store.transaction(|db| {
-                super::workcell::flush_staged_workcell_effects(db, call);
-                Ok(())
-            });
+            super::workcell::flush_staged_workcell_effects(store, call);
             Ok(retained)
         }
         Err(err) => {

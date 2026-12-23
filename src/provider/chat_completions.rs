@@ -1937,6 +1937,8 @@ impl ChatCompletions {
     fn mode(&self) -> AccessMode {
         if self.is_colab() {
             AccessMode::ColabCli
+        } else if self.profile_id == AccessMode::RemoteEndpoint.profile() {
+            AccessMode::RemoteEndpoint
         } else {
             AccessMode::LocalLlm
         }

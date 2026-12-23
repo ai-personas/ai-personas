@@ -88,7 +88,11 @@ pub(crate) fn supports_output_continuation(profile: &str) -> bool {
     AccessMode::ALL.into_iter().any(|mode| {
         !matches!(
             mode,
-            AccessMode::AnthropicApiKey | AccessMode::LocalLlm | AccessMode::ColabCli
+            AccessMode::AnthropicApiKey
+                | AccessMode::LocalLlm
+                | AccessMode::ColabCli
+                | AccessMode::RemoteEndpoint
+                | AccessMode::GeminiApiKey
         ) && mode.profile() == profile
     })
 }

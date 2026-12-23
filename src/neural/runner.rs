@@ -1828,14 +1828,16 @@ fn effective_colab_permits(
 ) -> usize {
     let slots = parallel_slots.max(1);
     if engine.is_vllm_or_sglang() {
-        // Continuous-batching backends (vLLM, vLLM-TPU, SGLang, SGLang-JAX) schedule queued
-        // requests as soon as a sequence slot finishes; keeping extra queued requests in flight
-        // eliminates dead-air handoff gaps between turns.
-        (slots + 2).min(slots * 2).clamp(2, 16)
-    } else if engine == crate::colab_cli::ColabServingEngine::LlamaServer && slots >= 2 {
-        // Multi-slot llama-server (`--cont-batching`) benefits from +1 queued request;
-        // keep 1-slot engines conservative so queued HTTP requests do not time out.
-        (slots + 1).clamp(2, 16)
+        // Keep 1-slot JAX vLLM-TPU at 1 permit so requests don't pile up behind a single sequence slot.
+        if slots <= 1 {
+            1
+        } else {
+            (slots + 2).min(slots * 2).clamp(2, 16)
+        }
+    } else if engine == crate::colab_cli::ColabServingEngine::LlamaServer {
+        // Match active permits strictly to llama-server parallel slots so extra requests
+        // never queue inside 2-vCPU Colab T4 burning bridge polls and HTTP timeouts.
+        slots.clamp(1, 16)
     } else {
         slots.clamp(1, 16)
     }
@@ -8916,6 +8918,7 @@ fn recover(store: &mut Store,work:Option<&str>,actor:Option<&str>) -> Result<()>
             interrupted.push(call);
         }
         reconcile_dispatched_outbox(db, work, actor, true)?;
+        let _ = super::workcell::reconcile_delegated_tasks(db);
         Ok(interrupted)
     })?;
     for call in interrupted {

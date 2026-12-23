@@ -1115,6 +1115,19 @@ fn classify_live_utterance<'a>(
         }
     }
 
+    // 4b. Delegated workcell live output (show ACP/Gemini progress instead of sticking on old thoughts)
+    if person.call_stage == "workcell" {
+        if let Some(raw_wc) = live_draft {
+            let duplicates_reasoning = live_reasoning.is_some_and(|r| r.trim() == raw_wc.trim());
+            if !duplicates_reasoning {
+                return Some(LiveUtterance::Speaking {
+                    text: raw_wc,
+                    to_you: false,
+                });
+            }
+        }
+    }
+
     // 5. Track B2 typed inner reasoning channel (`live_reasoning`)
     if let Some(think_txt) = live_reasoning {
         let cleaned = strip_reasoning_prefix(think_txt);

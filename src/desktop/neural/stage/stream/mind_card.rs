@@ -2589,6 +2589,31 @@ fn paint_dual_channel_live_well(
             })
         });
 
+    // For delegated workcells (ACP / Gemini Browser), always surface `live_draft` in the
+    // outward channel with a teal surface badge — even when `live_reasoning` is also present —
+    // so live ACP output/tool progress is never hidden behind thinking or mislabeled `THINKING`.
+    if person.call_stage == "workcell" && outward.is_none() {
+        if let Some(raw_wc) = person
+            .live_draft
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let duplicates_reasoning = reasoning_clean
+                .as_ref()
+                .is_some_and(|(_, r)| r.trim() == raw_wc);
+            if !duplicates_reasoning {
+                let badge = person
+                    .active_phase_detail
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Workcell")
+                    .to_owned();
+                outward = Some((raw_wc.to_owned(), badge, p.teal, person.draft_truncated));
+            }
+        }
+    }
+
     // Fallback to legacy `live_draft` when neither typed channel is populated yet.
     let mut thinking_fallback: Option<(String, String)> = None;
     if reasoning_clean.is_none() && outward.is_none() {

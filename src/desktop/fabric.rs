@@ -301,7 +301,10 @@ impl StudioFabricState {
                 } => {
                     self.probing = false;
                     self.google_lanes = GoogleAiSubLanes::from_pools(&pools);
-                    if entitlements.google_oauth_signed_in {
+                    let has_gemini_pool = pools.iter().any(|p| {
+                        matches!(p.surface.as_str(), "gemini_web_tasks" | "gemini_web_chat")
+                    });
+                    if entitlements.google_oauth_signed_in && !has_gemini_pool {
                         self.google_lanes.gemini_tasks_connected_app = true;
                     }
                     self.pools = pools;
@@ -517,7 +520,11 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
         let mut gemini_on = state.google_lanes.gemini_tasks_connected_app;
         let mut acp_on = state.google_lanes.antigravity_acp
             || state.pools.iter().any(|p| {
-                p.enabled && matches!(p.surface.as_str(), "codex" | "claude" | "opencode")
+                p.enabled
+                    && matches!(
+                        p.surface.as_str(),
+                        "codex" | "claude" | "claude_subscription" | "opencode"
+                    )
             });
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -545,14 +552,20 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                 for p in &mut state.pools {
                     if matches!(
                         p.surface.as_str(),
-                        "antigravity" | "codex" | "claude" | "opencode"
+                        "antigravity" | "codex" | "claude" | "claude_subscription" | "opencode"
                     ) {
                         p.enabled = acp_on;
                     }
                 }
                 std::thread::spawn(move || {
                     if let Ok(reg) = FabricRegistry::open_default() {
-                        for surf in ["antigravity", "codex", "claude", "opencode"] {
+                        for surf in [
+                            "antigravity",
+                            "codex",
+                            "claude",
+                            "claude_subscription",
+                            "opencode",
+                        ] {
                             let _ = reg.set_surface_enabled(surf, acp_on);
                         }
                     }

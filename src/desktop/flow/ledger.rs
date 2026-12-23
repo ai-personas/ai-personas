@@ -62,7 +62,8 @@ const DIRECT_AND_REVIEW_EVENT_SQL_LIST: &str = "'message','reply','user_message'
     'handoff_offered','handoff_resolved','agreement_proposed','agreement_response',\
     'asset_feedback','human_request','human_request_packet','human_request_progress',\
     'requirements_amended','explicit_resume','delivery','delivery_check','package_review',\
-    'user_acceptance','requester_review','tool_result'";
+    'user_acceptance','requester_review','tool_result',\
+    'delegated_task_claimed','delegated_task_progress','delegated_task_completed','delegated_consultation'";
 
 // ---------------------------------------------------------------------------
 // Public FlowWorker API

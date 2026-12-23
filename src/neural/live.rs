@@ -73,6 +73,11 @@ impl Progress {
         self.invocation.as_deref()
     }
 
+    pub fn with_workcell_created(mut self, task_id: &str, surface: &str, created: i64) -> Self {
+        self.invocation = Some(format!("workcell:{task_id}:{surface}:{created}"));
+        self
+    }
+
     pub fn workcell_placeholder(
         task_id: &str,
         surface: &str,

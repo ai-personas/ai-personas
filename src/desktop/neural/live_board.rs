@@ -5559,6 +5559,9 @@ pub(super) fn event_text(event: &Value) -> &str {
         "action",
         "error",
         "criterion",
+        "question",
+        "summary",
+        "milestone",
     ]
     .into_iter()
     .find_map(|key| body[key].as_str().filter(|v| !v.is_empty()))

@@ -862,15 +862,17 @@ impl StreamMonitorState {
             if !p.state.is_live() {
                 return false;
             }
-            let has_draft = [
-                p.live_draft.as_deref(),
-                p.live_reasoning.as_deref(),
-                p.live_peer_text.as_deref(),
-                p.live_reply.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|s| !s.trim().is_empty());
+            let is_workcell = p.call_stage == "workcell";
+            let has_draft = !is_workcell
+                && [
+                    p.live_draft.as_deref(),
+                    p.live_reasoning.as_deref(),
+                    p.live_peer_text.as_deref(),
+                    p.live_reply.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|s| !s.trim().is_empty());
             let recent_bytes = self
                 .personas
                 .get(p.id.as_str())
@@ -1067,6 +1069,10 @@ pub(super) fn human_tool_verb(raw: &str) -> String {
         "agreement.propose" => "Proposed compact".to_owned(),
         "agreement.respond" => "Answered compact".to_owned(),
         "outcome.create" | "outcome.update" => "Updated outcome".to_owned(),
+        "workcell.dispatch" => "Delegated".to_owned(),
+        "workcell.answer_consultation" => "Answered workcell".to_owned(),
+        "workcell.cancel" => "Cancelled workcell".to_owned(),
+        "workcell.status" => "Checked workcells".to_owned(),
         other => {
             if let Some((_, tail)) = other.rsplit_once('.') {
                 let words = tail.replace('_', " ");
@@ -1107,6 +1113,10 @@ pub(super) fn human_tool_verb_active(raw: &str, queued: bool) -> String {
         "agreement.propose" => "Proposing compact".to_owned(),
         "agreement.respond" => "Answering compact".to_owned(),
         "outcome.create" | "outcome.update" => "Updating outcome".to_owned(),
+        "workcell.dispatch" => "Delegating".to_owned(),
+        "workcell.answer_consultation" => "Answering workcell".to_owned(),
+        "workcell.cancel" => "Cancelling workcell".to_owned(),
+        "workcell.status" => "Checking workcells".to_owned(),
         other => format!("Running {}", human_tool_verb(other)),
     }
 }

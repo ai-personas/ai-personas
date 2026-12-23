@@ -15,6 +15,33 @@ pub const ALLOWED_WEB_ORIGINS: &[&str] = &[
     "chatgpt.com",
 ];
 
+fn parse_host_without_port(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let (ipv6, rest) = after_open.split_once(']')?;
+        if ipv6.is_empty() {
+            return None;
+        }
+        if !rest.is_empty() {
+            let port_str = rest.strip_prefix(':')?;
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return None;
+            }
+        }
+        return Some(ipv6);
+    }
+    if let Some((host, port_str)) = trimmed.split_once(':') {
+        if host.is_empty() || port_str.is_empty() || port_str.contains(':') || port_str.parse::<u16>().is_err() {
+            return None;
+        }
+        return Some(host);
+    }
+    Some(trimmed)
+}
+
 /// Validate `Host` and optional `Origin` headers to block browser DNS-rebinding against `127.0.0.1`.
 pub fn validate_host_and_origin(
     host: Option<&str>,
@@ -24,10 +51,9 @@ pub fn validate_host_and_origin(
     let Some(host_val) = host.map(str::trim).filter(|s| !s.is_empty()) else {
         return Err("missing Host header");
     };
-    let host_no_port = host_val
-        .strip_prefix('[')
-        .and_then(|s| s.split(']').next())
-        .unwrap_or_else(|| host_val.split(':').next().unwrap_or(host_val));
+    let Some(host_no_port) = parse_host_without_port(host_val) else {
+        return Err("malformed Host header");
+    };
 
     let is_loopback = host_no_port == "127.0.0.1"
         || host_no_port == "::1"

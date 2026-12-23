@@ -3258,7 +3258,7 @@ class _SlotMuxDriver:
 
 _HTTPS_RPC_ROOT = "tmp/ap_https_rpc"
 _HTTPS_RPC_STARTUP = "root/.ipython/profile_default/startup/00_ap_https_rpc.py"
-_HTTPS_RPC_DAEMON_VERSION = "ap-https-rpc-v2"
+_HTTPS_RPC_DAEMON_VERSION = "ap-https-rpc-v3"
 
 _REMOTE_HTTPS_DAEMON_SOURCE = r"""#!/usr/bin/env python3
 import base64
@@ -3272,12 +3272,12 @@ import threading
 import time
 
 ROOT = "/tmp/ap_https_rpc"
-VERSION = "ap-https-rpc-v2"
+VERSION = "ap-https-rpc-v3"
 HOP_HEADERS = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade",
 })
-for sub in ("req", "work", "out", "done", "stream"):
+for sub in ("req", "work", "out", "done", "stream", "cancel"):
     os.makedirs(os.path.join(ROOT, sub), mode=0o700, exist_ok=True)
 
 lock_path = os.path.join(ROOT, "daemon.pid")
@@ -3370,7 +3370,8 @@ def _handle_exec(req_id: str, spec: dict) -> None:
     _write_json_atomic(done_path, {"returncode": rc, "bytes": total_bytes})
 
 def _handle_http(req_id: str, spec: dict) -> None:
-    stream_path = os.path.join(ROOT, "stream", f"{req_id}.ndjson")
+    stream_dir = os.path.join(ROOT, "stream")
+    cancel_path = os.path.join(ROOT, "cancel", req_id)
     port = int(spec.get("remote_port", 8090))
     method = str(spec.get("method", "GET"))
     path = str(spec.get("path", "/health"))
@@ -3399,46 +3400,66 @@ def _handle_http(req_id: str, spec: dict) -> None:
     if body and "content-length" not in {k.lower() for k in hdrs}:
         hdrs["Content-Length"] = str(len(body))
 
-    def emit_frame(fh, obj: dict) -> None:
-        fh.write((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
-        fh.flush()
+    seq = 0
+    def write_seq(frames: list) -> None:
+        nonlocal seq
+        target = os.path.join(stream_dir, f"{req_id}_{seq:06d}.json")
+        _write_json_atomic(target, {"frames": frames})
+        seq += 1
 
     conn = None
     try:
-        with open(stream_path, "wb") as sf:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=max(5.0, remote_timeout))
-            conn.request(method, path, body=body if body else None, headers=hdrs)
-            resp = conn.getresponse()
-            resp_headers = []
-            ctype = "application/json"
-            for hk, hv in resp.getheaders():
-                if hk.lower() not in HOP_HEADERS:
-                    resp_headers.append([hk, hv])
-                if hk.lower() == "content-type":
-                    ctype = hv
-            emit_frame(sf, {
-                "t": "meta",
-                "meta": {
-                    "status": int(resp.status),
-                    "reason": str(resp.reason or "OK"),
-                    "content_type": ctype,
-                    "headers": resp_headers,
-                },
-            })
-            read_fn = getattr(resp, "read1", resp.read)
-            while True:
-                chunk = read_fn(16384)
-                if not chunk:
-                    break
-                emit_frame(sf, {
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=max(5.0, remote_timeout))
+        conn.request(method, path, body=body if body else None, headers=hdrs)
+        resp = conn.getresponse()
+        resp_headers = []
+        ctype = "application/json"
+        for hk, hv in resp.getheaders():
+            if hk.lower() not in HOP_HEADERS:
+                resp_headers.append([hk, hv])
+            if hk.lower() == "content-type":
+                ctype = hv
+        write_seq([{
+            "t": "meta",
+            "meta": {
+                "status": int(resp.status),
+                "reason": str(resp.reason or "OK"),
+                "content_type": ctype,
+                "headers": resp_headers,
+            },
+        }])
+        read_fn = getattr(resp, "read1", resp.read)
+        pending = bytearray()
+        last_flush = time.monotonic()
+        while True:
+            if os.path.exists(cancel_path):
+                return
+            chunk = read_fn(16384)
+            if not chunk:
+                break
+            pending.extend(chunk)
+            now_m = time.monotonic()
+            # Flush first chunk immediately for lowest TTFT; thereafter coalesce ~120ms or 16 KiB
+            # into O(1) incremental sequence files (eliminates O(N^2) Tornado full-file reads).
+            if seq == 1 or len(pending) >= 16384 or (now_m - last_flush) >= 0.12:
+                write_seq([{
                     "t": "chunk",
-                    "b64": base64.b64encode(chunk).decode("ascii"),
-                })
-            emit_frame(sf, {"t": "end"})
+                    "b64": base64.b64encode(bytes(pending)).decode("ascii"),
+                }])
+                pending.clear()
+                last_flush = now_m
+        final_frames = []
+        if pending:
+            final_frames.append({
+                "t": "chunk",
+                "b64": base64.b64encode(bytes(pending)).decode("ascii"),
+            })
+            pending.clear()
+        final_frames.append({"t": "end"})
+        write_seq(final_frames)
     except Exception as exc:
         try:
-            with open(stream_path, "ab") as sf:
-                emit_frame(sf, {"t": "err", "msg": str(exc)})
+            write_seq([{"t": "err", "msg": str(exc)}])
         except Exception:
             pass
     finally:
@@ -3447,13 +3468,20 @@ def _handle_http(req_id: str, spec: dict) -> None:
                 conn.close()
             except Exception:
                 pass
+        try:
+            if os.path.exists(cancel_path):
+                os.unlink(cancel_path)
+        except Exception:
+            pass
 
 _state_lock = threading.Lock()
 _in_flight = set()
+_active_req_ids = set()
 
 def _dispatch_file(fname: str) -> None:
     src = os.path.join(ROOT, "req", fname)
     claim_path = os.path.join(ROOT, "work", f"{fname}.claimed")
+    req_id = None
     try:
         if os.path.exists(claim_path):
             return
@@ -3473,6 +3501,8 @@ def _dispatch_file(fname: str) -> None:
         except FileExistsError:
             return
         req_id = str(spec.get("id") or fname[:-5])
+        with _state_lock:
+            _active_req_ids.add(req_id)
         if spec.get("kind") == "exec":
             _handle_exec(req_id, spec)
         else:
@@ -3480,6 +3510,8 @@ def _dispatch_file(fname: str) -> None:
     finally:
         with _state_lock:
             _in_flight.discard(fname)
+            if req_id is not None:
+                _active_req_ids.discard(req_id)
 
 pool = concurrent.futures.ThreadPoolExecutor(max_workers=24, thread_name_prefix="ap-https")
 req_dir = os.path.join(ROOT, "req")
@@ -3500,8 +3532,12 @@ while True:
         now = time.monotonic()
         if now - last_sweep > 60.0:
             last_sweep = now
+            with _state_lock:
+                protected = set(_active_req_ids)
             req_cutoff = time.time() - 120.0
             for fn in os.listdir(req_dir):
+                if any(fn.startswith(rid) for rid in protected):
+                    continue
                 fp = os.path.join(req_dir, fn)
                 try:
                     if os.path.getmtime(fp) < req_cutoff:
@@ -3509,9 +3545,11 @@ while True:
                 except Exception:
                     pass
             cutoff = time.time() - 600.0
-            for sub in ("work", "out", "done", "stream"):
+            for sub in ("work", "out", "done", "stream", "cancel"):
                 sdir = os.path.join(ROOT, sub)
                 for fn in os.listdir(sdir):
+                    if any(fn.startswith(rid) for rid in protected):
+                        continue
                     fp = os.path.join(sdir, fn)
                     try:
                         if os.path.getmtime(fp) < cutoff:
@@ -3581,13 +3619,14 @@ class _HttpsContentsRpcDriver:
         else:
             params["content"] = "0"
         sess = self._session()
+        eff_timeout = float(timeout)
         resp = sess.request(
             method,
             target,
             params=params,
             headers={"X-Colab-Runtime-Proxy-Token": token},
             json=json_body,
-            timeout=(15.0, max(15.0, timeout)),
+            timeout=(min(10.0, eff_timeout), eff_timeout),
         )
         if resp.status_code in (401, 403) and not force_refresh:
             return self._contents_req(
@@ -3598,6 +3637,25 @@ class _HttpsContentsRpcDriver:
                 timeout=timeout,
                 force_refresh=True,
             )
+        # Colab Go-proxy returns plain-text `404 page not found` when the remote VM was
+        # preempted/terminated (distinct from Jupyter JSON `404 No such file or directory`).
+        if resp.status_code == 404:
+            ct = (resp.headers.get("content-type") or "").lower()
+            if "json" not in ct and "page not found" in (resp.text or "").lower():
+                self._bootstrapped_url = None
+                if not force_refresh:
+                    return self._contents_req(
+                        method,
+                        rel_path,
+                        json_body=json_body,
+                        with_content=with_content,
+                        timeout=timeout,
+                        force_refresh=True,
+                    )
+                raise RuntimeError(
+                    f"Colab runtime proxy returned HTTP 404 page not found for {rel_path} "
+                    "(session terminated or preempted)"
+                )
         return resp
 
     def _put_bytes(self, rel_path: str, raw: bytes) -> None:
@@ -3609,11 +3667,22 @@ class _HttpsContentsRpcDriver:
             "format": "base64",
             "content": base64.b64encode(raw).decode("ascii"),
         }
-        resp = self._contents_req("PUT", rel_path, json_body=payload, timeout=25.0)
-        if resp.status_code not in (200, 201):
-            raise RuntimeError(
-                f"HTTPS Contents PUT {rel_path} failed: HTTP {resp.status_code} {resp.text[:200]}"
-            )
+        last_err: Optional[str] = None
+        for attempt in range(3):
+            try:
+                resp = self._contents_req("PUT", rel_path, json_body=payload, timeout=25.0)
+                if resp.status_code in (200, 201):
+                    return
+                last_err = f"HTTP {resp.status_code} {resp.text[:200]}"
+                if resp.status_code not in (429, 500, 502, 503, 504):
+                    break
+            except Exception as exc:
+                last_err = str(exc)
+                if "session terminated" in last_err.lower() or "preempted" in last_err.lower():
+                    raise
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+        raise RuntimeError(f"HTTPS Contents PUT {rel_path} failed: {last_err}")
 
     def _ensure_dir(self, rel_path: str) -> None:
         r = self._contents_req("GET", rel_path, with_content=False, timeout=15.0)
@@ -3662,6 +3731,7 @@ class _HttpsContentsRpcDriver:
                 f"{_HTTPS_RPC_ROOT}/out",
                 f"{_HTTPS_RPC_ROOT}/done",
                 f"{_HTTPS_RPC_ROOT}/stream",
+                f"{_HTTPS_RPC_ROOT}/cancel",
                 "root/.ipython",
                 "root/.ipython/profile_default",
                 "root/.ipython/profile_default/startup",
@@ -3819,34 +3889,53 @@ class _HttpsContentsRpcDriver:
             "remote_timeout": float(remote_timeout),
         }
         req_rel = f"{_HTTPS_RPC_ROOT}/req/{req_id}.json"
+        cancel_rel = f"{_HTTPS_RPC_ROOT}/cancel/{req_id}"
         self._put_bytes(
             req_rel,
             json.dumps(spec).encode("utf-8"),
         )
-        stream_rel = f"{_HTTPS_RPC_ROOT}/stream/{req_id}.ndjson"
-        lines_consumed = 0
+        next_seq = 0
         meta_sent = False
+        consecutive_errors = 0
         deadline = time.monotonic() + max(15.0, float(exec_timeout))
         last_hb = time.monotonic()
         try:
             while time.monotonic() < deadline:
                 if is_disconnected is not None and is_disconnected():
+                    try:
+                        self._put_bytes(cancel_rel, b"1")
+                    except Exception:
+                        pass
                     return meta_sent, "Client disconnected"
-                rs = self._contents_req("GET", stream_rel, with_content=True, timeout=20.0)
-                if rs.status_code == 200:
-                    raw_text = self._decode_file_bytes(rs.json()).decode("utf-8", errors="replace")
-                    complete_lines = [
-                        ln
-                        for ln in raw_text.splitlines(keepends=True)
-                        if ln.endswith("\n") and ln.strip()
-                    ]
-                    while lines_consumed < len(complete_lines):
-                        line = complete_lines[lines_consumed].rstrip("\r\n")
+                seq_rel = f"{_HTTPS_RPC_ROOT}/stream/{req_id}_{next_seq:06d}.json"
+                try:
+                    rs = self._contents_req("GET", seq_rel, with_content=True, timeout=30.0)
+                except Exception as exc:
+                    consecutive_errors += 1
+                    err_str = str(exc)
+                    if (
+                        "session terminated" in err_str.lower()
+                        or "preempted" in err_str.lower()
+                        or consecutive_errors >= 4
+                    ):
+                        # Force credential check to catch remote preemption promptly.
                         try:
-                            frame = json.loads(line)
-                        except Exception:
-                            break
-                        lines_consumed += 1
+                            self._get_credentials(True)
+                        except Exception as cred_exc:
+                            err_str = str(cred_exc)
+                        on_error(err_str)
+                        return meta_sent, err_str
+                    time.sleep(min(3.0, 0.5 * consecutive_errors))
+                    continue
+
+                if rs.status_code == 200:
+                    consecutive_errors = 0
+                    payload = json.loads(
+                        self._decode_file_bytes(rs.json()).decode("utf-8", errors="replace")
+                    )
+                    frames = payload.get("frames") or []
+                    next_seq += 1
+                    for frame in frames:
                         ft = frame.get("t")
                         if ft == "meta":
                             on_meta(frame["meta"])
@@ -3861,18 +3950,42 @@ class _HttpsContentsRpcDriver:
                             msg = str(frame.get("msg") or "remote HTTP forward error")
                             on_error(msg)
                             return meta_sent, msg
-                now = time.monotonic()
-                if on_heartbeat is not None and (now - last_hb) >= HEARTBEAT_INTERVAL_SECS:
-                    last_hb = now
-                    on_heartbeat()
-                time.sleep(0.18)
-            return meta_sent, f"HTTPS Colab HTTP forward timed out after {exec_timeout:.0f}s"
+                    # Immediately drain any subsequent sequence file without sleeping.
+                    now = time.monotonic()
+                    if on_heartbeat is not None and (now - last_hb) >= HEARTBEAT_INTERVAL_SECS:
+                        last_hb = now
+                        on_heartbeat()
+                    continue
+                elif rs.status_code == 404:
+                    # Expected Jupyter JSON 404 while next sequence file is not written yet.
+                    consecutive_errors = 0
+                    now = time.monotonic()
+                    if on_heartbeat is not None and (now - last_hb) >= HEARTBEAT_INTERVAL_SECS:
+                        last_hb = now
+                        on_heartbeat()
+                    time.sleep(0.18 if next_seq > 0 else 0.35)
+                else:
+                    consecutive_errors += 1
+                    if consecutive_errors >= 4:
+                        msg = (
+                            f"HTTPS Contents poll {seq_rel} failed repeatedly: "
+                            f"HTTP {rs.status_code} {rs.text[:160]}"
+                        )
+                        try:
+                            self._get_credentials(True)
+                        except Exception as cred_exc:
+                            msg = str(cred_exc)
+                        on_error(msg)
+                        return meta_sent, msg
+                    time.sleep(min(3.0, 0.5 * consecutive_errors))
+            timeout_msg = f"HTTPS Colab HTTP forward timed out after {exec_timeout:.0f}s"
+            on_error(timeout_msg)
+            return meta_sent, timeout_msg
         finally:
-            for p in (req_rel, stream_rel):
-                try:
-                    self._contents_req("DELETE", p, timeout=8.0)
-                except Exception:
-                    pass
+            try:
+                self._contents_req("DELETE", req_rel, timeout=6.0)
+            except Exception:
+                pass
 
 
 class _KernelSlot:
@@ -4798,7 +4911,11 @@ class _ColabKernelPool:
                 return True
             return False
 
-    def _mark_ever_succeeded(self, slot: Optional[_KernelSlot] = None) -> bool:
+    def _mark_ever_succeeded(
+        self,
+        slot: Optional[_KernelSlot] = None,
+        mode_label: Optional[str] = None,
+    ) -> bool:
         flipped = False
         now = time.monotonic()
         with self._active_streams_lock:
@@ -4818,9 +4935,9 @@ class _ColabKernelPool:
                 if not self._use_subprocess_fallback and self.max_kernels > 1:
                     self._start_prewarm_secondary_kernels()
             else:
+                label = mode_label or "subprocess mode"
                 _log(
-                    "Established first healthy connection to remote inference server "
-                    "(subprocess mode)."
+                    f"Established first healthy connection to remote inference server ({label})."
                 )
         return flipped
 
@@ -5317,7 +5434,7 @@ class _ColabKernelPool:
                 on_meta(meta)
                 meta_sent_flag[0] = True
                 if 200 <= status < 300:
-                    self._mark_ever_succeeded()
+                    self._mark_ever_succeeded(mode_label="pure-HTTPS Contents RPC v3 mode")
                     if is_inference_req and not marked_healthy[0]:
                         marked_healthy[0] = True
                         self._mark_stream_healthy(True)
@@ -5344,9 +5461,11 @@ class _ColabKernelPool:
                     is_disconnected=is_disconnected,
                 )
             except Exception as exc:
+                err_text = f"Colab pure-HTTPS forward failed: {_format_exc_with_status(exc)}"
                 if _is_session_terminated_error(str(exc), exc):
                     self.mark_session_terminated(str(exc))
-                return meta_sent_flag[0], f"Colab pure-HTTPS forward failed: {_format_exc_with_status(exc)}"
+                on_error(err_text)
+                return meta_sent_flag[0], err_text
             finally:
                 if marked_healthy[0]:
                     self._mark_stream_healthy(False)
@@ -6750,6 +6869,12 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 err_type,
             )
             return
+
+        if response_started[0] and err is not None and not client_broken[0]:
+            _log(
+                f"Mid-stream proxy error on {self.command} {safe_path}: "
+                f"{_redact_secrets(err)}"
+            )
 
         with write_lock:
             if response_started[0] and not client_broken[0] and err is None:

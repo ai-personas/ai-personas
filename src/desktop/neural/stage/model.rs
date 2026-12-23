@@ -2521,6 +2521,7 @@ fn summarize(event: &Value) -> String {
                 "text",
                 "contribution",
                 "summary",
+                "milestone",
                 "title",
                 "reason",
                 "description",
@@ -2763,6 +2764,7 @@ fn full_text(event: &Value, package_reviews: &BTreeMap<String, PackageReviewReco
             "description",
             "reason",
             "summary",
+            "milestone",
             "title",
             "question",
             "error",
@@ -6346,20 +6348,42 @@ impl Builder {
                 .unwrap_or(0)
         };
         let workcell_progress = (call.is_none() && effect.is_none())
-            .then(|| streams.get(&format!("workcell:{id}")))
+            .then(|| {
+                if let Some(sw) = scope_work {
+                    streams.get(&format!("workcell:{sw}:{id}"))
+                } else {
+                    let suffix = format!(":{id}");
+                    streams
+                        .iter()
+                        .filter(|(k, _)| {
+                            k.starts_with("workcell:")
+                                && k.ends_with(&suffix)
+                                && k.strip_prefix("workcell:")
+                                    .and_then(|rest| rest.strip_suffix(&suffix))
+                                    .is_some_and(&work_matches)
+                        })
+                        .max_by_key(|(_, p)| p.observed_at)
+                        .map(|(_, p)| p)
+                }
+            })
             .flatten();
-        let workcell_meta: Option<(String, String)> = workcell_progress
+        let workcell_meta: Option<(String, String, Option<i64>)> = workcell_progress
             .and_then(|wp| wp.invocation_tag())
             .and_then(|tag| tag.strip_prefix("workcell:"))
-            .and_then(|rest| rest.split_once(':'))
-            .map(|(tid, surf)| (tid.to_owned(), surf.to_owned()));
+            .and_then(|rest| {
+                let mut parts = rest.splitn(3, ':');
+                let tid = parts.next()?.to_owned();
+                let surf = parts.next()?.to_owned();
+                let created = parts.next().and_then(|s| s.parse::<i64>().ok());
+                Some((tid, surf, created))
+            });
         let call_id = call
             .map(|c| s(c, "id"))
             .or_else(|| effect.map(|e| s(e, "id")))
             .or_else(|| uncertain_call.map(|c| s(c, "id")))
             .filter(|cid| !cid.is_empty())
             .map(str::to_owned)
-            .or_else(|| workcell_meta.as_ref().map(|(tid, _)| tid.clone()));
+            .or_else(|| workcell_meta.as_ref().map(|(tid, _, _)| tid.clone()));
         let call_stage = if let Some(c) = call {
             let stage = s(c, "stage");
             if s(c, "state").starts_with("probe_") || stage == "assessment" {
@@ -6405,7 +6429,11 @@ impl Builder {
                 .or_else(|| e["created"].as_i64().filter(|&ts| ts > 0))
                 .or_else(|| e["updated"].as_i64().filter(|&ts| ts > 0))
         } else if let Some(wp) = workcell_progress {
-            (wp.observed_at > 0).then_some(wp.observed_at)
+            workcell_meta
+                .as_ref()
+                .and_then(|(_, _, created)| *created)
+                .filter(|&ts| ts > 0)
+                .or_else(|| (wp.observed_at > 0).then_some(wp.observed_at))
         } else {
             None
         };
@@ -6687,14 +6715,14 @@ impl Builder {
         } else if let Some(wp) = workcell_progress {
             let surface_raw = workcell_meta
                 .as_ref()
-                .map(|(_, s)| s.as_str())
+                .map(|(_, s, _)| s.as_str())
                 .unwrap_or("workcell");
             let surface_label = match surface_raw {
                 "gemini_web_tasks" => "Gemini Browser Task",
                 "gemini_web_chat" => "Gemini Browser Chat",
                 "antigravity" => "ACP · Antigravity",
                 "codex" => "ACP · Codex",
-                "claude" => "ACP · Claude",
+                "claude" | "claude_subscription" => "ACP · Claude",
                 "opencode" => "ACP · OpenCode",
                 other => other,
             };

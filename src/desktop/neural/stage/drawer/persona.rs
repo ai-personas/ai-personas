@@ -1825,6 +1825,17 @@ fn paint_persona_chapter_voice_now(
                 None
             };
 
+            let live_speech = live_speech.or_else(|| {
+                if person.call_stage == "workcell" {
+                    live_draft.and_then(|d| {
+                        let dup = live_reasoning.is_some_and(|r| r.trim() == d.trim());
+                        (!dup).then_some((d, p.teal))
+                    })
+                } else {
+                    None
+                }
+            });
+
             if live_reasoning.is_some() || live_speech.is_some() {
                 if let Some(reasoning) = live_reasoning {
                     let well_fill = if dark { p.plinth } else { p.field };

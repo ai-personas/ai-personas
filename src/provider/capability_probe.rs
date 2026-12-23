@@ -141,8 +141,10 @@ pub async fn probe_openai_compat_capabilities(
     let ep_hash = endpoint_sha256(&base);
     let now = now_unix_secs();
 
-    // Optional llama.cpp `/props` check — never fails the probe if absent (vLLM / SGLang / Ollama).
-    let mut props_req = client.get(format!("{base}/props"));
+    // Optional llama.cpp `/props` check — probe root origin (strip `/v1` suffix) so
+    // `https://host/v1` checks `https://host/props` rather than `/v1/props`.
+    let props_origin = base.trim_end_matches('/').strip_suffix("/v1").unwrap_or(&base);
+    let mut props_req = client.get(format!("{props_origin}/props"));
     if let Some(tok) = bearer_token.filter(|t| !t.trim().is_empty()) {
         props_req = props_req.bearer_auth(tok);
     }

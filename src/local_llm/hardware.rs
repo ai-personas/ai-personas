@@ -638,11 +638,45 @@ impl LocalHardwareProfile {
             });
         }
 
-        let total_vram_gb: f64 = gpus.iter().map(|g| g.vram_gb).sum();
-        let gpu_tdp_sum: f64 = gpus.iter().map(|g| g.tdp_watts).sum();
+        let active_gpus: Vec<DetectedGpu> = if active_gpu {
+            let filtered: Vec<DetectedGpu> = gpus
+                .iter()
+                .filter(|g| match accelerator {
+                    AcceleratorKind::Cuda { .. } => {
+                        let low = g.name.to_ascii_lowercase();
+                        low.contains("nvidia")
+                            || low.contains("geforce")
+                            || low.contains("rtx")
+                            || low.contains("gtx")
+                            || low.contains("quadro")
+                            || low.contains("tesla")
+                            || g.detection_source.to_ascii_lowercase().contains("nvidia")
+                    }
+                    AcceleratorKind::Rocm => {
+                        let low = g.name.to_ascii_lowercase();
+                        low.contains("amd")
+                            || low.contains("radeon")
+                            || low.contains("instinct")
+                            || g.detection_source.to_ascii_lowercase().contains("rocm")
+                    }
+                    _ => true,
+                })
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                gpus.clone()
+            } else {
+                filtered
+            }
+        } else {
+            gpus.clone()
+        };
+
+        let total_vram_gb: f64 = active_gpus.iter().map(|g| g.vram_gb).sum();
+        let gpu_tdp_sum: f64 = active_gpus.iter().map(|g| g.tdp_watts).sum();
         let cpu_base_watts = estimate_cpu_watts(&cpu_model, logical_cores);
 
-        let gpu_bandwidth_gb_s = estimate_total_gpu_bandwidth_gb_s(&gpus);
+        let gpu_bandwidth_gb_s = estimate_total_gpu_bandwidth_gb_s(&active_gpus);
         let cpu_bandwidth_gb_s =
             estimate_cpu_bandwidth_gb_s(&cpu_model, physical_cores, ram_total_gb);
 

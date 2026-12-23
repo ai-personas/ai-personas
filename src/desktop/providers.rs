@@ -105,11 +105,40 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: helpers::Cancel) ->
             if provider == ApiProvider::Anthropic {
                 request = request.header("x-api-key", &key).header("anthropic-version", "2026-10-21");
                 if let Some(cursor) = &after { request = request.query(&[("after_id", cursor)]); }
+            } else if provider == ApiProvider::Gemini {
+                request = request.header("x-goog-api-key", &key);
+                if let Some(cursor) = &after { request = request.query(&[("pageToken", cursor)]); }
             } else { request = request.bearer_auth(&key); }
             let response = request.send().await.map_err(|_| format!("Could not reach {}. Check your connection or use manual model entry.", provider.label()))?;
             helpers::require(response.status().is_success(), &format!("{} model discovery returned HTTP {}. Check the API key and account access.", provider.label(), response.status().as_u16()))?;
             let bytes = response.bytes().await.map_err(|_| "Could not read the model catalogue.")?;
             let value: Value = serde_json::from_slice(&bytes).map_err(|_| "The provider returned an invalid model catalogue.")?;
+            if provider == ApiProvider::Gemini {
+                let data = value["models"].as_array().ok_or("The Gemini catalogue is missing its models list.")?;
+                for m in data {
+                    let raw_name = m["name"].as_str().unwrap_or("");
+                    let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).trim();
+                    if id.is_empty() || id.chars().any(char::is_whitespace) {
+                        continue;
+                    }
+                    models.push(json!({
+                        "slug": id,
+                        "display_name": m["displayName"].as_str().unwrap_or(id),
+                        "description": m["description"].as_str().unwrap_or("Listed by Google Gemini"),
+                        "default_effort": "default",
+                        "efforts": [],
+                        "max_output_tokens": m["outputTokenLimit"],
+                        "context_length": m["inputTokenLimit"],
+                        "is_free": false,
+                    }));
+                }
+                let Some(next_token) = value["nextPageToken"].as_str().filter(|s| !s.is_empty()) else {
+                    break;
+                };
+                helpers::require(seen.insert(next_token.to_owned()), "The Gemini catalogue repeated a page.")?;
+                after = Some(next_token.to_owned());
+                continue;
+            }
             let data = value["data"].as_array().ok_or("The provider catalogue is missing its model list.")?;
             for m in data {
                 let id = m["id"].as_str().filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace)).ok_or("The provider returned an invalid model ID.")?;

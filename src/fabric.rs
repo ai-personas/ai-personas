@@ -194,7 +194,7 @@ impl PoolSurfaceKind {
 
     pub fn from_slug(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "gemini_api_credits" | "gemini" => Some(Self::GeminiApiCredits),
+            "gemini_api_credits" | "gemini_api" => Some(Self::GeminiApiCredits),
             "colab_cu" | "colab" => Some(Self::ColabCu),
             "antigravity" | "agy" => Some(Self::Antigravity),
             "gemini_web_tasks" | "gemini_tasks" | "gemini_web_chat" | "gemini_chat" => Some(Self::GeminiWebTasks),
@@ -206,6 +206,22 @@ impl PoolSurfaceKind {
             "local" | "local_llm" => Some(Self::LocalLlm),
             "remote" | "remote_endpoint" => Some(Self::RemoteEndpoint),
             _ => None,
+        }
+    }
+
+    pub fn canonical_preference_slug(raw: &str) -> String {
+        let lower = raw.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "gemini_web_tasks" | "gemini_tasks" | "gemini_web_chat" | "gemini_chat" | "gemini" => {
+                "gemini_web_tasks".to_owned()
+            }
+            "antigravity" | "agy" => "antigravity".to_owned(),
+            "claude" | "claude_subscription" => "claude_subscription".to_owned(),
+            "codex" | "chatgpt" | "chatgpt_codex_responses" => "chatgpt_codex_responses".to_owned(),
+            "opencode" => "opencode".to_owned(),
+            _ => Self::from_slug(&lower)
+                .map(|k| k.surface_slug().to_owned())
+                .unwrap_or(lower),
         }
     }
 
@@ -950,6 +966,11 @@ impl FabricRegistry {
                  is_llama_cpp INTEGER NOT NULL DEFAULT 0,
                  probed_unix INTEGER NOT NULL,
                  PRIMARY KEY(wire_profile_id, endpoint_sha256, model_id)
+             );
+             CREATE TABLE IF NOT EXISTS surface_preferences(
+                 surface TEXT PRIMARY KEY,
+                 enabled INTEGER NOT NULL,
+                 updated_unix INTEGER NOT NULL
              );",
         )
         .map_err(|e| format!("failed to initialize fabric.sqlite schema: {e}"))?;
@@ -1001,6 +1022,12 @@ impl FabricRegistry {
     }
 
     pub fn upsert_discovered_pool(&self, pool: &EnrolledPool) -> Result<(), String> {
+        let initial_enabled = if pool.enabled && !self.is_surface_explicitly_disabled(&pool.surface)
+        {
+            1i64
+        } else {
+            0i64
+        };
         self.db
             .execute(
                 "INSERT INTO enrolled_pools(
@@ -1013,11 +1040,11 @@ impl FabricRegistry {
                     role=excluded.role,
                     label=excluded.label,
                     account_hint=excluded.account_hint,
-                    endpoint=excluded.endpoint,
-                    default_model=excluded.default_model,
-                    plan_slug=excluded.plan_slug,
-                    monthly_list_usd=excluded.monthly_list_usd,
-                    included_units=excluded.included_units,
+                    endpoint=COALESCE(excluded.endpoint, enrolled_pools.endpoint),
+                    default_model=COALESCE(excluded.default_model, enrolled_pools.default_model),
+                    plan_slug=COALESCE(excluded.plan_slug, enrolled_pools.plan_slug),
+                    monthly_list_usd=COALESCE(excluded.monthly_list_usd, enrolled_pools.monthly_list_usd),
+                    included_units=COALESCE(excluded.included_units, enrolled_pools.included_units),
                     updated_unix=excluded.updated_unix",
                 params![
                     pool.pool_id.as_str(),
@@ -1031,7 +1058,7 @@ impl FabricRegistry {
                     pool.plan_slug,
                     pool.monthly_list_usd,
                     pool.included_units,
-                    if pool.enabled { 1i64 } else { 0i64 },
+                    initial_enabled,
                     pool.updated_unix as i64,
                 ],
             )
@@ -1040,28 +1067,86 @@ impl FabricRegistry {
     }
 
     pub fn set_surface_enabled(&self, surface: &str, enabled: bool) -> Result<usize, String> {
+        let canon = PoolSurfaceKind::canonical_preference_slug(surface);
+        let raw = surface.trim().to_ascii_lowercase();
+        let now_ts = now_unix_secs() as i64;
+        let enabled_i = if enabled { 1i64 } else { 0i64 };
+        self.db
+            .execute(
+                "INSERT INTO surface_preferences(surface, enabled, updated_unix)
+                 VALUES(?1, ?2, ?3)
+                 ON CONFLICT(surface) DO UPDATE SET
+                    enabled=excluded.enabled,
+                    updated_unix=excluded.updated_unix",
+                params![canon, enabled_i, now_ts],
+            )
+            .map_err(|e| format!("set_surface_enabled preference failed: {e}"))?;
         let updated = self
             .db
             .execute(
-                "UPDATE enrolled_pools SET enabled=?2, updated_unix=?3 WHERE surface=?1",
-                params![surface, if enabled { 1i64 } else { 0i64 }, now_unix_secs() as i64],
+                "UPDATE enrolled_pools SET enabled=?2, updated_unix=?3 WHERE surface=?1 OR surface=?4",
+                params![raw, enabled_i, now_ts, canon],
             )
             .map_err(|e| format!("set_surface_enabled failed: {e}"))?;
         Ok(updated)
     }
 
-    /// Returns `true` only when one or more pools exist for `surface` and every one of them
-    /// has been explicitly unselected (`enabled = 0`).
+    /// Returns `true` when `surface` has been explicitly unselected via Studio preferences
+    /// or when one or more enrolled pools exist for `surface` and every one is disabled (`enabled = 0`).
     pub fn is_surface_explicitly_disabled(&self, surface: &str) -> bool {
+        let canon = PoolSurfaceKind::canonical_preference_slug(surface);
+        let raw = surface.trim().to_ascii_lowercase();
+        if let Ok(Some(pref)) = self
+            .db
+            .query_row(
+                "SELECT enabled FROM surface_preferences WHERE surface=?1",
+                params![canon],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+        {
+            return pref == 0;
+        }
         let Ok((total, active)) = self.db.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN enabled != 0 THEN 1 ELSE 0 END), 0)
-             FROM enrolled_pools WHERE surface=?1",
-            params![surface],
+             FROM enrolled_pools WHERE surface=?1 OR surface=?2",
+            params![raw, canon],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         ) else {
             return false;
         };
         total > 0 && active == 0
+    }
+
+    /// Non-destructively seed a default quota window on discovery so existing active 429 cooldowns,
+    /// queue depth, or EWMA latency are preserved across refreshes.
+    pub fn seed_quota_window_if_absent(&self, window: &QuotaWindow) -> Result<(), String> {
+        let health_json = serde_json::to_string(&window.health)
+            .map_err(|e| format!("serialize health failed: {e}"))?;
+        self.db
+            .execute(
+                "INSERT OR IGNORE INTO quota_windows(
+                    pool_id, window_name, headroom, remaining_units, total_units,
+                    reset_at_unix, server_clock_skew_secs, health_json,
+                    queue_depth, ewma_latency_ms, marginal_usd, updated_unix
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    window.pool_id.as_str(),
+                    window.window_name,
+                    window.headroom,
+                    window.remaining_units,
+                    window.total_units,
+                    window.reset_at_unix.map(|v| v as i64),
+                    window.server_clock_skew_secs,
+                    health_json,
+                    window.queue_depth as i64,
+                    window.ewma_latency_ms,
+                    window.marginal_usd,
+                    window.updated_unix as i64,
+                ],
+            )
+            .map_err(|e| format!("seed_quota_window_if_absent failed: {e}"))?;
+        Ok(())
     }
 
     pub fn list_pools(&self) -> Result<Vec<EnrolledPool>, String> {
@@ -1222,7 +1307,7 @@ impl FabricRegistry {
         let now = now_unix_secs();
         for manifest in &manifests {
             let pool = manifest.to_enrolled_pool(now);
-            self.upsert_pool(&pool)?;
+            self.upsert_discovered_pool(&pool)?;
         }
         Ok(manifests.len())
     }
@@ -1297,13 +1382,21 @@ fn modality_affinity_multiplier(
     mult
 }
 
-/// Resolve a pool's effective privacy tier, preferring an explicit `PrivacyTier`
-/// persisted in `enrolled_pools.plan_slug` over the default surface classification.
+/// Resolve a pool's effective privacy tier as the most restrictive (minimum) of
+/// the surface's intrinsic privacy tier and any persisted `plan_slug` override,
+/// ensuring a `ConsumerPlan` surface can never be promoted to a higher tier.
 fn effective_privacy_tier(pool: &EnrolledPool) -> Option<PrivacyTier> {
-    pool.plan_slug
+    let surface_tier = PoolSurfaceKind::from_slug(&pool.surface).map(PoolSurfaceKind::privacy_tier);
+    let plan_tier = pool
+        .plan_slug
         .as_deref()
-        .and_then(|s| PrivacyTier::from_str(s).ok())
-        .or_else(|| PoolSurfaceKind::from_slug(&pool.surface).map(PoolSurfaceKind::privacy_tier))
+        .and_then(|s| PrivacyTier::from_str(s).ok());
+    match (surface_tier, plan_tier) {
+        (Some(s), Some(p)) => Some(s.min(p)),
+        (Some(s), None) => Some(s),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
+    }
 }
 
 /// Filter candidates by privacy tier, health/cooldown state, concurrency headroom, and
@@ -1523,7 +1616,7 @@ pub fn sync_colab_cu_to_fabric_registry_in(
         marginal_usd: 0.0,
         updated_unix: now_unix,
     };
-    registry.upsert_pool(&pool)?;
+    registry.upsert_discovered_pool(&pool)?;
     registry.upsert_quota_window(&window)?;
     Ok(pool_id)
 }
@@ -1972,7 +2065,16 @@ fn enroll_discovered_pool(
         marginal_usd: 0.0,
         updated_unix: now_unix,
     };
-    if let Err(err) = registry.upsert_quota_window(&window) {
+    let has_measured_telemetry = remaining_units.is_some()
+        || reset_at_unix.is_some()
+        || headroom.is_some_and(|h| h < 0.999)
+        || !matches!(health, PoolHealthState::Healthy);
+    let window_res = if has_measured_telemetry {
+        registry.upsert_quota_window(&window)
+    } else {
+        registry.seed_quota_window_if_absent(&window)
+    };
+    if let Err(err) = window_res {
         warnings.push(format!("failed to upsert quota window {}: {err}", pool_id));
     }
     DiscoveredSubscription {
@@ -2544,6 +2646,49 @@ pub fn discover_and_enroll_logged_in_subscriptions(
             &mut report.warnings,
         );
         report.subscriptions.push(sub);
+    }
+
+    if acp_agents
+        .iter()
+        .any(|agent| agent.id == "opencode" && agent.installed)
+    {
+        let pool_id = QuotaPoolId::new("opencode", "opencode", "local_opencode");
+        let pool = EnrolledPool {
+            pool_id: pool_id.clone(),
+            vendor: "opencode".to_owned(),
+            surface: "opencode".to_owned(),
+            role: ConstitutionalRole::DelegatedWorkcell,
+            label: "OpenCode ACP Workcell".to_owned(),
+            account_hint: "opencode".to_owned(),
+            endpoint: None,
+            default_model: None,
+            plan_slug: Some(PrivacyTier::ConsumerPlan.as_str().to_owned()),
+            monthly_list_usd: None,
+            included_units: None,
+            enabled: true,
+            updated_unix: now_unix,
+        };
+        if let Err(err) = registry.upsert_discovered_pool(&pool) {
+            report
+                .warnings
+                .push(format!("failed to enroll {pool_id}: {err}"));
+        } else {
+            let window = QuotaWindow {
+                pool_id,
+                window_name: "opencode".to_owned(),
+                headroom: 1.0,
+                remaining_units: None,
+                total_units: None,
+                reset_at_unix: None,
+                server_clock_skew_secs: 0,
+                health: PoolHealthState::Healthy,
+                queue_depth: 0,
+                ewma_latency_ms: default_ewma_ms(),
+                marginal_usd: 0.0,
+                updated_unix: now_unix,
+            };
+            let _ = registry.seed_quota_window_if_absent(&window);
+        }
     }
 
     match registry.sync_declarative_manifests(None) {

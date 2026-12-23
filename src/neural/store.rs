@@ -1479,7 +1479,7 @@ pub fn write<T: Serialize>(
     };
     if current_revision != expected {
         return Err(failure(format!(
-            "stale {kind}:{id}; expected revision {expected}"
+            "stale {kind}:{id}; expected revision {expected} (current revision is {current_revision}; read {kind}:{id}@{current_revision} or pass base: \"{kind}:{id}@{current_revision}\")"
         )));
     }
     let revision = expected
@@ -1664,9 +1664,7 @@ pub(super) fn is_high_priority_wait_event(
 ) -> bool {
     match kind {
         "explicit_resume" | "uncertain_effect" | "recovered_invocation" => direct_to_actor,
-        "delegated_consultation" | "delegated_task_completed"
-            | "delegated_task_progress"
-            | "delegated_task_claimed" => {
+        "delegated_consultation" | "delegated_task_completed" => {
             direct_to_actor && !has_invocation
         }
         "requirements_amended" | "user_acceptance" => true,

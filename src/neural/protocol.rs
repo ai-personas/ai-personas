@@ -451,6 +451,8 @@ fn apply_hot_tool_regex_constraints(name: &str, inp: &mut Value) {
                             "antigravity",
                             "codex",
                             "claude",
+                            "claude_subscription",
+                            "opencode",
                             "browser_envelope"
                         ]
                     });

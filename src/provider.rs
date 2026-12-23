@@ -2312,9 +2312,17 @@ impl ReqwestTransport {
                         .map_err(|_| Failure::Configuration)?;
                     crate::local_llm::chat_completions_url_from_base(&base)
                 }
-                None => profile.url.to_owned(),
+                None => return Err(Failure::Configuration),
             };
-            (&self.client, url)
+            let is_loopback_http = url.starts_with("http://127.0.0.1")
+                || url.starts_with("http://[::1]")
+                || url.starts_with("http://localhost");
+            let client = if is_loopback_http {
+                &self.local_client
+            } else {
+                &self.client
+            };
+            (client, url)
         } else if is_chat_completions_mode(request.mode) {
             let url = match request.endpoint_override.as_deref() {
                 Some(override_url) => {
@@ -2397,7 +2405,18 @@ impl ReqwestTransport {
             if let Some(guard) = &guard {
                 guard.begin_launch()?;
             }
-            let active_client = if is_chat_completions_mode(mode) {
+            let is_loopback_http = request.url().scheme() == "http"
+                && matches!(
+                    request.url().host_str(),
+                    Some("127.0.0.1" | "::1" | "[::1]" | "localhost")
+                );
+            let active_client = if mode == AccessMode::RemoteEndpoint {
+                if is_loopback_http {
+                    &self.local_client
+                } else {
+                    &self.client
+                }
+            } else if is_chat_completions_mode(mode) {
                 &self.local_client
             } else {
                 &self.client
@@ -3822,8 +3841,10 @@ fn grant_matches(mode: AccessMode, grant: Option<OAuthGrant>) -> bool {
                     | AccessMode::OpenRouterApiKey
                     | AccessMode::AnthropicApiKey
                     | AccessMode::OpenCodeApiKey
+                    | AccessMode::GeminiApiKey
                     | AccessMode::LocalLlm
-                    | AccessMode::ColabCli,
+                    | AccessMode::ColabCli
+                    | AccessMode::RemoteEndpoint,
                 None
             )
     )

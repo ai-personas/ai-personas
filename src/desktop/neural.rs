@@ -774,8 +774,16 @@ impl App {
                                     Some("pending" | "dispatched")
                                 )
                             });
-                            let is_live =
-                                has_active_worker || has_dispatched_call || has_live_effect;
+                            let now_ts = ai_personas::neural::now();
+                            let has_active_workcell_stream = fresh.streams.iter().any(|(k, p)| {
+                                k.starts_with("workcell:")
+                                    && p.observed_at > 0
+                                    && now_ts.saturating_sub(p.observed_at) <= 5
+                            });
+                            let is_live = has_active_worker
+                                || has_dispatched_call
+                                || has_live_effect
+                                || has_active_workcell_stream;
                             if is_live {
                                 fast_burst_until = None;
                             }

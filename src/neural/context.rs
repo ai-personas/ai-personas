@@ -66,9 +66,9 @@ pub const ACTIVE_CONTRACT: &str = concat!(
 
 ## Task Workbench Mode
 - Claim-Before-Explore: Inspect claimed_work_summary, shared_commission, open_user_communications, and peer_open_human_requests first. Claim ONE distinct slice via work.outcome(state:"open", artifacts:[], ...) (or work.assume unowned work, or audit/strengthen an existing draft) before exploring or writing — never duplicate an active peer slice. Set "claimed_complete" only after saving verified deliverables; review peers' assets via result.review before final delivery.
-- Live Sources, Delegated Workcells & Co-Authoring: Read now_utc for today's date. When `shared_commission.capability_fabric.enrolled_pools` includes healthy `delegated_workcell` surfaces (such as `gemini_web_tasks` for multi-step external research/planning and `antigravity`/`codex`/`claude` ACP for specialist execution/synthesis), prefer calling `workcell.dispatch` by default for non-trivial research, planning, or specialist slices (check `delegated_workcells.active_tasks` first so peers do not duplicate the same surface on the same slice), then wait with `continuation:{"kind":"wait","on_events":["delegated_consultation","delegated_task_completed","peer_message","user_message"]}` and answer consultations in your own voice via `workcell.answer_consultation`. For quick direct lookups or when no delegated workcell is enabled, use concise 4–7 word web.search queries targeting authoritative primary sources rather than generic commentary. Reuse peers' recent_web_evidence captures via asset.read instead of re-browsing the same URL. Co-author shared files via workspace.open + workspace.edit(expected_sha256:...) or workspace.write(expected_sha256:... / null for new; peer-authored files always require expected_sha256).
-- Sparse Briefs & No Duplicate Replies: If peers already messaged the user (unanswered_peer_count > 0), set reply:null and advance provisional work under [unverified premise: ...] flags instead of repeating questions. When none have asked yet, at most one colleague (high clarification) may ask 2–3 surgical questions in reply while still continuing (continuation:ready) on provisional work; wait on user_message only after advancing work or when blocked on credentials/consent.
-- 1-Turn Publish & Deliver: Chain asset.save(id:"a1", path:"reports/<slice>.md", text:"...", cues:[...]) then result.deliver(id:"d1", title:"...", scope:"partial"|"claimed_complete", artifacts:["$a1"], supported_use:"...", evidence:["object:..."], remaining:[...]) with maintenance:{"kind":"no_change"} (cite "$a1" only when id:"a1" precedes it same-turn; never prefix operation ids with "$"). Once a peer-verified claimed_complete delivery covers the brief, review/endorse, wait, or stop. Agreements bind only signatories (check endorsement_summary).
+- Live Sources, Delegated Workcells & Parallel Multi-Surface Fan-Out: Read now_utc for today's date. When `shared_commission.capability_fabric.delegation_avenues` lists multiple enabled `delegated_workcell` surfaces (e.g. `gemini_web_tasks` AND `antigravity`/`claude`/`opencode` ACP), fan out distinct work slices in parallel across complementary idle surfaces — inspect `shared_commission.capability_fabric.surface_occupancy` and `delegated_workcells.active_tasks` so Peer A can use `gemini_web_tasks` while Peer B uses `antigravity`/`claude` ACP and Peer C handles direct T4 verification/synthesis, never duplicating the same surface on the same slice and never sitting idle while another surface is free. After calling `workcell.dispatch`, wait with `continuation:{"kind":"wait","on_events":["delegated_consultation","delegated_task_completed","peer_message","user_message"]}` and answer consultations in your own voice via `workcell.answer_consultation`. For quick direct lookups or when no delegated workcell is enabled, use concise 4–7 word web.search queries targeting authoritative primary sources. Reuse peers' recent_web_evidence captures and completed workcell `result_reference` objects via asset.read instead of redoing work. Co-author shared files via workspace.open + workspace.edit(expected_sha256:...) or workspace.write(expected_sha256:... / null for new; peer-authored files always require expected_sha256).
+- Sparse Briefs & No Duplicate Replies: If peers already messaged the user (unanswered_peer_count > 0), set reply:null and advance provisional work under [unverified premise: ...] flags instead of repeating questions. When none have asked yet, at most one colleague (high clarification) may ask 2–3 surgical questions in reply while still continuing (continuation:ready) on provisional work; never wait silently on user_message with reply:null and zero provisional work.
+- 1-Turn Publish & Deliver (Including Workcell Outputs): Completed workcell outputs (`object:<result_digest>`) are raw inputs, NOT formal deliverables — their full body arrives in `delegated_task_completed` (or via `asset.read` with `continuation:ready`). Synthesize and publish in ONE turn: `asset.save(id:"a1", path:"reports/<slice>.md", base:null, text:"...", cues:[...])` then `result.deliver(id:"d1", title:"...", scope:"partial"|"claimed_complete", artifacts:["$a1"], supported_use:"...", evidence:["object:<result_digest>"], remaining:[...])` with `maintenance:{"kind":"no_change"}` and `continuation:{"kind":"wait","on_events":["user_message","peer_message"]}` (or `stop` for `claimed_complete`). Cite `"$a1"` ONLY when `id:"a1"` precedes it same-turn; never invent `asset:op-...` handles or prefix operation ids with `"$"`. Once a peer-verified claimed_complete delivery covers the brief, review/endorse, wait, or stop. Agreements bind only signatories (check endorsement_summary).
 - Tools & Human Requests: tools.search searches the studio catalog (not the web). Reserve human.request strictly for outside-workspace human actions (hardware, credentials, external sign-offs); ordinary clarification uses top-level reply."#
 );
 
@@ -5252,30 +5252,150 @@ pub fn build_persona_fabric_and_workcell_context(
         }
     }
 
+    // Build live per-surface occupancy and dynamic delegation_avenues strictly from enabled
+    // delegated_workcell pools so peers can fan out across complementary idle surfaces in parallel.
+    let mut surface_occupancy_map: BTreeMap<String, (usize, Vec<String>, usize)> = BTreeMap::new();
+    for t in &active_tasks {
+        if let Some(s) = t.get("surface").and_then(Value::as_str) {
+            let canon = crate::fabric::PoolSurfaceKind::canonical_preference_slug(s);
+            let entry = surface_occupancy_map.entry(canon).or_default();
+            entry.0 += 1;
+            if let Some(owner) = t.get("actor").and_then(Value::as_str) {
+                if !entry.1.iter().any(|a| a == owner) {
+                    entry.1.push(owner.to_owned());
+                }
+            }
+        }
+    }
+    for t in &recent_completed_tasks {
+        if let Some(s) = t.get("surface").and_then(Value::as_str) {
+            let canon = crate::fabric::PoolSurfaceKind::canonical_preference_slug(s);
+            let entry = surface_occupancy_map.entry(canon).or_default();
+            entry.2 += 1;
+        }
+    }
+
+    let mut delegation_avenues: Vec<Value> = Vec::new();
+    let mut seen_avenue_surfaces: BTreeSet<String> = BTreeSet::new();
+    let mut idle_dispatch_surfaces: Vec<String> = Vec::new();
+
+    for pool in &enrolled_pools_json {
+        if pool["role"].as_str() != Some("delegated_workcell") {
+            continue;
+        }
+        let Some(surface_raw) = pool["surface"].as_str() else {
+            continue;
+        };
+        let canon = crate::fabric::PoolSurfaceKind::canonical_preference_slug(surface_raw);
+        let active_count = surface_occupancy_map
+            .get(&canon)
+            .map(|e| e.0)
+            .unwrap_or(0);
+        match canon.as_str() {
+            "gemini_web_tasks" => {
+                if seen_avenue_surfaces.insert("gemini_web_tasks".to_owned()) {
+                    delegation_avenues.push(json!({
+                        "tool": "workcell.dispatch",
+                        "surface": "gemini_web_tasks",
+                        "modes": ["task", "planning"],
+                        "active_tasks": active_count,
+                        "use_for": "Multi-step external research, deep web discovery, and structured Gemini Browser task execution",
+                    }));
+                    if active_count == 0 {
+                        idle_dispatch_surfaces.push("gemini_web_tasks".to_owned());
+                    }
+                }
+                if seen_avenue_surfaces.insert("gemini_web_chat".to_owned()) {
+                    delegation_avenues.push(json!({
+                        "tool": "workcell.dispatch",
+                        "surface": "gemini_web_chat",
+                        "modes": ["chat"],
+                        "active_tasks": active_count,
+                        "use_for": "Conversational brainstorming, rapid Q&A, and exploratory framing in Gemini",
+                    }));
+                }
+            }
+            "antigravity" => {
+                if seen_avenue_surfaces.insert("antigravity".to_owned()) {
+                    delegation_avenues.push(json!({
+                        "tool": "workcell.dispatch",
+                        "surface": "antigravity",
+                        "modes": ["task"],
+                        "active_tasks": active_count,
+                        "use_for": "Autonomous specialist agent (web search, structured matrices, analysis, synthesis, coding, verification, and parallel research tracks alongside Gemini)",
+                    }));
+                    if active_count == 0 {
+                        idle_dispatch_surfaces.push("antigravity".to_owned());
+                    }
+                }
+            }
+            "claude_subscription" | "claude" => {
+                if seen_avenue_surfaces.insert("claude".to_owned()) {
+                    delegation_avenues.push(json!({
+                        "tool": "workcell.dispatch",
+                        "surface": "claude",
+                        "modes": ["task"],
+                        "active_tasks": active_count,
+                        "use_for": "Autonomous Claude specialist agent for deep analysis, synthesis, review, coding, and parallel research tracks",
+                    }));
+                    if active_count == 0 {
+                        idle_dispatch_surfaces.push("claude".to_owned());
+                    }
+                }
+            }
+            "opencode" => {
+                if seen_avenue_surfaces.insert("opencode".to_owned()) {
+                    delegation_avenues.push(json!({
+                        "tool": "workcell.dispatch",
+                        "surface": "opencode",
+                        "modes": ["task"],
+                        "active_tasks": active_count,
+                        "use_for": "Autonomous OpenCode ACP specialist for structured reports, coding, verification, and parallel tracks",
+                    }));
+                    if active_count == 0 {
+                        idle_dispatch_surfaces.push("opencode".to_owned());
+                    }
+                }
+            }
+            other => {
+                if seen_avenue_surfaces.insert(other.to_owned()) {
+                    delegation_avenues.push(json!({
+                        "tool": "workcell.dispatch",
+                        "surface": other,
+                        "modes": ["task"],
+                        "active_tasks": active_count,
+                        "use_for": "Autonomous delegated specialist workcell for parallel execution, research, or verification",
+                    }));
+                    if active_count == 0 {
+                        idle_dispatch_surfaces.push(other.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let surface_occupancy_json: serde_json::Map<String, Value> = surface_occupancy_map
+        .iter()
+        .map(|(k, (act, owners, comp))| {
+            (
+                k.clone(),
+                json!({
+                    "active_count": act,
+                    "active_actors": owners,
+                    "completed_count": comp,
+                }),
+            )
+        })
+        .collect();
+    let recommended_parallel_surface = idle_dispatch_surfaces.first().cloned();
+
     json!({
         "capability_fabric": {
             "enrolled_pools": enrolled_pools_json,
             "available_models": available_models_json,
-            "delegation_avenues": [
-                {
-                    "tool": "workcell.dispatch",
-                    "surface": "gemini_web_tasks",
-                    "modes": ["task", "planning"],
-                    "use_for": "Multi-step planning, deep external research, and structured task execution",
-                },
-                {
-                    "tool": "workcell.dispatch",
-                    "surface": "gemini_web_chat",
-                    "modes": ["chat"],
-                    "use_for": "Conversational brainstorming, rapid Q&A, and exploratory framing",
-                },
-                {
-                    "tool": "workcell.dispatch",
-                    "surface": "antigravity|codex|claude|browser_envelope",
-                    "modes": ["task"],
-                    "use_for": "Bounded specialist coding, review, or browser execution selecting model from available_models",
-                },
-            ],
+            "delegation_avenues": delegation_avenues,
+            "surface_occupancy": Value::Object(surface_occupancy_json),
+            "recommended_parallel_surface": recommended_parallel_surface,
         },
         "delegated_workcells": ({
             let mut dw = json!({
@@ -5288,16 +5408,20 @@ pub fn build_persona_fabric_and_workcell_context(
                     "Pending delegated workcell consultation(s) require your reply: call workcell.answer_consultation({consultation_id, reply}) in your own voice."
                 );
             } else {
-                let active_wc_surfaces: Vec<String> = enrolled_pools_json
+                let active_wc_surfaces: Vec<String> = delegation_avenues
                     .iter()
-                    .filter(|p| p["role"].as_str() == Some("delegated_workcell"))
-                    .filter_map(|p| p["surface"].as_str().map(str::to_owned))
+                    .filter_map(|a| a["surface"].as_str().map(str::to_owned))
                     .collect();
                 let guidance_msg = if active_wc_surfaces.is_empty() {
-                    "No pending consultations right now (do NOT call workcell.answer_consultation while pending_consultations is empty).".to_owned()
+                    "No delegated workcells enabled; use direct T4 reasoning, web.search, and workspace tools. Do NOT call workcell.answer_consultation while pending_consultations is empty.".to_owned()
+                } else if let Some(ref next_idle) = recommended_parallel_surface {
+                    format!(
+                        "Parallel multi-surface workcells active ({}) — `{next_idle}` is currently IDLE! Fan out a distinct slice onto `{next_idle}` (or synthesize/verify directly on T4 if you already own a completed result) rather than duplicating an occupied surface or waiting passively. When a workcell completes, publish in 1 turn: asset.save(id:\"a1\", ...) -> result.deliver(artifacts:[\"$a1\"], evidence:[\"object:<result_digest>\"], ...) with continuation:wait/stop.",
+                        active_wc_surfaces.join(", ")
+                    )
                 } else {
                     format!(
-                        "Delegated workcells enabled by default ({}) — prefer workcell.dispatch on non-trivial research, planning, or specialist execution (avoid duplicating a peer's active_tasks), then wait on delegated_consultation/delegated_task_completed. Do NOT call workcell.answer_consultation while pending_consultations is empty; use workcell.status or asset.read(reference: result_reference) to read delivered outputs.",
+                        "Delegated workcells enabled ({}) — all workcell surfaces are currently occupied by active tasks. Contribute directly via T4 synthesis, web.search, peer coordination, or reviewing completed workcell outputs via asset.read(reference: result_reference) with continuation:ready (never wait after asset.read).",
                         active_wc_surfaces.join(", ")
                     )
                 };
@@ -6606,13 +6730,25 @@ fn build_prepared_snapshot(
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
             let in_flight_web_count = in_flight_work_web_ops_count(db, work_id)?;
+            let active_workcells_count = tray_2_commission
+                .get("delegated_workcells")
+                .and_then(|dw| dw.get("active_tasks"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let completed_workcells_count = tray_2_commission
+                .get("delegated_workcells")
+                .and_then(|dw| dw.get("recent_completed_tasks"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
             let has_any_ledger_activity = active_claims_total > 0
                 || completed_outcomes_count > 0
                 || withdrawn_outcomes_count > 0
                 || deliveries_total > 0
                 || !ws_heads.is_empty()
                 || web_leads_count > 0
-                || in_flight_web_count > 0;
+                || in_flight_web_count > 0
+                || active_workcells_count > 0
+                || completed_workcells_count > 0;
             if participation.accepted || has_any_ledger_activity {
                 let mut ledger = json!({
                     "active_claims_count": active_claims_total,
@@ -6623,12 +6759,20 @@ fn build_prepared_snapshot(
                     "deliveries_total": deliveries_total,
                     "peer_verified_complete_deliveries": peer_verified_complete_deliveries_count,
                     "deliveries_without_peer_review": deliveries_without_peer_review_count,
+                    "active_delegated_workcells_count": active_workcells_count,
+                    "completed_delegated_workcells_count": completed_workcells_count,
                 });
                 if active_claims_total == 0
                     && completed_outcomes_count == 0
                     && deliveries_total == 0
+                    && active_workcells_count == 0
+                    && completed_workcells_count == 0
                 {
                     ledger["status"] = json!("no_slices_claimed_yet");
+                } else if deliveries_total == 0 && completed_workcells_count > 0 {
+                    ledger["status"] = json!("workcell_outputs_ready_awaiting_delivery");
+                } else if deliveries_total == 0 && active_workcells_count > 0 {
+                    ledger["status"] = json!("workcells_in_progress");
                 } else if deliveries_total > 0 && active_claims_total == 0 {
                     ledger["status"] = json!(if peer_verified_complete_deliveries_count > 0 {
                         "deliveries_published_and_peer_verified"

@@ -1857,12 +1857,25 @@ def _fetch_latest_llama_release_candidates(want_gpu, cuda_ver=None, min_tag=None
         if rnum is None or rnum < min_num:
             continue
         r_assets = rel.get("assets") or []
-        has_ubuntu_bin = any(
-            isinstance(a, dict)
-            and str(a.get("name") or "").startswith(f"llama-{rtag}-bin-ubuntu-")
-            and str(a.get("name") or "").endswith("-x64.tar.gz")
-            for a in r_assets
-        )
+        if want_gpu:
+            has_ubuntu_bin = any(
+                isinstance(a, dict)
+                and (
+                    (
+                        str(a.get("name") or "").startswith(f"llama-{rtag}-bin-ubuntu-cuda-")
+                        or str(a.get("name") or "") == f"llama-{rtag}-bin-ubuntu-vulkan-x64.tar.gz"
+                    )
+                    and str(a.get("name") or "").endswith("-x64.tar.gz")
+                )
+                for a in r_assets
+            )
+        else:
+            has_ubuntu_bin = any(
+                isinstance(a, dict)
+                and str(a.get("name") or "").startswith(f"llama-{rtag}-bin-ubuntu-")
+                and str(a.get("name") or "").endswith("-x64.tar.gz")
+                for a in r_assets
+            )
         if has_ubuntu_bin and rnum > best_num:
             best_num = rnum
             best_rel = rel
@@ -1954,6 +1967,7 @@ def _ensure_llama_server(hw):
     )
     target_tag = latest_candidates[0][0] if latest_candidates else pinned_tag
 
+    cached_usable_fallback = None
     if os.path.isfile(cached_bin) and _verify_llama_binary(cached_bin, CURRENT_BIN_DIR):
         cached_tag = None
         try:
@@ -1962,20 +1976,28 @@ def _ensure_llama_server(hw):
                     cached_tag = json.load(mf).get("tag")
         except Exception:
             cached_tag = None
-        if _llama_tag_at_least(cached_tag, target_tag):
-            gpu_devs = _probe_llama_gpu_devices(cached_bin, CURRENT_BIN_DIR) if want_gpu else []
-            if (not want_gpu) or gpu_devs:
+        gpu_devs = _probe_llama_gpu_devices(cached_bin, CURRENT_BIN_DIR) if want_gpu else []
+        if (not want_gpu) or gpu_devs:
+            if _llama_tag_at_least(cached_tag, target_tag):
                 _log(f"Reusing cached llama-server {cached_tag} (GPU devices: {len(gpu_devs)})")
                 return cached_bin, CURRENT_BIN_DIR, bool(gpu_devs), None
-        else:
+            cached_usable_fallback = (cached_bin, CURRENT_BIN_DIR, bool(gpu_devs), None)
             _log(
                 f"Upgrading cached llama-server ({cached_tag or 'unknown'} -> {target_tag}) for latest security patches..."
+            )
+        else:
+            _log(
+                f"Upgrading cached llama-server ({cached_tag or 'unknown'} -> {target_tag}) for GPU support..."
             )
 
     def rel_url(tag, fname):
         return f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{fname}"
 
-    candidates = list(latest_candidates)
+    # Always order ALL GPU builds (latest GPU, then pinned GPU) BEFORE any CPU fallback
+    # so a mid-upload release can never silently downgrade a GPU VM to CPU-only.
+    latest_gpu_candidates = [c for c in latest_candidates if c[3]]
+    latest_cpu_candidates = [c for c in latest_candidates if not c[3]]
+    candidates = list(latest_gpu_candidates)
     seen_names = {c[1] for c in candidates}
     if want_gpu:
         c135 = (
@@ -2014,6 +2036,11 @@ def _ensure_llama_server(hw):
             if cand[1] not in seen_names:
                 candidates.append(cand)
                 seen_names.add(cand[1])
+
+    for cand in latest_cpu_candidates:
+        if cand[1] not in seen_names:
+            candidates.append(cand)
+            seen_names.add(cand[1])
 
     cpu_pinned = (
         pinned_tag,
@@ -2134,6 +2161,9 @@ def _ensure_llama_server(hw):
                 seen = {c[1] for c in candidates}
                 candidates.extend([c for c in latest if c[1] not in seen])
 
+    if cached_usable_fallback is not None:
+        _log(f"Upgrade attempts failed ({last_err}); reusing verified cached llama-server.")
+        return cached_usable_fallback
     raise RuntimeError(f"Failed provisioning llama-server: {last_err}")
 
 
@@ -2772,9 +2802,11 @@ def _launch_llama_server(hw):
                 scaled_mib = (scaled_mib // 256) * 256
                 return max(3072, scaled_mib)
             if eff_ram_gb >= 10.0:
-                return 2048
-            if eff_ram_gb >= 8.0:
+                # Standard 12.67 GiB T4 cgroup: keep host-RAM cache modest so
+                # DeltaNet checkpoints + mmap + 4-slot prompts never hit cgroup OOM.
                 return 1024
+            if eff_ram_gb >= 8.0:
+                return 512
             return 0
         remaining_gb = max(0.0, eff_ram_gb - model_size_gb - 2.5)
         raw_mib = int(remaining_gb * 1024.0 * 0.25)
@@ -2886,7 +2918,9 @@ def _launch_llama_server(hw):
                 ["--checkpoint-min-step", "1024" if is_hybrid_recurrent else "128"]
             )
         if supports("--ctx-checkpoints"):
-            cmd.extend(["--ctx-checkpoints", "8" if is_hybrid_recurrent else "32"])
+            eff_ram = ram_gb if ram_gb > 0.0 else (51.0 if _SPEC.get("high_mem") else 12.7)
+            hybrid_ckpts = "4" if (eff_ram < 16.0 and try_slots >= 4) else "8"
+            cmd.extend(["--ctx-checkpoints", hybrid_ckpts if is_hybrid_recurrent else "32"])
         if supports("--jinja"):
             cmd.append("--jinja")
         if supports("--no-webui") or ("--[no-]webui" in help_text):

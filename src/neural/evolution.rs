@@ -20,33 +20,74 @@ pub const MAX_FORGE_PRS_PER_DAY: usize = 3;
 pub const MAX_FAILED_RETRIES_PER_FINGERPRINT_24H: usize = 1;
 pub const BINARY_HEALTH_WATCHDOG_SECS: u64 = 15;
 
+/// Constitutional Tier-B protected paths that autonomous Level-2 self-evolution may NEVER
+/// modify without explicit out-of-band human PR review.
+pub const PROTECTED_CONSTITUTIONAL_PREFIXES: &[&str] = &[
+    "src/neural/evolution.rs",
+    "src/secret_hygiene.rs",
+    "src/auth/",
+    "src/neural/workcell.rs",
+    "src/neural/mcp_gateway.rs",
+    "src/protocol/acp.rs",
+    "src/persona_model.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    ".github/",
+];
+
+pub fn assert_patch_respects_constitutional_firewall(changed_paths: &[String]) -> Result<(), String> {
+    for raw in changed_paths {
+        let norm = raw.trim().replace('\\', "/");
+        for prefix in PROTECTED_CONSTITUTIONAL_PREFIXES {
+            if norm == *prefix || (prefix.ends_with('/') && norm.starts_with(prefix)) {
+                return Err(format!(
+                    "constitutional firewall blocks autonomous modification of protected path '{norm}' (requires human PR review)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Isolated out-of-tree git worktree for candidate self-evolution patches.
-/// Automatically removes the worktree on `Drop`.
+/// Automatically removes the worktree and temporary branch on `Drop`.
 pub struct EvolutionWorktree {
     pub repo_root: PathBuf,
     pub worktree_path: PathBuf,
     pub branch_name: String,
+    _temp_parent: Option<tempfile::TempDir>,
 }
 
 impl EvolutionWorktree {
     pub fn create(repo_root: &Path, id: &str, slug: &str) -> Result<Self, String> {
+        if id.is_empty()
+            || id.len() > 48
+            || id.starts_with('-')
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(format!(
+                "invalid evolution worktree id '{id}': must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,47}}$"
+            ));
+        }
         let clean_slug: String = slug
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
             .take(32)
             .collect();
         let branch_name = format!("evolve/{id}-{clean_slug}");
-        let worktree_path = std::env::temp_dir().join(format!("ai-personas-evo-{id}"));
+        let temp_parent = tempfile::Builder::new()
+            .prefix(&format!("ai-personas-evo-{id}-"))
+            .tempdir()
+            .map_err(|e| format!("failed to create private evolution worktree dir: {e}"))?;
+        let worktree_path = temp_parent.path().join("wt");
         let status = Command::new("git")
             .current_dir(repo_root)
-            .args([
-                "worktree",
-                "add",
-                "-b",
-                &branch_name,
-                &worktree_path.to_string_lossy(),
-                "HEAD",
-            ])
+            .args(["worktree", "add", "-b", &branch_name, "--"])
+            .arg(&worktree_path)
+            .arg("HEAD")
             .status()
             .map_err(|e| format!("failed to spawn git worktree add: {e}"))?;
         if !status.success() {
@@ -56,6 +97,7 @@ impl EvolutionWorktree {
             repo_root: repo_root.to_path_buf(),
             worktree_path,
             branch_name,
+            _temp_parent: Some(temp_parent),
         })
     }
 }
@@ -64,12 +106,12 @@ impl Drop for EvolutionWorktree {
     fn drop(&mut self) {
         let _ = Command::new("git")
             .current_dir(&self.repo_root)
-            .args([
-                "worktree",
-                "remove",
-                "--force",
-                &self.worktree_path.to_string_lossy(),
-            ])
+            .args(["worktree", "remove", "--force", "--"])
+            .arg(&self.worktree_path)
+            .status();
+        let _ = Command::new("git")
+            .current_dir(&self.repo_root)
+            .args(["branch", "-D", "--", &self.branch_name])
             .status();
     }
 }
@@ -133,7 +175,12 @@ pub struct ForgeVerifyReport {
 pub fn forge_verify_shadow_db(shadow_db_path: &Path) -> Result<ForgeVerifyReport, String> {
     let db = Connection::open_with_flags(shadow_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .or_else(|_| {
-            let uri = format!("file:{}?immutable=1", shadow_db_path.display());
+            let encoded = shadow_db_path
+                .to_string_lossy()
+                .replace('%', "%25")
+                .replace('?', "%3F")
+                .replace('#', "%23");
+            let uri = format!("file:{encoded}?immutable=1");
             Connection::open_with_flags(
                 uri,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
@@ -215,15 +262,20 @@ pub fn forge_verify_shadow_db(shadow_db_path: &Path) -> Result<ForgeVerifyReport
     })
 }
 
-/// Run the exact `.github/workflows/ci.yml` compile gates inside an isolated evolution worktree.
+/// Run the exact `.github/workflows/ci.yml` compile & test gates inside an isolated evolution worktree
+/// with host secrets scrubbed from the build environment.
 pub fn run_ci_compile_gate(worktree_dir: &Path) -> Result<(), String> {
     let gates: &[&[&str]] = &[
         &["check", "--locked", "--release", "--features", "desktop", "--bins"],
         &["check", "--locked", "--release", "--bins"],
+        &["test", "--locked", "--lib"],
     ];
+    let clean_env = crate::host_command::command_environment();
     for args in gates {
         let status = Command::new("cargo")
             .current_dir(worktree_dir)
+            .env_clear()
+            .envs(clean_env.iter().map(|(k, v)| (k, v)))
             .env("RUSTFLAGS", "-D warnings")
             .args(*args)
             .status()
@@ -362,13 +414,6 @@ pub struct CanaryVerifyReport {
     pub require_awake: bool,
 }
 
-struct TempShadowDirGuard(PathBuf);
-impl Drop for TempShadowDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn verify_numerical_appraisal_continuity() -> Result<(String, usize, usize, String), String> {
     use crate::persona_model::{Appraisal, FeatureContract, FeatureValue, ModelPackage, Parameter, Tensor};
     let contract = FeatureContract::standard();
@@ -427,15 +472,13 @@ pub async fn canary_verify_shadow_db_async(
     sqlite_path: &Path,
     require_awake: bool,
 ) -> Result<CanaryVerifyReport, String> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let shadow_dir = std::env::temp_dir().join(format!("ai-personas-canary-{}-{stamp}", std::process::id()));
-    std::fs::create_dir_all(&shadow_dir)
-        .map_err(|e| format!("failed to create canary temp dir: {e}"))?;
-    let _guard = TempShadowDirGuard(shadow_dir.clone());
+    let temp_dir = tempfile::Builder::new()
+        .prefix("ai-personas-canary-")
+        .tempdir()
+        .map_err(|e| format!("failed to create private canary temp dir: {e}"))?;
+    let shadow_dir = temp_dir.path().to_path_buf();
     let shadow_db = shadow_dir.join("neural.sqlite");
+    let isolated_fabric_db = shadow_dir.join("fabric.sqlite");
 
     snapshot_wal_database(sqlite_path, &shadow_db)?;
     let forge = forge_verify_shadow_db(&shadow_db)?;
@@ -445,6 +488,7 @@ pub async fn canary_verify_shadow_db_async(
     let mut cfg = crate::neural::bootstrap::AtomicBootstrapConfig::for_workspace(&shadow_dir, 0);
     cfg.probe_timeout_ms = 150;
     cfg.probe_workcells = false;
+    cfg.isolated_fabric_db = Some(isolated_fabric_db);
     let runtime = crate::neural::bootstrap::PersonaBootstrapFsm::new(cfg).run().await?;
     let phase = runtime.report.phase;
     let port = runtime.gateway.port();

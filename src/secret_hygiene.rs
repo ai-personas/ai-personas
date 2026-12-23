@@ -40,6 +40,7 @@ pub enum SecretKind {
     AwsSecretAccessKey,
     GoogleApiKey,
     GoogleOAuthToken,
+    AiPersonasToken,
     HuggingFaceToken,
     StripeLiveKey,
     SlackToken,
@@ -70,6 +71,7 @@ impl SecretKind {
             Self::AwsSecretAccessKey => "aws_secret_access_key",
             Self::GoogleApiKey => "google_api_key",
             Self::GoogleOAuthToken => "google_oauth_token",
+            Self::AiPersonasToken => "ai_personas_token",
             Self::HuggingFaceToken => "hugging_face_token",
             Self::StripeLiveKey => "stripe_live_key",
             Self::SlackToken => "slack_token",
@@ -101,6 +103,7 @@ impl SecretKind {
             | Self::AwsSecretAccessKey
             | Self::GoogleApiKey
             | Self::GoogleOAuthToken
+            | Self::AiPersonasToken
             | Self::HuggingFaceToken
             | Self::StripeLiveKey
             | Self::SlackToken
@@ -927,11 +930,25 @@ pub fn is_sensitive_workspace_filename(rel_path: &str) -> bool {
         || lower.ends_with("/.kube/config")
         || lower == ".docker/config.json"
         || lower.ends_with("/.docker/config.json")
+        || lower == ".agents"
+        || lower.starts_with(".agents/")
+        || lower.contains("/.agents/")
+        || lower.ends_with("/.claude/.credentials.json")
+        || lower == ".claude/.credentials.json"
+        || lower.ends_with("/.gemini/oauth_creds.json")
+        || lower == ".gemini/oauth_creds.json"
     {
         return true;
     }
     let basename = lower.rsplit('/').next().unwrap_or(&lower);
-    if basename == ".env" || basename.starts_with(".env.") {
+    if basename == ".env"
+        || basename.starts_with(".env.")
+        || basename == "neural.sqlite"
+        || basename.starts_with("neural.sqlite-")
+        || basename == "fabric.sqlite"
+        || basename.starts_with("fabric.sqlite-")
+        || basename.starts_with(".stream-")
+    {
         return true;
     }
     if matches!(
@@ -974,6 +991,7 @@ struct CompiledPatterns {
     aws_secret_access_key: Regex,
     google_api_key: Regex,
     google_oauth: Regex,
+    ai_personas_token: Regex,
     huggingface: Regex,
     stripe_live: Regex,
     slack: Regex,
@@ -1018,6 +1036,10 @@ fn patterns() -> &'static CompiledPatterns {
             .expect("valid google_api_key regex"),
         google_oauth: Regex::new(r"ya29\.[0-9A-Za-z_.-]{20,}")
             .expect("valid google_oauth regex"),
+        ai_personas_token: Regex::new(
+            r"\b(?:ap_(?:lease|boot|oauth|refresh|code)|ap-sec)_[A-Za-z0-9_-]{16,}",
+        )
+        .expect("valid ai_personas_token regex"),
         huggingface: Regex::new(r"hf_[A-Za-z0-9]{25,}").expect("valid huggingface regex"),
         stripe_live: Regex::new(r"(?:sk|rk)_live_[0-9A-Za-z]{20,}")
             .expect("valid stripe_live regex"),
@@ -1567,6 +1589,21 @@ fn find_pattern_matches(text: &str) -> Vec<RawMatch> {
             end: m.end(),
             kind: SecretKind::GoogleOAuthToken,
             preview: make_redacted_preview(s, SecretKind::GoogleOAuthToken),
+            sha256_prefix: sha256_prefix_12(s.as_bytes()),
+        });
+    }
+
+    // 8b. AI Personas internal workcell lease / bootstrap / OAuth tokens.
+    for m in p.ai_personas_token.find_iter(text) {
+        if has_ident_prefix(text, m.start(), true) || has_ident_suffix(text, m.end(), false) {
+            continue;
+        }
+        let s = m.as_str();
+        out.push(RawMatch {
+            start: m.start(),
+            end: m.end(),
+            kind: SecretKind::AiPersonasToken,
+            preview: make_redacted_preview(s, SecretKind::AiPersonasToken),
             sha256_prefix: sha256_prefix_12(s.as_bytes()),
         });
     }

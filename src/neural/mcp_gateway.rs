@@ -430,11 +430,35 @@ async fn handle_connection(
 ) -> Result<(), String> {
     let mut raw = Vec::with_capacity(4096);
     let mut buf = [0u8; 4096];
+    let header_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let header_end = loop {
-        let n = stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("read error: {e}"))?;
+        let remaining = header_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            write_http(
+                &mut stream,
+                408,
+                "application/json",
+                r#"{"error":"header read timeout"}"#,
+                "",
+            )
+            .await;
+            return Ok(());
+        }
+        let n = match tokio::time::timeout(remaining, stream.read(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(format!("read error: {e}")),
+            Err(_) => {
+                write_http(
+                    &mut stream,
+                    408,
+                    "application/json",
+                    r#"{"error":"header read timeout"}"#,
+                    "",
+                )
+                .await;
+                return Ok(());
+            }
+        };
         if n == 0 {
             return Ok(());
         }
@@ -456,7 +480,7 @@ async fn handle_connection(
     };
 
     let header_text = String::from_utf8_lossy(&raw[..header_end]);
-    let mut lines = header_text.lines();
+    let mut lines = header_text.split("\r\n");
     let req_line = lines.next().unwrap_or("");
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -468,8 +492,28 @@ async fn handle_connection(
 
     let mut headers = BTreeMap::new();
     for line in lines {
+        if line.is_empty() {
+            continue;
+        }
         if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if matches!(
+                key.as_str(),
+                "host" | "origin" | "content-length" | "authorization"
+            ) && headers.contains_key(&key)
+            {
+                write_http(
+                    &mut stream,
+                    400,
+                    "application/json",
+                    r#"{"error":"duplicate security-sensitive header"}"#,
+                    "",
+                )
+                .await;
+                return Ok(());
+            }
+            headers.insert(key, val);
         }
     }
 
@@ -536,34 +580,118 @@ async fn handle_connection(
         return Ok(());
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    if content_len > MAX_HTTP_BODY_BYTES {
-        write_http(
-            &mut stream,
-            413,
-            "application/json",
-            r#"{"error":"payload too large"}"#,
-            &cors_headers,
-        )
-        .await;
-        return Ok(());
-    }
-
-    let mut body = raw[(header_end + 4)..].to_vec();
-    while body.len() < content_len {
-        let n = stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("body read error: {e}"))?;
-        if n == 0 {
-            break;
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let body_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let body = if is_chunked {
+        let mut wire = raw[(header_end + 4)..].to_vec();
+        let mut decoded = Vec::new();
+        let mut pos = 0usize;
+        loop {
+            while !wire[pos..].windows(2).any(|w| w == b"\r\n") {
+                let remaining = body_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    write_http(&mut stream, 408, "application/json", r#"{"error":"body read timeout"}"#, &cors_headers).await;
+                    return Ok(());
+                }
+                let n = match tokio::time::timeout(remaining, stream.read(&mut buf)).await {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(format!("chunked body read error: {e}")),
+                    Err(_) => {
+                        write_http(&mut stream, 408, "application/json", r#"{"error":"body read timeout"}"#, &cors_headers).await;
+                        return Ok(());
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                wire.extend_from_slice(&buf[..n]);
+                if wire.len() > MAX_HTTP_BODY_BYTES + 65536 {
+                    write_http(&mut stream, 413, "application/json", r#"{"error":"payload too large"}"#, &cors_headers).await;
+                    return Ok(());
+                }
+            }
+            let Some(line_rel) = wire[pos..].windows(2).position(|w| w == b"\r\n") else {
+                break;
+            };
+            let size_line = String::from_utf8_lossy(&wire[pos..pos + line_rel]);
+            let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+                write_http(&mut stream, 400, "application/json", r#"{"error":"invalid chunk size"}"#, &cors_headers).await;
+                return Ok(());
+            };
+            pos += line_rel + 2;
+            if chunk_len == 0 {
+                break;
+            }
+            if decoded.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
+                write_http(&mut stream, 413, "application/json", r#"{"error":"payload too large"}"#, &cors_headers).await;
+                return Ok(());
+            }
+            while wire.len() < pos + chunk_len + 2 {
+                let remaining = body_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    write_http(&mut stream, 408, "application/json", r#"{"error":"body read timeout"}"#, &cors_headers).await;
+                    return Ok(());
+                }
+                let n = match tokio::time::timeout(remaining, stream.read(&mut buf)).await {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(format!("chunked body read error: {e}")),
+                    Err(_) => {
+                        write_http(&mut stream, 408, "application/json", r#"{"error":"body read timeout"}"#, &cors_headers).await;
+                        return Ok(());
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                wire.extend_from_slice(&buf[..n]);
+            }
+            let avail = wire.len().saturating_sub(pos).min(chunk_len);
+            decoded.extend_from_slice(&wire[pos..pos + avail]);
+            pos = (pos + chunk_len + 2).min(wire.len());
         }
-        body.extend_from_slice(&buf[..n]);
-    }
-    body.truncate(content_len);
+        decoded
+    } else {
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if content_len > MAX_HTTP_BODY_BYTES {
+            write_http(
+                &mut stream,
+                413,
+                "application/json",
+                r#"{"error":"payload too large"}"#,
+                &cors_headers,
+            )
+            .await;
+            return Ok(());
+        }
+        let mut body = raw[(header_end + 4)..].to_vec();
+        while body.len() < content_len {
+            let remaining = body_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                write_http(&mut stream, 408, "application/json", r#"{"error":"body read timeout"}"#, &cors_headers).await;
+                return Ok(());
+            }
+            let n = match tokio::time::timeout(remaining, stream.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Err(format!("body read error: {e}")),
+                Err(_) => {
+                    write_http(&mut stream, 408, "application/json", r#"{"error":"body read timeout"}"#, &cors_headers).await;
+                    return Ok(());
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+        body.truncate(content_len);
+        body
+    };
 
     let default_base = match local_addr {
         SocketAddr::V4(a) => format!("http://{a}"),
@@ -588,20 +716,26 @@ async fn handle_connection(
     }
 
     if path == "/workcell" || path.starts_with("/workcell/") {
-        let non_loopback_origin = headers
+        let port = local_addr.port();
+        let allowed_origins = [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://[::1]:{port}"),
+            format!("http://localhost:{port}"),
+        ];
+        let non_same_port_origin = headers
             .get("origin")
             .map(String::as_str)
-            .is_some_and(|o| {
-                !o.starts_with("http://127.0.0.1:")
-                    && !o.starts_with("http://[::1]:")
-                    && !o.starts_with("http://localhost:")
+            .is_some_and(|o| !allowed_origins.iter().any(|a| o.eq_ignore_ascii_case(a)));
+        let bad_post_ct = method == "POST"
+            && headers.get("content-type").is_some_and(|ct| {
+                !ct.to_ascii_lowercase().starts_with("application/json")
             });
-        if !is_loopback_host || non_loopback_origin {
+        if !is_loopback_host || non_same_port_origin || bad_post_ct {
             write_http(
                 &mut stream,
                 403,
                 "application/json",
-                r#"{"error":"workcell companion is restricted to same-origin loopback hosts"}"#,
+                r#"{"error":"workcell companion is restricted to same-origin loopback requests"}"#,
                 "",
             )
             .await;
@@ -705,7 +839,7 @@ async fn handle_connection(
                 200,
                 "text/html; charset=utf-8",
                 &html,
-                &cors_headers,
+                "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n",
             )
             .await;
             return Ok(());
@@ -845,7 +979,12 @@ async fn handle_connection(
         .get("mcp-session-id")
         .map(String::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        });
 
     if is_jsonrpc_notification(&rpc) {
         let mut extra = cors_headers.clone();
@@ -1266,8 +1405,9 @@ async fn handle_consult_tool(
             |r| r.get::<_, String>(0),
         )
         .unwrap_or_else(|_| "workcell".to_owned());
-    let prev_bytes = crate::neural::live::read_workcell(workspace_root, task_id)
-        .map_or(0, |p| p.stream_bytes);
+    let prev = crate::neural::live::read_workcell(workspace_root, task_id);
+    let prev_bytes = prev.as_ref().map_or(0, |p| p.stream_bytes);
+    let prev_reasoning = prev.and_then(|p| p.live_reasoning);
     let preview = format!("Consulting {resolved_target}: {question}");
     crate::neural::live::write_workcell_progress(
         workspace_root,
@@ -1275,15 +1415,16 @@ async fn handle_consult_tool(
         &surface,
         prev_bytes.saturating_add(preview.len() as u64).max(1),
         Some(preview),
-        None,
+        prev_reasoning,
         Some(crate::neural::live::LivePreviewKind::Decision),
     );
     crate::neural::runner::notify_workspace_wakeup(workspace_root);
 
+    let _ = consult_rx.borrow_and_update();
     let deadline = tokio::time::Instant::now() + CONSULTATION_WAIT_BOUND;
     loop {
         if let Ok(view) = workcell::poll_consultation(&store.db, &consultation_id) {
-            if view.status == "completed" {
+            if matches!(view.status.as_str(), "completed" | "expired") {
                 return serde_json::to_value(view).map_err(|e| e.to_string());
             }
         }
@@ -1321,14 +1462,17 @@ fn handle_claim_tool(
     let view = store
         .transaction(|tx| workcell::claim_task_with_auth(tx, task_id, lease_token, gateway_verified))
         .map_err(|e| e.to_string())?;
+    let prev = crate::neural::live::read_workcell(workspace_root, &view.task_id);
+    let prev_bytes = prev.as_ref().map_or(0, |p| p.stream_bytes);
+    let prev_reasoning = prev.and_then(|p| p.live_reasoning);
     let preview = format!("Claimed delegated task ({}) · executing…", view.surface);
     crate::neural::live::write_workcell_progress(
         workspace_root,
         &view.task_id,
         &view.surface,
-        preview.len() as u64,
+        prev_bytes.max(preview.len() as u64),
         Some(preview),
-        None,
+        prev_reasoning,
         Some(crate::neural::live::LivePreviewKind::Decision),
     );
     serde_json::to_value(view).map_err(|e| e.to_string())
@@ -1367,15 +1511,16 @@ fn handle_report_progress_tool(
             |r| r.get::<_, String>(0),
         )
         .unwrap_or_else(|_| "workcell".to_owned());
-    let prev_bytes = crate::neural::live::read_workcell(workspace_root, &receipt.task_id)
-        .map_or(0, |p| p.stream_bytes);
+    let prev = crate::neural::live::read_workcell(workspace_root, &receipt.task_id);
+    let prev_bytes = prev.as_ref().map_or(0, |p| p.stream_bytes);
+    let prev_reasoning = prev.and_then(|p| p.live_reasoning);
     crate::neural::live::write_workcell_progress(
         workspace_root,
         &receipt.task_id,
         &surface,
         prev_bytes.saturating_add(receipt.milestone.len() as u64).max(1),
         Some(receipt.milestone.clone()),
-        None,
+        prev_reasoning,
         Some(crate::neural::live::LivePreviewKind::Decision),
     );
     serde_json::to_value(receipt).map_err(|e| e.to_string())
@@ -1416,10 +1561,27 @@ fn is_loopback_host_header(host: Option<&str>) -> bool {
     let Some(host_val) = host.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    let host_no_port = host_val
-        .strip_prefix('[')
-        .and_then(|s| s.split(']').next())
-        .unwrap_or_else(|| host_val.split(':').next().unwrap_or(host_val));
+    let host_no_port = if let Some(after_open) = host_val.strip_prefix('[') {
+        let Some((ipv6, rest)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !rest.is_empty() {
+            let Some(p) = rest.strip_prefix(':') else {
+                return false;
+            };
+            if p.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        ipv6
+    } else if let Some((h, p)) = host_val.split_once(':') {
+        if p.contains(':') || p.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        host_val
+    };
     host_no_port == "127.0.0.1"
         || host_no_port == "::1"
         || host_no_port.eq_ignore_ascii_case("localhost")
@@ -1575,7 +1737,7 @@ fn render_workcell_companion_html(focus_task_id: Option<&str>, port: u16) -> Str
 </head>
 <body>
 <h1>AI-Personas &harr; Google Gemini Task/Chat Orchestration Bridge</h1>
-<div class="muted">Loopback Streamable-HTTP MCP: <code>http://127.0.0.1:{port}/mcp</code> &middot; Focus Task: <code>{focus_escaped}</code> &middot; <a class="btn" href="https://gemini.google.com/app" target="_blank" rel="noopener">Open Google Gemini</a></div>
+<div class="muted">Loopback Streamable-HTTP MCP: <code id="mcpUrl">http://127.0.0.1:{port}/mcp</code> &middot; Focus Task: <code>{focus_escaped}</code> &middot; <a class="btn" href="https://gemini.google.com/app" target="_blank" rel="noopener">Open Google Gemini</a></div>
 <div class="grid">
   <div class="card">
     <h2>Persona Needs &amp; Dispatched Gemini Tasks</h2>
@@ -1611,6 +1773,7 @@ fn render_workcell_companion_html(focus_task_id: Option<&str>, port: u16) -> Str
 </div>
 <script>
 const FOCUS = {focus_json};
+document.getElementById('mcpUrl').textContent = window.location.origin + '/mcp';
 if (FOCUS) {{
   document.getElementById('cTaskId').value = FOCUS;
   document.getElementById('dTaskId').value = FOCUS;
@@ -1644,7 +1807,7 @@ async function refresh() {{
       <div><strong><code>${{esc(c.consultation_id)}}</code></strong><span class="badge">${{esc(c.effective_status || c.status)}}</span></div>
       <div class="muted">task: ${{esc(c.task_id)}} &rarr; persona: ${{esc(c.target_actor)}}</div>
       <div style="margin-top:4px">Q: ${{esc(c.question || '')}}</div>
-      ${{c.reply ? `<div style="margin-top:4px;color:#86efac">A: ${{esc(c.reply)}} <button class="secondary" data-ans="${{esc(c.reply)}}" onclick="navigator.clipboard.writeText(this.dataset.ans)">Copy Reply</button></div>` : '<div class="muted" style="margin-top:4px">Awaiting live persona deliberation on Colab GPU...</div>'}}
+      ${{c.reply ? `<div style="margin-top:4px;color:#86efac">A: ${{esc(c.reply)}} <button class="secondary" data-ans="${{esc(c.reply)}}" onclick="navigator.clipboard.writeText(this.dataset.ans)">Copy Reply</button></div>` : '<div class="muted" style="margin-top:4px">Awaiting live persona deliberation...</div>'}}
     </div>`).join('') : 'No consultations opened yet.';
   }} catch (err) {{
     document.getElementById('tasks').textContent = 'Error loading state: ' + err;
@@ -1652,7 +1815,7 @@ async function refresh() {{
 }}
 document.getElementById('consultBtn').addEventListener('click', async () => {{
   const el = document.getElementById('consultStatus');
-  el.textContent = 'Consulting live persona on Colab GPU...';
+  el.textContent = 'Consulting live persona...';
   const r = await fetch('/workcell/api/consult', {{
     method: 'POST',
     headers: {{ 'Content-Type': 'application/json' }},

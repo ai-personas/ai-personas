@@ -1588,6 +1588,7 @@ fn apply_library_path(cmd: &mut Command, lib_dir: &Path) {
     }
 }
 
+#[derive(Clone)]
 struct ReleaseCandidate {
     tag: String,
     asset_name: String,
@@ -1893,11 +1894,24 @@ fn llama_tag_at_least(installed: &str, required: &str) -> bool {
 }
 
 /// Resolve the latest published `ggml-org/llama.cpp` binary build tag (`bNNNNN` >= `PINNED_LLAMA_CPP_TAG`)
-/// so local `llama-server` automatically picks up security patches. Falls back cleanly to
-/// `PINNED_LLAMA_CPP_TAG` when offline or rate-limited.
-async fn resolve_latest_llama_cpp_tag() -> String {
+/// so local `llama-server` automatically picks up security patches. Uses env TLS + proxy config
+/// (never `.no_proxy()`) and caches the result for 15 minutes to avoid GitHub rate limits.
+async fn resolve_latest_llama_cpp_tag(want_gpu: bool) -> String {
+    static TAG_CACHE: OnceLock<std::sync::Mutex<Option<(bool, String, std::time::Instant)>>> =
+        OnceLock::new();
+    if let Ok(guard) = TAG_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+        if let Some((cached_gpu, ref cached_tag, fetched_at)) = *guard {
+            if cached_gpu == want_gpu && fetched_at.elapsed() < Duration::from_secs(900) {
+                return cached_tag.clone();
+            }
+        }
+    }
     let min_build = parse_llama_build_number(PINNED_LLAMA_CPP_TAG).unwrap_or(0);
-    let Ok(client) = probe_http_client() else {
+    let Ok(client) = crate::http_fetch::client_builder_with_env_tls(reqwest::Client::builder())
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
         return PINNED_LLAMA_CPP_TAG.to_owned();
     };
     let resp = match client
@@ -1931,15 +1945,22 @@ async fn resolve_latest_llama_cpp_tag() -> String {
         if num < min_build {
             continue;
         }
-        let has_binary_assets = rel["assets"]
-            .as_array()
-            .is_some_and(|arr| {
-                arr.iter().any(|a| {
-                    a["name"]
-                        .as_str()
-                        .is_some_and(|n| n.starts_with(&format!("llama-{tag}-bin-")))
+        let has_binary_assets = rel["assets"].as_array().is_some_and(|arr| {
+            arr.iter().any(|a| {
+                a["name"].as_str().is_some_and(|n| {
+                    if !n.starts_with(&format!("llama-{tag}-bin-")) {
+                        return false;
+                    }
+                    if !want_gpu {
+                        return true;
+                    }
+                    n.contains("-cuda-")
+                        || n.contains("-vulkan-")
+                        || n.contains("-rocm-")
+                        || n.contains("-macos-arm64")
                 })
-            });
+            })
+        });
         if !has_binary_assets {
             continue;
         }
@@ -1947,8 +1968,13 @@ async fn resolve_latest_llama_cpp_tag() -> String {
             best = Some((num, tag.to_owned()));
         }
     }
-    best.map(|(_, t)| t)
-        .unwrap_or_else(|| PINNED_LLAMA_CPP_TAG.to_owned())
+    let resolved = best
+        .map(|(_, t)| t)
+        .unwrap_or_else(|| PINNED_LLAMA_CPP_TAG.to_owned());
+    if let Ok(mut guard) = TAG_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+        *guard = Some((want_gpu, resolved.clone(), std::time::Instant::now()));
+    }
+    resolved
 }
 
 async fn ensure_llama_server_locked(
@@ -1971,7 +1997,7 @@ async fn ensure_llama_server_locked(
         }
     }
 
-    let resolved_tag = resolve_latest_llama_cpp_tag().await;
+    let resolved_tag = resolve_latest_llama_cpp_tag(hw.has_gpu()).await;
     let tag = resolved_tag.as_str();
     let bin_root = super::bin_dir().ok_or("Could not resolve local-llm binary directory.")?;
     let current_dir = bin_root.join("current");
@@ -2013,7 +2039,7 @@ async fn ensure_llama_server_locked(
                 total_bytes: None,
                 speed_bytes_per_sec: 0.0,
             });
-            let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
+            // Keep any running server alive until the replacement binary downloads and verifies.
             existing_usable_fallback = Some((current_bin.clone(), Some(current_dir.clone())));
         } else if tag_matches {
             return Ok((current_bin, Some(current_dir)));
@@ -2025,7 +2051,6 @@ async fn ensure_llama_server_locked(
                 total_bytes: None,
                 speed_bytes_per_sec: 0.0,
             });
-            let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
             existing_usable_fallback = Some((current_bin.clone(), Some(current_dir.clone())));
         }
     } else if let Some((found_bin, found_lib)) =
@@ -2053,10 +2078,19 @@ async fn ensure_llama_server_locked(
     fs::create_dir_all(&bin_root).map_err(|e| format!("Failed creating bin dir: {e}"))?;
     cleanup_stale_extract_dirs(&bin_root);
 
-    let mut candidates = release_asset_candidates(hw, tag);
-    if tag != PINNED_LLAMA_CPP_TAG {
-        candidates.extend(release_asset_candidates(hw, PINNED_LLAMA_CPP_TAG));
-    }
+    let latest_all = release_asset_candidates(hw, tag);
+    let pinned_all = if tag != PINNED_LLAMA_CPP_TAG {
+        release_asset_candidates(hw, PINNED_LLAMA_CPP_TAG)
+    } else {
+        Vec::new()
+    };
+    // Always try ALL GPU builds (latest GPU, then pinned GPU) before any CPU fallback
+    // so a mid-upload GitHub release can never silently downgrade a GPU host to CPU-only.
+    let mut candidates = Vec::new();
+    candidates.extend(latest_all.iter().filter(|c| c.is_gpu_build).cloned());
+    candidates.extend(pinned_all.iter().filter(|c| c.is_gpu_build).cloned());
+    candidates.extend(latest_all.into_iter().filter(|c| !c.is_gpu_build));
+    candidates.extend(pinned_all.into_iter().filter(|c| !c.is_gpu_build));
     if candidates.is_empty() {
         if let Some(fallback) = existing_usable_fallback {
             return Ok(fallback);

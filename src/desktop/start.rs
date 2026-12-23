@@ -2492,7 +2492,13 @@ impl App {
                     );
                     let _ = registry.set_surface_enabled("gemini_web_tasks", enable_gemini_workcell);
                     let _ = registry.set_surface_enabled("gemini_web_chat", enable_gemini_workcell);
-                    for acp_surface in ["antigravity", "codex", "claude", "opencode"] {
+                    for acp_surface in [
+                        "antigravity",
+                        "codex",
+                        "claude",
+                        "claude_subscription",
+                        "opencode",
+                    ] {
                         let _ = registry.set_surface_enabled(acp_surface, enable_acp_workcell);
                     }
                 }
@@ -4865,7 +4871,13 @@ impl App {
                 let _ = ai_personas::fabric::discover_and_enroll_logged_in_subscriptions(&registry);
                 let _ = registry.set_surface_enabled("gemini_web_tasks", gemini);
                 let _ = registry.set_surface_enabled("gemini_web_chat", gemini);
-                for surf in ["antigravity", "codex", "claude", "opencode"] {
+                for surf in [
+                    "antigravity",
+                    "codex",
+                    "claude",
+                    "claude_subscription",
+                    "opencode",
+                ] {
                     let _ = registry.set_surface_enabled(surf, acp);
                 }
             }

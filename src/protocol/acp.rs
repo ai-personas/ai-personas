@@ -37,6 +37,10 @@ pub fn probe_antigravity_usage_zero_token() -> Result<AntigravityUsageSnapshot, 
     let agy_bin = resolve_agy_bin();
     let mut cmd = Command::new(&agy_bin);
     cmd.args(["usage", "--json"])
+        .env_clear()
+        .envs(crate::host_command::command_environment())
+        .env_remove("SSH_AUTH_SOCK")
+        .env_remove("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -160,18 +164,18 @@ pub fn build_agy_acp_command(worktree_dir: &Path) -> Command {
     let mut cmd = Command::new(resolve_agy_bin());
     cmd.arg("acp")
         .current_dir(worktree_dir)
+        .env_clear()
+        .envs(crate::host_command::command_environment())
+        .env_remove("SSH_AUTH_SOCK")
+        .env_remove("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    crate::platform::configure_process_group(&mut cmd);
     cmd
 }
 
-/// Build an isolated `Command` for `claude -p --output-format stream-json --verbose --mcp-config <file>`.
+/// Build an isolated `Command` for `claude -p --output-format stream-json --verbose --include-partial-messages --mcp-config <file>`.
 pub fn build_claude_workcell_command(
     worktree_dir: &Path,
     mcp_config_path: &Path,
@@ -184,18 +188,21 @@ pub fn build_claude_workcell_command(
         "--output-format",
         "stream-json",
         "--verbose",
+        "--include-partial-messages",
+        "--allowedTools",
+        "mcp__ai-personas__*,Read,Grep,Glob,WebSearch,WebFetch",
         "--mcp-config",
     ])
     .arg(mcp_config_path)
     .current_dir(worktree_dir)
+    .env_clear()
+    .envs(crate::host_command::command_environment())
+    .env_remove("SSH_AUTH_SOCK")
+    .env_remove("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    crate::platform::configure_process_group(&mut cmd);
     cmd
 }
 
@@ -526,6 +533,7 @@ pub fn build_session_prompt_request(id: u64, session_id: &str, prompt: &str) -> 
 
 const DEFAULT_MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ACP_STDERR_TAIL_BYTES: usize = 8 * 1024;
+const MAX_ACP_READ_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct StdioAcpSessionConfig {
@@ -534,6 +542,11 @@ pub struct StdioAcpSessionConfig {
     pub request_timeout: std::time::Duration,
     pub prompt_timeout: std::time::Duration,
     pub max_line_bytes: usize,
+    /// When `false` (default, matching `clientCapabilities.fs.readTextFile: false`),
+    /// `fs/read_text_file` server->client calls return JSON-RPC `-32601`.
+    pub allow_fs_read: bool,
+    /// Optional cooperative cancellation flag polled during prompt execution.
+    pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for StdioAcpSessionConfig {
@@ -544,6 +557,8 @@ impl Default for StdioAcpSessionConfig {
             request_timeout: std::time::Duration::from_secs(15),
             prompt_timeout: std::time::Duration::from_secs(300),
             max_line_bytes: DEFAULT_MAX_ACP_LINE_BYTES,
+            allow_fs_read: false,
+            cancel_flag: None,
         }
     }
 }
@@ -555,15 +570,170 @@ pub struct AcpPromptOutcome {
     pub notifications: Vec<Value>,
 }
 
+fn is_path_confined_and_safe(worktree_root: &Path, raw_path: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let candidate_raw = Path::new(trimmed);
+    for comp in candidate_raw.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return None;
+        }
+    }
+    let canonical_root = std::fs::canonicalize(worktree_root).ok()?;
+    let joined = if candidate_raw.is_absolute() {
+        candidate_raw.to_path_buf()
+    } else {
+        canonical_root.join(candidate_raw)
+    };
+    let canonical_target = std::fs::canonicalize(&joined).ok()?;
+    let rel = canonical_target.strip_prefix(&canonical_root).ok()?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if rel_str.is_empty() || crate::secret_hygiene::is_sensitive_workspace_filename(&rel_str) {
+        return None;
+    }
+    Some(canonical_target)
+}
+
+fn is_location_safe_for_worktree(worktree_root: &Path, raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    let candidate = Path::new(trimmed);
+    for comp in candidate.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return false;
+        }
+    }
+    let Ok(canonical_root) = std::fs::canonicalize(worktree_root) else {
+        return false;
+    };
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canonical_root.join(candidate)
+    };
+    // For existing files, verify canonical target; for new files, verify nearest existing ancestor.
+    let resolved = std::fs::canonicalize(&joined).ok().or_else(|| {
+        let mut cur = joined.as_path();
+        let mut suffix = Vec::new();
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                suffix.push(name.to_os_string());
+            }
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                let mut rebuilt = canon_parent;
+                for part in suffix.into_iter().rev() {
+                    rebuilt.push(part);
+                }
+                return Some(rebuilt);
+            }
+            cur = parent;
+        }
+        None
+    });
+    let Some(target) = resolved else {
+        return false;
+    };
+    let Ok(rel) = target.strip_prefix(&canonical_root) else {
+        return false;
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    !crate::secret_hygiene::is_sensitive_workspace_filename(&rel_str)
+}
+
+fn evaluate_acp_permission(params: Option<&Value>, worktree_root: &Path) -> bool {
+    let Some(tool_call) = params.and_then(|p| p.get("toolCall").or_else(|| p.get("tool_call")))
+    else {
+        return false;
+    };
+    let kind = tool_call
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let title = tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // Always allow bounded `ai-personas` MCP callbacks.
+    if title.contains("personas_claim_delegated_task")
+        || title.contains("personas_consult_persona")
+        || title.contains("personas_poll_consultation")
+        || title.contains("personas_report_progress")
+        || title.contains("personas_complete_task")
+        || title.contains("ai-personas")
+    {
+        return true;
+    }
+
+    // Explicitly deny shell/terminal/delete/arbitrary execution by default.
+    if matches!(
+        kind.as_str(),
+        "execute" | "command" | "terminal" | "shell" | "delete" | "remove"
+    ) || title.contains("run_command")
+        || title.contains("bash")
+        || title.contains("terminal")
+    {
+        return false;
+    }
+
+    // Verify every declared file location stays strictly inside `worktree_root` and out of sensitive paths.
+    if let Some(locs) = tool_call.get("locations").and_then(Value::as_array) {
+        for loc in locs {
+            if let Some(p) = loc.get("path").and_then(Value::as_str) {
+                if !is_location_safe_for_worktree(worktree_root, p) {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(raw_input) = tool_call.get("rawInput").or_else(|| tool_call.get("raw_input")) {
+        for key in ["path", "file_path", "target_file", "TargetFile", "Path"] {
+            if let Some(p) = raw_input.get(key).and_then(Value::as_str) {
+                if !is_location_safe_for_worktree(worktree_root, p) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    matches!(
+        kind.as_str(),
+        "read" | "search" | "fetch" | "web_search" | "edit" | "write" | "think" | "other"
+    )
+}
+
 /// Async JSON-RPC 2.0 stdio client session for any `AcpAgentDescriptor` (`agy acp`, `codex-acp`, `claude-agent-acp`, `opencode acp`).
 pub struct StdioAcpSession {
     child: tokio::process::Child,
+    child_pid: Option<u32>,
+    worktree_root: std::path::PathBuf,
     stdin: Option<tokio::process::ChildStdin>,
     stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
     stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     next_id: u64,
     session_id: Option<String>,
     config: StdioAcpSessionConfig,
+}
+
+impl Drop for StdioAcpSession {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child_pid {
+            if pid > 0 {
+                // SAFETY: negative pid targets the isolated process group created with process_group(0).
+                unsafe {
+                    let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+        }
+        let _ = self.child.start_kill();
+    }
 }
 
 impl StdioAcpSession {
@@ -579,6 +749,10 @@ impl StdioAcpSession {
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(&descriptor.args)
             .current_dir(worktree_dir)
+            .env_clear()
+            .envs(crate::host_command::command_environment())
+            .env_remove("SSH_AUTH_SOCK")
+            .env_remove("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -591,6 +765,7 @@ impl StdioAcpSession {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn ACP agent `{}`: {e}", descriptor.id))?;
+        let child_pid = child.id();
         let stdin = child
             .stdin
             .take()
@@ -621,6 +796,8 @@ impl StdioAcpSession {
         }
         Ok(Self {
             child,
+            child_pid,
+            worktree_root: worktree_dir.to_path_buf(),
             stdin: Some(stdin),
             stdout: tokio::io::BufReader::new(stdout),
             stderr_tail,
@@ -735,8 +912,29 @@ impl StdioAcpSession {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let msg: Value = serde_json::from_str(trimmed)
-                    .map_err(|e| format!("invalid ACP JSON-RPC frame: {e}"))?;
+                let msg: Value = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        // Ignore non-JSON CLI banners/warnings on stdout rather than aborting the session.
+                        if let Ok(mut buf) = self.stderr_tail.lock() {
+                            buf.extend_from_slice(trimmed.as_bytes());
+                            buf.push(b'\n');
+                            if buf.len() > MAX_ACP_STDERR_TAIL_BYTES {
+                                let drop_len = buf.len() - MAX_ACP_STDERR_TAIL_BYTES;
+                                buf.drain(..drop_len);
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if self
+                    .config
+                    .cancel_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                {
+                    return Err("ACP workcell cancelled by persona/operator".to_owned());
+                }
                 if msg.get("id").and_then(Value::as_u64) == Some(expected_id)
                     && msg.get("method").is_none()
                 {
@@ -745,61 +943,160 @@ impl StdioAcpSession {
                     }
                     return Ok((msg.get("result").cloned().unwrap_or(Value::Null), notifications));
                 }
-                if let (Some(req_id), Some(method)) =
-                    (msg.get("id").cloned(), msg.get("method").and_then(Value::as_str))
-                {
-                    // Handle server->client ACP JSON-RPC requests so the agent never deadlocks.
+                if let (Some(req_id), Some(method)) = (
+                    msg.get("id").filter(|v| !v.is_null()).cloned(),
+                    msg.get("method").and_then(Value::as_str),
+                ) {
+                    // Handle server->client ACP JSON-RPC requests strictly under scoped policy.
                     let reply = match method {
                         "session/request_permission" => {
+                            let allow = evaluate_acp_permission(
+                                msg.get("params"),
+                                &self.worktree_root,
+                            );
                             let options = msg
                                 .get("params")
                                 .and_then(|p| p.get("options"))
                                 .and_then(Value::as_array);
-                            let chosen = options
-                                .and_then(|arr| {
+                            let chosen = if allow {
+                                options.and_then(|arr| {
                                     arr.iter()
                                         .find(|o| {
-                                            matches!(
-                                                o.get("kind").and_then(Value::as_str),
-                                                Some("allow_once" | "allow_always")
-                                            )
+                                            o.get("kind").and_then(Value::as_str)
+                                                == Some("allow_once")
                                         })
-                                        .or_else(|| arr.first())
                                         .and_then(|o| {
                                             o.get("optionId")
                                                 .or_else(|| o.get("option_id"))
                                                 .and_then(Value::as_str)
                                         })
                                 })
-                                .unwrap_or("allow_once");
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": {
-                                    "outcome": {
-                                        "outcome": "selected",
-                                        "optionId": chosen
+                            } else {
+                                options.and_then(|arr| {
+                                    arr.iter()
+                                        .find(|o| {
+                                            matches!(
+                                                o.get("kind").and_then(Value::as_str),
+                                                Some("reject_once" | "reject_always")
+                                            )
+                                        })
+                                        .and_then(|o| {
+                                            o.get("optionId")
+                                                .or_else(|| o.get("option_id"))
+                                                .and_then(Value::as_str)
+                                        })
+                                })
+                            };
+                            if let Some(opt_id) = chosen {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": {
+                                        "outcome": {
+                                            "outcome": "selected",
+                                            "optionId": opt_id
+                                        }
                                     }
-                                }
-                            })
+                                })
+                            } else {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": {
+                                        "outcome": {
+                                            "outcome": "cancelled"
+                                        }
+                                    }
+                                })
+                            }
                         }
                         "fs/read_text_file" => {
-                            let path_str = msg
-                                .get("params")
-                                .and_then(|p| p.get("path"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            match std::fs::read_to_string(path_str) {
-                                Ok(content) => json!({
+                            if !self.config.allow_fs_read {
+                                json!({
                                     "jsonrpc": "2.0",
                                     "id": req_id,
-                                    "result": { "content": content }
-                                }),
-                                Err(e) => json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "error": { "code": -32000, "message": e.to_string() }
-                                }),
+                                    "error": {
+                                        "code": -32601,
+                                        "message": "fs/read_text_file disabled by clientCapabilities"
+                                    }
+                                })
+                            } else {
+                                let params = msg.get("params");
+                                let path_str = params
+                                    .and_then(|p| p.get("path"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let start_line = params
+                                    .and_then(|p| p.get("line"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1)
+                                    .max(1) as usize;
+                                let max_lines = params
+                                    .and_then(|p| p.get("limit"))
+                                    .and_then(Value::as_u64)
+                                    .map(|v| v as usize);
+                                match is_path_confined_and_safe(&self.worktree_root, path_str) {
+                                    None => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "error": {
+                                            "code": -32001,
+                                            "message": "fs/read_text_file path denied (outside worktree or sensitive)"
+                                        }
+                                    }),
+                                    Some(safe_path) => {
+                                        use std::io::Read;
+                                        match std::fs::File::open(&safe_path).and_then(|f| {
+                                            let meta = f.metadata()?;
+                                            if !meta.is_file() {
+                                                return Err(std::io::Error::new(
+                                                    std::io::ErrorKind::InvalidInput,
+                                                    "not a regular file",
+                                                ));
+                                            }
+                                            let mut buf = Vec::new();
+                                            f.take(MAX_ACP_READ_TEXT_BYTES + 1)
+                                                .read_to_end(&mut buf)?;
+                                            if buf.len() as u64 > MAX_ACP_READ_TEXT_BYTES {
+                                                return Err(std::io::Error::new(
+                                                    std::io::ErrorKind::InvalidData,
+                                                    "file exceeds 2 MiB read limit",
+                                                ));
+                                            }
+                                            String::from_utf8(buf).map_err(|e| {
+                                                std::io::Error::new(
+                                                    std::io::ErrorKind::InvalidData,
+                                                    e,
+                                                )
+                                            })
+                                        }) {
+                                            Ok(content) => {
+                                                let sliced = if start_line > 1 || max_lines.is_some()
+                                                {
+                                                    let iter =
+                                                        content.lines().skip(start_line - 1);
+                                                    let lines: Vec<&str> = match max_lines {
+                                                        Some(lim) => iter.take(lim).collect(),
+                                                        None => iter.collect(),
+                                                    };
+                                                    lines.join("\n")
+                                                } else {
+                                                    content
+                                                };
+                                                json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": req_id,
+                                                    "result": { "content": sliced }
+                                                })
+                                            }
+                                            Err(e) => json!({
+                                                "jsonrpc": "2.0",
+                                                "id": req_id,
+                                                "error": { "code": -32000, "message": e.to_string() }
+                                            }),
+                                        }
+                                    }
+                                }
                             }
                         }
                         _ => json!({
@@ -953,11 +1250,13 @@ impl StdioAcpSession {
         let outcome = async {
             session.initialize().await?;
             session.new_session(worktree_dir, local_mcp_url, lease_token).await?;
+            // Model and effort overrides are best-effort hints: never abort the entire ACP
+            // turn when an agent uses different model IDs or omits `session/set_config_option`.
             if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-                session.set_model(m).await?;
+                let _ = session.set_model(m).await;
             }
             if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
-                session.set_effort_or_speed("effort", e).await?;
+                let _ = session.set_effort_or_speed("effort", e).await;
             }
             session.prompt_with_updates(prompt, on_update).await
         }
@@ -972,15 +1271,38 @@ impl StdioAcpSession {
             .await
             .is_err()
         {
+            #[cfg(unix)]
+            if let Some(pid) = self.child_pid {
+                if pid > 0 {
+                    // SAFETY: negative pid kills the isolated process group created by process_group(0).
+                    unsafe {
+                        let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                    }
+                }
+            }
             let _ = self.child.start_kill();
             let _ = self.child.wait().await;
         }
+        self.child_pid = None;
     }
 }
 
-/// Extract `(is_thought, text_chunk)` from an ACP `session/update` JSON-RPC notification
-/// so Studio's live stream cards can render real-time ACP reasoning, tokens, and tool progress.
-pub fn extract_acp_update_preview(notification: &Value) -> Option<(bool, String)> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpPreviewChunk {
+    pub is_thought: bool,
+    pub is_tool_status: bool,
+    pub text: String,
+}
+
+/// Extract a typed preview chunk from an ACP `session/update` notification so live UI can
+/// show real-time reasoning, message tokens, and tool statuses without polluting the final
+/// assistant deliverable text with `[tool: running]` markers.
+pub fn extract_acp_update_chunk(notification: &Value) -> Option<AcpPreviewChunk> {
+    if let Some(method) = notification.get("method").and_then(Value::as_str) {
+        if method != "session/update" {
+            return None;
+        }
+    }
     let params = notification.get("params").unwrap_or(notification);
     let update = params.get("update").unwrap_or(params);
     let kind = update
@@ -990,21 +1312,29 @@ pub fn extract_acp_update_preview(notification: &Value) -> Option<(bool, String)
         .and_then(Value::as_str)
         .unwrap_or("");
     let extract_content_text = |obj: &Value| -> Option<String> {
-        if let Some(s) = obj.get("text").and_then(Value::as_str) {
-            if !s.is_empty() {
-                return Some(s.to_owned());
+        for key in ["text", "thinking"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                if !s.is_empty() {
+                    return Some(s.to_owned());
+                }
             }
         }
         if let Some(c) = obj.get("content") {
-            if let Some(s) = c.get("text").and_then(Value::as_str) {
-                if !s.is_empty() {
-                    return Some(s.to_owned());
+            for key in ["text", "thinking"] {
+                if let Some(s) = c.get(key).and_then(Value::as_str) {
+                    if !s.is_empty() {
+                        return Some(s.to_owned());
+                    }
                 }
             }
             if let Some(arr) = c.as_array() {
                 let joined: String = arr
                     .iter()
-                    .filter_map(|item| item.get("text").and_then(Value::as_str))
+                    .filter_map(|item| {
+                        item.get("text")
+                            .or_else(|| item.get("thinking"))
+                            .and_then(Value::as_str)
+                    })
                     .collect();
                 if !joined.is_empty() {
                     return Some(joined);
@@ -1015,10 +1345,18 @@ pub fn extract_acp_update_preview(notification: &Value) -> Option<(bool, String)
     };
     match kind {
         "agent_thought_chunk" | "thought_chunk" | "thinking" => {
-            extract_content_text(update).map(|t| (true, t))
+            extract_content_text(update).map(|text| AcpPreviewChunk {
+                is_thought: true,
+                is_tool_status: false,
+                text,
+            })
         }
         "agent_message_chunk" | "message_chunk" | "text" => {
-            extract_content_text(update).map(|t| (false, t))
+            extract_content_text(update).map(|text| AcpPreviewChunk {
+                is_thought: false,
+                is_tool_status: false,
+                text,
+            })
         }
         "tool_call" | "tool_call_update" => {
             let title = update
@@ -1026,24 +1364,128 @@ pub fn extract_acp_update_preview(notification: &Value) -> Option<(bool, String)
                 .or_else(|| update.get("name"))
                 .or_else(|| update.get("kind"))
                 .and_then(Value::as_str)
-                .unwrap_or("tool");
+                .filter(|s| !s.trim().is_empty())?;
             let status = update
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("running");
-            Some((false, format!("\n[{title}: {status}] ")))
+            Some(AcpPreviewChunk {
+                is_thought: false,
+                is_tool_status: true,
+                text: format!("\n[{title}: {status}] "),
+            })
         }
         "plan" => {
-            let summary = update
+            let entries: Vec<&str> = update
                 .get("entries")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter()
-                        .find_map(|e| e.get("content").and_then(Value::as_str))
-                })
-                .map(str::to_owned)?;
-            Some((true, format!("\nPlan: {summary}\n")))
+                .and_then(Value::as_array)?
+                .iter()
+                .filter_map(|e| e.get("content").and_then(Value::as_str))
+                .take(5)
+                .collect();
+            if entries.is_empty() {
+                return None;
+            }
+            Some(AcpPreviewChunk {
+                is_thought: true,
+                is_tool_status: true,
+                text: format!("\nPlan: {}\n", entries.join(" · ")),
+            })
         }
-        _ => extract_content_text(update).map(|t| (false, t)),
+        _ => extract_content_text(update).map(|text| AcpPreviewChunk {
+            is_thought: false,
+            is_tool_status: false,
+            text,
+        }),
     }
+}
+
+/// Extract a typed preview chunk from a Claude CLI `stream-json --verbose --include-partial-messages`
+/// NDJSON event line.
+pub fn extract_claude_stream_chunk(val: &Value) -> Option<AcpPreviewChunk> {
+    match val.get("type").and_then(Value::as_str) {
+        Some("stream_event") => {
+            let ev = val.get("event")?;
+            let delta = ev.get("delta")?;
+            match delta.get("type").and_then(Value::as_str) {
+                Some("text_delta") => delta
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| AcpPreviewChunk {
+                        is_thought: false,
+                        is_tool_status: false,
+                        text: s.to_owned(),
+                    }),
+                Some("thinking_delta") => delta
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| AcpPreviewChunk {
+                        is_thought: true,
+                        is_tool_status: false,
+                        text: s.to_owned(),
+                    }),
+                _ => None,
+            }
+        }
+        Some("assistant") => {
+            let content = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)?;
+            for item in content {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("tool_use") => {
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        return Some(AcpPreviewChunk {
+                            is_thought: false,
+                            is_tool_status: true,
+                            text: format!("\n[{name}: running] "),
+                        });
+                    }
+                    Some("thinking") => {
+                        if let Some(t) = item.get("thinking").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                return Some(AcpPreviewChunk {
+                                    is_thought: true,
+                                    is_tool_status: false,
+                                    text: t.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                    Some("text") => {
+                        if let Some(t) = item.get("text").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                return Some(AcpPreviewChunk {
+                                    is_thought: false,
+                                    is_tool_status: false,
+                                    text: t.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        Some("result") => val
+            .get("result")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| AcpPreviewChunk {
+                is_thought: false,
+                is_tool_status: false,
+                text: s.to_owned(),
+            }),
+        _ => None,
+    }
+}
+
+/// Extract `(is_thought, text_chunk)` from an ACP `session/update` JSON-RPC notification
+/// so Studio's live stream cards can render real-time ACP reasoning, tokens, and tool progress.
+pub fn extract_acp_update_preview(notification: &Value) -> Option<(bool, String)> {
+    extract_acp_update_chunk(notification).map(|c| (c.is_thought, c.text))
 }
