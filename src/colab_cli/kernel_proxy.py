@@ -3258,7 +3258,7 @@ class _SlotMuxDriver:
 
 _HTTPS_RPC_ROOT = "tmp/ap_https_rpc"
 _HTTPS_RPC_STARTUP = "root/.ipython/profile_default/startup/00_ap_https_rpc.py"
-_HTTPS_RPC_DAEMON_VERSION = "ap-https-rpc-v1"
+_HTTPS_RPC_DAEMON_VERSION = "ap-https-rpc-v2"
 
 _REMOTE_HTTPS_DAEMON_SOURCE = r"""#!/usr/bin/env python3
 import base64
@@ -3272,7 +3272,7 @@ import threading
 import time
 
 ROOT = "/tmp/ap_https_rpc"
-VERSION = "ap-https-rpc-v1"
+VERSION = "ap-https-rpc-v2"
 HOP_HEADERS = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade",
@@ -3281,14 +3281,31 @@ for sub in ("req", "work", "out", "done", "stream"):
     os.makedirs(os.path.join(ROOT, sub), mode=0o700, exist_ok=True)
 
 lock_path = os.path.join(ROOT, "daemon.pid")
+ready_path = os.path.join(ROOT, "ready.json")
 try:
     if os.path.isfile(lock_path):
         old_pid = int(open(lock_path, "r").read().strip() or "0")
-        if old_pid > 1:
+        if old_pid > 1 and old_pid != os.getpid():
             os.kill(old_pid, 0)
-            with open(os.path.join(ROOT, "ready.json"), "w") as rf:
-                json.dump({"ok": True, "pid": old_pid, "version": VERSION}, rf)
-            sys.exit(0)
+            old_ver = None
+            try:
+                if os.path.isfile(ready_path):
+                    old_ver = json.load(open(ready_path, "r", encoding="utf-8")).get("version")
+            except Exception:
+                old_ver = None
+            if old_ver == VERSION:
+                sys.exit(0)
+            # Upgrade in place: terminate older daemon version before taking over.
+            try:
+                os.kill(old_pid, 15)
+                for _ in range(25):
+                    time.sleep(0.1)
+                    try:
+                        os.kill(old_pid, 0)
+                    except OSError:
+                        break
+            except Exception:
+                pass
 except Exception:
     pass
 
@@ -3408,8 +3425,9 @@ def _handle_http(req_id: str, spec: dict) -> None:
                     "headers": resp_headers,
                 },
             })
+            read_fn = getattr(resp, "read1", resp.read)
             while True:
-                chunk = resp.read(16384)
+                chunk = read_fn(16384)
                 if not chunk:
                     break
                 emit_frame(sf, {
@@ -3430,45 +3448,68 @@ def _handle_http(req_id: str, spec: dict) -> None:
             except Exception:
                 pass
 
+_state_lock = threading.Lock()
+_in_flight = set()
+
 def _dispatch_file(fname: str) -> None:
     src = os.path.join(ROOT, "req", fname)
-    dst = os.path.join(ROOT, "work", fname)
+    claim_path = os.path.join(ROOT, "work", f"{fname}.claimed")
     try:
-        os.replace(src, dst)
-    except OSError:
-        return
-    try:
-        with open(dst, "r", encoding="utf-8") as fh:
-            spec = json.load(fh)
-    except Exception:
+        if os.path.exists(claim_path):
+            return
         try:
-            os.unlink(dst)
+            with open(src, "r", encoding="utf-8") as fh:
+                spec = json.load(fh)
         except Exception:
-            pass
-        return
-    try:
-        os.unlink(dst)
-    except Exception:
-        pass
-    req_id = str(spec.get("id") or fname[:-5])
-    if spec.get("kind") == "exec":
-        _handle_exec(req_id, spec)
-    else:
-        _handle_http(req_id, spec)
+            # File may still be mid-write by Jupyter ContentsManager; retry next tick.
+            return
+        if not isinstance(spec, dict):
+            return
+        # Atomically claim without moving or unlinking req/<fname>, so Jupyter's
+        # FileContentsManager.save() -> self.get(path) never hits HTTP 404.
+        try:
+            fd = os.open(claim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+        except FileExistsError:
+            return
+        req_id = str(spec.get("id") or fname[:-5])
+        if spec.get("kind") == "exec":
+            _handle_exec(req_id, spec)
+        else:
+            _handle_http(req_id, spec)
+    finally:
+        with _state_lock:
+            _in_flight.discard(fname)
 
 pool = concurrent.futures.ThreadPoolExecutor(max_workers=24, thread_name_prefix="ap-https")
 req_dir = os.path.join(ROOT, "req")
+work_dir = os.path.join(ROOT, "work")
 last_sweep = time.monotonic()
 while True:
     try:
         for name in os.listdir(req_dir):
-            if name.endswith(".json") and not name.startswith("."):
-                pool.submit(_dispatch_file, name)
+            if not (name.endswith(".json") and not name.startswith(".")):
+                continue
+            if os.path.exists(os.path.join(work_dir, f"{name}.claimed")):
+                continue
+            with _state_lock:
+                if name in _in_flight:
+                    continue
+                _in_flight.add(name)
+            pool.submit(_dispatch_file, name)
         now = time.monotonic()
-        if now - last_sweep > 120.0:
+        if now - last_sweep > 60.0:
             last_sweep = now
+            req_cutoff = time.time() - 120.0
+            for fn in os.listdir(req_dir):
+                fp = os.path.join(req_dir, fn)
+                try:
+                    if os.path.getmtime(fp) < req_cutoff:
+                        os.unlink(fp)
+                except Exception:
+                    pass
             cutoff = time.time() - 600.0
-            for sub in ("out", "done", "stream"):
+            for sub in ("work", "out", "done", "stream"):
                 sdir = os.path.join(ROOT, sub)
                 for fn in os.listdir(sdir):
                     fp = os.path.join(sdir, fn)
@@ -3661,12 +3702,19 @@ class _HttpsContentsRpcDriver:
                         timeout=10.0,
                     )
                     if rr.status_code == 200:
-                        self._bootstrapped_url = url
-                        _log(
-                            "Pure-HTTPS Colab RPC daemon ready on remote VM "
-                            "(WebSocket-free fallback active)."
-                        )
-                        return
+                        try:
+                            rmeta = json.loads(
+                                self._decode_file_bytes(rr.json()).decode("utf-8")
+                            )
+                        except Exception:
+                            rmeta = {}
+                        if rmeta.get("version") == _HTTPS_RPC_DAEMON_VERSION:
+                            self._bootstrapped_url = url
+                            _log(
+                                "Pure-HTTPS Colab RPC daemon ready on remote VM "
+                                "(WebSocket-free fallback active)."
+                            )
+                            return
                 raise RuntimeError("Timed out waiting for pure-HTTPS Colab daemon ready.json")
             finally:
                 try:
@@ -3698,8 +3746,9 @@ class _HttpsContentsRpcDriver:
             "code": code,
             "timeout": float(timeout),
         }
+        req_rel = f"{_HTTPS_RPC_ROOT}/req/{req_id}.json"
         self._put_bytes(
-            f"{_HTTPS_RPC_ROOT}/req/{req_id}.json",
+            req_rel,
             json.dumps(spec).encode("utf-8"),
         )
         out_rel = f"{_HTTPS_RPC_ROOT}/out/{req_id}.log"
@@ -3731,7 +3780,7 @@ class _HttpsContentsRpcDriver:
                 time.sleep(0.35)
             raise TimeoutError(f"HTTPS Colab execution timed out after {timeout:.0f}s")
         finally:
-            for p in (out_rel, done_rel):
+            for p in (req_rel, out_rel, done_rel):
                 try:
                     self._contents_req("DELETE", p, timeout=8.0)
                 except Exception:
@@ -3769,8 +3818,9 @@ class _HttpsContentsRpcDriver:
             "send_auth": bool(send_auth),
             "remote_timeout": float(remote_timeout),
         }
+        req_rel = f"{_HTTPS_RPC_ROOT}/req/{req_id}.json"
         self._put_bytes(
-            f"{_HTTPS_RPC_ROOT}/req/{req_id}.json",
+            req_rel,
             json.dumps(spec).encode("utf-8"),
         )
         stream_rel = f"{_HTTPS_RPC_ROOT}/stream/{req_id}.ndjson"
@@ -3818,10 +3868,11 @@ class _HttpsContentsRpcDriver:
                 time.sleep(0.18)
             return meta_sent, f"HTTPS Colab HTTP forward timed out after {exec_timeout:.0f}s"
         finally:
-            try:
-                self._contents_req("DELETE", stream_rel, timeout=8.0)
-            except Exception:
-                pass
+            for p in (req_rel, stream_rel):
+                try:
+                    self._contents_req("DELETE", p, timeout=8.0)
+                except Exception:
+                    pass
 
 
 class _KernelSlot:
