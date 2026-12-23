@@ -1050,6 +1050,12 @@ fn complete_task_inner(
         "UPDATE delegated_tasks SET status='completed', result_digest=?2, revision=revision+1, updated=?3 WHERE task_id=?1",
         params![row.task_id, result_digest, ts],
     )?;
+    // Expire any unanswered consultations belonging to this now-terminal workcell so the owning
+    // persona never wastes a turn answering a dead consultation or sleeping on a finished task.
+    tx.execute(
+        "UPDATE delegated_consultations SET status='expired' WHERE task_id=?1 AND status='pending'",
+        params![row.task_id],
+    )?;
     tx.execute(
         "INSERT INTO events(work, actor, target, kind, digest, invocation, created) VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?6)",
         params![row.work, format!("workcell:{}", row.task_id), row.actor, TASK_COMPLETED_EVENT_KIND, result_digest, ts],
@@ -1119,6 +1125,10 @@ pub fn cancel_task_conn(
             input.task_id
         )));
     }
+    let _ = db.execute(
+        "UPDATE delegated_consultations SET status='expired' WHERE task_id=?1 AND status='pending'",
+        params![input.task_id],
+    );
     trigger_workcell_cancel(&input.task_id);
     let payload = json!({
         "task_id": input.task_id,
@@ -1615,6 +1625,7 @@ fn execute_workcell_actuation_with_store(
                         const MAX_CLEAN_OUTPUT_BYTES: usize = 64 * 1024;
                         let mut total_bytes: u64 = 0;
                         let mut reasoning_buf = String::new();
+                        let mut clean_reasoning_buf = String::new();
                         let mut message_buf = String::new();
                         let mut clean_output_buf = String::new();
                         let mut last_flush = std::time::Instant::now()
@@ -1631,6 +1642,19 @@ fn execute_workcell_actuation_with_store(
                                         total_bytes.saturating_add(chunk.text.len() as u64);
                                     if chunk.is_thought {
                                         append_tail(&mut reasoning_buf, &chunk.text, 1800);
+                                        if clean_reasoning_buf.len() < MAX_CLEAN_OUTPUT_BYTES {
+                                            let remaining = MAX_CLEAN_OUTPUT_BYTES
+                                                .saturating_sub(clean_reasoning_buf.len());
+                                            let take: String = chunk
+                                                .text
+                                                .chars()
+                                                .scan(0usize, |acc, c| {
+                                                    *acc += c.len_utf8();
+                                                    (*acc <= remaining).then_some(c)
+                                                })
+                                                .collect();
+                                            clean_reasoning_buf.push_str(&take);
+                                        }
                                     } else {
                                         append_tail(&mut message_buf, &chunk.text, 1800);
                                         if !chunk.is_tool_status
@@ -1861,8 +1885,8 @@ fn execute_workcell_actuation_with_store(
                                 if still_open {
                                     let primary_text = if !clean_output_buf.trim().is_empty() {
                                         clean_output_buf.trim().to_owned()
-                                    } else if !reasoning_buf.trim().is_empty() {
-                                        reasoning_buf.trim().to_owned()
+                                    } else if !clean_reasoning_buf.trim().is_empty() {
+                                        clean_reasoning_buf.trim().to_owned()
                                     } else {
                                         String::new()
                                     };

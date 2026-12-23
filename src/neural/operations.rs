@@ -5713,8 +5713,10 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                             SELECT 1 FROM delegated_tasks
                             WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation')
                         ) OR EXISTS(
-                            SELECT 1 FROM delegated_consultations
-                            WHERE work=?1 AND target_actor=?2 AND status='pending'
+                            SELECT 1 FROM delegated_consultations c
+                            JOIN delegated_tasks t ON t.task_id = c.task_id
+                            WHERE c.work=?1 AND c.target_actor=?2 AND c.status='pending'
+                              AND t.status IN ('queued','running','waiting_consultation')
                         )",
                         params![snapshot.work, snapshot.actor],
                         |r| r.get::<_, i64>(0),

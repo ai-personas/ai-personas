@@ -555,7 +555,7 @@ impl Default for StdioAcpSessionConfig {
             client_name: "ai-personas".to_owned(),
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             request_timeout: std::time::Duration::from_secs(15),
-            prompt_timeout: std::time::Duration::from_secs(300),
+            prompt_timeout: std::time::Duration::from_secs(900),
             max_line_bytes: DEFAULT_MAX_ACP_LINE_BYTES,
             allow_fs_read: false,
             cancel_flag: None,
@@ -718,6 +718,8 @@ pub struct StdioAcpSession {
     stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     next_id: u64,
     session_id: Option<String>,
+    current_model: Option<String>,
+    available_models: Vec<String>,
     config: StdioAcpSessionConfig,
 }
 
@@ -803,6 +805,8 @@ impl StdioAcpSession {
             stderr_tail,
             next_id: 1,
             session_id: None,
+            current_model: None,
+            available_models: Vec::new(),
             config,
         })
     }
@@ -1158,7 +1162,10 @@ impl StdioAcpSession {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("ACP session/new missing sessionId: {res}"))?
             .to_owned();
+        let (cur_model, avail_models) = extract_acp_model_options(&res);
         self.session_id = Some(sid.clone());
+        self.current_model = cur_model;
+        self.available_models = avail_models;
         Ok(sid)
     }
 
@@ -1247,18 +1254,48 @@ impl StdioAcpSession {
         F: FnMut(&Value),
     {
         let mut session = Self::spawn(descriptor, worktree_dir, config)?;
+        let mut on_update = on_update;
         let outcome = async {
             session.initialize().await?;
             session.new_session(worktree_dir, local_mcp_url, lease_token).await?;
             // Model and effort overrides are best-effort hints: never abort the entire ACP
             // turn when an agent uses different model IDs or omits `session/set_config_option`.
+            let mut active_model = session.current_model.clone();
             if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-                let _ = session.set_model(m).await;
+                if session.set_model(m).await.is_ok() {
+                    active_model = Some(m.to_owned());
+                }
             }
             if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
                 let _ = session.set_effort_or_speed("effort", e).await;
             }
-            session.prompt_with_updates(prompt, on_update).await
+            match session.prompt_with_updates(prompt, &mut on_update).await {
+                Ok(ok) => Ok(ok),
+                Err(first_err) if is_acp_provider_auth_error(&first_err) => {
+                    let candidates = pick_fallback_models_by_provider(
+                        &session.available_models,
+                        active_model.as_deref(),
+                    );
+                    let mut last_err = first_err;
+                    for candidate in candidates {
+                        if session.set_model(&candidate).await.is_err() {
+                            continue;
+                        }
+                        match session.prompt_with_updates(prompt, &mut on_update).await {
+                            Ok(ok) => return Ok(ok),
+                            Err(next_err) => {
+                                let retryable = is_acp_provider_auth_error(&next_err);
+                                last_err = next_err;
+                                if !retryable {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(last_err)
+                }
+                Err(err) => Err(err),
+            }
         }
         .await;
         session.shutdown().await;
@@ -1488,4 +1525,133 @@ pub fn extract_claude_stream_chunk(val: &Value) -> Option<AcpPreviewChunk> {
 /// so Studio's live stream cards can render real-time ACP reasoning, tokens, and tool progress.
 pub fn extract_acp_update_preview(notification: &Value) -> Option<(bool, String)> {
     extract_acp_update_chunk(notification).map(|c| (c.is_thought, c.text))
+}
+
+fn extract_acp_model_options(session_new_result: &Value) -> (Option<String>, Vec<String>) {
+    let mut current: Option<String> = None;
+    let mut models: Vec<String> = Vec::new();
+    let Some(opts) = session_new_result
+        .get("configOptions")
+        .or_else(|| session_new_result.get("config_options"))
+        .and_then(Value::as_array)
+    else {
+        return (None, models);
+    };
+    for opt in opts {
+        let is_model = opt.get("id").and_then(Value::as_str) == Some("model")
+            || opt.get("category").and_then(Value::as_str) == Some("model");
+        if !is_model {
+            continue;
+        }
+        if let Some(cv) = opt
+            .get("currentValue")
+            .or_else(|| opt.get("current_value"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            current = Some(cv.trim().to_owned());
+        }
+        if let Some(arr) = opt.get("options").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(v) = item
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let trimmed = v.trim().to_owned();
+                    if !models.iter().any(|m| m == &trimmed) {
+                        models.push(trimmed);
+                    }
+                }
+            }
+        }
+    }
+    (current, models)
+}
+
+fn is_acp_provider_auth_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("authentication required")
+        || low.contains("provider authentication required")
+        || low.contains("\"code\":-32000")
+            && (low.contains("auth") || low.contains("api key") || low.contains("unauthorized"))
+}
+
+fn pick_fallback_models_by_provider(available: &[String], current: Option<&str>) -> Vec<String> {
+    let failed_provider = current
+        .and_then(|m| m.split_once('/'))
+        .map(|(p, _)| p.to_ascii_lowercase());
+    let mut paid_by_provider: Vec<(String, String)> = Vec::new();
+    let mut free_by_provider: Vec<(String, String)> = Vec::new();
+    let mut seen_paid = std::collections::BTreeSet::new();
+    let mut seen_free = std::collections::BTreeSet::new();
+    for m in available {
+        let Some((prov, model_name)) = m.split_once('/') else {
+            continue;
+        };
+        let prov_low = prov.to_ascii_lowercase();
+        if failed_provider.as_deref() == Some(prov_low.as_str()) {
+            continue;
+        }
+        let is_free = model_name.to_ascii_lowercase().ends_with("-free")
+            || prov_low == "opencode";
+        if is_free {
+            if seen_free.insert(prov_low.clone()) {
+                free_by_provider.push((prov_low, m.clone()));
+            }
+        } else if seen_paid.insert(prov_low.clone()) {
+            paid_by_provider.push((prov_low, m.clone()));
+        }
+    }
+    // Prefer flagship non-free subscription providers (e.g. openai/anthropic) before free fallbacks.
+    paid_by_provider.sort_by_key(|(p, _)| match p.as_str() {
+        "openai" => 0,
+        "anthropic" => 1,
+        "google" | "google-ai-plan" => 2,
+        _ => 3,
+    });
+    paid_by_provider
+        .into_iter()
+        .chain(free_by_provider)
+        .map(|(_, m)| m)
+        .take(3)
+        .collect()
+}
+
+#[cfg(test)]
+mod acp_failover_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_model_options_and_picks_cross_provider_fallbacks() {
+        let res = json!({
+            "sessionId": "ses_1",
+            "configOptions": [{
+                "id": "model",
+                "category": "model",
+                "currentValue": "google-ai-plan/gemini-4-hydrogen",
+                "options": [
+                    {"value": "google-ai-plan/gemini-4-hydrogen"},
+                    {"value": "google-ai-plan/gemini-4-carbon"},
+                    {"value": "openai/gpt-5.6-luna"},
+                    {"value": "openai/gpt-6-astra"},
+                    {"value": "opencode/deepseek-v4.1-flash-free"}
+                ]
+            }]
+        });
+        let (cur, avail) = extract_acp_model_options(&res);
+        assert_eq!(cur.as_deref(), Some("google-ai-plan/gemini-4-hydrogen"));
+        assert_eq!(avail.len(), 5);
+        let cands = pick_fallback_models_by_provider(&avail, cur.as_deref());
+        assert_eq!(
+            cands,
+            vec![
+                "openai/gpt-5.6-luna".to_owned(),
+                "opencode/deepseek-v4.1-flash-free".to_owned()
+            ]
+        );
+        assert!(is_acp_provider_auth_error(
+            r#"ACP RPC error (id=3): {"code":-32000,"message":"Authentication required: provider authentication required"}"#
+        ));
+    }
 }

@@ -5267,11 +5267,27 @@ pub fn build_persona_fabric_and_workcell_context(
             }
         }
     }
+    let mut surface_recent_error: BTreeSet<String> = BTreeSet::new();
+    let mut surface_seen_latest: BTreeSet<String> = BTreeSet::new();
     for t in &recent_completed_tasks {
         if let Some(s) = t.get("surface").and_then(Value::as_str) {
             let canon = crate::fabric::PoolSurfaceKind::canonical_preference_slug(s);
-            let entry = surface_occupancy_map.entry(canon).or_default();
+            let entry = surface_occupancy_map.entry(canon.clone()).or_default();
             entry.2 += 1;
+            if surface_seen_latest.insert(canon.clone()) {
+                let err_hit = t
+                    .get("summary_preview")
+                    .or_else(|| t.get("summary"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|txt| {
+                        let low = txt.to_ascii_lowercase();
+                        low.starts_with("acp workcell error:")
+                            || low.contains("authentication required")
+                    });
+                if err_hit {
+                    surface_recent_error.insert(canon);
+                }
+            }
         }
     }
 
@@ -5383,11 +5399,30 @@ pub fn build_persona_fabric_and_workcell_context(
                     "active_count": act,
                     "active_actors": owners,
                     "completed_count": comp,
+                    "recent_error": surface_recent_error.contains(k),
                 }),
             )
         })
         .collect();
-    let recommended_parallel_surface = idle_dispatch_surfaces.first().cloned();
+    // Prefer healthy autonomous headless ACP surfaces first, then interactive browser surfaces,
+    // and push any surface whose latest completion errored to the back.
+    idle_dispatch_surfaces.sort_by_key(|s| {
+        let err_penalty = if surface_recent_error.contains(s) { 10 } else { 0 };
+        let tier = match s.as_str() {
+            "antigravity" => 0,
+            "opencode" => 1,
+            "claude" => 2,
+            "codex" => 3,
+            "gemini_web_tasks" => 4,
+            _ => 5,
+        };
+        err_penalty + tier
+    });
+    let recommended_parallel_surface = idle_dispatch_surfaces
+        .iter()
+        .find(|s| !surface_recent_error.contains(*s))
+        .or_else(|| idle_dispatch_surfaces.first())
+        .cloned();
 
     json!({
         "capability_fabric": {

@@ -3576,7 +3576,94 @@ class _HttpsContentsRpcDriver:
         self._get_credentials = get_credentials
         self._boot_lock = threading.Lock()
         self._bootstrapped_url: Optional[str] = None
+        self._keepalive_lock = threading.Lock()
+        self._keepalive_kernel_id: Optional[str] = None
+        self._last_keepalive_ts: float = 0.0
+        self._keepalive_in_flight: bool = False
         self._tls = threading.local()
+
+    def _ensure_keepalive_kernel_locked(self, url: str, token: str) -> None:
+        """Keep one lightweight idle Jupyter kernel alive so Google Colab's ~20m
+        zero-kernel orphan reaper never terminates an active pure-HTTPS RPC VM."""
+        sess = self._session()
+        base = url.rstrip("/")
+        params = {"authuser": "0", "colab-runtime-proxy-token": token}
+        headers = {"X-Colab-Runtime-Proxy-Token": token}
+        try:
+            rl = sess.get(f"{base}/api/kernels", params=params, headers=headers, timeout=(8.0, 12.0))
+            if rl.status_code == 200:
+                kernels = rl.json()
+                if isinstance(kernels, list) and kernels:
+                    kid = kernels[0].get("id")
+                    if kid:
+                        self._keepalive_kernel_id = str(kid)
+                        self._last_keepalive_ts = time.monotonic()
+                        return
+            rk = sess.post(
+                f"{base}/api/kernels",
+                params=params,
+                headers=headers,
+                json={"name": "python3"},
+                timeout=(10.0, 15.0),
+            )
+            if rk.ok:
+                kid = rk.json().get("id")
+                if kid:
+                    self._keepalive_kernel_id = str(kid)
+                    self._last_keepalive_ts = time.monotonic()
+        except Exception:
+            pass
+
+    def _maybe_touch_keepalive(self) -> None:
+        """Periodically refresh Jupyter kernel activity over pure HTTPS (every 8 min)
+        in a background thread so active long runs never hit Colab's 20-minute reaper."""
+        now_m = time.monotonic()
+        with self._keepalive_lock:
+            if self._keepalive_in_flight or (now_m - self._last_keepalive_ts) < 480.0:
+                return
+            self._keepalive_in_flight = True
+            kid = self._keepalive_kernel_id
+
+        def _bg() -> None:
+            try:
+                url, token = self._get_credentials(False)
+                sess = self._session()
+                base = url.rstrip("/")
+                params = {"authuser": "0", "colab-runtime-proxy-token": token}
+                headers = {"X-Colab-Runtime-Proxy-Token": token}
+                new_kid = kid
+                restarted = False
+                if new_kid:
+                    r = sess.post(
+                        f"{base}/api/kernels/{new_kid}/restart",
+                        params=params,
+                        headers=headers,
+                        timeout=(10.0, 20.0),
+                    )
+                    restarted = r.status_code in (200, 201, 204)
+                if not restarted:
+                    rk = sess.post(
+                        f"{base}/api/kernels",
+                        params=params,
+                        headers=headers,
+                        json={"name": "python3"},
+                        timeout=(10.0, 20.0),
+                    )
+                    if rk.ok and rk.json().get("id"):
+                        new_kid = str(rk.json()["id"])
+                        restarted = True
+                with self._keepalive_lock:
+                    if new_kid:
+                        self._keepalive_kernel_id = new_kid
+                    if restarted:
+                        self._last_keepalive_ts = time.monotonic()
+            except Exception:
+                pass
+            finally:
+                with self._keepalive_lock:
+                    self._keepalive_in_flight = False
+
+        threading.Thread(target=_bg, name="ap-https-keepalive", daemon=True).start()
 
     def _session(self) -> Any:
         import requests  # type: ignore[import-not-found]
@@ -3719,6 +3806,7 @@ class _HttpsContentsRpcDriver:
                 try:
                     meta = json.loads(self._decode_file_bytes(r_ready.json()).decode("utf-8"))
                     if meta.get("version") == _HTTPS_RPC_DAEMON_VERSION:
+                        self._ensure_keepalive_kernel_locked(url, token)
                         self._bootstrapped_url = url
                         return
                 except Exception:
@@ -3750,7 +3838,9 @@ class _HttpsContentsRpcDriver:
             )
             self._put_bytes(_HTTPS_RPC_STARTUP, launcher.encode("utf-8"))
 
-            # Trigger IPython startup via pure-HTTPS POST /api/kernels, then clean up helper kernel.
+            # Trigger IPython startup via pure-HTTPS POST /api/kernels. Keep this lightweight
+            # idle kernel alive (after deleting 00_ap_https_rpc.py) so Colab's ~20-minute
+            # zero-kernel reaper never terminates the VM during long pure-HTTPS inference runs.
             sess = self._session()
             base = url.rstrip("/")
             rk = sess.post(
@@ -3761,6 +3851,7 @@ class _HttpsContentsRpcDriver:
                 timeout=(15.0, 20.0),
             )
             kid = rk.json().get("id") if rk.ok else None
+            daemon_ready = False
             try:
                 deadline = time.monotonic() + 20.0
                 while time.monotonic() < deadline:
@@ -3779,10 +3870,15 @@ class _HttpsContentsRpcDriver:
                         except Exception:
                             rmeta = {}
                         if rmeta.get("version") == _HTTPS_RPC_DAEMON_VERSION:
+                            daemon_ready = True
                             self._bootstrapped_url = url
+                            if kid:
+                                with self._keepalive_lock:
+                                    self._keepalive_kernel_id = str(kid)
+                                    self._last_keepalive_ts = time.monotonic()
                             _log(
                                 "Pure-HTTPS Colab RPC daemon ready on remote VM "
-                                "(WebSocket-free fallback active)."
+                                "(WebSocket-free fallback active; keepalive kernel retained)."
                             )
                             return
                 raise RuntimeError("Timed out waiting for pure-HTTPS Colab daemon ready.json")
@@ -3791,7 +3887,7 @@ class _HttpsContentsRpcDriver:
                     self._contents_req("DELETE", _HTTPS_RPC_STARTUP, timeout=8.0)
                 except Exception:
                     pass
-                if kid:
+                if kid and not daemon_ready:
                     try:
                         sess.delete(
                             f"{base}/api/kernels/{kid}",
@@ -3809,6 +3905,7 @@ class _HttpsContentsRpcDriver:
         on_stdout_chunk: Optional[Callable[[str], None]] = None,
     ) -> int:
         self.ensure_daemon()
+        self._maybe_touch_keepalive()
         req_id = f"ex_{int(time.time() * 1000)}_{secrets.token_hex(6)}"
         spec = {
             "id": req_id,
@@ -3824,27 +3921,44 @@ class _HttpsContentsRpcDriver:
         out_rel = f"{_HTTPS_RPC_ROOT}/out/{req_id}.log"
         done_rel = f"{_HTTPS_RPC_ROOT}/done/{req_id}.json"
         consumed = 0
+        consecutive_errors = 0
         deadline = time.monotonic() + max(15.0, float(timeout) + 30.0)
         try:
             while time.monotonic() < deadline:
-                ro = self._contents_req("GET", out_rel, with_content=True, timeout=15.0)
-                if ro.status_code == 200:
-                    raw = self._decode_file_bytes(ro.json())
-                    if len(raw) > consumed:
-                        delta = raw[consumed:].decode("utf-8", errors="replace")
-                        consumed = len(raw)
-                        if on_stdout_chunk is not None and delta:
-                            on_stdout_chunk(delta)
-                rd = self._contents_req("GET", done_rel, with_content=True, timeout=15.0)
+                try:
+                    ro = self._contents_req("GET", out_rel, with_content=True, timeout=25.0)
+                    if ro.status_code == 200:
+                        raw = self._decode_file_bytes(ro.json())
+                        if len(raw) > consumed:
+                            delta = raw[consumed:].decode("utf-8", errors="replace")
+                            consumed = len(raw)
+                            if on_stdout_chunk is not None and delta:
+                                on_stdout_chunk(delta)
+                    rd = self._contents_req("GET", done_rel, with_content=True, timeout=25.0)
+                    consecutive_errors = 0
+                except Exception as exc:
+                    consecutive_errors += 1
+                    err_low = str(exc).lower()
+                    if (
+                        "session terminated" in err_low
+                        or "preempted" in err_low
+                        or consecutive_errors >= 4
+                    ):
+                        raise
+                    time.sleep(min(2.0, 0.5 * consecutive_errors))
+                    continue
                 if rd.status_code == 200:
-                    ro2 = self._contents_req("GET", out_rel, with_content=True, timeout=15.0)
-                    if ro2.status_code == 200:
-                        raw2 = self._decode_file_bytes(ro2.json())
-                        if len(raw2) > consumed:
-                            delta2 = raw2[consumed:].decode("utf-8", errors="replace")
-                            consumed = len(raw2)
-                            if on_stdout_chunk is not None and delta2:
-                                on_stdout_chunk(delta2)
+                    try:
+                        ro2 = self._contents_req("GET", out_rel, with_content=True, timeout=20.0)
+                        if ro2.status_code == 200:
+                            raw2 = self._decode_file_bytes(ro2.json())
+                            if len(raw2) > consumed:
+                                delta2 = raw2[consumed:].decode("utf-8", errors="replace")
+                                consumed = len(raw2)
+                                if on_stdout_chunk is not None and delta2:
+                                    on_stdout_chunk(delta2)
+                    except Exception:
+                        pass
                     done_meta = json.loads(self._decode_file_bytes(rd.json()).decode("utf-8"))
                     return int(done_meta.get("returncode", 0))
                 time.sleep(0.35)
@@ -3875,6 +3989,7 @@ class _HttpsContentsRpcDriver:
         is_disconnected: Optional[Callable[[], bool]] = None,
     ) -> Tuple[bool, Optional[str]]:
         self.ensure_daemon()
+        self._maybe_touch_keepalive()
         req_id = f"ht_{int(time.time() * 1000)}_{secrets.token_hex(6)}"
         spec = {
             "id": req_id,
@@ -4480,7 +4595,7 @@ class _ColabKernelPool:
         if self._state is None:
             raise RuntimeError("Colab SDK state is not initialized")
 
-        if force and self._session is not None:
+        if (force or self._token_near_expiry(self._session)) and self._session is not None:
             # Force backend assignment lookup to re-fetch runtime proxy token.
             ep = getattr(self._session, "endpoint", None)
             assignments: Optional[List[Any]] = None
