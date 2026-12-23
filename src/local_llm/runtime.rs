@@ -30,7 +30,7 @@ use std::{
 };
 
 pub const DEFAULT_LOCAL_LLM_PORT: u16 = 18080;
-pub const PINNED_LLAMA_CPP_TAG: &str = "b13033";
+pub const PINNED_LLAMA_CPP_TAG: &str = "b13638";
 pub const DEFAULT_FALLBACK_LOCAL_API_KEY: &str = "local-llm";
 pub const LOCAL_LLM_API_KEY_ENV: &str = "PERSONAS_LOCAL_LLM_API_KEY";
 
@@ -1589,6 +1589,7 @@ fn apply_library_path(cmd: &mut Command, lib_dir: &Path) {
 }
 
 struct ReleaseCandidate {
+    tag: String,
     asset_name: String,
     url: String,
     is_gpu_build: bool,
@@ -1621,6 +1622,7 @@ fn release_asset_candidates(hw: &LocalHardwareProfile, tag: &str) -> Vec<Release
             (c, cu_url)
         });
         out.push(ReleaseCandidate {
+            tag: tag.to_owned(),
             asset_name: name,
             url,
             is_gpu_build,
@@ -1870,6 +1872,85 @@ pub async fn ensure_llama_server(
     ensure_llama_server_locked(hw, on_progress, cancel).await
 }
 
+fn parse_llama_build_number(tag: &str) -> Option<u64> {
+    tag.trim()
+        .strip_prefix('b')
+        .or_else(|| tag.trim().strip_prefix('B'))
+        .and_then(|rest| rest.parse::<u64>().ok())
+}
+
+fn llama_tag_at_least(installed: &str, required: &str) -> bool {
+    if installed.trim() == required.trim() {
+        return true;
+    }
+    match (
+        parse_llama_build_number(installed),
+        parse_llama_build_number(required),
+    ) {
+        (Some(inst), Some(req)) => inst >= req,
+        _ => false,
+    }
+}
+
+/// Resolve the latest published `ggml-org/llama.cpp` binary build tag (`bNNNNN` >= `PINNED_LLAMA_CPP_TAG`)
+/// so local `llama-server` automatically picks up security patches. Falls back cleanly to
+/// `PINNED_LLAMA_CPP_TAG` when offline or rate-limited.
+async fn resolve_latest_llama_cpp_tag() -> String {
+    let min_build = parse_llama_build_number(PINNED_LLAMA_CPP_TAG).unwrap_or(0);
+    let Ok(client) = probe_http_client() else {
+        return PINNED_LLAMA_CPP_TAG.to_owned();
+    };
+    let resp = match client
+        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10")
+        .header("User-Agent", "ai-personas-local-llm/0.4")
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return PINNED_LLAMA_CPP_TAG.to_owned(),
+    };
+    let Ok(raw) = resp.bytes().await else {
+        return PINNED_LLAMA_CPP_TAG.to_owned();
+    };
+    let Ok(Value::Array(releases)) = serde_json::from_slice::<Value>(&raw) else {
+        return PINNED_LLAMA_CPP_TAG.to_owned();
+    };
+    let mut best: Option<(u64, String)> = None;
+    for rel in releases {
+        if rel["draft"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let Some(tag) = rel["tag_name"].as_str().map(str::trim) else {
+            continue;
+        };
+        let Some(num) = parse_llama_build_number(tag) else {
+            continue;
+        };
+        if num < min_build {
+            continue;
+        }
+        let has_binary_assets = rel["assets"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|a| {
+                    a["name"]
+                        .as_str()
+                        .is_some_and(|n| n.starts_with(&format!("llama-{tag}-bin-")))
+                })
+            });
+        if !has_binary_assets {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(b, _)| num > *b) {
+            best = Some((num, tag.to_owned()));
+        }
+    }
+    best.map(|(_, t)| t)
+        .unwrap_or_else(|| PINNED_LLAMA_CPP_TAG.to_owned())
+}
+
 async fn ensure_llama_server_locked(
     hw: &LocalHardwareProfile,
     on_progress: &(dyn Fn(PullProgress) + Send + Sync),
@@ -1890,7 +1971,8 @@ async fn ensure_llama_server_locked(
         }
     }
 
-    let tag = PINNED_LLAMA_CPP_TAG;
+    let resolved_tag = resolve_latest_llama_cpp_tag().await;
+    let tag = resolved_tag.as_str();
     let bin_root = super::bin_dir().ok_or("Could not resolve local-llm binary directory.")?;
     let current_dir = bin_root.join("current");
     let current_bin = current_dir.join(llama_server_exe_name());
@@ -1908,7 +1990,9 @@ async fn ensure_llama_server_locked(
 
     if current_ok {
         let meta = load_install_meta(&current_dir);
-        let tag_matches = meta.as_ref().is_some_and(|m| m.tag == tag);
+        let tag_matches = meta
+            .as_ref()
+            .is_some_and(|m| llama_tag_at_least(&m.tag, tag));
         if hw.has_gpu() {
             let cb = current_bin.clone();
             let cd = current_dir.clone();
@@ -1931,7 +2015,7 @@ async fn ensure_llama_server_locked(
             });
             let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
             existing_usable_fallback = Some((current_bin.clone(), Some(current_dir.clone())));
-        } else if meta.as_ref().is_none_or(|m| m.tag == tag) {
+        } else if tag_matches {
             return Ok((current_bin, Some(current_dir)));
         } else {
             on_progress(PullProgress {
@@ -1969,7 +2053,10 @@ async fn ensure_llama_server_locked(
     fs::create_dir_all(&bin_root).map_err(|e| format!("Failed creating bin dir: {e}"))?;
     cleanup_stale_extract_dirs(&bin_root);
 
-    let candidates = release_asset_candidates(hw, tag);
+    let mut candidates = release_asset_candidates(hw, tag);
+    if tag != PINNED_LLAMA_CPP_TAG {
+        candidates.extend(release_asset_candidates(hw, PINNED_LLAMA_CPP_TAG));
+    }
     if candidates.is_empty() {
         if let Some(fallback) = existing_usable_fallback {
             return Ok(fallback);
@@ -2150,7 +2237,7 @@ async fn ensure_llama_server_locked(
         save_install_meta(
             &target_dir,
             &InstallMeta {
-                tag: tag.to_owned(),
+                tag: candidate.tag,
                 asset_name,
                 gpu_capable: !gpu_devs.is_empty(),
             },

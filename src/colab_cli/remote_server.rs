@@ -1805,23 +1805,73 @@ def _parse_cuda_asset_version(asset_name):
         return None
 
 
-def _fetch_latest_llama_release_candidates(want_gpu, cuda_ver=None):
-    url = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+def _parse_llama_build_num(tag):
+    if not tag:
+        return None
+    s = str(tag).strip()
+    if len(s) >= 2 and s[0] in ("b", "B") and s[1:].isdigit():
+        return int(s[1:])
+    return None
+
+
+def _llama_tag_at_least(installed_tag, required_tag):
+    if not installed_tag or not required_tag:
+        return False
+    if str(installed_tag).strip() == str(required_tag).strip():
+        return True
+    i_num = _parse_llama_build_num(installed_tag)
+    r_num = _parse_llama_build_num(required_tag)
+    if i_num is not None and r_num is not None:
+        return i_num >= r_num
+    return False
+
+
+def _fetch_latest_llama_release_candidates(want_gpu, cuda_ver=None, min_tag=None):
+    # Query recent releases (not /releases/latest) because ggml-org/llama.cpp ships
+    # patched binary builds under continuous bNNNNN prerelease tags while semver tags
+    # (e.g. v1.2.0) may contain only nightly-tag.txt without binary archives.
+    url = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "ai-personas-colab/0.3",
+            "User-Agent": "ai-personas-colab/0.4",
             "Accept": "application/vnd.github+json",
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            releases = json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception:
         return []
+    if not isinstance(releases, list):
+        return []
 
-    tag = str(data.get("tag_name") or "").strip()
-    assets = data.get("assets") or []
+    min_num = _parse_llama_build_num(min_tag) or 0
+    best_rel = None
+    best_num = -1
+    for rel in releases:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        rtag = str(rel.get("tag_name") or "").strip()
+        rnum = _parse_llama_build_num(rtag)
+        if rnum is None or rnum < min_num:
+            continue
+        r_assets = rel.get("assets") or []
+        has_ubuntu_bin = any(
+            isinstance(a, dict)
+            and str(a.get("name") or "").startswith(f"llama-{rtag}-bin-ubuntu-")
+            and str(a.get("name") or "").endswith("-x64.tar.gz")
+            for a in r_assets
+        )
+        if has_ubuntu_bin and rnum > best_num:
+            best_num = rnum
+            best_rel = rel
+
+    if best_rel is None:
+        return []
+
+    tag = str(best_rel.get("tag_name") or "").strip()
+    assets = best_rel.get("assets") or []
     by_name = {}
     for a in assets:
         if isinstance(a, dict) and a.get("name") and a.get("browser_download_url"):
@@ -1891,22 +1941,42 @@ def _fetch_latest_llama_release_candidates(want_gpu, cuda_ver=None):
 
 
 def _ensure_llama_server(hw):
-    pinned_tag = _SPEC.get("pinned_llama_cpp_tag") or "b13033"
+    pinned_tag = _SPEC.get("pinned_llama_cpp_tag") or "b13638"
     want_gpu = bool(hw.get("gpu_name"))
     cuda_ver = hw.get("cuda_version")
     meta_path = os.path.join(CURRENT_BIN_DIR, "install-meta.json")
     cached_bin = os.path.join(CURRENT_BIN_DIR, "llama-server")
 
+    # Prefer the newest patched ggml-org/llama.cpp binary build (>= pinned_tag)
+    # first so security fixes are always pulled automatically.
+    latest_candidates = _fetch_latest_llama_release_candidates(
+        want_gpu=want_gpu, cuda_ver=cuda_ver, min_tag=pinned_tag
+    )
+    target_tag = latest_candidates[0][0] if latest_candidates else pinned_tag
+
     if os.path.isfile(cached_bin) and _verify_llama_binary(cached_bin, CURRENT_BIN_DIR):
-        gpu_devs = _probe_llama_gpu_devices(cached_bin, CURRENT_BIN_DIR) if want_gpu else []
-        if (not want_gpu) or gpu_devs:
-            _log(f"Reusing cached llama-server (GPU devices: {len(gpu_devs)})")
-            return cached_bin, CURRENT_BIN_DIR, bool(gpu_devs), None
+        cached_tag = None
+        try:
+            if os.path.isfile(meta_path):
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    cached_tag = json.load(mf).get("tag")
+        except Exception:
+            cached_tag = None
+        if _llama_tag_at_least(cached_tag, target_tag):
+            gpu_devs = _probe_llama_gpu_devices(cached_bin, CURRENT_BIN_DIR) if want_gpu else []
+            if (not want_gpu) or gpu_devs:
+                _log(f"Reusing cached llama-server {cached_tag} (GPU devices: {len(gpu_devs)})")
+                return cached_bin, CURRENT_BIN_DIR, bool(gpu_devs), None
+        else:
+            _log(
+                f"Upgrading cached llama-server ({cached_tag or 'unknown'} -> {target_tag}) for latest security patches..."
+            )
 
     def rel_url(tag, fname):
         return f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{fname}"
 
-    candidates = []
+    candidates = list(latest_candidates)
+    seen_names = {c[1] for c in candidates}
     if want_gpu:
         c135 = (
             pinned_tag,
@@ -1935,14 +2005,15 @@ def _ensure_llama_server(hw):
             True,
             None,
         )
-        if _cuda_at_least(cuda_ver, 13, 5):
-            candidates.append(c135)
-            candidates.append(c128)
-        else:
-            candidates.append(c128)
-            if not cuda_ver:
-                candidates.append(c135)
-        candidates.append(vulkan_pinned)
+        ordered_pinned_gpu = (
+            [c135, c128, vulkan_pinned]
+            if _cuda_at_least(cuda_ver, 13, 5)
+            else ([c128, vulkan_pinned] if cuda_ver else [c128, c135, vulkan_pinned])
+        )
+        for cand in ordered_pinned_gpu:
+            if cand[1] not in seen_names:
+                candidates.append(cand)
+                seen_names.add(cand[1])
 
     cpu_pinned = (
         pinned_tag,
@@ -1951,9 +2022,11 @@ def _ensure_llama_server(hw):
         False,
         None,
     )
-    candidates.append(cpu_pinned)
+    if cpu_pinned[1] not in seen_names:
+        candidates.append(cpu_pinned)
+        seen_names.add(cpu_pinned[1])
 
-    tried_latest = False
+    tried_latest = bool(latest_candidates)
     idx = 0
     last_err = "no llama.cpp release candidate succeeded"
     fallback_note = None
