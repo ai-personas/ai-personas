@@ -120,7 +120,7 @@ pub fn message_edition(ui: &mut Ui, id: egui::Id, text: &str, start_as_sent: boo
             .get(&egui::TextStyle::Button)
             .map(|f| f.size)
             .filter(|s| s.is_finite() && *s > 0.0_f32)
-            .unwrap_or(13.5_f32);
+            .unwrap_or(theme::BUTTON_TEXT);
         let is_literal = literal;
         ui.selectable_value(
             &mut literal,
@@ -194,16 +194,6 @@ pub(crate) fn issued_section(
         MarkdownViewOptions::default(),
     )
     .0
-}
-
-fn is_serif_safe(text: &str) -> bool {
-    text.chars().all(|c| {
-        c.is_ascii()
-            || matches!(
-                c,
-                '\u{00A0}'..='\u{00FF}' | '‘' | '’' | '“' | '”' | '—' | '–' | '•' | '…'
-            )
-    })
 }
 
 fn paint_markdown_rule(ui: &mut Ui, p: theme::Palette, style: MarkdownStyle) {
@@ -605,7 +595,7 @@ fn render_frontmatter_card(
             egui::CollapsingHeader::new(
                 design::mono_bold(
                     header_label.as_ref(),
-                    (11.5_f32 * mono_scale).clamp(9.0_f32, 24.0_f32),
+                    (10.5_f32 * mono_scale).clamp(8.5_f32, 24.0_f32),
                 )
                 .color(p.muted),
             )
@@ -619,7 +609,7 @@ fn render_frontmatter_card(
                         egui::Label::new(
                             RichText::new(raw.trim())
                                 .monospace()
-                                .size((12.5_f32 * mono_scale).clamp(9.0_f32, 26.0_f32))
+                                .size((11.5_f32 * mono_scale).clamp(9.0_f32, 26.0_f32))
                                 .color(p.muted),
                         )
                         .wrap()
@@ -641,9 +631,9 @@ fn render_frontmatter_card(
                                 egui::Label::new(
                                     design::mono_bold(
                                         key.as_str(),
-                                        (12.0_f32 * mono_scale).clamp(9.0_f32, 24.0_f32),
+                                        (11.0_f32 * mono_scale).clamp(8.5_f32, 24.0_f32),
                                     )
-                                    .color(p.ink(p.accent)),
+                                    .color(p.ink_on(p.accent, p.field)),
                                 )
                                 .truncate(),
                             );
@@ -1865,7 +1855,7 @@ fn render_markdown_inner(
     let style = options.style.unwrap_or_else(|| MarkdownStyle::from_ui(ui));
     let scale = style.scale();
     let mono_scale = style.mono_scale();
-    let link_color = ui.visuals().hyperlink_color;
+    let link_color = p.ink(ui.visuals().hyperlink_color);
     let issued = match &reading {
         Reading::Issued(_, files) => Some(files),
         _ => None,
@@ -2326,7 +2316,7 @@ fn render_markdown_inner(
                                                                 lang_badge.as_ref(),
                                                                 badge_font_size,
                                                             )
-                                                            .color(p.accent),
+                                                            .color(p.ink_on(p.accent, p.plinth)),
                                                         );
                                                     });
                                                 if show_stat {
@@ -2352,7 +2342,7 @@ fn render_markdown_inner(
                                             let render_wrap_btn = |ui: &mut Ui, wrap: &mut bool| {
                                                 let wrap_label = if *wrap {
                                                     design::semibold("Wrap", btn_size)
-                                                        .color(p.accent)
+                                                        .color(p.ink_on(p.accent, p.selection))
                                                 } else {
                                                     design::medium("Wrap", btn_size).color(p.muted)
                                                 };
@@ -2372,7 +2362,7 @@ fn render_markdown_inner(
                                                 |ui: &mut Ui, show_source: &mut bool| {
                                                     let src_label = if *show_source {
                                                         design::semibold("Source", btn_size)
-                                                            .color(p.accent)
+                                                            .color(p.ink_on(p.accent, p.selection))
                                                     } else {
                                                         design::medium("Source", btn_size)
                                                             .color(p.muted)
@@ -2393,7 +2383,7 @@ fn render_markdown_inner(
                                                 |ui: &mut Ui, show_source: &mut bool| {
                                                     let prev_label = if !*show_source {
                                                         design::semibold("Preview", btn_size)
-                                                            .color(p.accent)
+                                                            .color(p.ink_on(p.accent, p.selection))
                                                     } else {
                                                         design::medium("Preview", btn_size)
                                                             .color(p.muted)
@@ -2788,14 +2778,19 @@ fn render_markdown_inner(
                                     img_target,
                                     InlineTarget::WebLink(_) | InlineTarget::IssuedFile(_)
                                 );
+                                let img_bg = if dark { p.plinth } else { p.header };
                                 cell.record_metrics(&caption, true, false);
                                 cell.content.part(img_target).append(
                                     &caption,
                                     0.0_f32,
                                     egui::TextFormat {
                                         font_id: FontId::monospace(style.table_mono_size()),
-                                        color: if is_link { link_color } else { p.muted },
-                                        background: if dark { p.plinth } else { p.header },
+                                        color: if is_link {
+                                            p.ink_on(link_color, img_bg)
+                                        } else {
+                                            p.muted
+                                        },
+                                        background: img_bg,
                                         expand_bg: 1.5_f32,
                                         ..Default::default()
                                     },
@@ -3002,14 +2997,19 @@ fn render_markdown_inner(
                                         img_target,
                                         InlineTarget::WebLink(_) | InlineTarget::IssuedFile(_)
                                     );
+                                    let img_bg = if dark { p.plinth } else { p.header };
                                     cell.record_metrics(&caption, true, false);
                                     cell.content.part(img_target).append(
                                         &caption,
                                         0.0_f32,
                                         egui::TextFormat {
                                             font_id: FontId::monospace(style.table_mono_size()),
-                                            color: if is_link { link_color } else { p.muted },
-                                            background: if dark { p.plinth } else { p.header },
+                                            color: if is_link {
+                                                p.ink_on(link_color, img_bg)
+                                            } else {
+                                                p.muted
+                                            },
+                                            background: img_bg,
                                             expand_bg: 1.5_f32,
                                             ..Default::default()
                                         },
@@ -3145,7 +3145,7 @@ fn render_markdown_inner(
                             0.0_f32,
                             egui::TextFormat {
                                 font_id: FontId::new(
-                                    (10.5_f32 * mono_scale).clamp(8.5_f32, 22.0_f32),
+                                    (9.5_f32 * mono_scale).clamp(8.5_f32, 22.0_f32),
                                     theme::font_mono_bold(),
                                 ),
                                 color: p.ink(p.accent),
@@ -3224,7 +3224,7 @@ fn render_markdown_inner(
         }
 
         let in_alert = quote_frames.last().and_then(|f| f.4).is_some();
-        let format_for = move |mono: bool, sample: &str, is_link: bool| {
+        let format_for = move |mono: bool, is_link: bool| {
             let eff_strong = strong > 0 || html_style.strong > 0;
             let eff_em = emphasis > 0 || html_style.em > 0;
             let eff_strike = strike > 0 || html_style.strike > 0;
@@ -3239,7 +3239,7 @@ fn render_markdown_inner(
             let (mut font_id, synthetic_italics) = if eff_kbd {
                 (
                     FontId::new(
-                        (12.5_f32 * mono_scale).clamp(8.5_f32, 28.0_f32),
+                        (style.mono_size * 0.90_f32).clamp(8.5_f32, 28.0_f32),
                         theme::font_mono_bold(),
                     ),
                     eff_em,
@@ -3252,55 +3252,18 @@ fn render_markdown_inner(
                 };
                 (FontId::new(style.inline_code_size(), family), eff_em)
             } else if let Some(level) = heading {
-                match level {
-                    HeadingLevel::H1 => {
-                        let display_size = 29.0_f32 * scale;
-                        if !preserve_lines && display_size >= 26.0_f32 && is_serif_safe(sample) {
-                            (
-                                FontId::new(
-                                    display_size,
-                                    if eff_em {
-                                        theme::font_display_italic()
-                                    } else {
-                                        theme::font_display()
-                                    },
-                                ),
-                                false,
-                            )
-                        } else {
-                            (
-                                FontId::new(
-                                    (if preserve_lines { 20.0_f32 } else { 24.5_f32 }) * scale,
-                                    theme::font_semibold(),
-                                ),
-                                eff_em,
-                            )
-                        }
-                    }
-                    HeadingLevel::H2 => (
-                        FontId::new(
-                            (if preserve_lines { 18.5_f32 } else { 21.5_f32 }) * scale,
-                            theme::font_semibold(),
-                        ),
-                        eff_em,
-                    ),
-                    HeadingLevel::H3 => (
-                        FontId::new(17.5_f32 * scale, theme::font_semibold()),
-                        eff_em,
-                    ),
-                    HeadingLevel::H4 => (
-                        FontId::new(16.0_f32 * scale, theme::font_semibold()),
-                        eff_em,
-                    ),
-                    HeadingLevel::H5 => (
-                        FontId::new(15.0_f32 * scale, theme::font_semibold()),
-                        eff_em,
-                    ),
-                    HeadingLevel::H6 => (
-                        FontId::new(14.0_f32 * scale, theme::font_semibold()),
-                        eff_em,
-                    ),
-                }
+                let heading_size = match level {
+                    HeadingLevel::H1 => 21.0_f32,
+                    HeadingLevel::H2 => 17.5_f32,
+                    HeadingLevel::H3 => 15.0_f32,
+                    HeadingLevel::H4 => 13.5_f32,
+                    HeadingLevel::H5 => 13.0_f32,
+                    HeadingLevel::H6 => 12.5_f32,
+                };
+                (
+                    FontId::new(heading_size * scale, theme::font_semibold()),
+                    eff_em,
+                )
             } else if is_pull_quote {
                 if eff_strong {
                     (
@@ -3336,7 +3299,7 @@ fn render_markdown_inner(
                 (
                     kbd_bg,
                     if is_link {
-                        link_color
+                        p.ink_on(link_color, kbd_bg)
                     } else {
                         p.ink_on(strong_ink(dark), kbd_bg)
                     },
@@ -3349,7 +3312,7 @@ fn render_markdown_inner(
                 (
                     mark_bg,
                     if is_link {
-                        link_color
+                        p.ink_on(link_color, mark_bg)
                     } else {
                         p.ink_on(p.text, mark_bg)
                     },
@@ -3359,7 +3322,7 @@ fn render_markdown_inner(
                 (
                     code_bg,
                     if is_link {
-                        link_color
+                        p.ink_on(link_color, code_bg)
                     } else {
                         p.ink_on(p.accent, code_bg)
                     },
@@ -3419,7 +3382,7 @@ fn render_markdown_inner(
                 color,
                 italics: synthetic_italics,
                 underline: if is_link {
-                    Stroke::new(0.85_f32, link_color.gamma_multiply(0.55_f32))
+                    Stroke::new(0.85_f32, color.gamma_multiply(0.55_f32))
                 } else if eff_underline {
                     Stroke::new(1.0_f32, color.gamma_multiply(0.75_f32))
                 } else {
@@ -3681,7 +3644,7 @@ fn render_markdown_inner(
                     0.0_f32,
                     egui::TextFormat {
                         font_id: FontId::new(
-                            (12.5_f32 * mono_scale).clamp(9.0_f32, 26.0_f32),
+                            (11.0_f32 * mono_scale).clamp(8.5_f32, 26.0_f32),
                             theme::font_mono_bold(),
                         ),
                         color: p.ink(p.accent),
@@ -3701,7 +3664,7 @@ fn render_markdown_inner(
                     0.0_f32,
                     egui::TextFormat {
                         font_id: FontId::new(
-                            (11.0_f32 * mono_scale).clamp(8.5_f32, 24.0_f32),
+                            (10.0_f32 * mono_scale).clamp(8.5_f32, 24.0_f32),
                             theme::font_mono_bold(),
                         ),
                         color: p.ink(p.accent),
@@ -3726,7 +3689,7 @@ fn render_markdown_inner(
                         );
                         let is_link = !matches!(target, InlineTarget::Plain);
                         let url_str = pair.0.as_ref();
-                        let fmt = format_for(false, url_str, is_link);
+                        let fmt = format_for(false, is_link);
                         append_with_find(
                             para.part(target),
                             url_str,
@@ -3811,13 +3774,18 @@ fn render_markdown_inner(
                             img_target,
                             InlineTarget::WebLink(_) | InlineTarget::IssuedFile(_)
                         );
+                        let img_bg = if dark { p.plinth } else { p.header };
                         para.part(img_target).append(
                             &caption,
                             0.0_f32,
                             egui::TextFormat {
                                 font_id: FontId::monospace(style.table_mono_size()),
-                                color: if is_link { link_color } else { p.muted },
-                                background: if dark { p.plinth } else { p.header },
+                                color: if is_link {
+                                    p.ink_on(link_color, img_bg)
+                                } else {
+                                    p.muted
+                                },
+                                background: img_bg,
                                 expand_bg: 1.5_f32,
                                 ..Default::default()
                             },
@@ -3872,7 +3840,7 @@ fn render_markdown_inner(
                     expr,
                     egui::TextFormat {
                         font_id: FontId::monospace(
-                            (14.5_f32 * mono_scale).clamp(10.0_f32, 32.0_f32),
+                            (13.0_f32 * mono_scale).clamp(10.0_f32, 32.0_f32),
                         ),
                         color: math_fg,
                         ..Default::default()
@@ -4002,7 +3970,7 @@ fn render_markdown_inner(
                         );
                         let is_link = !matches!(target, InlineTarget::Plain);
                         para.part(target)
-                            .append("\n", 0.0_f32, format_for(false, " ", is_link));
+                            .append("\n", 0.0_f32, format_for(false, is_link));
                     }
                     InlineHtmlAction::Rule => {
                         flush(ui, &mut para, quote, details_depth, &mut hit_active_in_para);
@@ -4048,7 +4016,7 @@ fn render_markdown_inner(
                                 );
                                 let is_link = !matches!(target, InlineTarget::Plain);
                                 let url_str = pair.0.as_ref();
-                                let fmt = format_for(false, url_str, is_link);
+                                let fmt = format_for(false, is_link);
                                 append_with_find(
                                     para.part(target),
                                     url_str,
@@ -4110,13 +4078,18 @@ fn render_markdown_inner(
                                 img_target,
                                 InlineTarget::WebLink(_) | InlineTarget::IssuedFile(_)
                             );
+                            let img_bg = if dark { p.plinth } else { p.header };
                             para.part(img_target).append(
                                 &caption,
                                 0.0_f32,
                                 egui::TextFormat {
                                     font_id: FontId::monospace(style.table_mono_size()),
-                                    color: if is_link { link_color } else { p.muted },
-                                    background: if dark { p.plinth } else { p.header },
+                                    color: if is_link {
+                                        p.ink_on(link_color, img_bg)
+                                    } else {
+                                        p.muted
+                                    },
+                                    background: img_bg,
                                     expand_bg: 1.5_f32,
                                     ..Default::default()
                                 },
@@ -4157,7 +4130,7 @@ fn render_markdown_inner(
                             preserve_lines,
                         );
                         let is_link = !matches!(target, InlineTarget::Plain);
-                        let fmt = format_for(false, lit, is_link);
+                        let fmt = format_for(false, is_link);
                         append_with_find(
                             para.part(target),
                             lit,
@@ -4185,7 +4158,7 @@ fn render_markdown_inner(
                     preserve_lines,
                 );
                 let is_link = !matches!(target, InlineTarget::Plain);
-                let fmt = format_for(false, t, is_link);
+                let fmt = format_for(false, is_link);
                 append_with_find(
                     para.part(target),
                     t,
@@ -4211,7 +4184,7 @@ fn render_markdown_inner(
                     preserve_lines,
                 );
                 let is_link = !matches!(target, InlineTarget::Plain);
-                let fmt = format_for(true, t, is_link);
+                let fmt = format_for(true, is_link);
                 append_with_find(
                     para.part(target),
                     t,
@@ -4236,7 +4209,7 @@ fn render_markdown_inner(
                 para.part(target).append(
                     if preserve_lines { "\n" } else { " " },
                     0.0_f32,
-                    format_for(false, " ", is_link),
+                    format_for(false, is_link),
                 );
             }
             Event::HardBreak => {
@@ -4249,7 +4222,7 @@ fn render_markdown_inner(
                 );
                 let is_link = !matches!(target, InlineTarget::Plain);
                 para.part(target)
-                    .append("\n", 0.0_f32, format_for(false, " ", is_link));
+                    .append("\n", 0.0_f32, format_for(false, is_link));
             }
             Event::Rule => {
                 flush(ui, &mut para, quote, details_depth, &mut hit_active_in_para);

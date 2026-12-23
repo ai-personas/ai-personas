@@ -28,7 +28,11 @@ pub fn copy_button_with_feedback(
         design::medium(label, theme::SMALL_TEXT)
     };
     let resp = ui
-        .add(egui::Button::new(text).small())
+        .add(
+            egui::Button::new(text)
+                .small()
+                .corner_radius(theme::RADIUS_SM),
+        )
         .on_hover_cursor(CursorIcon::PointingHand);
     if resp.clicked() {
         ui.ctx().copy_text(text_to_copy.to_owned());
@@ -45,11 +49,11 @@ pub fn tinted_pill(ui: &mut Ui, label: &str, tone: Color32, p: Palette) -> Respo
     egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(0.75_f32, tint.gamma_multiply(0.30_f32)))
-        .corner_radius(5)
+        .corner_radius(theme::RADIUS_XS)
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.add(
-                egui::Label::new(design::mono_bold(label, 11.0_f32).color(fg))
+                egui::Label::new(design::mono_bold(label, theme::CAPTION_TEXT).color(fg))
                     .wrap_mode(egui::TextWrapMode::Extend)
                     .selectable(false),
             );
@@ -67,14 +71,14 @@ pub fn neutral_pill_colored(ui: &mut Ui, text: &str, color: Color32, p: theme::P
     egui::Frame::new()
         .fill(p.plinth)
         .stroke(Stroke::new(0.75_f32, p.hairline))
-        .corner_radius(5)
+        .corner_radius(theme::RADIUS_XS)
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.add(
                 egui::Label::new(
                     RichText::new(text)
                         .monospace()
-                        .size(11.0_f32)
+                        .size(theme::CAPTION_TEXT)
                         .color(p.ink_on(color, p.plinth)),
                 )
                 .wrap_mode(egui::TextWrapMode::Extend)
@@ -97,13 +101,13 @@ pub fn compact_seg_button(ui: &mut Ui, label: &str, active: bool, p: Palette) ->
         p.muted
     };
     let rt = if active {
-        design::semibold(label, 11.5_f32).color(fg)
+        design::semibold(label, theme::SMALL_TEXT).color(fg)
     } else {
-        design::medium(label, 11.5_f32).color(fg)
+        design::medium(label, theme::SMALL_TEXT).color(fg)
     };
     let mut btn = egui::Button::new(rt)
         .small()
-        .corner_radius(4)
+        .corner_radius(theme::RADIUS_XS)
         .wrap_mode(egui::TextWrapMode::Extend);
     if active {
         btn = btn
@@ -116,7 +120,7 @@ pub fn compact_seg_button(ui: &mut Ui, label: &str, active: bool, p: Palette) ->
 }
 
 /// Warm honey amber tint for truncation, partial-parse, and display-cap chips and badges.
-pub const AMBER_TONE: Color32 = Color32::from_rgb(232, 178, 94);
+pub const AMBER_TONE: Color32 = theme::AMBER;
 
 /// Slim always-visible amber honesty banner for truncation, partial parses, and display caps.
 pub fn amber_notice_banner(ui: &mut Ui, message: &str) {
@@ -142,19 +146,20 @@ pub fn amber_notice_banner(ui: &mut Ui, message: &str) {
                 egui::Frame::new()
                     .fill(badge_surface)
                     .stroke(Stroke::new(0.75_f32, p.amber.gamma_multiply(0.50_f32)))
-                    .corner_radius(3)
+                    .corner_radius(theme::RADIUS_XS)
                     .inner_margin(egui::Margin::symmetric(4, 0))
                     .show(ui, |ui| {
                         ui.add(
                             egui::Label::new(
-                                design::mono_bold("!", 10.5_f32)
+                                design::mono_bold("!", theme::CAPTION_TEXT)
                                     .color(p.ink_on(p.amber, badge_surface)),
                             )
                             .selectable(false),
                         );
                     });
                 ui.add(
-                    egui::Label::new(design::medium(message, 11.5_f32).color(ink)).truncate(),
+                    egui::Label::new(design::medium(message, theme::SMALL_TEXT).color(ink))
+                        .truncate(),
                 )
                 .on_hover_text(message);
             });

@@ -105,8 +105,10 @@ fn fact_rich(ui: &mut Ui, spec: &FactCardSpec<'_>) {
             });
             ui.add_space(2.0_f32);
             ui.add(
-                egui::Label::new(design::semibold(spec.detail.as_str(), 22.0_f32).color(ink))
-                    .truncate(),
+                egui::Label::new(
+                    design::semibold(spec.detail.as_str(), theme::DISPLAY_TEXT).color(ink),
+                )
+                .truncate(),
             )
             .on_hover_text(spec.detail_hover.as_str());
             let row_h = ui
@@ -164,7 +166,7 @@ fn reasoning_receipts(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    ui.label(design::semibold("Reasoning receipts", 15.5_f32).color(p.text));
+    ui.label(design::semibold("Reasoning receipts", theme::SUBHEADING_TEXT).color(p.text));
     ui.small("Accepted decisions with verified inputs. Model and effort are provider reports, not current settings.");
     let mut open = None;
     card(ui).show(ui, |ui| {
@@ -187,7 +189,7 @@ fn reasoning_receipts(
                     hover.on_hover_text(actor);
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(design::semibold(name, 15.0_f32).color(p.text))
+                            ui.label(design::semibold(name, theme::SUBHEADING_TEXT).color(p.text))
                                 .on_hover_text(actor);
                             let count = row["calls"].as_u64().unwrap_or_default();
                             ui.weak(counted(count, "call", "calls"));
@@ -205,13 +207,15 @@ fn reasoning_receipts(
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(row["reported_model"].as_str().unwrap_or("Model unknown"));
+                            let model = row["reported_model"].as_str().unwrap_or("Model unknown");
+                            ui.label(design::mono_bold(model, theme::MONO_TEXT).color(p.text))
+                                .on_hover_text(model);
                             theme::badge(
                                 ui,
                                 row["reported_effort"]
                                     .as_str()
                                     .unwrap_or("Effort unknown"),
-                                theme::palette(ui).muted,
+                                p.muted,
                             );
                             ui.small(connection(row))
                                 .on_hover_text(s(row, "transport_profile"));
@@ -523,7 +527,7 @@ fn paint_audit_integrity_strip(
                 ui.label(
                     RichText::new("·")
                         .size(11.5_f32)
-                        .color(p.muted.gamma_multiply(0.55_f32)),
+                        .color(p.muted_subtle()),
                 );
 
                 ui.label(metric_job("Inputs verified", &ver_str, ver_tone))
@@ -538,7 +542,7 @@ fn paint_audit_integrity_strip(
                 ui.label(
                     RichText::new("·")
                         .size(11.5_f32)
-                        .color(p.muted.gamma_multiply(0.55_f32)),
+                        .color(p.muted_subtle()),
                 );
 
                 ui.label(metric_job("Billed USD", &charge_val, charge_tone))
@@ -559,7 +563,7 @@ fn paint_audit_integrity_strip(
                 ui.label(
                     RichText::new("·")
                         .size(11.5_f32)
-                        .color(p.muted.gamma_multiply(0.55_f32)),
+                        .color(p.muted_subtle()),
                 );
 
                 ui.label(
@@ -1297,7 +1301,7 @@ pub(super) fn activity_view(
 
     ui.add_space(10.0_f32);
     if *state.gaps_only {
-        ui.label(design::semibold("Reporting gaps", 15.5_f32).color(p.text));
+        ui.label(design::semibold("Reporting gaps", theme::SUBHEADING_TEXT).color(p.text));
         ui.small("Calls missing token counts or verified inputs. Coverage metrics above still cover the whole activity.");
         ui.add_space(6.0_f32);
         let list_data = CallListData {
@@ -1471,7 +1475,7 @@ pub(super) fn activity_view(
                 egui::CollapsingHeader::new(
                     design::semibold(
                         format!("Local tool results and scans ({})", tools.len()),
-                        14.0_f32,
+                        theme::SUBHEADING_TEXT,
                     )
                     .color(p.text),
                 )

@@ -358,6 +358,43 @@ pub(crate) struct DriveChip {
     pub delta: f32,
 }
 
+/// Projected delegated workcell summary with surface and resolved model metadata.
+#[derive(Clone, Debug, Default)]
+pub struct WorkcellSummary {
+    pub task_id: String,
+    pub work: String,
+    pub actor: String,
+    pub surface: String,
+    pub surface_label: String,
+    pub status: String,
+    pub model_id: Option<String>,
+    pub model_name: Option<String>,
+    pub brief_title: Option<String>,
+    pub is_active: bool,
+    pub updated: i64,
+}
+
+impl WorkcellSummary {
+    pub fn display_model(&self) -> Option<&str> {
+        self.model_name
+            .as_deref()
+            .or(self.model_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn badge_label(&self) -> String {
+        match self.display_model() {
+            Some(m) => format!(
+                "{} · {}",
+                self.surface_label,
+                crate::desktop::design::short_model_badge(m)
+            ),
+            None => self.surface_label.clone(),
+        }
+    }
+}
+
 /// What one persona is doing right now, and why.
 #[derive(Clone, Debug)]
 pub(crate) struct PersonaNow {
@@ -368,6 +405,12 @@ pub(crate) struct PersonaNow {
     pub model: String,
     /// Human-readable provider transport route (e.g. `"Local LLM"`, `"OpenRouter API key"`), empty when unknown.
     pub provider_route: String,
+    /// Resolved model id for the active invocation (falling back to configured persona model).
+    pub active_call_model: Option<String>,
+    /// Active delegated workcell summary for this persona (independent of direct call/effect).
+    pub active_workcell: Option<WorkcellSummary>,
+    /// Most recent completed/failed delegated workcell for this persona in the active work.
+    pub recent_workcell: Option<WorkcellSummary>,
     pub state: NowState,
     /// One line, present tense: the streaming draft tail, the tool, the intent or wait.
     pub doing: String,
@@ -544,6 +587,8 @@ pub(crate) struct WorkNode {
     pub deliveries: Vec<String>,
     /// Standing head agreements for this work, current brief first.
     pub agreements: Vec<AgreementSummary>,
+    /// Active and recent delegated workcell tasks attached to this work.
+    pub delegated_tasks: Vec<WorkcellSummary>,
     pub deliveries_verified: usize,
     pub deliveries_issues: usize,
     pub deliveries_accepted: usize,
@@ -842,6 +887,8 @@ pub(crate) struct StageModel {
     pub pulse: Pulse,
     /// Active workspace connection route label when unanimous or primary (e.g. `"Local LLM"`).
     pub workspace_route_label: Option<String>,
+    /// All currently active delegated workcells across the workspace.
+    pub active_workcells: Vec<WorkcellSummary>,
     persona_idx: BTreeMap<String, usize>,
     persona_work_idx: BTreeMap<String, BTreeMap<String, usize>>,
     work_idx: Arc<BTreeMap<String, usize>>,
@@ -1540,7 +1587,12 @@ fn classify_kind(kind: &str) -> EntryKind {
         "delivery" | "request_delivery" | "delivery_check" | "package_review" => {
             EntryKind::Delivery
         }
-        "tool_result" => EntryKind::Tool,
+        "tool_result"
+        | "delegated_task_claimed"
+        | "delegated_task_progress"
+        | "delegated_task_completed"
+        | "delegated_task_cancelled"
+        | "delegated_consultation" => EntryKind::Tool,
         "outcome_changed" => EntryKind::Outcome,
         "agreement_proposed" | "agreement_response" => EntryKind::Agreement,
         _ => EntryKind::System,
@@ -2388,6 +2440,27 @@ fn derive_workspace_route_label(personas: &[PersonaNow]) -> Option<String> {
         .map(|(route, _)| route.to_owned())
 }
 
+fn workcell_event_badge(body: &Value) -> Option<String> {
+    let surface = body["surface"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| ai_personas::protocol::acp::workcell_surface_label(raw, true));
+    let model = body["effective_model_name"]
+        .as_str()
+        .or_else(|| body["effective_model"].as_str())
+        .or_else(|| body["model"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::desktop::design::short_model_badge);
+    match (surface, model) {
+        (Some(s), Some(m)) => Some(format!("{s} · {m}")),
+        (Some(s), None) => Some(s),
+        (None, Some(m)) => Some(m),
+        (None, None) => None,
+    }
+}
+
 fn format_status_token(raw: &str) -> String {
     match raw {
         "claimed_complete" => "complete".to_owned(),
@@ -2515,6 +2588,61 @@ fn summarize(event: &Value) -> String {
             }
         }
         "workspace_connection_changed" => summarize_connection_change(body),
+        "delegated_task_claimed" => {
+            let badge = workcell_event_badge(body);
+            let task_id = text(&["task_id"]);
+            match (badge, task_id.is_empty()) {
+                (Some(b), _) => format!("Workcell claimed · {b}"),
+                (None, false) => format!("Workcell claimed · {task_id}"),
+                (None, true) => "Workcell claimed".to_owned(),
+            }
+        }
+        "delegated_task_progress" => {
+            let badge = workcell_event_badge(body);
+            let milestone = text(&["milestone", "summary", "text"]);
+            match (badge, milestone.is_empty()) {
+                (Some(b), false) => format!("Workcell {b} · {milestone}"),
+                (Some(b), true) => format!("Workcell progress · {b}"),
+                (None, false) => format!("Workcell progress · {milestone}"),
+                (None, true) => "Workcell progress".to_owned(),
+            }
+        }
+        "delegated_task_completed" => {
+            let badge = workcell_event_badge(body);
+            let status = s(body, "status").trim();
+            let verb = if status.eq_ignore_ascii_case("failed") {
+                "Workcell failed"
+            } else {
+                "Workcell completed"
+            };
+            let summary = text(&["summary", "text", "error", "reason"]);
+            match (badge, summary.is_empty()) {
+                (Some(b), false) => format!("{verb} ({b}) · {summary}"),
+                (Some(b), true) => format!("{verb} · {b}"),
+                (None, false) => format!("{verb} · {summary}"),
+                (None, true) => verb.to_owned(),
+            }
+        }
+        "delegated_task_cancelled" => {
+            let badge = workcell_event_badge(body);
+            let reason = text(&["reason", "summary"]);
+            match (badge, reason.is_empty()) {
+                (Some(b), false) => format!("Workcell cancelled ({b}) · {reason}"),
+                (Some(b), true) => format!("Workcell cancelled · {b}"),
+                (None, false) => format!("Workcell cancelled · {reason}"),
+                (None, true) => "Workcell cancelled".to_owned(),
+            }
+        }
+        "delegated_consultation" => {
+            let badge = workcell_event_badge(body);
+            let question = text(&["question", "text", "summary"]);
+            match (badge, question.is_empty()) {
+                (Some(b), false) => format!("Workcell consultation ({b}) · {question}"),
+                (Some(b), true) => format!("Workcell consultation · {b}"),
+                (None, false) => format!("Workcell consultation · {question}"),
+                (None, true) => "Workcell consultation".to_owned(),
+            }
+        }
         "explicit_resume" => "Resume requested".to_owned(),
         _ => {
             let detail = text(&[
@@ -2754,6 +2882,83 @@ fn full_text(event: &Value, package_reviews: &BTreeMap<String, PackageReviewReco
                 .collect();
             if !changed.is_empty() {
                 parts.push(changed.join("\n"));
+            }
+            parts.join("\n\n")
+        }
+        "delegated_task_claimed" => {
+            let mut parts = Vec::new();
+            let head = match workcell_event_badge(body) {
+                Some(b) => format!("Workcell claimed · {b}"),
+                None => "Workcell claimed".to_owned(),
+            };
+            parts.push(head);
+            let task_id = text(&["task_id"]);
+            if !task_id.is_empty() {
+                parts.push(format!("Task: {task_id}"));
+            }
+            parts.join("\n\n")
+        }
+        "delegated_task_progress" => {
+            let mut parts = Vec::new();
+            if let Some(b) = workcell_event_badge(body) {
+                parts.push(format!("Workcell progress · {b}"));
+            }
+            let milestone = text(&["milestone", "summary", "text"]);
+            if !milestone.is_empty() {
+                parts.push(milestone.to_owned());
+            }
+            parts.join("\n\n")
+        }
+        "delegated_task_completed" => {
+            let status = s(body, "status").trim();
+            let verb = if status.eq_ignore_ascii_case("failed") {
+                "Workcell failed"
+            } else {
+                "Workcell completed"
+            };
+            let head = match workcell_event_badge(body) {
+                Some(b) => format!("{verb} · {b}"),
+                None => verb.to_owned(),
+            };
+            let mut parts = vec![head];
+            let summary = text(&["summary", "text", "error", "reason"]);
+            if !summary.is_empty() {
+                parts.push(summary.to_owned());
+            }
+            parts.join("\n\n")
+        }
+        "delegated_task_cancelled" => {
+            let head = match workcell_event_badge(body) {
+                Some(b) => format!("Workcell cancelled · {b}"),
+                None => "Workcell cancelled".to_owned(),
+            };
+            let mut parts = vec![head];
+            let reason = text(&["reason", "summary"]);
+            if !reason.is_empty() {
+                parts.push(reason.to_owned());
+            }
+            parts.join("\n\n")
+        }
+        "delegated_consultation" => {
+            let head = match workcell_event_badge(body) {
+                Some(b) => format!("Workcell consultation · {b}"),
+                None => "Workcell consultation".to_owned(),
+            };
+            let mut parts = vec![head];
+            let question = text(&["question", "text", "summary"]);
+            if !question.is_empty() {
+                parts.push(question.to_owned());
+            }
+            let opts: Vec<&str> = body["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|o| !o.is_empty())
+                .collect();
+            if !opts.is_empty() {
+                parts.push(format!("Options: {}", opts.join(" | ")));
             }
             parts.join("\n\n")
         }
@@ -3128,6 +3333,8 @@ struct StreamKeyEntry {
     live_peer_target: Option<String>,
     live_peer_text: Option<String>,
     live_kind: Option<LivePreviewKind>,
+    workcell_model: Option<String>,
+    workcell_model_name: Option<String>,
 }
 
 fn streams_match(cached: &[StreamKeyEntry], live: &BTreeMap<String, Progress>) -> bool {
@@ -3146,6 +3353,8 @@ fn streams_match(cached: &[StreamKeyEntry], live: &BTreeMap<String, Progress>) -
                 && c.live_peer_target == lv.live_peer_target
                 && c.live_peer_text == lv.live_peer_text
                 && c.live_kind == lv.live_kind
+                && c.workcell_model == lv.workcell_model
+                && c.workcell_model_name == lv.workcell_model_name
         })
 }
 
@@ -3165,8 +3374,172 @@ fn capture_streams(streams: &BTreeMap<String, Progress>) -> Vec<StreamKeyEntry> 
             live_peer_target: p.live_peer_target.clone(),
             live_peer_text: p.live_peer_text.clone(),
             live_kind: p.live_kind,
+            workcell_model: p.workcell_model.clone(),
+            workcell_model_name: p.workcell_model_name.clone(),
         })
         .collect()
+}
+
+fn parse_workcell_tag(tag: &str) -> Option<(String, String, Option<i64>)> {
+    let rest = tag.strip_prefix("workcell:")?;
+    let mut parts = rest.splitn(3, ':');
+    let tid = parts.next()?.trim();
+    let surf = parts.next()?.trim();
+    if tid.is_empty() || surf.is_empty() {
+        return None;
+    }
+    let created = parts.next().and_then(|s| s.parse::<i64>().ok());
+    Some((tid.to_owned(), surf.to_owned(), created))
+}
+
+fn workcell_summary_from_task(task: &data::DelegatedTaskSummary) -> WorkcellSummary {
+    let model_id = task
+        .effective_model
+        .as_deref()
+        .or(task.requested_model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let model_name = task
+        .effective_model_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    WorkcellSummary {
+        task_id: task.task_id.clone(),
+        work: task.work.clone(),
+        actor: task.actor.clone(),
+        surface: task.surface.clone(),
+        surface_label: ai_personas::protocol::acp::workcell_surface_label(&task.surface, true),
+        status: task.status.clone(),
+        model_id,
+        model_name,
+        brief_title: task.brief_title.clone(),
+        is_active: task.is_active(),
+        updated: task.updated,
+    }
+}
+
+fn overlay_workcell_stream(wc: &mut WorkcellSummary, progress: &Progress) {
+    let live_newer = progress.observed_at >= wc.updated;
+    if let Some(m) = progress
+        .workcell_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if wc.model_id.is_none() || live_newer {
+            wc.model_id = Some(m.to_owned());
+        }
+    }
+    if let Some(name) = progress
+        .workcell_model_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if wc.model_name.is_none() || live_newer {
+            wc.model_name = Some(name.to_owned());
+        }
+    }
+    if progress.observed_at > wc.updated {
+        wc.updated = progress.observed_at;
+    }
+}
+
+fn collect_active_workcells(
+    tasks: &[data::DelegatedTaskSummary],
+    streams: &BTreeMap<String, Progress>,
+) -> Vec<WorkcellSummary> {
+    let mut out: Vec<WorkcellSummary> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+
+    for task in tasks.iter().filter(|t| t.is_active()) {
+        let mut wc = workcell_summary_from_task(task);
+        let stream_key = format!("workcell:{}:{}", task.work, task.actor);
+        if let Some(progress) = streams.get(&stream_key) {
+            let tag_matches = progress
+                .invocation_tag()
+                .and_then(parse_workcell_tag)
+                .is_none_or(|(tid, _, _)| tid == task.task_id);
+            if tag_matches {
+                overlay_workcell_stream(&mut wc, progress);
+            }
+        } else {
+            for (k, progress) in streams {
+                if !k.starts_with("workcell:") {
+                    continue;
+                }
+                if progress
+                    .invocation_tag()
+                    .and_then(parse_workcell_tag)
+                    .is_some_and(|(tid, _, _)| tid == task.task_id)
+                {
+                    overlay_workcell_stream(&mut wc, progress);
+                    break;
+                }
+            }
+        }
+        seen_ids.insert(wc.task_id.clone());
+        out.push(wc);
+    }
+
+    for (k, progress) in streams {
+        let Some(rest) = k.strip_prefix("workcell:") else {
+            continue;
+        };
+        let Some((work, actor)) = rest.rsplit_once(':') else {
+            continue;
+        };
+        if work.is_empty() || actor.is_empty() {
+            continue;
+        }
+        let meta = progress.invocation_tag().and_then(parse_workcell_tag);
+        let (task_id, surface) = match meta {
+            Some((tid, surf, _)) => (tid, surf),
+            None => (k.clone(), "workcell".to_owned()),
+        };
+        if seen_ids.contains(&task_id) {
+            continue;
+        }
+        if task_id == *k && out.iter().any(|w| w.work == work && w.actor == actor) {
+            continue;
+        }
+        seen_ids.insert(task_id.clone());
+        let model_id = progress
+            .workcell_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let model_name = progress
+            .workcell_model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push(WorkcellSummary {
+            task_id,
+            work: work.to_owned(),
+            actor: actor.to_owned(),
+            surface_label: ai_personas::protocol::acp::workcell_surface_label(&surface, true),
+            surface,
+            status: "running".to_owned(),
+            model_id,
+            model_name,
+            brief_title: None,
+            is_active: true,
+            updated: progress.observed_at,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        b.updated
+            .cmp(&a.updated)
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    out
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3282,6 +3655,7 @@ pub(crate) struct Builder {
     active: Vec<Value>,
     uncertain_calls: Vec<Value>,
     effects: Vec<Value>,
+    delegated_tasks: Vec<data::DelegatedTaskSummary>,
     baselines: BTreeMap<String, Evaluation>,
     character_intent: BTreeMap<String, String>,
     evaluations: BTreeMap<String, Evaluation>,
@@ -3373,7 +3747,48 @@ impl Builder {
         } else {
             self.last_model = None;
         }
-        let (personas, personas_by_work, persona_work_idx) = self.personas_all(runner, streams);
+        let active_workcells = collect_active_workcells(&self.delegated_tasks, streams);
+        if self.works.iter().any(|w| {
+            active_workcells.iter().any(|live_wc| {
+                live_wc.work == w.id
+                    && match w
+                        .delegated_tasks
+                        .iter()
+                        .find(|dt| dt.task_id == live_wc.task_id)
+                    {
+                        Some(dt) => {
+                            dt.model_id != live_wc.model_id || dt.model_name != live_wc.model_name
+                        }
+                        None => true,
+                    }
+            })
+        }) {
+            let mut updated_works: Vec<WorkNode> = self.works.iter().cloned().collect();
+            for w in &mut updated_works {
+                for live_wc in active_workcells.iter().filter(|a| a.work == w.id) {
+                    if let Some(dt) = w
+                        .delegated_tasks
+                        .iter_mut()
+                        .find(|dt| dt.task_id == live_wc.task_id)
+                    {
+                        dt.model_id = live_wc.model_id.clone();
+                        dt.model_name = live_wc.model_name.clone();
+                        dt.updated = dt.updated.max(live_wc.updated);
+                    } else {
+                        w.delegated_tasks.push(live_wc.clone());
+                    }
+                }
+                w.delegated_tasks.sort_by(|a, b| {
+                    b.is_active
+                        .cmp(&a.is_active)
+                        .then_with(|| b.updated.cmp(&a.updated))
+                        .then_with(|| a.task_id.cmp(&b.task_id))
+                });
+            }
+            self.works = SharedVec::from_vec(updated_works);
+        }
+        let (personas, personas_by_work, persona_work_idx) =
+            self.personas_all(runner, streams, &active_workcells);
         let mut pulse = Pulse {
             runner: matches!(runner, RunnerObservation::Observed { .. }),
             finishing: matches!(
@@ -3471,6 +3886,7 @@ impl Builder {
             recent_by_outcome: Arc::clone(&self.recent_by_outcome),
             pulse,
             workspace_route_label,
+            active_workcells,
             persona_idx,
             persona_work_idx,
             work_idx: Arc::clone(&self.work_idx),
@@ -5012,6 +5428,7 @@ impl Builder {
         self.active = snap.active.clone();
         self.uncertain_calls = snap.uncertain_calls.clone();
         self.effects = snap.active_effects.clone();
+        self.delegated_tasks = snap.delegated_tasks.clone();
         self.baselines = snap
             .characters
             .iter()
@@ -5682,6 +6099,16 @@ impl Builder {
         }
         drop(agreement_positions);
 
+        let mut delegated_by_work: BTreeMap<&str, Vec<WorkcellSummary>> = BTreeMap::new();
+        for task in &snap.delegated_tasks {
+            if !task.work.is_empty() {
+                delegated_by_work
+                    .entry(task.work.as_str())
+                    .or_default()
+                    .push(workcell_summary_from_task(task));
+            }
+        }
+
         // Works.
         let mut works: Vec<WorkNode> = rows("work")
             .iter()
@@ -5785,6 +6212,13 @@ impl Builder {
                     deliveries_unreviewed,
                     deliveries_checked_only,
                 ) = deliveries_by_work.remove(id).unwrap_or_default();
+                let mut work_delegated_tasks = delegated_by_work.remove(id).unwrap_or_default();
+                work_delegated_tasks.sort_by(|a, b| {
+                    b.is_active
+                        .cmp(&a.is_active)
+                        .then_with(|| b.updated.cmp(&a.updated))
+                        .then_with(|| a.task_id.cmp(&b.task_id))
+                });
                 Some(WorkNode {
                     id: id.to_owned(),
                     kind: kind.to_owned(),
@@ -5800,6 +6234,7 @@ impl Builder {
                     outcomes: work_outcomes,
                     deliveries: work_deliveries,
                     agreements: work_agreements,
+                    delegated_tasks: work_delegated_tasks,
                     deliveries_verified,
                     deliveries_issues,
                     deliveries_accepted,
@@ -5952,6 +6387,7 @@ impl Builder {
         &self,
         runner: &RunnerObservation,
         streams: &BTreeMap<String, Progress>,
+        active_workcells: &[WorkcellSummary],
     ) -> (
         Vec<PersonaNow>,
         BTreeMap<String, Vec<PersonaNow>>,
@@ -5986,7 +6422,7 @@ impl Builder {
             .iter()
             .filter_map(|row| {
                 let base = base_cache.get(row.id.as_str())?;
-                Some(self.build_persona_now(row, base, None, runner, streams))
+                Some(self.build_persona_now(row, base, None, runner, streams, active_workcells))
             })
             .collect();
 
@@ -6064,6 +6500,28 @@ impl Builder {
                 }
             }
         }
+        for wc in active_workcells {
+            if !wc.work.is_empty()
+                && !wc.actor.is_empty()
+                && self.work_idx.contains_key(wc.work.as_str())
+            {
+                work_participants
+                    .entry(wc.work.as_str())
+                    .or_default()
+                    .insert(wc.actor.as_str());
+            }
+        }
+        for task in &self.delegated_tasks {
+            if !task.work.is_empty()
+                && !task.actor.is_empty()
+                && self.work_idx.contains_key(task.work.as_str())
+            {
+                work_participants
+                    .entry(task.work.as_str())
+                    .or_default()
+                    .insert(task.actor.as_str());
+            }
+        }
 
         let mut personas_by_work: BTreeMap<String, Vec<PersonaNow>> = BTreeMap::new();
         let mut persona_work_idx: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
@@ -6078,7 +6536,14 @@ impl Builder {
                     continue;
                 };
                 let idx = list.len();
-                list.push(self.build_persona_now(row, base, Some(wid), runner, streams));
+                list.push(self.build_persona_now(
+                    row,
+                    base,
+                    Some(wid),
+                    runner,
+                    streams,
+                    active_workcells,
+                ));
                 idx_map.insert(row.id.clone(), idx);
             }
             if !list.is_empty() {
@@ -6097,6 +6562,7 @@ impl Builder {
         scope_work: Option<&str>,
         runner: &RunnerObservation,
         streams: &BTreeMap<String, Progress>,
+        active_workcells: &[WorkcellSummary],
     ) -> PersonaNow {
         let PersonRow {
             id,
@@ -6189,6 +6655,11 @@ impl Builder {
             .and_then(|w| w.get(id))
             .filter(|w| work_matches(w.as_str()))
             .cloned();
+        let any_active_workcell: Option<WorkcellSummary> = active_workcells
+            .iter()
+            .filter(|wc| wc.actor == *id && work_matches(&wc.work))
+            .max_by(|a, b| a.updated.cmp(&b.updated).then_with(|| b.task_id.cmp(&a.task_id)))
+            .cloned();
         let fallback_open_part = || {
             mine.iter()
                 .filter(|p| {
@@ -6239,6 +6710,12 @@ impl Builder {
                         .map(str::to_owned)
                 })
                 .or(worker_work.clone())
+                .or_else(|| {
+                    any_active_workcell
+                        .as_ref()
+                        .map(|wc| wc.work.clone())
+                        .filter(|w| !w.is_empty())
+                })
                 .or_else(|| works.first().cloned())
                 .or_else(|| fallback_open_part().map(|p| s(p, "work").to_owned()));
             let primary_part = primary_work
@@ -6347,9 +6824,49 @@ impl Builder {
                 .or_else(|| mine.iter().filter_map(|p| p["turn"].as_u64()).max())
                 .unwrap_or(0)
         };
+        let active_call_model: Option<String> = call
+            .or(uncertain_call)
+            .and_then(|c| {
+                c["prepared_selection"]["model"]
+                    .as_str()
+                    .or_else(|| c["model"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                (call.is_some() || uncertain_call.is_some() || worker_work.is_some())
+                    .then(|| model.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        // Populate `active_workcell` whenever this persona has an active delegated task or
+        // live `.stream-wc-*` progress, independent of whether a direct call or effect is active.
+        let active_workcell: Option<WorkcellSummary> = effective_work
+            .and_then(|wid| {
+                active_workcells
+                    .iter()
+                    .filter(|wc| wc.actor == *id && wc.work == wid)
+                    .max_by(|a, b| a.updated.cmp(&b.updated).then_with(|| b.task_id.cmp(&a.task_id)))
+                    .cloned()
+            })
+            .or(any_active_workcell);
+        let recent_workcell: Option<WorkcellSummary> = effective_work.and_then(|wid| {
+            self.delegated_tasks
+                .iter()
+                .filter(|t| {
+                    t.actor == *id
+                        && t.work == wid
+                        && matches!(t.status.as_str(), "completed" | "failed")
+                })
+                .max_by(|a, b| a.updated.cmp(&b.updated).then_with(|| b.task_id.cmp(&a.task_id)))
+                .map(workcell_summary_from_task)
+        });
         let workcell_progress = (call.is_none() && effect.is_none())
             .then(|| {
-                if let Some(sw) = scope_work {
+                if let Some(ref wc) = active_workcell {
+                    streams.get(&format!("workcell:{}:{}", wc.work, wc.actor))
+                } else if let Some(sw) = scope_work {
                     streams.get(&format!("workcell:{sw}:{id}"))
                 } else {
                     let suffix = format!(":{id}");
@@ -6369,20 +6886,14 @@ impl Builder {
             .flatten();
         let workcell_meta: Option<(String, String, Option<i64>)> = workcell_progress
             .and_then(|wp| wp.invocation_tag())
-            .and_then(|tag| tag.strip_prefix("workcell:"))
-            .and_then(|rest| {
-                let mut parts = rest.splitn(3, ':');
-                let tid = parts.next()?.to_owned();
-                let surf = parts.next()?.to_owned();
-                let created = parts.next().and_then(|s| s.parse::<i64>().ok());
-                Some((tid, surf, created))
-            });
+            .and_then(parse_workcell_tag);
         let call_id = call
             .map(|c| s(c, "id"))
             .or_else(|| effect.map(|e| s(e, "id")))
             .or_else(|| uncertain_call.map(|c| s(c, "id")))
             .filter(|cid| !cid.is_empty())
             .map(str::to_owned)
+            .or_else(|| active_workcell.as_ref().map(|wc| wc.task_id.clone()))
             .or_else(|| workcell_meta.as_ref().map(|(tid, _, _)| tid.clone()));
         let call_stage = if let Some(c) = call {
             let stage = s(c, "stage");
@@ -6397,7 +6908,7 @@ impl Builder {
             }
         } else if effect.is_some() {
             "tool".to_owned()
-        } else if workcell_progress.is_some() {
+        } else if active_workcell.is_some() || workcell_progress.is_some() {
             "workcell".to_owned()
         } else if uncertain_call.is_some() {
             "uncertain".to_owned()
@@ -6428,12 +6939,22 @@ impl Builder {
                 .or_else(|| e["accepted_at"].as_i64().filter(|&ts| ts > 0))
                 .or_else(|| e["created"].as_i64().filter(|&ts| ts > 0))
                 .or_else(|| e["updated"].as_i64().filter(|&ts| ts > 0))
-        } else if let Some(wp) = workcell_progress {
+        } else if active_workcell.is_some() || workcell_progress.is_some() {
             workcell_meta
                 .as_ref()
                 .and_then(|(_, _, created)| *created)
                 .filter(|&ts| ts > 0)
-                .or_else(|| (wp.observed_at > 0).then_some(wp.observed_at))
+                .or_else(|| {
+                    active_workcell.as_ref().and_then(|wc| {
+                        self.delegated_tasks
+                            .iter()
+                            .find(|t| t.task_id == wc.task_id)
+                            .map(|t| t.created)
+                            .filter(|&ts| ts > 0)
+                    })
+                })
+                .or_else(|| workcell_progress.map(|wp| wp.observed_at).filter(|&ts| ts > 0))
+                .or_else(|| active_workcell.as_ref().map(|wc| wc.updated).filter(|&ts| ts > 0))
         } else {
             None
         };
@@ -6712,53 +7233,75 @@ impl Builder {
                     doing,
                 )
             }
-        } else if let Some(wp) = workcell_progress {
-            let surface_raw = workcell_meta
-                .as_ref()
-                .map(|(_, s, _)| s.as_str())
-                .unwrap_or("workcell");
-            let surface_label = match surface_raw {
-                "gemini_web_tasks" => "Gemini Browser Task",
-                "gemini_web_chat" => "Gemini Browser Chat",
-                "antigravity" => "ACP · Antigravity",
-                "codex" => "ACP · Codex",
-                "claude" | "claude_subscription" => "ACP · Claude",
-                "opencode" => "ACP · OpenCode",
-                other => other,
+        } else if active_workcell.is_some() || workcell_progress.is_some() {
+            let badge = if let Some(ref wc) = active_workcell {
+                wc.badge_label()
+            } else {
+                let surface_raw = workcell_meta
+                    .as_ref()
+                    .map(|(_, s, _)| s.as_str())
+                    .unwrap_or("workcell");
+                let surface_label =
+                    ai_personas::protocol::acp::workcell_surface_label(surface_raw, true);
+                let model_raw = workcell_progress.and_then(|wp| {
+                    wp.workcell_model_name
+                        .as_deref()
+                        .or(wp.workcell_model.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+                match model_raw {
+                    Some(m) => format!(
+                        "{surface_label} · {}",
+                        crate::desktop::design::short_model_badge(m)
+                    ),
+                    None => surface_label,
+                }
             };
             tool = Some("workcell.dispatch".to_owned());
-            tool_target = Some(surface_label.to_owned());
-            live_kind = wp.live_kind.or(Some(LivePreviewKind::Decision));
-            if let Some(raw_r) = wp
-                .live_reasoning
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                live_reasoning = Some(raw_r.to_owned());
-            }
-            if let Some(raw_p) = wp
-                .live_preview
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                live_draft = Some(raw_p.to_owned());
-                let snippet = tail(raw_p, 220);
-                if !snippet.is_empty() {
-                    draft = Some(snippet);
+            tool_target = Some(badge.clone());
+            if let Some(wp) = workcell_progress {
+                live_kind = wp.live_kind.or(Some(LivePreviewKind::Decision));
+                if let Some(raw_r) = wp
+                    .live_reasoning
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    live_reasoning = Some(raw_r.to_owned());
                 }
-            } else if let Some(ref r) = live_reasoning {
-                live_draft = Some(r.clone());
-                let snippet = tail(r, 220);
-                if !snippet.is_empty() {
-                    draft = Some(snippet);
+                if let Some(raw_p) = wp
+                    .live_preview
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    live_draft = Some(raw_p.to_owned());
+                    let snippet = tail(raw_p, 220);
+                    if !snippet.is_empty() {
+                        draft = Some(snippet);
+                    }
+                } else if let Some(ref r) = live_reasoning {
+                    live_draft = Some(r.clone());
+                    let snippet = tail(r, 220);
+                    if !snippet.is_empty() {
+                        draft = Some(snippet);
+                    }
                 }
+            } else {
+                live_kind = Some(LivePreviewKind::Decision);
             }
-            active_phase_detail = Some(surface_label.to_owned());
-            let doing = draft
-                .clone()
-                .unwrap_or_else(|| format!("Streaming via {surface_label}…"));
+            active_phase_detail = Some(badge.clone());
+            let doing = draft.clone().unwrap_or_else(|| {
+                if active_workcell
+                    .as_ref()
+                    .is_some_and(|wc| wc.status == "waiting_consultation")
+                {
+                    format!("Waiting consultation · {badge}")
+                } else {
+                    format!("Streaming via {badge}…")
+                }
+            });
             (NowState::Acting, doing)
         } else if let Some(uc) = uncertain_call {
             let stage = s(uc, "stage");
@@ -7297,6 +7840,9 @@ impl Builder {
             epoch: *epoch,
             model: model.clone(),
             provider_route: provider_route.clone(),
+            active_call_model,
+            active_workcell,
+            recent_workcell,
             live,
             state,
             doing,

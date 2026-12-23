@@ -141,12 +141,13 @@ pub fn oauth_authorization_server_metadata(public_base_url: &str) -> Value {
 pub const MCP_DISCOVERY_TTL_MS: u64 = 300_000;
 pub const MCP_DISCOVERY_CACHE_SCOPE: &str = "private";
 
-/// Canonical 5-tool MCP 2026-07-28 manifest advertised by the embedded Persona Studio gateway.
+/// Canonical MCP 2026-07-28 manifest advertised by the embedded Persona Studio gateway
+/// (5 workcell coordination tools + 3 strictly read-only, workspace-confined, secret-filtered workspace exploration tools).
 pub fn mcp_tool_catalog() -> Value {
     json!([
         {
             "name": "personas_claim_delegated_task",
-            "description": "Claim a queued or running delegated task using the caller's ap_lease_* Bearer token and return its full brief, workspace context summary, and expected deliverables.",
+            "description": "Claim a queued or running delegated task using the caller's ap_lease_* Bearer token and return its full brief, workspace file inventory, and expected deliverables.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -201,7 +202,7 @@ pub fn mcp_tool_catalog() -> Value {
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["task_id", "summary", "artifacts"],
+                "required": ["task_id", "summary"],
                 "properties": {
                     "task_id": { "type": "string" },
                     "summary": { "type": "string" },
@@ -213,32 +214,93 @@ pub fn mcp_tool_catalog() -> Value {
                     }
                 }
             }
+        },
+        {
+            "name": "personas_workspace_list",
+            "description": "Safely list non-hidden, non-sensitive files and directories inside the task's working directory (use instead of shell ls/find).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "recursive": { "type": "boolean" },
+                    "max_depth": { "type": "integer", "minimum": 1, "maximum": 4 },
+                    "max_entries": { "type": "integer", "minimum": 1, "maximum": 200 }
+                }
+            }
+        },
+        {
+            "name": "personas_workspace_search",
+            "description": "Safely search text across non-hidden, non-sensitive files inside the task's working directory with automatic secret redaction (use instead of shell grep/rg).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "query": { "type": "string" },
+                    "path_prefix": { "type": "string" },
+                    "max_matches": { "type": "integer", "minimum": 1, "maximum": 50 }
+                }
+            }
+        },
+        {
+            "name": "personas_workspace_read",
+            "description": "Safely read a UTF-8 text file inside the task's working directory (symlink-safe, secret-filtered and redacted).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
+                }
+            }
         }
     ])
 }
 
-/// Return `true` for JSON-RPC 2.0 notifications (absent `"id"` field).
+/// Return `true` for JSON-RPC 2.0 notifications (absent `"id"` field) or client JSON-RPC responses.
 pub fn is_jsonrpc_notification(rpc: &Value) -> bool {
     let has_id = rpc.get("id").is_some_and(|v| !v.is_null());
-    let is_notif_method = rpc
-        .get("method")
-        .and_then(Value::as_str)
-        .is_some_and(|m| m.starts_with("notifications/"));
-    !has_id && is_notif_method
+    let has_method = rpc.get("method").and_then(Value::as_str).is_some();
+    if !has_id && has_method {
+        return true;
+    }
+    !has_method && (rpc.get("result").is_some() || rpc.get("error").is_some())
 }
 
-/// Handle dual-dialect MCP JSON-RPC discovery / initialization methods (`server/discover`, `initialize`, `tools/list`).
+const SUPPORTED_MCP_VERSIONS: &[&str] = &[
+    MCP_VERSION_2026,
+    MCP_VERSION_2025,
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+/// Handle dual-dialect MCP JSON-RPC discovery / initialization methods (`server/discover`, `initialize`, `tools/list`, `resources/list`, `prompts/list`).
 pub fn handle_static_mcp_method(id: &Value, method: &str, params: &Value) -> Option<Value> {
     match method {
         "server/discover" => Some(json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
+                "resultType": "complete",
                 "protocolVersion": MCP_VERSION_2026,
+                "supportedVersions": SUPPORTED_MCP_VERSIONS,
                 "ttlMs": MCP_DISCOVERY_TTL_MS,
                 "cacheScope": MCP_DISCOVERY_CACHE_SCOPE,
+                "_meta": {
+                    "io.modelcontextprotocol/serverInfo": {
+                        "name": "ai-personas-studio",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                },
                 "serverInfo": { "name": "ai-personas-studio", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": { "tools": { "listChanged": true } },
+                "capabilities": { "tools": { "listChanged": false } },
                 "tools": mcp_tool_catalog()
             }
         })),
@@ -247,8 +309,8 @@ pub fn handle_static_mcp_method(id: &Value, method: &str, params: &Value) -> Opt
                 .get("protocolVersion")
                 .and_then(Value::as_str)
                 .unwrap_or(MCP_VERSION_2025);
-            let negotiated = if requested == MCP_VERSION_2026 {
-                MCP_VERSION_2026
+            let negotiated = if SUPPORTED_MCP_VERSIONS.contains(&requested) {
+                requested
             } else {
                 MCP_VERSION_2025
             };
@@ -258,7 +320,7 @@ pub fn handle_static_mcp_method(id: &Value, method: &str, params: &Value) -> Opt
                 "result": {
                     "protocolVersion": negotiated,
                     "serverInfo": { "name": "ai-personas-studio", "version": env!("CARGO_PKG_VERSION") },
-                    "capabilities": { "tools": { "listChanged": true } }
+                    "capabilities": { "tools": { "listChanged": false } }
                 }
             }))
         }
@@ -271,10 +333,26 @@ pub fn handle_static_mcp_method(id: &Value, method: &str, params: &Value) -> Opt
             "jsonrpc": "2.0",
             "id": id,
             "result": {
+                "resultType": "complete",
                 "ttlMs": MCP_DISCOVERY_TTL_MS,
                 "cacheScope": MCP_DISCOVERY_CACHE_SCOPE,
                 "tools": mcp_tool_catalog()
             }
+        })),
+        "resources/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "resources": [] }
+        })),
+        "resources/templates/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "resourceTemplates": [] }
+        })),
+        "prompts/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "prompts": [] }
         })),
         _ => None,
     }
@@ -318,5 +396,130 @@ impl ApEnvelopeV1 {
         }
         let expected = Self::issue(&self.task_id, &self.actor, &self.direction, &self.body);
         self.sha256 == expected.sha256
+    }
+}
+
+#[cfg(test)]
+mod static_mcp_method_tests {
+    use super::*;
+
+    #[test]
+    fn server_discover_returns_versions_complete_result_type_and_meta_server_info() {
+        let resp = handle_static_mcp_method(&json!(1), "server/discover", &json!({}))
+            .expect("server/discover should return a response");
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"]["resultType"], "complete");
+        assert_eq!(resp["result"]["protocolVersion"], MCP_VERSION_2026);
+
+        let supported: Vec<&str> = resp["result"]["supportedVersions"]
+            .as_array()
+            .expect("supportedVersions array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for expected in ["2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05"] {
+            assert!(
+                supported.contains(&expected),
+                "expected supportedVersions to contain {expected}, got {supported:?}"
+            );
+        }
+
+        let meta_info = resp["result"]["_meta"]
+            .get("io.modelcontextprotocol/serverInfo")
+            .expect("_meta['io.modelcontextprotocol/serverInfo'] should exist");
+        assert_eq!(meta_info["name"], "ai-personas-studio");
+        assert_eq!(meta_info["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn initialize_echoes_supported_client_protocol_versions() {
+        for version in ["2025-11-25", "2025-06-18", "2024-11-05", "2026-07-28"] {
+            let resp = handle_static_mcp_method(
+                &json!(2),
+                "initialize",
+                &json!({ "protocolVersion": version }),
+            )
+            .expect("initialize should return a response");
+            assert_eq!(
+                resp["result"]["protocolVersion"], version,
+                "initialize should echo supported client protocolVersion {version}"
+            );
+        }
+
+        let fallback = handle_static_mcp_method(
+            &json!(3),
+            "initialize",
+            &json!({ "protocolVersion": "1999-01-01" }),
+        )
+        .expect("initialize with unsupported version should fall back");
+        assert_eq!(fallback["result"]["protocolVersion"], MCP_VERSION_2025);
+    }
+
+    #[test]
+    fn tools_list_advertises_workspace_tools_and_complete_task_schema() {
+        let resp = handle_static_mcp_method(&json!(4), "tools/list", &json!({}))
+            .expect("tools/list should return a response");
+        assert_eq!(resp["result"]["resultType"], "complete");
+        let tools = resp["result"]["tools"]
+            .as_array()
+            .expect("tools/list tools array");
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+
+        for required_tool in [
+            "personas_workspace_list",
+            "personas_workspace_search",
+            "personas_workspace_read",
+            "personas_claim_delegated_task",
+            "personas_complete_task",
+        ] {
+            assert!(
+                names.contains(&required_tool),
+                "tools/list missing {required_tool}: {names:?}"
+            );
+        }
+
+        let complete_tool = tools
+            .iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some("personas_complete_task"))
+            .expect("personas_complete_task schema");
+        let required_fields: Vec<&str> = complete_tool
+            .pointer("/inputSchema/required")
+            .and_then(Value::as_array)
+            .expect("personas_complete_task required array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(required_fields.contains(&"task_id"));
+        assert!(required_fields.contains(&"summary"));
+        assert!(
+            !required_fields.contains(&"artifacts"),
+            "personas_complete_task must NOT require artifacts: {required_fields:?}"
+        );
+        assert!(
+            complete_tool
+                .pointer("/inputSchema/properties/artifacts")
+                .is_some(),
+            "personas_complete_task should expose optional artifacts property"
+        );
+    }
+
+    #[test]
+    fn resources_and_prompts_list_succeed_with_empty_arrays() {
+        let resources = handle_static_mcp_method(&json!(5), "resources/list", &json!({}))
+            .expect("resources/list should succeed");
+        assert_eq!(resources["result"]["resources"], json!([]));
+
+        let templates =
+            handle_static_mcp_method(&json!(6), "resources/templates/list", &json!({}))
+                .expect("resources/templates/list should succeed");
+        assert_eq!(templates["result"]["resourceTemplates"], json!([]));
+
+        let prompts = handle_static_mcp_method(&json!(7), "prompts/list", &json!({}))
+            .expect("prompts/list should succeed");
+        assert_eq!(prompts["result"]["prompts"], json!([]));
     }
 }

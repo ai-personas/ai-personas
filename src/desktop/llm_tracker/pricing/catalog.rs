@@ -75,7 +75,7 @@ const FAMILIES: &[FamilySpec] = &[
         output_per_m: 6.00,
     },
     FamilySpec {
-        needles: &["gpt-6", "gpt-5.4", "gpt-5.3"],
+        needles: &["gpt-6", "gpt-5.6", "gpt-5.5", "gpt-5.4", "gpt-5.3"],
         token_boundary: false,
         closed_weights_only: true,
         label: "OpenAI Frontier (GPT-5.4/6 tier)",
@@ -254,18 +254,13 @@ const FAMILIES: &[FamilySpec] = &[
         output_per_m: 4.00,
     },
     FamilySpec {
-        needles: &["gemini-2.5-pro", "gemini-3-pro", "gemini-pro"],
-        token_boundary: false,
-        closed_weights_only: true,
-        label: "Google Gemini Pro tier",
-        input_per_m: 1.25,
-        cached_read_per_m: 0.31,
-        cache_write_per_m: 1.25,
-        cache_write_1h_per_m: None,
-        output_per_m: 10.00,
-    },
-    FamilySpec {
-        needles: &["gemini-2.5-flash-lite", "gemini-2.0-flash-lite"],
+        needles: &[
+            "gemini-4-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3-flash-lite",
+            "gemini-2.5-flash-lite",
+            "gemini-2.0-flash-lite",
+        ],
         token_boundary: false,
         closed_weights_only: true,
         label: "Google Gemini Flash-Lite tier",
@@ -276,15 +271,38 @@ const FAMILIES: &[FamilySpec] = &[
         output_per_m: 0.40,
     },
     FamilySpec {
-        needles: &["gemini-2.5-flash"],
+        needles: &[
+            "gemini-4-flash",
+            "gemini-3.1-flash",
+            "gemini-3-flash",
+            "gemini-2.5-flash",
+        ],
         token_boundary: false,
         closed_weights_only: true,
-        label: "Google Gemini 2.5 Flash tier",
+        label: "Google Gemini Flash tier",
         input_per_m: 0.30,
         cached_read_per_m: 0.075,
         cache_write_per_m: 0.30,
         cache_write_1h_per_m: None,
         output_per_m: 2.50,
+    },
+    FamilySpec {
+        needles: &[
+            "gemini-4-neon",
+            "gemini-4",
+            "gemini-3.1-pro",
+            "gemini-3-pro",
+            "gemini-2.5-pro",
+            "gemini-pro",
+        ],
+        token_boundary: false,
+        closed_weights_only: true,
+        label: "Google Gemini Pro tier",
+        input_per_m: 1.25,
+        cached_read_per_m: 0.31,
+        cache_write_per_m: 1.25,
+        cache_write_1h_per_m: None,
+        output_per_m: 10.00,
     },
     FamilySpec {
         needles: &["gemini", "gemma"],
@@ -575,4 +593,50 @@ pub(super) fn match_builtin_family(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_builtin_family;
+    use super::super::{resolve_market_rate, EconomicsConfig, PricingCatalogCache, RateSource};
+
+    #[test]
+    fn modern_gemini_and_openai_frontier_models_resolve_to_expected_tiers() {
+        let catalog = PricingCatalogCache::default();
+        let config = EconomicsConfig::default();
+
+        let neon = resolve_market_rate("gemini-4-neon-high", &catalog, &config);
+        assert_eq!(neon.source, RateSource::BuiltinFamily);
+        assert_eq!(neon.matched_id, "Google Gemini Pro tier");
+        assert!((neon.rate.input_per_m - 1.25).abs() < 1e-9);
+        assert!((neon.rate.output_per_m - 10.00).abs() < 1e-9);
+
+        let g31 = match_builtin_family("gemini-3.1-pro-preview")
+            .expect("gemini-3.1-pro-preview should resolve to Gemini Pro tier");
+        assert_eq!(g31.0, "Google Gemini Pro tier");
+
+        let g4 = match_builtin_family("google-ai-plan/gemini-4-hydrogen")
+            .expect("gemini-4-hydrogen should resolve to Gemini Pro tier");
+        assert_eq!(g4.0, "Google Gemini Pro tier");
+
+        let flash = resolve_market_rate("gemini-3-flash-preview", &catalog, &config);
+        assert_eq!(flash.source, RateSource::BuiltinFamily);
+        assert_eq!(flash.matched_id, "Google Gemini Flash tier");
+        assert!((flash.rate.input_per_m - 0.30).abs() < 1e-9);
+        assert!((flash.rate.output_per_m - 2.50).abs() < 1e-9);
+
+        let flash_lite = match_builtin_family("gemini-3-flash-lite")
+            .expect("gemini-3-flash-lite should resolve to Gemini Flash-Lite tier");
+        assert_eq!(flash_lite.0, "Google Gemini Flash-Lite tier");
+
+        let luna = resolve_market_rate("gpt-5.6-luna", &catalog, &config);
+        assert_eq!(luna.source, RateSource::BuiltinFamily);
+        assert_eq!(luna.matched_id, "OpenAI Frontier (GPT-5.4/6 tier)");
+        assert!((luna.rate.input_per_m - 2.50).abs() < 1e-9);
+        assert!((luna.rate.output_per_m - 15.00).abs() < 1e-9);
+
+        let gpt55 = match_builtin_family("openai/gpt-5.5")
+            .expect("gpt-5.5 should resolve to OpenAI Frontier tier");
+        assert_eq!(gpt55.0, "OpenAI Frontier (GPT-5.4/6 tier)");
+    }
 }

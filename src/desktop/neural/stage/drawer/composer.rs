@@ -266,7 +266,7 @@ fn composer_recipient_chip(
     } else {
         p.muted
     };
-    let clipped = clip(label, 14);
+    let clipped = clip(label, 16);
     let rt = if selected {
         design::semibold(&clipped, 10.5_f32).color(ink)
     } else {
@@ -561,6 +561,113 @@ pub(super) fn room_composer_ex(
                         }
                     },
                 );
+        } else if work_node.members.len() > 4 {
+            // Sleek single-row recipient selector for large teams (>4 personas):
+            // [Everyone (N)] toggle pill + compact ComboBox ("To: Everyone" / "To: <Persona>")
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                let all_sel = state.msg_target == "*";
+                let all_lbl = format!("Everyone ({})", work_node.members.len());
+                let all_tip = format!(
+                    "Share with everyone ({} colleagues in this room)",
+                    work_node.members.len()
+                );
+                if composer_recipient_chip(
+                    ui,
+                    view,
+                    None,
+                    None,
+                    &all_lbl,
+                    p.accent,
+                    all_sel,
+                    p,
+                    dark,
+                )
+                .on_hover_text(all_tip)
+                .clicked()
+                {
+                    if state.msg_target != "*" {
+                        state.msg_target = "*".to_owned();
+                        retargeted = true;
+                    }
+                }
+
+                let selected_text = if state.msg_target == "*" {
+                    "To: Everyone".to_owned()
+                } else {
+                    format!("To: {}", clip(view.model.label(&state.msg_target), 18))
+                };
+                let invite_reserve = if show_inline_invite && has_invitable {
+                    64.0_f32
+                } else {
+                    0.0_f32
+                };
+                let avail_combo = (ui
+                    .available_width()
+                    .min((ui.clip_rect().right() - ui.cursor().left()).max(64.0_f32))
+                    - invite_reserve)
+                    .max(80.0_f32);
+                let combo_w = avail_combo.min(188.0_f32);
+                egui::ComboBox::from_id_salt(("drawer-composer-recipient", context_key))
+                    .width(combo_w)
+                    .truncate()
+                    .selected_text(
+                        design::medium(&selected_text, 11.0_f32).color(if all_sel {
+                            p.text
+                        } else {
+                            p.ink(view.color(&state.msg_target))
+                        }),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(180.0_f32);
+                        let all_item = format!("Everyone ({})", work_node.members.len());
+                        if ui
+                            .selectable_label(
+                                state.msg_target == "*",
+                                design::semibold(&all_item, 11.5_f32).color(p.ink(p.accent)),
+                            )
+                            .clicked()
+                            && state.msg_target != "*"
+                        {
+                            state.msg_target = "*".to_owned();
+                            retargeted = true;
+                        }
+                        ui.separator();
+                        for m in &work_node.members {
+                            let sel = state.msg_target == *m;
+                            let member_label = view.model.label(m);
+                            let st = member_presence(m);
+                            let row_text = match st {
+                                Some(s) => format!("{member_label} · {}", s.label()),
+                                None => member_label.to_owned(),
+                            };
+                            let col = p.ink(view.color(m));
+                            if ui
+                                .selectable_label(
+                                    sel,
+                                    design::medium(&row_text, 11.5_f32).color(col),
+                                )
+                                .clicked()
+                                && state.msg_target != *m
+                            {
+                                state.msg_target = m.clone();
+                                retargeted = true;
+                            }
+                        }
+                    });
+
+                if show_inline_invite && has_invitable {
+                    if composer_invite_pill(ui, !view.busy, p, dark)
+                        .on_hover_text("Invite another colleague from the studio into this room")
+                        .clicked()
+                    {
+                        actions.push(Action::InviteToWork {
+                            work: Some(work_node.id.clone()),
+                            persona: None,
+                        });
+                    }
+                }
+            });
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(3.0_f32, 3.5_f32);
@@ -692,7 +799,12 @@ pub(super) fn room_composer_ex(
             .corner_radius(egui::CornerRadius::same(9))
             .inner_margin(egui::Margin::symmetric(9, 6))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let shell_w = ui
+                    .available_width()
+                    .min((ui.clip_rect().right() - ui.cursor().left()).max(60.0_f32))
+                    .max(60.0_f32);
+                ui.set_width(shell_w);
+                ui.set_max_width(shell_w);
                 ui.scope(|ui| {
                     ui.style_mut()
                         .text_styles

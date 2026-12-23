@@ -29,6 +29,7 @@ pub enum RelayTarget {
     Team(String),
     Operator(String),
     Runtime,
+    Workcell(String),
 }
 
 impl RelayTarget {
@@ -51,6 +52,7 @@ pub enum FlowRelayKind {
     Delivery,
     Review,
     Agreement,
+    Workcell,
 }
 
 /// Deterministic link from a command's output to the next accepted turn of the same persona

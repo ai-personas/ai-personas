@@ -136,10 +136,13 @@ pub enum PoolSurfaceKind {
     GeminiApiCredits,
     ColabCu,
     Antigravity,
+    GeminiCli,
     GeminiWebTasks,
     ChatgptCodexResponses,
+    CodexAcp,
     AnthropicApiKey,
     ClaudeSubscription,
+    OpenCode,
     OpenRouterApi,
     PlatformApi,
     LocalLlm,
@@ -149,9 +152,12 @@ pub enum PoolSurfaceKind {
 impl PoolSurfaceKind {
     pub fn constitutional_role(self) -> ConstitutionalRole {
         match self {
-            Self::Antigravity | Self::GeminiWebTasks | Self::ClaudeSubscription => {
-                ConstitutionalRole::DelegatedWorkcell
-            }
+            Self::Antigravity
+            | Self::GeminiCli
+            | Self::GeminiWebTasks
+            | Self::ClaudeSubscription
+            | Self::OpenCode
+            | Self::CodexAcp => ConstitutionalRole::DelegatedWorkcell,
             Self::GeminiApiCredits
             | Self::ColabCu
             | Self::ChatgptCodexResponses
@@ -168,10 +174,13 @@ impl PoolSurfaceKind {
             Self::GeminiApiCredits => "gemini_api_credits",
             Self::ColabCu => "colab_cu",
             Self::Antigravity => "antigravity",
+            Self::GeminiCli => "gemini_cli",
             Self::GeminiWebTasks => "gemini_web_tasks",
             Self::ChatgptCodexResponses => "chatgpt_codex_responses",
+            Self::CodexAcp => "codex_acp",
             Self::AnthropicApiKey => "anthropic_api_key",
             Self::ClaudeSubscription => "claude_subscription",
+            Self::OpenCode => "opencode",
             Self::OpenRouterApi => "openrouter_api",
             Self::PlatformApi => "platform_api",
             Self::LocalLlm => "local",
@@ -181,11 +190,14 @@ impl PoolSurfaceKind {
 
     pub fn vendor_slug(self) -> &'static str {
         match self {
-            Self::GeminiApiCredits | Self::ColabCu | Self::Antigravity | Self::GeminiWebTasks => {
-                "google"
-            }
-            Self::ChatgptCodexResponses => "openai",
+            Self::GeminiApiCredits
+            | Self::ColabCu
+            | Self::Antigravity
+            | Self::GeminiCli
+            | Self::GeminiWebTasks => "google",
+            Self::ChatgptCodexResponses | Self::CodexAcp => "openai",
             Self::AnthropicApiKey | Self::ClaudeSubscription => "anthropic",
+            Self::OpenCode => "opencode",
             Self::OpenRouterApi => "openrouter",
             Self::PlatformApi => "platform",
             Self::LocalLlm | Self::RemoteEndpoint => "compute",
@@ -197,10 +209,13 @@ impl PoolSurfaceKind {
             "gemini_api_credits" | "gemini_api" => Some(Self::GeminiApiCredits),
             "colab_cu" | "colab" => Some(Self::ColabCu),
             "antigravity" | "agy" => Some(Self::Antigravity),
+            "gemini_cli" | "gemini-cli" | "gemini_acp" | "gemini-acp" => Some(Self::GeminiCli),
             "gemini_web_tasks" | "gemini_tasks" | "gemini_web_chat" | "gemini_chat" => Some(Self::GeminiWebTasks),
-            "chatgpt_codex_responses" | "chatgpt" | "codex" => Some(Self::ChatgptCodexResponses),
+            "chatgpt_codex_responses" | "chatgpt" => Some(Self::ChatgptCodexResponses),
+            "codex_acp" | "codex-acp" | "codex" => Some(Self::CodexAcp),
             "anthropic_api_key" | "anthropic" => Some(Self::AnthropicApiKey),
             "claude_subscription" | "claude" => Some(Self::ClaudeSubscription),
+            "opencode" | "opencode_acp" | "opencode-acp" => Some(Self::OpenCode),
             "openrouter_api" | "openrouter" => Some(Self::OpenRouterApi),
             "platform_api" | "platform" => Some(Self::PlatformApi),
             "local" | "local_llm" => Some(Self::LocalLlm),
@@ -216,9 +231,11 @@ impl PoolSurfaceKind {
                 "gemini_web_tasks".to_owned()
             }
             "antigravity" | "agy" => "antigravity".to_owned(),
+            "gemini_cli" | "gemini-cli" | "gemini_acp" | "gemini-acp" => "gemini_cli".to_owned(),
             "claude" | "claude_subscription" => "claude_subscription".to_owned(),
-            "codex" | "chatgpt" | "chatgpt_codex_responses" => "chatgpt_codex_responses".to_owned(),
-            "opencode" => "opencode".to_owned(),
+            "chatgpt" | "chatgpt_codex_responses" => "chatgpt_codex_responses".to_owned(),
+            "codex" | "codex_acp" | "codex-acp" => "codex_acp".to_owned(),
+            "opencode" | "opencode_acp" | "opencode-acp" => "opencode".to_owned(),
             _ => Self::from_slug(&lower)
                 .map(|k| k.surface_slug().to_owned())
                 .unwrap_or(lower),
@@ -230,7 +247,10 @@ impl PoolSurfaceKind {
         match self {
             Self::GeminiWebTasks
             | Self::Antigravity
+            | Self::GeminiCli
             | Self::ClaudeSubscription
+            | Self::OpenCode
+            | Self::CodexAcp
             | Self::ChatgptCodexResponses => PrivacyTier::ConsumerPlan,
             Self::GeminiApiCredits
             | Self::PlatformApi
@@ -971,6 +991,11 @@ impl FabricRegistry {
                  surface TEXT PRIMARY KEY,
                  enabled INTEGER NOT NULL,
                  updated_unix INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS surface_model_preferences(
+                 surface TEXT PRIMARY KEY,
+                 model TEXT NOT NULL,
+                 updated_unix INTEGER NOT NULL
              );",
         )
         .map_err(|e| format!("failed to initialize fabric.sqlite schema: {e}"))?;
@@ -1028,6 +1053,9 @@ impl FabricRegistry {
         } else {
             0i64
         };
+        let preferred_model = self
+            .preferred_surface_model(&pool.surface)
+            .or_else(|| pool.default_model.clone());
         self.db
             .execute(
                 "INSERT INTO enrolled_pools(
@@ -1054,7 +1082,7 @@ impl FabricRegistry {
                     pool.label,
                     pool.account_hint,
                     pool.endpoint,
-                    pool.default_model,
+                    preferred_model,
                     pool.plan_slug,
                     pool.monthly_list_usd,
                     pool.included_units,
@@ -1064,6 +1092,100 @@ impl FabricRegistry {
             )
             .map_err(|e| format!("upsert_discovered_pool failed: {e}"))?;
         Ok(())
+    }
+
+    pub fn preferred_surface_model(&self, surface: &str) -> Option<String> {
+        let canon = PoolSurfaceKind::canonical_preference_slug(surface);
+        self.db
+            .query_row(
+                "SELECT model FROM surface_model_preferences WHERE surface=?1",
+                params![canon],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_surface_default_model(
+        &self,
+        surface: &str,
+        model: Option<&str>,
+    ) -> Result<usize, String> {
+        let canon = PoolSurfaceKind::canonical_preference_slug(surface);
+        let raw = surface.trim().to_ascii_lowercase();
+        let now_ts = now_unix_secs() as i64;
+        let clean = model.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(m) = clean {
+            self.db
+                .execute(
+                    "INSERT INTO surface_model_preferences(surface, model, updated_unix)
+                     VALUES(?1, ?2, ?3)
+                     ON CONFLICT(surface) DO UPDATE SET
+                        model=excluded.model,
+                        updated_unix=excluded.updated_unix",
+                    params![canon, m, now_ts],
+                )
+                .map_err(|e| format!("set_surface_default_model preference failed: {e}"))?;
+        } else {
+            let _ = self.db.execute(
+                "DELETE FROM surface_model_preferences WHERE surface=?1",
+                params![canon],
+            );
+        }
+        let updated = self
+            .db
+            .execute(
+                "UPDATE enrolled_pools SET default_model=?2, updated_unix=?3 WHERE surface=?1 OR surface=?4",
+                params![raw, clean, now_ts, canon],
+            )
+            .map_err(|e| format!("set_surface_default_model failed: {e}"))?;
+        Ok(updated)
+    }
+
+    pub fn list_quota_windows(&self) -> Result<Vec<QuotaWindow>, String> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT pool_id, window_name, headroom, remaining_units, total_units,
+                        reset_at_unix, server_clock_skew_secs, health_json, queue_depth,
+                        ewma_latency_ms, marginal_usd, updated_unix
+                 FROM quota_windows ORDER BY pool_id, window_name",
+            )
+            .map_err(|e| format!("list_quota_windows prepare failed: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let raw_id: String = row.get(0)?;
+                let health_raw: String = row.get(7)?;
+                let health = serde_json::from_str::<PoolHealthState>(&health_raw)
+                    .unwrap_or(PoolHealthState::Healthy);
+                let reset: Option<i64> = row.get(5)?;
+                let queue_depth: i64 = row.get(8)?;
+                let updated: i64 = row.get(11)?;
+                Ok(QuotaWindow {
+                    pool_id: QuotaPoolId::from_raw(raw_id)
+                        .unwrap_or_else(|_| QuotaPoolId::new("unknown", "unknown", "default")),
+                    window_name: row.get(1)?,
+                    headroom: row.get(2)?,
+                    remaining_units: row.get(3)?,
+                    total_units: row.get(4)?,
+                    reset_at_unix: reset.map(|v| v.max(0) as u64),
+                    server_clock_skew_secs: row.get(6)?,
+                    health,
+                    queue_depth: queue_depth.max(0) as u32,
+                    ewma_latency_ms: row.get(9)?,
+                    marginal_usd: row.get(10)?,
+                    updated_unix: updated.max(0) as u64,
+                })
+            })
+            .map_err(|e| format!("list_quota_windows query failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("list_quota_windows row failed: {e}"))?);
+        }
+        Ok(out)
     }
 
     pub fn set_surface_enabled(&self, surface: &str, enabled: bool) -> Result<usize, String> {
@@ -1350,6 +1472,9 @@ fn modality_affinity_multiplier(
                     surface,
                     Some(
                         PoolSurfaceKind::Antigravity
+                            | PoolSurfaceKind::GeminiCli
+                            | PoolSurfaceKind::OpenCode
+                            | PoolSurfaceKind::CodexAcp
                             | PoolSurfaceKind::ClaudeSubscription
                             | PoolSurfaceKind::ChatgptCodexResponses
                             | PoolSurfaceKind::AnthropicApiKey
@@ -2124,6 +2249,9 @@ fn default_models_for_surface(surface: PoolSurfaceKind) -> Vec<String> {
         PoolSurfaceKind::LocalLlm
         | PoolSurfaceKind::RemoteEndpoint
         | PoolSurfaceKind::Antigravity
+        | PoolSurfaceKind::GeminiCli
+        | PoolSurfaceKind::OpenCode
+        | PoolSurfaceKind::CodexAcp
         | PoolSurfaceKind::GeminiWebTasks
         | PoolSurfaceKind::ClaudeSubscription => Vec::new(),
     }
@@ -2140,6 +2268,9 @@ fn access_mode_for_surface(surface: PoolSurfaceKind) -> &'static str {
         PoolSurfaceKind::PlatformApi => "platform_api_key",
         PoolSurfaceKind::RemoteEndpoint => "remote_endpoint",
         PoolSurfaceKind::Antigravity => "antigravity",
+        PoolSurfaceKind::GeminiCli => "gemini_cli",
+        PoolSurfaceKind::OpenCode => "opencode",
+        PoolSurfaceKind::CodexAcp => "codex_acp",
         PoolSurfaceKind::GeminiWebTasks => "gemini_web_tasks",
         PoolSurfaceKind::ClaudeSubscription => "claude_subscription",
     }
@@ -2538,20 +2669,23 @@ pub fn discover_and_enroll_logged_in_subscriptions(
         .iter()
         .any(|agent| agent.id == "antigravity" && agent.installed);
 
-    let claude_sub_source = home
-        .as_ref()
-        .and_then(|h| {
-            let creds = h.join(".claude/.credentials.json");
-            let state = h.join(".claude.json");
-            if is_non_empty_regular_file(&creds) {
-                Some("file:~/.claude/.credentials.json".to_owned())
-            } else if is_non_empty_regular_file(&state) {
-                Some("file:~/.claude.json".to_owned())
-            } else {
-                None
-            }
-        })
-        .or_else(|| claude_acp_installed.then(|| "acp:claude".to_owned()));
+    let claude_sub_source = if claude_acp_installed {
+        home.as_ref()
+            .and_then(|h| {
+                let creds = h.join(".claude/.credentials.json");
+                let state = h.join(".claude.json");
+                if is_non_empty_regular_file(&creds) {
+                    Some("file:~/.claude/.credentials.json".to_owned())
+                } else if is_non_empty_regular_file(&state) {
+                    Some("file:~/.claude.json".to_owned())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| Some("acp:claude".to_owned()))
+    } else {
+        None
+    };
     if let Some(source) = claude_sub_source {
         let sub = enroll_discovered_pool(
             registry,
@@ -2627,6 +2761,26 @@ pub fn discover_and_enroll_logged_in_subscriptions(
             .and_then(|u| u.remaining_fraction)
             .unwrap_or(1.0);
         let reset = agy_usage.as_ref().and_then(|u| u.reset_at_unix);
+        let cached = acp_agents
+            .iter()
+            .find(|a| a.id == "antigravity")
+            .and_then(|a| {
+                crate::protocol::acp::get_or_probe_acp_models(
+                    a,
+                    false,
+                    std::time::Duration::from_secs(4),
+                )
+            })
+            .and_then(Result::ok);
+        let default_model = cached
+            .as_ref()
+            .and_then(|m| m.current_model_id.clone())
+            .or_else(|| Some("gemini-4-neon-high".to_owned()));
+        let models = cached
+            .as_ref()
+            .map(|m| m.model_ids())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| default_model.iter().cloned().collect());
         let sub = enroll_discovered_pool(
             registry,
             PoolSurfaceKind::Antigravity,
@@ -2635,8 +2789,8 @@ pub fn discover_and_enroll_logged_in_subscriptions(
             "Antigravity ACP Workcell".to_owned(),
             "acp:antigravity".to_owned(),
             None,
-            Some("gemini-2.5-pro".to_owned()),
-            vec!["gemini-2.5-pro".to_owned()],
+            default_model,
+            models,
             None,
             Some(headroom),
             reset,
@@ -2648,47 +2802,131 @@ pub fn discover_and_enroll_logged_in_subscriptions(
         report.subscriptions.push(sub);
     }
 
-    if acp_agents
+    if let Some(gemini_agent) = acp_agents
         .iter()
-        .any(|agent| agent.id == "opencode" && agent.installed)
+        .find(|agent| agent.id == "gemini_cli" && agent.installed)
     {
-        let pool_id = QuotaPoolId::new("opencode", "opencode", "local_opencode");
-        let pool = EnrolledPool {
-            pool_id: pool_id.clone(),
-            vendor: "opencode".to_owned(),
-            surface: "opencode".to_owned(),
-            role: ConstitutionalRole::DelegatedWorkcell,
-            label: "OpenCode ACP Workcell".to_owned(),
-            account_hint: "opencode".to_owned(),
-            endpoint: None,
-            default_model: None,
-            plan_slug: Some(PrivacyTier::ConsumerPlan.as_str().to_owned()),
-            monthly_list_usd: None,
-            included_units: None,
-            enabled: true,
-            updated_unix: now_unix,
-        };
-        if let Err(err) = registry.upsert_discovered_pool(&pool) {
-            report
-                .warnings
-                .push(format!("failed to enroll {pool_id}: {err}"));
-        } else {
-            let window = QuotaWindow {
-                pool_id,
-                window_name: "opencode".to_owned(),
-                headroom: 1.0,
-                remaining_units: None,
-                total_units: None,
-                reset_at_unix: None,
-                server_clock_skew_secs: 0,
-                health: PoolHealthState::Healthy,
-                queue_depth: 0,
-                ewma_latency_ms: default_ewma_ms(),
-                marginal_usd: 0.0,
-                updated_unix: now_unix,
-            };
-            let _ = registry.seed_quota_window_if_absent(&window);
-        }
+        let cached = crate::protocol::acp::get_or_probe_acp_models(
+            gemini_agent,
+            false,
+            std::time::Duration::from_secs(4),
+        )
+        .and_then(Result::ok);
+        let models = cached
+            .as_ref()
+            .map(|m| m.model_ids())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["gemini-3-flash-preview".to_owned(), "auto".to_owned()]);
+        let default_model = cached
+            .as_ref()
+            .and_then(|m| {
+                m.current_model_id
+                    .as_deref()
+                    .filter(|c| !c.eq_ignore_ascii_case("auto"))
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        m.available
+                            .iter()
+                            .find(|x| x.id.eq_ignore_ascii_case("gemini-3-flash-preview"))
+                            .or_else(|| {
+                                m.available.iter().find(|x| {
+                                    let low = x.id.to_ascii_lowercase();
+                                    low.contains("flash") && !low.contains("lite")
+                                })
+                            })
+                            .map(|x| x.id.clone())
+                    })
+            })
+            .or_else(|| Some("gemini-3-flash-preview".to_owned()));
+        let sub = enroll_discovered_pool(
+            registry,
+            PoolSurfaceKind::GeminiCli,
+            "local_gemini_cli",
+            "gemini-cli",
+            "Gemini CLI ACP Workcell".to_owned(),
+            "acp:gemini_cli".to_owned(),
+            None,
+            default_model,
+            models,
+            None,
+            Some(1.0),
+            None,
+            false,
+            PoolHealthState::Healthy,
+            now_unix,
+            &mut report.warnings,
+        );
+        report.subscriptions.push(sub);
+    }
+
+    if let Some(opencode_agent) = acp_agents
+        .iter()
+        .find(|agent| agent.id == "opencode" && agent.installed)
+    {
+        let cached = crate::protocol::acp::get_or_probe_acp_models(
+            opencode_agent,
+            false,
+            std::time::Duration::from_secs(4),
+        )
+        .and_then(Result::ok);
+        let default_model = cached.as_ref().and_then(|m| m.current_model_id.clone());
+        let models = cached
+            .as_ref()
+            .map(|m| m.model_ids())
+            .unwrap_or_default();
+        let sub = enroll_discovered_pool(
+            registry,
+            PoolSurfaceKind::OpenCode,
+            "local_opencode",
+            "opencode",
+            "OpenCode ACP Workcell".to_owned(),
+            "acp:opencode".to_owned(),
+            None,
+            default_model,
+            models,
+            None,
+            Some(1.0),
+            None,
+            false,
+            PoolHealthState::Healthy,
+            now_unix,
+            &mut report.warnings,
+        );
+        report.subscriptions.push(sub);
+    }
+
+    if let Some(codex_agent) = acp_agents.iter().find(|agent| {
+        agent.id == "codex"
+            && agent.installed
+            && agent.transport == crate::protocol::acp::AcpTransport::StdioAcp
+    }) {
+        let cached = crate::protocol::acp::get_or_probe_acp_models(
+            codex_agent,
+            false,
+            std::time::Duration::from_secs(4),
+        )
+        .and_then(Result::ok);
+        let default_model = cached.as_ref().and_then(|m| m.current_model_id.clone());
+        let models = cached.as_ref().map(|m| m.model_ids()).unwrap_or_default();
+        let sub = enroll_discovered_pool(
+            registry,
+            PoolSurfaceKind::CodexAcp,
+            "local_codex_acp",
+            "codex-acp",
+            "Codex ACP Workcell".to_owned(),
+            "acp:codex".to_owned(),
+            None,
+            default_model,
+            models,
+            None,
+            Some(1.0),
+            None,
+            false,
+            PoolHealthState::Healthy,
+            now_unix,
+            &mut report.warnings,
+        );
+        report.subscriptions.push(sub);
     }
 
     match registry.sync_declarative_manifests(None) {

@@ -423,7 +423,7 @@ pub(super) fn scope(body: &Value) -> (&str, egui::Color32) {
 
 fn heading(ui: &mut Ui, title: &str) {
     let p = theme::palette(ui);
-    ui.label(design::semibold(title, 18.0_f32).color(p.text));
+    ui.label(design::semibold(title, 16.0_f32).color(p.text));
 }
 
 fn panel(ui: &Ui) -> egui::Frame {
@@ -817,7 +817,11 @@ fn detail_tab_button(
     let p = theme::palette(ui);
     let selected = *current == target;
     let text_col = if selected { p.text } else { p.muted };
-    let font_size = if compact { 11.5_f32 } else { 14.0_f32 };
+    let font_size = if compact {
+        11.5_f32
+    } else {
+        theme::BUTTON_TEXT
+    };
     let galley = egui::WidgetText::from(if selected {
         design::semibold(label, font_size)
     } else {
@@ -2576,11 +2580,11 @@ impl App {
                         design::semibold(
                             title,
                             if compact {
-                                17.0_f32
+                                16.0_f32
                             } else if ui.available_width() < 460.0_f32 {
-                                22.0_f32
+                                18.0_f32
                             } else {
-                                25.0_f32
+                                20.0_f32
                             },
                         )
                         .color(colors.text),

@@ -16,7 +16,7 @@ pub(super) use model::{Builder, Node, StageModel};
 
 const TOOL_SCRIM_ID: &str = "stage-tool-scrim";
 const TOOL_SHEET_ID: &str = "stage-tool-sheet";
-const WORKSPACE_SLUG_MAX_W: f32 = 184.0_f32;
+const WORKSPACE_SLUG_MAX_W: f32 = 248.0_f32;
 
 /// Humanize raw hyphenated/underscored workspace slugs (`"workshop-tea"` → `"Workshop Tea"`)
 /// while leaving already-formatted human names untouched.
@@ -671,10 +671,10 @@ impl App {
             let drawer_min = if viewport_w < 1180.0_f32 {
                 236.0_f32.min(drawer_max)
             } else {
-                300.0_f32.min(drawer_max)
+                280.0_f32.min(drawer_max)
             };
             let drawer_default =
-                (viewport_w * 0.27_f32).clamp(drawer_min, drawer_max.min(390.0_f32));
+                (viewport_w * 0.25_f32).clamp(drawer_min, drawer_max.min(380.0_f32));
             let drawer_pad_x = if viewport_w < 1180.0_f32 { 11 } else { 16 };
             let drawer_panel = egui::SidePanel::right("stage-drawer")
                 .resizable(true)
@@ -1304,12 +1304,21 @@ impl App {
                         && viewport_w >= 1060.0_f32
                         && !colab_merged_in_tracker
                         && active_route_label.is_some_and(is_featured_route);
+                    let has_active_acp = ready && !self.stage.model.active_workcells.is_empty();
+                    let primary_model_info = ready
+                        .then(|| {
+                            primary_model_pill_info(
+                                &self.stage.model,
+                                self.stage.scope_work.as_deref(),
+                            )
+                        })
+                        .flatten();
                     if ready {
                         top_bar_divider(ui, p);
                         let model = &self.stage.model;
                         let has_scope_switcher = model.works.len() > 1;
                         let is_scoped = self.stage.scope_work.is_some();
-                        let expanded_threshold = 640.0_f32
+                        let expanded_threshold = 700.0_f32
                             + if has_scope_switcher {
                                 if is_scoped {
                                     110.0_f32
@@ -1319,7 +1328,13 @@ impl App {
                             } else {
                                 0.0_f32
                             }
-                            + if has_route_pill { 65.0_f32 } else { 0.0_f32 };
+                            + if has_route_pill { 90.0_f32 } else { 0.0_f32 }
+                            + if primary_model_info.is_some() && !has_route_pill {
+                                95.0_f32
+                            } else {
+                                0.0_f32
+                            }
+                            + if has_active_acp { 140.0_f32 } else { 0.0_f32 };
                         let studio_mode = if ui.available_width() >= expanded_threshold + 210.0_f32
                         {
                             StudioNavMode::Expanded
@@ -1356,7 +1371,7 @@ impl App {
 
                             // ── Zone 1: Left identity (Monogram + pixel-fit humanized workspace switcher + Ensemble Pulse Ribbon) ──
                             paint_studio_monogram(ui, p);
-                            let zone2_reserve = 78.0_f32;
+                            let zone2_reserve = 74.0_f32;
                             let zone1_budget = (left_w - zone2_reserve).max(0.0_f32);
                             let scoped_penalty = if ready && self.stage.scope_work.is_some() {
                                 110.0_f32
@@ -1366,7 +1381,8 @@ impl App {
                                 0.0_f32
                             };
                             let ws_budget = (zone1_budget - scoped_penalty).max(0.0_f32);
-                            let ws_max_w = (ws_budget * 0.34_f32).clamp(96.0_f32, WORKSPACE_SLUG_MAX_W);
+                            let ws_max_w =
+                                (ws_budget * 0.42_f32).clamp(96.0_f32, WORKSPACE_SLUG_MAX_W);
                             if paint_workspace_switcher(
                                 ui,
                                 &ws_name,
@@ -1382,8 +1398,13 @@ impl App {
                                 let model = &self.stage.model;
                                 // Quiet work scope switcher (only when multiple works exist).
                                 if model.works.len() > 1 && ui.available_width() >= 96.0_f32 {
-                                    let downstream_zone1_min =
-                                        210.0_f32 + if has_route_pill { 120.0_f32 } else { 0.0_f32 };
+                                    let downstream_zone1_min = 210.0_f32
+                                        + if has_route_pill || primary_model_info.is_some() {
+                                            110.0_f32
+                                        } else {
+                                            0.0_f32
+                                        }
+                                        + if has_active_acp { 100.0_f32 } else { 0.0_f32 };
                                     let scope_budget = (ui.available_width()
                                         - zone2_reserve
                                         - downstream_zone1_min)
@@ -1403,8 +1424,11 @@ impl App {
                                 top_bar_divider(ui, p);
 
                                 let beacon_whisper_min =
-                                    if has_route_pill { 340.0_f32 } else { 240.0_f32 }
-                                        + zone2_reserve;
+                                    if has_route_pill || has_active_acp {
+                                        360.0_f32
+                                    } else {
+                                        240.0_f32
+                                    } + zone2_reserve;
                                 let show_beacon_whisper = viewport_w >= 1140.0_f32
                                     && ui.available_width() >= beacon_whisper_min;
                                 let show_live_rate = ui.available_width() >= 116.0_f32;
@@ -1437,8 +1461,19 @@ impl App {
                                     actions,
                                 );
 
-                                // Dynamic Local LLM (or fallback Google Colab when tracker pill tucked) pill
-                                if has_route_pill && ui.available_width() >= 160.0_f32 {
+                                // Live ACP workcells pill (high visibility whenever any ACP workcell is active)
+                                if has_active_acp {
+                                    let acp_budget =
+                                        (ui.available_width() - zone2_reserve - 8.0_f32).max(0.0_f32);
+                                    if paint_live_acp_pill(ui, model, acp_budget, p, dark) {
+                                        actions.push(Action::OpenMindStream);
+                                    }
+                                }
+
+                                // Dynamic Local LLM / Google Colab route pill OR clean compact Primary Model pill
+                                let mut route_showed_model = false;
+                                if has_route_pill && ui.available_width() >= zone2_reserve + 96.0_f32
+                                {
                                     if let Some(route) = model
                                         .workspace_route_label
                                         .as_deref()
@@ -1455,14 +1490,35 @@ impl App {
                                             stopping_colab,
                                             viewport_w,
                                         };
-                                        if paint_route_pill(
+                                        let (clicked, showed_model) = paint_route_pill(
                                             ui,
                                             route,
                                             model,
                                             &route_state,
                                             p,
                                             dark,
-                                        ) {
+                                        );
+                                        route_showed_model = showed_model;
+                                        if clicked {
+                                            actions.push(Action::Settings);
+                                        }
+                                    }
+                                }
+                                if !route_showed_model {
+                                    if let Some((ref short_lbl, ref tip)) = primary_model_info {
+                                        let model_budget =
+                                            (ui.available_width() - zone2_reserve - 8.0_f32)
+                                                .max(0.0_f32);
+                                        if model_budget >= 64.0_f32
+                                            && paint_primary_model_pill(
+                                                ui,
+                                                short_lbl,
+                                                tip,
+                                                model_budget,
+                                                p,
+                                                dark,
+                                            )
+                                        {
                                             actions.push(Action::Settings);
                                         }
                                     }
@@ -4194,7 +4250,7 @@ fn active_route_summary(model: &StageModel) -> Option<String> {
     }
 }
 
-/// Pixel-fit SemiBold workspace switcher (`<= 184px`) with humanized display name
+/// Pixel-fit Inter SemiBold workspace switcher (`<= 248px`) with humanized display name
 /// and subtle clickable chevron — truncates cleanly at exact glyph pixel width so
 /// top-bar pills never crowd or clip.
 fn paint_workspace_switcher(
@@ -4205,10 +4261,10 @@ fn paint_workspace_switcher(
     viewport_w: f32,
     p: theme::Palette,
 ) -> bool {
-    let title_size = if viewport_w < 960.0_f32 {
+    let title_size = if viewport_w < 1120.0_f32 {
         13.5_f32
     } else {
-        14.5_f32
+        14.0_f32
     };
     let pad_l = 6.0_f32;
     let pad_r = 6.0_f32;
@@ -5237,71 +5293,6 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
         .map(|_| &s[prefix.len()..])
 }
 
-fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    let split = s.len().checked_sub(suffix.len())?;
-    s.get(split..)
-        .filter(|tail| tail.eq_ignore_ascii_case(suffix))
-        .map(|_| &s[..split])
-}
-
-fn short_model_badge(model_id: &str) -> String {
-    let mut s = model_id.trim();
-    if s.is_empty() {
-        return "Model".to_owned();
-    }
-    for prefix in [
-        "https://huggingface.co/",
-        "http://huggingface.co/",
-        "hf.co/",
-        "hf/",
-        "hf:",
-    ] {
-        if let Some(rest) = strip_prefix_ci(s, prefix) {
-            s = rest.trim_start_matches('/');
-            break;
-        }
-    }
-    if let Some((_, tail)) = s.rsplit_once('/') {
-        if !tail.is_empty() {
-            s = tail;
-        }
-    }
-    if let Some((head, _)) = s.split_once(':') {
-        if !head.is_empty() {
-            s = head;
-        }
-    }
-    loop {
-        let next = strip_suffix_ci(s, ".gguf")
-            .or_else(|| strip_suffix_ci(s, "-gguf"))
-            .or_else(|| strip_suffix_ci(s, "_gguf"));
-        match next {
-            Some(trimmed) if !trimmed.is_empty() => s = trimmed,
-            _ => break,
-        }
-    }
-    if s.chars().count() > 18 {
-        for suffix in ["-instruct", "_instruct", "-chat", "_chat"] {
-            if let Some(trimmed) = strip_suffix_ci(s, suffix) {
-                if !trimmed.is_empty() {
-                    s = trimmed;
-                    break;
-                }
-            }
-        }
-    }
-    if s.chars().count() > 18 {
-        let mut out: String = s.chars().take(15).collect();
-        while out.ends_with(['-', '_', '.', ' ']) {
-            out.pop();
-        }
-        out.push('…');
-        out
-    } else {
-        s.to_owned()
-    }
-}
-
 fn format_compact_uptime(started_unix: u64) -> Option<String> {
     if started_unix == 0 {
         return None;
@@ -5882,7 +5873,7 @@ fn extract_colab_progress_model(msg: &str) -> Option<String> {
     {
         return None;
     }
-    Some(short_model_badge(candidate))
+    Some(design::short_model_badge(candidate))
 }
 
 fn resolve_colab_boot_model_short(
@@ -5894,7 +5885,7 @@ fn resolve_colab_boot_model_short(
         .map(|ms| ms.model_id.trim())
         .filter(|s| !s.is_empty())
     {
-        return Some(short_model_badge(id));
+        return Some(design::short_model_badge(id));
     }
     if let Some(m) = progress.and_then(|p| extract_colab_progress_model(&p.message)) {
         return Some(m);
@@ -5902,7 +5893,7 @@ fn resolve_colab_boot_model_short(
     configured_model
         .map(|raw| raw.split(" (+").next().unwrap_or(raw).trim())
         .filter(|s| !s.is_empty())
-        .map(short_model_badge)
+        .map(design::short_model_badge)
 }
 
 fn format_granular_colab_stage(raw_stage: &str, model_short: Option<&str>) -> String {
@@ -6301,8 +6292,346 @@ fn build_colab_starting_tooltip(
     tip
 }
 
+/// Compute the workspace's compact primary persona model badge + full breakdown tooltip.
+fn primary_model_pill_info(
+    model: &StageModel,
+    scope_work: Option<&str>,
+) -> Option<(String, String)> {
+    let scoped = model.personas_for_scope(scope_work);
+    let pool: Vec<&model::PersonaNow> = if scoped.is_empty() {
+        model.personas.iter().collect()
+    } else {
+        scoped
+    };
+    let active_models: Vec<(&str, &str)> = pool
+        .iter()
+        .filter(|pr| pr.state.is_live())
+        .filter_map(|pr| {
+            let raw = pr
+                .active_call_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let m = pr.model.trim();
+                    (!m.is_empty()).then_some(m)
+                })?;
+            Some((raw, pr.provider_route.trim()))
+        })
+        .collect();
+    let source: Vec<(&str, &str)> = if !active_models.is_empty() {
+        active_models
+    } else {
+        pool.iter()
+            .filter(|pr| pr.state != model::NowState::Retired)
+            .filter_map(|pr| {
+                let raw = pr
+                    .active_call_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        let m = pr.model.trim();
+                        (!m.is_empty()).then_some(m)
+                    })?;
+                Some((raw, pr.provider_route.trim()))
+            })
+            .collect()
+    };
+    if source.is_empty() {
+        return None;
+    }
+    let mut counts: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
+    for (raw, route) in source {
+        let entry = counts.entry(raw).or_insert((0, route));
+        entry.0 += 1;
+        if entry.1.is_empty() && !route.is_empty() {
+            entry.1 = route;
+        }
+    }
+    let mut ranked: Vec<(&str, usize, &str)> = counts
+        .into_iter()
+        .map(|(raw, (n, route))| (raw, n, route))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let first_badge = design::short_model_badge(ranked[0].0);
+    if first_badge.is_empty() {
+        return None;
+    }
+    let label = if ranked.len() > 1 {
+        format!("{first_badge} +{}", ranked.len() - 1)
+    } else {
+        first_badge
+    };
+    let mut tip = if ranked.len() > 1 {
+        String::from("Primary Persona Models")
+    } else {
+        String::from("Primary Persona Model")
+    };
+    for (raw, n, route) in &ranked {
+        let p_word = if *n == 1 { "persona" } else { "personas" };
+        if route.is_empty() {
+            tip.push_str(&format!("\n• {raw} ({n} {p_word})"));
+        } else {
+            tip.push_str(&format!(
+                "\n• {raw} · {} ({n} {p_word})",
+                route_display_label(route)
+            ));
+        }
+    }
+    tip.push_str("\nClick to open Workspace & model settings");
+    Some((label, tip))
+}
+
+/// Clean, compact primary model pill in the topbar status strip.
+fn paint_primary_model_pill(
+    ui: &mut Ui,
+    short_label: &str,
+    tooltip: &str,
+    max_w: f32,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let chrome_w = 18.0_f32;
+    let max_text_w = (max_w - chrome_w).max(24.0_f32);
+    let font_sz = theme::CAPTION_TEXT.max(10.5_f32);
+    let galley = egui::WidgetText::from(
+        RichText::new(short_label)
+            .monospace()
+            .size(font_sz)
+            .color(Color32::PLACEHOLDER),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_text_w,
+        egui::FontSelection::Default,
+    );
+    let gsz = galley.size();
+    let pill_w = (chrome_w + gsz.x.min(max_text_w)).ceil().min(max_w);
+    let pill_h = 26.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(pill_w, pill_h), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("Primary model {short_label}"),
+        )
+    });
+    let hovered = resp.hovered() || resp.has_focus();
+    let fill = if hovered {
+        p.hover
+    } else if dark {
+        p.field
+    } else {
+        p.field.lerp_to_gamma(p.panel, 0.35_f32)
+    };
+    let ink = if hovered { p.text } else { p.muted };
+    let border = if resp.has_focus() {
+        p.accent
+    } else if hovered {
+        p.border.lerp_to_gamma(p.accent, 0.35_f32)
+    } else {
+        p.border
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        egui::CornerRadius::same(13),
+        fill,
+        Stroke::new(0.85_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let text_clip = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 8.0_f32, rect.top()),
+        egui::pos2((rect.right() - 8.0_f32).max(rect.left() + 8.0_f32), rect.bottom()),
+    );
+    painter
+        .with_clip_rect(text_clip.intersect(ui.clip_rect()))
+        .galley(
+            egui::pos2(
+                rect.center().x - gsz.x.min(max_text_w) * 0.5_f32,
+                rect.center().y - gsz.y * 0.5_f32,
+            ),
+            galley,
+            ink,
+        );
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        resp = resp.on_hover_text(tooltip);
+    }
+    resp.clicked()
+}
+
+/// Crisp teal live ACP workcells pill shown whenever `!model.active_workcells.is_empty()`.
+fn paint_live_acp_pill(
+    ui: &mut Ui,
+    model: &StageModel,
+    max_w: f32,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let count = model.active_workcells.len();
+    if count == 0 || max_w < 64.0_f32 {
+        return false;
+    }
+    let candidates: Vec<String> = if count == 1 {
+        let wc = &model.active_workcells[0];
+        let mut out = vec![wc.badge_label()];
+        if let Some(m) = wc.display_model().filter(|s| !s.trim().is_empty()) {
+            out.push(format!("ACP · {}", design::short_model_badge(m)));
+        } else if !wc.surface_label.trim().is_empty() {
+            out.push(format!("ACP · {}", wc.surface_label.trim()));
+        }
+        out.push("1 ACP live".to_owned());
+        out
+    } else {
+        vec![format!("{count} ACP live"), format!("{count} ACP")]
+    };
+
+    let dot_zone = 12.0_f32;
+    let chrome_w = dot_zone + 15.0_f32;
+    let font_sz = theme::SMALL_TEXT.min(11.5_f32);
+    let mut chosen: Option<(String, Arc<egui::Galley>)> = None;
+    for cand in &candidates {
+        let g = egui::WidgetText::from(
+            design::semibold(cand.as_str(), font_sz).color(Color32::PLACEHOLDER),
+        )
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+        if g.size().x + chrome_w <= max_w {
+            chosen = Some((cand.clone(), g));
+            break;
+        }
+    }
+    let (display_label, galley) = chosen.unwrap_or_else(|| {
+        let fallback = candidates
+            .last()
+            .cloned()
+            .unwrap_or_else(|| format!("{count} ACP live"));
+        let g = egui::WidgetText::from(
+            design::semibold(fallback.as_str(), font_sz).color(Color32::PLACEHOLDER),
+        )
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            (max_w - chrome_w).max(24.0_f32),
+            egui::FontSelection::Default,
+        );
+        (fallback, g)
+    });
+    let gsz = galley.size();
+    let pill_w = (chrome_w + gsz.x).ceil().min(max_w);
+    let pill_h = 26.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(pill_w, pill_h), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, display_label.clone())
+    });
+    let hovered = resp.hovered() || resp.has_focus();
+    let mix = if hovered {
+        if dark { 0.24_f32 } else { 0.16_f32 }
+    } else if dark {
+        0.16_f32
+    } else {
+        0.10_f32
+    };
+    let fill = p.panel.lerp_to_gamma(p.teal, mix);
+    let ink = p.ink_on(p.teal, fill);
+    let border = if resp.has_focus() {
+        p.accent
+    } else {
+        ink.gamma_multiply(if hovered { 0.70_f32 } else { 0.48_f32 })
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        egui::CornerRadius::same(13),
+        fill,
+        Stroke::new(if hovered { 1.0_f32 } else { 0.85_f32 }, border),
+        egui::StrokeKind::Inside,
+    );
+    if rect.width() > 26.0_f32 {
+        painter.line_segment(
+            [
+                egui::pos2(rect.left() + 11.0_f32, rect.top() + 1.0_f32),
+                egui::pos2(rect.right() - 11.0_f32, rect.top() + 1.0_f32),
+            ],
+            Stroke::new(0.85_f32, p.specular),
+        );
+    }
+    let cy = rect.center().y;
+    let dot_c = egui::pos2(rect.left() + 10.0_f32, cy);
+    let phase = 0.45_f32
+        + 0.55_f32 * design::organic_breath(ui.input(|i| i.time), 2.8_f64, 0.0_f64);
+    painter.circle_filled(dot_c, 4.6_f32, ink.gamma_multiply(0.28_f32 * phase));
+    painter.circle_filled(dot_c, 2.5_f32, ink);
+    let text_clip = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 7.5_f32 + dot_zone, rect.top()),
+        egui::pos2(
+            (rect.right() - 6.0_f32).max(rect.left() + 7.5_f32 + dot_zone),
+            rect.bottom(),
+        ),
+    );
+    painter
+        .with_clip_rect(text_clip.intersect(ui.clip_rect()))
+        .galley(
+            egui::pos2(rect.left() + 7.5_f32 + dot_zone, cy - gsz.y * 0.5_f32),
+            galley,
+            ink,
+        );
+
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        let mut tip = if count == 1 {
+            String::from("Live ACP Workcell")
+        } else {
+            format!("{count} Live ACP Workcells")
+        };
+        for wc in &model.active_workcells {
+            let persona_lbl = if wc.actor.trim().is_empty() {
+                "Persona"
+            } else {
+                model.label(&wc.actor)
+            };
+            let surface = if wc.surface_label.trim().is_empty() {
+                "ACP"
+            } else {
+                wc.surface_label.trim()
+            };
+            let resolved = match (
+                wc.model_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                wc.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(name), Some(id)) if !name.eq_ignore_ascii_case(id) => {
+                    format!("{name} ({id})")
+                }
+                (Some(name), _) => name.to_owned(),
+                (None, Some(id)) => id.to_owned(),
+                (None, None) => wc
+                    .display_model()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("resolving model…")
+                    .to_owned(),
+            };
+            tip.push_str(&format!(
+                "\n• {persona_lbl} — {surface} · {resolved} ({})",
+                wc.status
+            ));
+        }
+        tip.push_str("\nClick to open Live Mind Stream");
+        resp = resp.on_hover_text(tip);
+    }
+    resp.clicked()
+}
+
 /// Dynamic current-instance pill for Google Colab and Local LLM workspaces, reflecting
 /// live accelerator + model status, starting/stopping transitions, or stopped state.
+/// Returns `(clicked, showed_model_badge)`.
 fn paint_route_pill(
     ui: &mut Ui,
     route: &str,
@@ -6310,10 +6639,10 @@ fn paint_route_pill(
     state: &RoutePillState<'_>,
     p: theme::Palette,
     dark: bool,
-) -> bool {
+) -> (bool, bool) {
     let is_colab = is_colab_route(route);
     let avail_w = ui.available_width();
-    let wide = state.viewport_w >= 1260.0_f32 && avail_w >= 340.0_f32;
+    let wide = state.viewport_w >= 1180.0_f32 && avail_w >= 210.0_f32;
     let boot_max_chars = if wide {
         54
     } else if avail_w >= 240.0_f32 {
@@ -6321,10 +6650,10 @@ fn paint_route_pill(
     } else {
         30
     };
-    let configured_model = is_colab.then(|| configured_route_model(model, route)).flatten();
+    let configured_model = configured_route_model(model, route);
     let boot_ms = state.booting_colab.or(state.live_colab);
     let in_flight_boot = is_colab.then_some(state.in_flight_colab_boot).flatten();
-    let (display_label, tone, dot_hollow, dot_pulsing) = if is_colab {
+    let (display_label, tone, dot_hollow, dot_pulsing, showed_model) = if is_colab {
         if let Some((accel_kind, high_mem, progress)) = in_flight_boot {
             let info = format_colab_boot_pill_info(
                 *accel_kind,
@@ -6337,7 +6666,7 @@ fn paint_route_pill(
                 boot_max_chars,
             );
             let tone = if info.is_fallback { p.amber } else { p.accent };
-            (info.label, tone, false, true)
+            (info.label, tone, false, true, false)
         } else if state.starting_colab {
             let suffix = state
                 .colab_boot_phase_elapsed_s
@@ -6370,9 +6699,9 @@ fn paint_route_pill(
                 "Colab · Starting…".to_owned()
             };
             let label = clip_colab_progress_pill_label(&body, suffix.as_deref(), boot_max_chars);
-            (label, p.accent, false, true)
+            (label, p.accent, false, true, false)
         } else if state.stopping_colab {
-            ("Colab · Stopping…".to_owned(), p.amber, false, true)
+            ("Colab · Stopping…".to_owned(), p.amber, false, true, false)
         } else if let Some(ms) = state.live_colab {
             if let Some(stage_txt) = ms
                 .bootstrap_stage
@@ -6398,30 +6727,47 @@ fn paint_route_pill(
                     format!("Colab · {phrase} · {accel}…")
                 };
                 let label = clip_colab_progress_pill_label(&body, suffix.as_deref(), boot_max_chars);
-                (label, p.accent, false, true)
+                (label, p.accent, false, true, false)
             } else {
                 let accel = ms.accelerator.short_label(ms.high_mem);
-                let label = if wide {
-                    format!("{accel} · {}", short_model_badge(&ms.model_id))
+                let badge = design::short_model_badge(&ms.model_id);
+                let (label, has_m) = if wide && !badge.is_empty() {
+                    (format!("{accel} · {badge}"), true)
                 } else {
-                    format!("Colab · {accel}")
+                    (format!("Colab · {accel}"), false)
                 };
-                (label, p.green, false, false)
+                (label, p.green, false, false, has_m)
             }
         } else {
-            ("Colab · Stopped".to_owned(), p.amber, true, false)
+            ("Colab · Stopped".to_owned(), p.amber, true, false, false)
         }
     } else if let Some(ls) = state.live_local {
-        let label = if wide {
-            format!("Local · {}", short_model_badge(&ls.model_id))
+        let badge = design::short_model_badge(&ls.model_id);
+        let (label, has_m) = if wide && !badge.is_empty() {
+            (format!("Local · {badge}"), true)
         } else {
-            "Local · Live".to_owned()
+            ("Local · Live".to_owned(), false)
         };
-        (label, p.green, false, false)
+        (label, p.green, false, false, has_m)
     } else if model.personas.iter().any(|pr| pr.state.is_live()) {
-        ("Local · Live".to_owned(), p.green, false, false)
+        let (label, has_m) = if wide {
+            if let Some(cfg) = configured_model.as_deref() {
+                let head = cfg.split(" (+").next().unwrap_or(cfg).trim();
+                let badge = design::short_model_badge(head);
+                if !badge.is_empty() {
+                    (format!("Local · {badge}"), true)
+                } else {
+                    ("Local · Live".to_owned(), false)
+                }
+            } else {
+                ("Local · Live".to_owned(), false)
+            }
+        } else {
+            ("Local · Live".to_owned(), false)
+        };
+        (label, p.green, false, false, has_m)
     } else {
-        ("Local · Stopped".to_owned(), p.amber, true, false)
+        ("Local · Stopped".to_owned(), p.amber, true, false, false)
     };
 
     let galley = egui::WidgetText::from(
@@ -6592,7 +6938,7 @@ fn paint_route_pill(
         };
         resp = resp.on_hover_text(tip);
     }
-    resp.clicked()
+    (resp.clicked(), showed_model)
 }
 
 struct TransportSeg<'a> {

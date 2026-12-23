@@ -542,6 +542,14 @@ pub(super) fn relay_badge_spec(relay: &FlowRelay, p: theme::Palette) -> (String,
             }
         }
         FlowRelayKind::Command => ("CMD".to_owned(), p.green),
+        FlowRelayKind::Workcell => {
+            let lbl = match lower.as_str() {
+                "consult" | "consultation" => "CONSULT".to_owned(),
+                "" => "WORKCELL".to_owned(),
+                _ => badge.to_ascii_uppercase(),
+            };
+            (lbl, if relay.problem { p.coral } else { p.teal })
+        }
     }
 }
 
@@ -712,6 +720,7 @@ fn target_compact_spec(view: &View, target: &RelayTarget, p: theme::Palette) -> 
         }
         RelayTarget::Team(_) => ("Room notice".to_owned(), p.blue),
         RelayTarget::User | RelayTarget::Operator(_) => ("You".to_owned(), p.accent),
+        RelayTarget::Workcell(label) => (clip(label, 16), p.teal),
         RelayTarget::Runtime => ("Runtime".to_owned(), p.muted),
     }
 }

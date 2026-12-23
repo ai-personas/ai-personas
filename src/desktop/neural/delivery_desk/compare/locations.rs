@@ -24,7 +24,7 @@ pub(super) fn show(app: &App, ui: &mut Ui, r: &Comparison, found: &Locations) ->
     }
     ui.add_space(6.);
     eyebrow(ui, "MEMBER LOOKUP");
-    ui.heading("Where these bytes occur");
+    ui.label(design::semibold("Where these bytes occur", 16.0_f32).color(p.text));
     let a = source(r, found.source.side);
     let b = source(r, found.searched);
     ui.weak(format!(

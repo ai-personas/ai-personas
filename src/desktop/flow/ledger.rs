@@ -20,8 +20,10 @@ use super::{
     FlowLedger, FlowRelay, FlowRelayKind, HottestHandoff, NextTurnReaction, PairFlowEdge,
     PersonaFlowSummary, RelayTarget, TurnResponseSummary,
 };
+use crate::desktop::design::short_model_badge;
 use crate::desktop::fmt::{fnv1a_64, fnv1a_64_mix, format_bytes_iec, truncate_chars};
 use crate::desktop::sqlite_ro::{open_readonly_db, ReadTxGuard};
+use ai_personas::protocol::acp::workcell_surface_label;
 use eframe::egui;
 use rusqlite::{params, Connection, InterruptHandle, OptionalExtension};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -63,7 +65,8 @@ const DIRECT_AND_REVIEW_EVENT_SQL_LIST: &str = "'message','reply','user_message'
     'asset_feedback','human_request','human_request_packet','human_request_progress',\
     'requirements_amended','explicit_resume','delivery','delivery_check','package_review',\
     'user_acceptance','requester_review','tool_result',\
-    'delegated_task_claimed','delegated_task_progress','delegated_task_completed','delegated_consultation'";
+    'delegated_task_claimed','delegated_task_progress','delegated_task_completed',\
+    'delegated_task_cancelled','delegated_consultation'";
 
 // ---------------------------------------------------------------------------
 // Public FlowWorker API
@@ -577,6 +580,53 @@ fn summarize_paths(paths: &[String]) -> String {
     }
 }
 
+fn is_workcell_actor(actor: &str) -> bool {
+    let t = actor.trim();
+    t.eq_ignore_ascii_case("workcell") || t.starts_with("workcell:")
+}
+
+fn is_workcell_problem_status(status: Option<&str>) -> bool {
+    let Some(raw) = status.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "failed" | "error" | "uncertain" | "cancelled" | "canceled" | "timed_out" | "timeout"
+    ) || is_problem_verdict(raw)
+}
+
+fn format_workcell_origin(
+    surface: Option<&str>,
+    effective_model_name: Option<&str>,
+    effective_model: Option<&str>,
+) -> String {
+    let surface_label = surface
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| workcell_surface_label(s, true))
+        .unwrap_or_else(|| "Workcell".to_owned());
+
+    let model_raw = effective_model_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| effective_model.map(str::trim).filter(|s| !s.is_empty()));
+
+    if let Some(raw_model) = model_raw {
+        let badge = short_model_badge(raw_model);
+        let badge_trimmed = badge.trim();
+        if !badge_trimmed.is_empty()
+            && !badge_trimmed.eq_ignore_ascii_case("model")
+            && !surface_label
+                .to_ascii_lowercase()
+                .contains(&badge_trimmed.to_ascii_lowercase())
+        {
+            return format!("{surface_label} \u{00b7} {badge_trimmed}");
+        }
+    }
+    surface_label
+}
+
 fn classify_target(target: &str, from_actor: &str, work_id: &str) -> RelayTarget {
     let t = target.trim();
     if t.is_empty() || t == "*" {
@@ -587,6 +637,15 @@ fn classify_target(target: &str, from_actor: &str, work_id: &str) -> RelayTarget
         RelayTarget::Operator(op.trim().to_owned())
     } else if t == "runtime" {
         RelayTarget::Runtime
+    } else if let Some(wc) = t.strip_prefix("workcell:") {
+        let clean = wc.trim();
+        RelayTarget::Workcell(if clean.is_empty() {
+            "Workcell".to_owned()
+        } else {
+            clean.to_owned()
+        })
+    } else if t.eq_ignore_ascii_case("workcell") {
+        RelayTarget::Workcell("Workcell".to_owned())
     } else if t == from_actor {
         RelayTarget::SelfLoop { turn: 0, streak: 1 }
     } else {
@@ -601,6 +660,14 @@ fn relay_target_to_hottest_to(target: &RelayTarget, from_actor: &str) -> String 
         RelayTarget::Operator(o) => o.clone(),
         RelayTarget::Team(_) => "*".to_owned(),
         RelayTarget::Runtime => "runtime".to_owned(),
+        RelayTarget::Workcell(w) => {
+            let trimmed = w.trim();
+            if trimmed.is_empty() {
+                "workcell".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
         RelayTarget::SelfLoop { .. } => from_actor.to_owned(),
     }
 }
@@ -612,6 +679,7 @@ fn is_persona_actor(actor: &str, from_is_operator: bool) -> bool {
         && actor != "runtime"
         && !actor.eq_ignore_ascii_case("user")
         && !actor.starts_with("operator:")
+        && !is_workcell_actor(actor)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1583,13 +1651,13 @@ impl<'de> Deserialize<'de> for AttachmentItemLite {
                 let mut path = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
-                        "reference" | "asset" | "object" => {
+                        "reference" | "content_reference" | "asset" | "object" => {
                             let val: BoundedPreview<180> = map.next_value()?;
                             if !val.0.is_empty() && reference.is_none() {
                                 reference = Some(val.0);
                             }
                         }
-                        "path" | "name" => {
+                        "path" | "file" | "name" => {
                             let val: BoundedPreview<200> = map.next_value()?;
                             if !val.0.is_empty() && path.is_none() {
                                 path = Some(val.0);
@@ -1609,6 +1677,37 @@ impl<'de> Deserialize<'de> for AttachmentItemLite {
                 })
             }
             fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(AttachmentItemLite {
+                    reference: None,
+                    path: None,
+                })
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(AttachmentItemLite {
+                    reference: None,
+                    path: None,
+                })
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(AttachmentItemLite {
+                    reference: None,
+                    path: None,
+                })
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(AttachmentItemLite {
+                    reference: None,
+                    path: None,
+                })
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(AttachmentItemLite {
+                    reference: None,
+                    path: None,
+                })
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(AttachmentItemLite {
                     reference: None,
                     path: None,
@@ -1662,13 +1761,29 @@ struct EventBodyLite {
     #[serde(default)]
     references: Vec<String>,
     #[serde(default)]
-    artifacts: Vec<String>,
+    artifacts: Option<Vec<AttachmentItemLite>>,
     #[serde(default)]
     deliveries: Vec<String>,
     #[serde(default)]
     evidence: Vec<String>,
     #[serde(default)]
     attachments: Vec<AttachmentItemLite>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    surface: Option<String>,
+    #[serde(default)]
+    effective_model: Option<String>,
+    #[serde(default)]
+    effective_model_name: Option<String>,
+    #[serde(default)]
+    status: FlexText,
+    #[serde(default)]
+    milestone: Option<String>,
+    #[serde(default)]
+    question: Option<String>,
+    #[serde(default)]
+    options: Option<Vec<BoundedPreview<160>>>,
     #[serde(default)]
     asset: Option<String>,
     #[serde(default)]
@@ -1774,8 +1889,12 @@ impl EventBodyLite {
                 push_ref(d);
             }
         }
-        for r in &self.artifacts {
-            push_ref(r);
+        if let Some(arts) = &self.artifacts {
+            for att in arts {
+                if let Some(r) = &att.reference {
+                    push_ref(r);
+                }
+            }
         }
         for r in &self.deliveries {
             push_ref(r);
@@ -1797,6 +1916,8 @@ impl EventBodyLite {
             self.finding.as_deref(),
             self.action.as_deref(),
             self.purpose.as_deref(),
+            self.question.as_deref(),
+            self.milestone.as_deref(),
         ] {
             if let Some(text) = non_empty_trimmed(candidate) {
                 return text;
@@ -1942,6 +2063,13 @@ struct RawCommandRun {
     files_supplied: Vec<RawSuppliedFile>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkcellTaskMeta {
+    surface: Option<String>,
+    effective_model: Option<String>,
+    effective_model_name: Option<String>,
+}
+
 #[derive(Clone)]
 struct RawEvent {
     seq: i64,
@@ -1988,6 +2116,14 @@ struct RawEvent {
     acceptance_rejected: Option<bool>,
     review_delivery: Option<String>,
     review_accepted: Option<bool>,
+    workcell_task_id: Option<String>,
+    workcell_surface: Option<String>,
+    workcell_effective_model: Option<String>,
+    workcell_effective_model_name: Option<String>,
+    workcell_status: Option<String>,
+    workcell_milestone: Option<String>,
+    workcell_summary: Option<String>,
+    workcell_question: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2030,6 +2166,7 @@ struct FlowEngine {
     delivery_versions: BTreeMap<i64, DeliveryMeta>,
     reviews_by_handle: HashMap<String, PackageReviewMeta>,
     review_versions: BTreeMap<i64, PackageReviewMeta>,
+    workcell_tasks: HashMap<String, WorkcellTaskMeta>,
 
     portable_excerpt_cache: HashMap<String, (String, bool)>,
     portable_excerpt_order: VecDeque<String>,
@@ -2083,6 +2220,7 @@ impl FlowEngine {
             delivery_versions: BTreeMap::new(),
             reviews_by_handle: HashMap::new(),
             review_versions: BTreeMap::new(),
+            workcell_tasks: HashMap::new(),
             portable_excerpt_cache: HashMap::new(),
             portable_excerpt_order: VecDeque::new(),
             installation_name_cache: HashMap::new(),
@@ -2228,6 +2366,9 @@ impl FlowEngine {
             {
                 any_changed = true;
             }
+            if self.refresh_workcell_tasks(conn)? {
+                any_changed = true;
+            }
             if self.refresh_live_outbox(conn)? {
                 any_changed = true;
             }
@@ -2324,6 +2465,7 @@ impl FlowEngine {
         self.load_turns_initial(conn, INITIAL_TURNS_LIMIT)?;
         self.load_head_persona_turns(conn)?;
         self.load_commands_initial(conn, INITIAL_COMMANDS_LIMIT)?;
+        self.refresh_workcell_tasks(conn)?;
         self.load_events_initial(conn, INITIAL_EVENTS_LIMIT)?;
         self.refresh_live_outbox(conn)?;
         Ok(())
@@ -3774,6 +3916,40 @@ impl FlowEngine {
                 attachment_paths.push(normalize_path(p));
             }
         }
+        if let Some(arts) = &body.artifacts {
+            for att in arts {
+                if let Some(p) = &att.path {
+                    let norm = normalize_path(p);
+                    if !norm.is_empty() && !attachment_paths.contains(&norm) {
+                        attachment_paths.push(norm);
+                    }
+                }
+            }
+        }
+
+        let workcell_task_id = non_empty_trimmed(body.task_id.as_deref())
+            .or_else(|| {
+                raw_actor
+                    .strip_prefix("workcell:")
+                    .and_then(|s| non_empty_trimmed(Some(s)))
+            })
+            .or_else(|| {
+                raw_target
+                    .strip_prefix("workcell:")
+                    .and_then(|s| non_empty_trimmed(Some(s)))
+            });
+        if matches!(
+            kind.as_str(),
+            "delegated_task_claimed"
+                | "delegated_task_progress"
+                | "delegated_task_completed"
+                | "delegated_task_cancelled"
+                | "delegated_consultation"
+        ) {
+            if let Some(tid) = workcell_task_id.as_deref() {
+                self.lookup_workcell_task(conn, tid);
+            }
+        }
 
         let (delivery_title, delivery_scope, delivery_supported_use, delivery_artifacts) =
             match &body.record {
@@ -3867,9 +4043,67 @@ impl FlowEngine {
             acceptance_rejected,
             review_delivery,
             review_accepted,
+            workcell_task_id,
+            workcell_surface: non_empty_trimmed(body.surface.as_deref()),
+            workcell_effective_model: non_empty_trimmed(body.effective_model.as_deref()),
+            workcell_effective_model_name: non_empty_trimmed(body.effective_model_name.as_deref()),
+            workcell_status: body.status.0,
+            workcell_milestone: non_empty_trimmed(body.milestone.as_deref())
+                .map(|m| truncate_chars(&m, WORKING_NOTE_PREVIEW_MAX_CHARS)),
+            workcell_summary: non_empty_trimmed(body.summary.as_deref())
+                .map(|s| truncate_chars(&s, WORKING_NOTE_PREVIEW_MAX_CHARS)),
+            workcell_question: non_empty_trimmed(body.question.as_deref())
+                .map(|q| truncate_chars(&q, WORKING_NOTE_PREVIEW_MAX_CHARS)),
         };
         self.events_by_seq.insert(seq, raw_ev);
         true
+    }
+
+    fn refresh_workcell_tasks(&mut self, conn: &Connection) -> rusqlite::Result<bool> {
+        let (has_table, has_model_cols) = delegated_tasks_schema(conn);
+        if !has_table {
+            return Ok(false);
+        }
+        let sql = if has_model_cols {
+            "SELECT task_id, surface, effective_model, effective_model_name
+             FROM delegated_tasks
+             ORDER BY updated DESC
+             LIMIT 400"
+        } else {
+            "SELECT task_id, surface, NULL, NULL
+             FROM delegated_tasks
+             ORDER BY updated DESC
+             LIMIT 400"
+        };
+        let mut stmt = conn.prepare_cached(sql)?;
+        let mut rows = stmt.query([])?;
+        let mut changed = false;
+        while let Some(row) = rows.next()? {
+            let task_id: String = row.get(0)?;
+            let surface: Option<String> = row.get(1)?;
+            let eff_model: Option<String> = row.get(2)?;
+            let eff_model_name: Option<String> = row.get(3)?;
+            let meta = WorkcellTaskMeta {
+                surface: non_empty_trimmed(surface.as_deref()),
+                effective_model: non_empty_trimmed(eff_model.as_deref()),
+                effective_model_name: non_empty_trimmed(eff_model_name.as_deref()),
+            };
+            if self.workcell_tasks.get(&task_id) != Some(&meta) {
+                self.workcell_tasks.insert(task_id, meta);
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    fn lookup_workcell_task(&mut self, conn: &Connection, task_id: &str) {
+        let tid = task_id.trim();
+        if tid.is_empty() || self.workcell_tasks.contains_key(tid) {
+            return;
+        }
+        if let Some(meta) = query_workcell_task_meta(conn, tid) {
+            self.workcell_tasks.insert(tid.to_owned(), meta);
+        }
     }
 
     fn lookup_installation_name(&mut self, conn: &Connection, handle: &str) -> String {
@@ -4770,7 +5004,7 @@ impl FlowEngine {
                             FlowRelayKind::Agreement => {
                                 edge.agreements = edge.agreements.saturating_add(1);
                             }
-                            FlowRelayKind::Command => {}
+                            FlowRelayKind::Command | FlowRelayKind::Workcell => {}
                         }
                         if item.relay.problem {
                             edge.problem_count = edge.problem_count.saturating_add(1);
@@ -5168,13 +5402,55 @@ impl FlowEngine {
         ev: &RawEvent,
         cmd_arcs_by_handle: &HashMap<String, Arc<CommandRunSummary>>,
     ) -> Option<FlowRelay> {
-        let from_is_operator = ev.invocation_id.is_none() && ev.raw_actor != "runtime";
+        let from_is_workcell = is_workcell_actor(&ev.raw_actor);
+        let from_is_operator = if from_is_workcell || ev.raw_actor == "runtime" {
+            false
+        } else if ev.kind == "delegated_task_cancelled" {
+            ev.raw_actor.eq_ignore_ascii_case("user") || ev.raw_actor.starts_with("operator:")
+        } else {
+            ev.invocation_id.is_none()
+        };
+
+        let wc_task_id = ev
+            .workcell_task_id
+            .as_deref()
+            .or_else(|| {
+                ev.raw_actor
+                    .strip_prefix("workcell:")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                ev.raw_target
+                    .strip_prefix("workcell:")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let wc_meta = wc_task_id.and_then(|tid| self.workcell_tasks.get(tid));
+        let wc_surface = ev
+            .workcell_surface
+            .as_deref()
+            .or_else(|| wc_meta.and_then(|m| m.surface.as_deref()));
+        let wc_eff_model_name = ev
+            .workcell_effective_model_name
+            .as_deref()
+            .or_else(|| wc_meta.and_then(|m| m.effective_model_name.as_deref()));
+        let wc_eff_model = ev
+            .workcell_effective_model
+            .as_deref()
+            .or_else(|| wc_meta.and_then(|m| m.effective_model.as_deref()));
+
         let from_actor = if from_is_operator {
             ev.raw_actor
                 .strip_prefix("operator:")
                 .unwrap_or(&ev.raw_actor)
                 .trim()
                 .to_owned()
+        } else if from_is_workcell {
+            match wc_surface.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(surf) => format!("workcell:{surf}"),
+                None => ev.raw_actor.clone(),
+            }
         } else {
             ev.raw_actor.clone()
         };
@@ -5670,6 +5946,206 @@ impl FlowEngine {
                     full_body = Some(ev.primary_text.clone());
                 }
             }
+            "delegated_task_claimed" => {
+                kind = FlowRelayKind::Workcell;
+                let origin = format_workcell_origin(wc_surface, wc_eff_model_name, wc_eff_model);
+                let status = ev
+                    .workcell_status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                problem = is_workcell_problem_status(status);
+                kind_badge = "Claimed".to_owned();
+                if verdict.is_none() {
+                    verdict = status
+                        .map(str::to_owned)
+                        .or_else(|| Some("claimed".to_owned()));
+                }
+                let status_note = status.filter(|s| {
+                    !s.eq_ignore_ascii_case("running") && !s.eq_ignore_ascii_case("claimed")
+                });
+                headline = match status_note {
+                    Some(st) => collapse_single_line(
+                        &format!("{origin} claimed task ({st})"),
+                        HEADLINE_MAX_CHARS,
+                    ),
+                    None => collapse_single_line(
+                        &format!("{origin} claimed delegated task"),
+                        HEADLINE_MAX_CHARS,
+                    ),
+                };
+                let mut parts = vec![origin];
+                if let Some(st) = status {
+                    parts.push(format!("status: {st}"));
+                }
+                if let Some(tid) = wc_task_id {
+                    parts.push(tid.to_owned());
+                }
+                body_preview =
+                    collapse_single_line(&parts.join(" \u{00b7} "), BODY_PREVIEW_MAX_CHARS);
+            }
+            "delegated_task_progress" => {
+                kind = FlowRelayKind::Workcell;
+                let origin = format_workcell_origin(wc_surface, wc_eff_model_name, wc_eff_model);
+                let status = ev
+                    .workcell_status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                problem = is_workcell_problem_status(status);
+                kind_badge = "Progress".to_owned();
+                if verdict.is_none() {
+                    verdict = status.map(str::to_owned);
+                }
+                let milestone = ev
+                    .workcell_milestone
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ev.primary_text.trim());
+                headline = if !milestone.is_empty() {
+                    collapse_single_line(&format!("{origin}: {milestone}"), HEADLINE_MAX_CHARS)
+                } else {
+                    collapse_single_line(&format!("{origin} progress update"), HEADLINE_MAX_CHARS)
+                };
+                body_preview = if !milestone.is_empty() {
+                    collapse_single_line(milestone, BODY_PREVIEW_MAX_CHARS)
+                } else {
+                    collapse_single_line(&origin, BODY_PREVIEW_MAX_CHARS)
+                };
+                if milestone.chars().count() > BODY_PREVIEW_MAX_CHARS {
+                    full_body = Some(milestone.to_owned());
+                }
+            }
+            "delegated_task_completed" => {
+                kind = FlowRelayKind::Workcell;
+                let origin = format_workcell_origin(wc_surface, wc_eff_model_name, wc_eff_model);
+                let status = ev
+                    .workcell_status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let status_lower = status.map(str::to_ascii_lowercase);
+                let is_failed = is_workcell_problem_status(status);
+                problem = is_failed;
+                kind_badge = match status_lower.as_deref() {
+                    Some("uncertain") => "Uncertain",
+                    Some("cancelled" | "canceled") => "Cancelled",
+                    _ if is_failed => "Failed",
+                    _ => "Completed",
+                }
+                .to_owned();
+                verdict = status
+                    .map(str::to_owned)
+                    .or_else(|| Some("completed".to_owned()));
+                let summary = ev
+                    .workcell_summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ev.primary_text.trim());
+                let verb = if is_failed {
+                    status.unwrap_or("failed")
+                } else {
+                    "completed"
+                };
+                headline = if !summary.is_empty() {
+                    collapse_single_line(
+                        &format!("{origin} ({verb}): {summary}"),
+                        HEADLINE_MAX_CHARS,
+                    )
+                } else if !file_paths.is_empty() {
+                    collapse_single_line(
+                        &format!("{origin} {verb} \u{00b7} {}", summarize_paths(&file_paths)),
+                        HEADLINE_MAX_CHARS,
+                    )
+                } else {
+                    collapse_single_line(&format!("{origin} {verb}"), HEADLINE_MAX_CHARS)
+                };
+                body_preview = if !summary.is_empty() {
+                    collapse_single_line(summary, BODY_PREVIEW_MAX_CHARS)
+                } else if !file_paths.is_empty() {
+                    collapse_single_line(
+                        &format!("{origin} \u{00b7} artifacts: {}", summarize_paths(&file_paths)),
+                        BODY_PREVIEW_MAX_CHARS,
+                    )
+                } else {
+                    collapse_single_line(&origin, BODY_PREVIEW_MAX_CHARS)
+                };
+                if summary.chars().count() > BODY_PREVIEW_MAX_CHARS {
+                    full_body = Some(summary.to_owned());
+                }
+            }
+            "delegated_task_cancelled" => {
+                kind = FlowRelayKind::Workcell;
+                let origin = format_workcell_origin(wc_surface, wc_eff_model_name, wc_eff_model);
+                if let Some(surf) = wc_surface.map(str::trim).filter(|s| !s.is_empty()) {
+                    to = RelayTarget::Workcell(workcell_surface_label(surf, false));
+                } else if !matches!(to, RelayTarget::Workcell(_)) {
+                    to = RelayTarget::Workcell(wc_task_id.unwrap_or("Workcell").to_owned());
+                }
+                kind_badge = "Cancelled".to_owned();
+                problem = true;
+                verdict = ev
+                    .workcell_status
+                    .clone()
+                    .or_else(|| Some("cancelled".to_owned()));
+                let reason = ev
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ev.primary_text.trim());
+                headline = if !reason.is_empty() {
+                    collapse_single_line(
+                        &format!("Cancelled {origin}: {reason}"),
+                        HEADLINE_MAX_CHARS,
+                    )
+                } else {
+                    collapse_single_line(&format!("Cancelled {origin}"), HEADLINE_MAX_CHARS)
+                };
+                body_preview = if !reason.is_empty() {
+                    collapse_single_line(reason, BODY_PREVIEW_MAX_CHARS)
+                } else {
+                    collapse_single_line(&origin, BODY_PREVIEW_MAX_CHARS)
+                };
+                if reason.chars().count() > BODY_PREVIEW_MAX_CHARS {
+                    full_body = Some(reason.to_owned());
+                }
+            }
+            "delegated_consultation" => {
+                kind = FlowRelayKind::Workcell;
+                let origin = format_workcell_origin(wc_surface, wc_eff_model_name, wc_eff_model);
+                kind_badge = "Consult".to_owned();
+                if verdict.is_none() {
+                    verdict = ev
+                        .workcell_status
+                        .clone()
+                        .or_else(|| Some("consultation".to_owned()));
+                }
+                let question = ev
+                    .workcell_question
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ev.primary_text.trim());
+                headline = if !question.is_empty() {
+                    collapse_single_line(&format!("{origin} asks: {question}"), HEADLINE_MAX_CHARS)
+                } else {
+                    collapse_single_line(
+                        &format!("{origin} requested consultation"),
+                        HEADLINE_MAX_CHARS,
+                    )
+                };
+                body_preview = if !question.is_empty() {
+                    collapse_single_line(question, BODY_PREVIEW_MAX_CHARS)
+                } else {
+                    collapse_single_line(&origin, BODY_PREVIEW_MAX_CHARS)
+                };
+                if question.chars().count() > BODY_PREVIEW_MAX_CHARS {
+                    full_body = Some(question.to_owned());
+                }
+            }
             _ => return None,
         }
 
@@ -5753,6 +6229,62 @@ impl FlowEngine {
             }
         }
     }
+}
+
+fn delegated_tasks_schema(conn: &Connection) -> (bool, bool) {
+    let mut has_table = false;
+    let mut has_eff = false;
+    let mut has_eff_name = false;
+    if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(delegated_tasks)") {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(row)) = rows.next() {
+                has_table = true;
+                if let Ok(name) = row.get::<_, String>(1) {
+                    if name == "effective_model" {
+                        has_eff = true;
+                    } else if name == "effective_model_name" {
+                        has_eff_name = true;
+                    }
+                }
+            }
+        }
+    }
+    (has_table, has_eff && has_eff_name)
+}
+
+fn query_workcell_task_meta(conn: &Connection, task_id: &str) -> Option<WorkcellTaskMeta> {
+    let tid = task_id.trim();
+    if tid.is_empty() {
+        return None;
+    }
+    let (has_table, has_model_cols) = delegated_tasks_schema(conn);
+    if !has_table {
+        return None;
+    }
+    let sql = if has_model_cols {
+        "SELECT surface, effective_model, effective_model_name
+         FROM delegated_tasks
+         WHERE task_id = ?1"
+    } else {
+        "SELECT surface, NULL, NULL
+         FROM delegated_tasks
+         WHERE task_id = ?1"
+    };
+    conn.prepare_cached(sql)
+        .ok()?
+        .query_row(params![tid], |r| {
+            let surface: Option<String> = r.get(0)?;
+            let eff_model: Option<String> = r.get(1)?;
+            let eff_model_name: Option<String> = r.get(2)?;
+            Ok(WorkcellTaskMeta {
+                surface: non_empty_trimmed(surface.as_deref()),
+                effective_model: non_empty_trimmed(eff_model.as_deref()),
+                effective_model_name: non_empty_trimmed(eff_model_name.as_deref()),
+            })
+        })
+        .optional()
+        .ok()
+        .flatten()
 }
 
 fn command_body_preview(cmd: &CommandRunSummary) -> String {
@@ -6093,6 +6625,63 @@ fn fetch_peer_exchange_detail(
     let mut full_text = parsed.primary_text();
     let mut references = parsed.collect_references();
     let reply_to = non_empty_trimmed(parsed.reply_to.as_deref());
+
+    if parsed.task_id.is_some()
+        || parsed.surface.is_some()
+        || parsed.milestone.is_some()
+        || parsed.question.is_some()
+    {
+        let task_meta = parsed
+            .task_id
+            .as_deref()
+            .and_then(|tid| query_workcell_task_meta(conn, tid));
+        let surface = parsed
+            .surface
+            .as_deref()
+            .or_else(|| task_meta.as_ref().and_then(|m| m.surface.as_deref()));
+        let eff_model_name = parsed
+            .effective_model_name
+            .as_deref()
+            .or_else(|| task_meta.as_ref().and_then(|m| m.effective_model_name.as_deref()));
+        let eff_model = parsed
+            .effective_model
+            .as_deref()
+            .or_else(|| task_meta.as_ref().and_then(|m| m.effective_model.as_deref()));
+        let origin = format_workcell_origin(surface, eff_model_name, eff_model);
+        let status = parsed
+            .status
+            .0
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let header = match status {
+            Some(st) => format!("{origin} ({st})"),
+            None => origin,
+        };
+        let mut sections = Vec::new();
+        if !full_text.trim().is_empty() && full_text.trim() != header.as_str() {
+            sections.push(header);
+            sections.push(full_text);
+        } else {
+            sections.push(header);
+        }
+        if let Some(opts) = parsed.options.as_deref() {
+            let clean_opts: Vec<&str> = opts
+                .iter()
+                .map(|o| o.0.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !clean_opts.is_empty() {
+                let mut block = String::from("Options:");
+                for opt in clean_opts {
+                    block.push_str("\n- ");
+                    block.push_str(opt);
+                }
+                sections.push(block);
+            }
+        }
+        full_text = sections.join("\n\n");
+    }
 
     // If this event is a package_review notice whose full finding lives in versions(kind='package_review'),
     // pull the complete finding cleanly so clicking a review expands the full finding!

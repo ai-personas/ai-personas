@@ -4,7 +4,7 @@
 //! beacon, and virtualized instrument-tape event rows with `HH:MM:SS` timestamps.
 use super::{
     clock,
-    model::{clip, Entry, EntryKind, Node, PersonaNow, StageModel, Timeline},
+    model::{clip, Entry, EntryKind, Node, PersonaNow, StageModel, Timeline, WorkcellSummary},
     stream, Actions, Focus, View,
 };
 use crate::desktop::{
@@ -1417,6 +1417,201 @@ fn inline_toggle_btn(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+fn humanize_surface_token(surface: &str) -> Option<&'static str> {
+    match surface.trim().to_ascii_lowercase().as_str() {
+        "antigravity" => Some("Antigravity"),
+        "codex" => Some("Codex"),
+        "claude" | "claude_subscription" => Some("Claude"),
+        "opencode" => Some("OpenCode"),
+        "gemini_cli" => Some("Gemini CLI"),
+        "gemini_web_tasks" => Some("Gemini Tasks"),
+        "gemini_web_chat" => Some("Gemini Chat"),
+        "browser_envelope" => Some("Browser"),
+        _ => None,
+    }
+}
+
+fn extract_json_str_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = text.find(&needle)?;
+    let rest = text[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then_some(val)
+}
+
+fn extract_workcell_task_id<'a>(e: &'a Entry) -> Option<&'a str> {
+    if let Some(tid) = e.actor.strip_prefix("workcell:").map(str::trim) {
+        if !tid.is_empty() {
+            return Some(tid);
+        }
+    }
+    for src in [e.summary.as_str(), e.full_text.as_str()] {
+        if let Some(tid) = extract_json_str_field(src, "task_id") {
+            return Some(tid);
+        }
+        if let Some(pos) = src.find("wc_") {
+            let tail = &src[pos..];
+            let len = tail
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            if len >= 5 {
+                return Some(&tail[..len]);
+            }
+        }
+    }
+    None
+}
+
+struct DelegatedEventMeta {
+    surface: Option<String>,
+    badge_text: String,
+    full_model_tip: Option<String>,
+}
+
+fn resolve_delegated_event_meta(model: &StageModel, e: &Entry) -> Option<DelegatedEventMeta> {
+    if !e.kind.starts_with("delegated_") {
+        return None;
+    }
+    if let Some(tid) = extract_workcell_task_id(e) {
+        let wc: Option<&WorkcellSummary> = (!e.work.is_empty())
+            .then(|| {
+                model.work(&e.work).and_then(|w| {
+                    w.delegated_tasks
+                        .iter()
+                        .find(|t| t.task_id == tid)
+                })
+            })
+            .flatten()
+            .or_else(|| {
+                model
+                    .active_workcells
+                    .iter()
+                    .find(|t| t.task_id == tid)
+            })
+            .or_else(|| {
+                model.persona(&e.target).and_then(|pr| {
+                    pr.active_workcell
+                        .as_ref()
+                        .filter(|t| t.task_id == tid)
+                        .or_else(|| {
+                            pr.recent_workcell
+                                .as_ref()
+                                .filter(|t| t.task_id == tid)
+                        })
+                })
+            });
+        if let Some(wc) = wc {
+            let surface_trim = wc.surface_label.trim();
+            let raw_surf = wc.surface.trim();
+            let surface = if !surface_trim.is_empty() {
+                Some(surface_trim.to_owned())
+            } else if !raw_surf.is_empty() {
+                Some(
+                    humanize_surface_token(raw_surf)
+                        .unwrap_or(raw_surf)
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            let dm = wc.display_model().map(str::trim).filter(|s| !s.is_empty());
+            let short_m = dm.map(design::short_model_badge).filter(|s| !s.is_empty());
+            let badge_text = match (surface.as_deref(), short_m.as_deref()) {
+                (Some(s), Some(m)) => format!("{s} · {m}"),
+                (Some(s), None) => s.to_owned(),
+                (None, Some(m)) => m.to_owned(),
+                (None, None) => wc.badge_label(),
+            };
+            let mn = wc.model_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let mi = wc.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let full_model_tip = match (mn, mi) {
+                (Some(name), Some(id)) if !name.eq_ignore_ascii_case(id) => {
+                    Some(format!("{name} ({id})"))
+                }
+                (Some(name), _) => Some(name.to_owned()),
+                (None, Some(id)) => Some(id.to_owned()),
+                (None, None) => dm.map(str::to_owned),
+            };
+            return Some(DelegatedEventMeta {
+                surface,
+                badge_text,
+                full_model_tip,
+            });
+        }
+    }
+
+    let mut surface: Option<String> = None;
+    let mut model_name: Option<String> = None;
+    let mut model_id: Option<String> = None;
+    for src in [e.full_text.as_str(), e.summary.as_str()] {
+        if surface.is_none() {
+            if let Some(raw_s) = extract_json_str_field(src, "surface") {
+                surface = Some(humanize_surface_token(raw_s).unwrap_or(raw_s).to_owned());
+            }
+        }
+        if model_name.is_none() {
+            if let Some(mn) = extract_json_str_field(src, "effective_model_name")
+                .or_else(|| extract_json_str_field(src, "model_name"))
+            {
+                model_name = Some(mn.to_owned());
+            }
+        }
+        if model_id.is_none() {
+            if let Some(mid) = extract_json_str_field(src, "effective_model")
+                .or_else(|| extract_json_str_field(src, "model_id"))
+                .or_else(|| extract_json_str_field(src, "model"))
+            {
+                model_id = Some(mid.to_owned());
+            }
+        }
+    }
+    if surface.is_none() {
+        let lower_sum = e.summary.to_ascii_lowercase();
+        let lower_full = e.full_text.to_ascii_lowercase();
+        for token in [
+            "antigravity",
+            "codex",
+            "claude",
+            "opencode",
+            "gemini_cli",
+            "gemini_web_tasks",
+            "gemini_web_chat",
+        ] {
+            if lower_sum.contains(token) || lower_full.contains(token) {
+                surface = humanize_surface_token(token).map(str::to_owned);
+                break;
+            }
+        }
+    }
+    let best_model = model_name.as_deref().or(model_id.as_deref());
+    let short_m = best_model
+        .map(design::short_model_badge)
+        .filter(|s| !s.is_empty());
+    let badge_text = match (surface.as_deref(), short_m.as_deref()) {
+        (Some(s), Some(m)) => format!("{s} · {m}"),
+        (Some(s), None) => s.to_owned(),
+        (None, Some(m)) => m.to_owned(),
+        (None, None) => return None,
+    };
+    let full_model_tip = match (model_name.as_deref(), model_id.as_deref()) {
+        (Some(name), Some(id)) if !name.eq_ignore_ascii_case(id) => {
+            Some(format!("{name} ({id})"))
+        }
+        (Some(name), _) => Some(name.to_owned()),
+        (None, Some(id)) => Some(id.to_owned()),
+        (None, None) => None,
+    };
+    Some(DelegatedEventMeta {
+        surface,
+        badge_text,
+        full_model_tip,
+    })
+}
+
 fn entry_hover_tip(
     view: &View,
     e: &Entry,
@@ -1457,6 +1652,14 @@ fn entry_hover_tip(
         tip.push_str(&format!("\nRecipients: {}", names.join(", ")));
     }
     tip.push_str(&format!("\n{body}"));
+    if let Some(dm) = resolve_delegated_event_meta(view.model, e) {
+        match (dm.surface.as_deref(), dm.full_model_tip.as_deref()) {
+            (Some(s), Some(m)) => tip.push_str(&format!("\nACP Workcell: {s} · {m}")),
+            (Some(s), None) => tip.push_str(&format!("\nACP Workcell: {s}")),
+            (None, Some(m)) => tip.push_str(&format!("\nACP Model: {m}")),
+            (None, None) => {}
+        }
+    }
     if is_local_cancellation_entry(e) {
         tip.push_str(&format!(
             "\nProtocol event: {} (aborted locally while paused)",
@@ -2286,11 +2489,25 @@ fn row(
                             }
 
                             // Colored 5.5px actor dot + semibold Actor (+ optional → Target).
-                            let raw_actor = actor_color(view, &e.actor, p);
+                            let delegated_meta = resolve_delegated_event_meta(model, e);
+                            let is_workcell_actor = e.actor.starts_with("workcell:");
+                            let raw_actor = if is_workcell_actor {
+                                TEAL
+                            } else {
+                                actor_color(view, &e.actor, p)
+                            };
                             let ink_actor = p.ink_on(raw_actor, base_bg);
                             paint_dot(ui, ink_actor, 5.5_f32);
+                            let actor_display = if is_workcell_actor {
+                                delegated_meta
+                                    .as_ref()
+                                    .and_then(|dm| dm.surface.as_deref())
+                                    .unwrap_or("Workcell")
+                            } else {
+                                model.label(&e.actor)
+                            };
                             ui.label(
-                                design::semibold(model.label(&e.actor), 12.0_f32).color(ink_actor),
+                                design::semibold(actor_display, 12.0_f32).color(ink_actor),
                             );
                             if !grouped_indices.is_empty() {
                                 let recipient_ids =
@@ -2315,6 +2532,9 @@ fn row(
                                     && e.target != "*")
                             {
                                 paint_target_label(ui, view, &e.target, base_bg, time_col, p);
+                            }
+                            if let Some(ref dm) = delegated_meta {
+                                mini_pill(ui, &dm.badge_text, TEAL, p, dark);
                             }
 
                             // Crisp Markdown-stripped truncated summary.
@@ -2534,6 +2754,8 @@ fn kind_tag(e: &Entry, p: theme::Palette) -> (&'static str, Color32) {
                 || e.full_text.to_ascii_lowercase().contains("cancel");
             return (if is_canceled { "CANCELED" } else { "PAUSED" }, CORAL);
         }
+        "delegated_consultation" => return ("CONSULT", TEAL),
+        k if k.starts_with("delegated_") => return ("WORKCELL", TEAL),
         "delivery_check" => {
             let tone = if e.summary.starts_with("Check failed") {
                 CORAL
@@ -2695,6 +2917,9 @@ fn paint_pinned_live_rows(
                                         .extend()
                                         .selectable(false),
                                     );
+                                    if let Some(wc) = person.active_workcell.as_ref() {
+                                        mini_pill(ui, &wc.badge_label(), TEAL, p, dark);
+                                    }
 
                                     ui.add(
                                         egui::Label::new(
@@ -2745,6 +2970,17 @@ fn paint_pinned_live_rows(
                         .filter(|s| !s.is_empty())
                     {
                         tip.push_str(&format!("\nTarget: {tgt}"));
+                    }
+                    if let Some(wc) = person.active_workcell.as_ref() {
+                        tip.push_str(&format!("\nWorkcell: {}", wc.badge_label()));
+                        if let Some(mid) = wc
+                            .model_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            tip.push_str(&format!(" ({mid})"));
+                        }
                     }
                     if let Some(ref b_txt) = bytes_txt {
                         tip.push_str(&format!("\nStreamed: {b_txt}"));

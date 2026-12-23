@@ -1263,25 +1263,50 @@ impl App {
                 egui::Vec2::splat(28.0_f32),
             );
             self.paint_persona_sigil(ui, sigil_rect, id, work_filter);
-            p.text(
+            let stage_person = self
+                .stage
+                .model
+                .persona_in_work(id, &self.work)
+                .or_else(|| self.stage.model.persona(id));
+            let label_max_w = (box_rect.width() - 48.0_f32).max(24.0_f32);
+            let label_ink = colors.ink_on(colors.text, node_fill);
+            let label_galley = egui::WidgetText::from(
+                design::semibold(label, 14.0_f32).color(label_ink),
+            )
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                label_max_w,
+                egui::FontSelection::Default,
+            );
+            p.with_clip_rect(
+                egui::Rect::from_min_max(
+                    box_rect.min + egui::vec2(42.0_f32, 8.0_f32),
+                    egui::pos2(box_rect.right() - 6.0_f32, box_rect.top() + 28.0_f32),
+                )
+                .intersect(p.clip_rect()),
+            )
+            .galley(
                 box_rect.min + egui::vec2(42.0_f32, 10.0_f32),
-                egui::Align2::LEFT_TOP,
-                label,
-                FontId::new(14.5_f32, theme::font_semibold()),
-                colors.ink_on(colors.text, node_fill),
+                label_galley,
+                label_ink,
             );
             let is_active_inf = self
                 .snapshot
                 .active
                 .iter()
                 .any(|a| a["actor"] == id && a["work"] == self.work);
+            let is_active_wc = stage_person.is_some_and(|sp| sp.active_workcell.is_some());
             let is_active_tool = !is_active_inf
+                && !is_active_wc
                 && self
                     .snapshot
                     .active_effects
                     .iter()
                     .any(|a| a["actor"] == id && a["work"] == self.work);
-            let (role_tag, role_col) = if is_active_inf {
+            let (role_tag, role_col) = if is_active_wc {
+                ("ACP WORKCELL", colors.ink_on(TEAL, node_fill))
+            } else if is_active_inf {
                 ("INFERENCE", colors.ink_on(TEAL, node_fill))
             } else if is_active_tool {
                 ("TOOL", colors.ink_on(colors.amber, node_fill))
@@ -1302,11 +1327,26 @@ impl App {
                 open_character = true;
             }
             lazy_hover_text(response, || {
-                format!(
+                let mut tip = format!(
                     "{}\n{}\nArrows show actual saved peer messages.",
                     label,
                     self.persona_state(id)
-                )
+                );
+                if let Some(sp) = stage_person {
+                    let m = sp
+                        .active_call_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| (!sp.model.trim().is_empty()).then_some(sp.model.trim()));
+                    if let Some(m) = m {
+                        tip.push_str(&format!("\nModel: {m}"));
+                    }
+                    if let Some(wc) = sp.active_workcell.as_ref().or(sp.recent_workcell.as_ref()) {
+                        tip.push_str(&format!("\nWorkcell: {}", wc.badge_label()));
+                    }
+                }
+                tip
             });
         }
         if let Some(id) = clicked_id {
@@ -1386,7 +1426,7 @@ impl App {
             if operator.is_some() {
                 ui.label(design::semibold(from.as_ref(), 15.5_f32).color(ink));
             } else {
-                ui.label(design::safe_display(from.as_ref(), 20.0_f32, ink));
+                ui.label(design::semibold(from.as_ref(), theme::SUBHEADING_TEXT).color(ink));
             }
             if !to.is_empty() {
                 ui.label(RichText::new("→").color(palette.muted_subtle()));
@@ -1485,7 +1525,12 @@ impl App {
             .inner_margin(if compact { COMPACT_ARTIFACT_PADDING } else { 10 })
             .corner_radius(4)
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let row_w = ui
+                    .available_width()
+                    .min(ui.clip_rect().width())
+                    .max(80.0_f32);
+                ui.set_width(row_w);
+                ui.set_max_width(row_w);
                 ui.horizontal(|ui| {
                     ui.set_height(line_height);
                     let font_size = if compact { 13.5_f32 } else { 14.5_f32 };
@@ -2686,7 +2731,7 @@ impl App {
                                 ui.label(design::caption("WORKSPACE FOLDER", vp_p.muted));
                                 ui.add_space(2.0_f32);
                                 ui.label(
-                                    design::display("This folder is empty", 24.0_f32)
+                                    design::semibold("This folder is empty", theme::HEADING_TEXT)
                                         .color(vp_p.text),
                                 );
                                 ui.add_space(4.0_f32);
@@ -2712,7 +2757,7 @@ impl App {
                                 ui.label(design::caption("WORKSPACE FILES", vp_p.muted));
                                 ui.add_space(2.0_f32);
                                 ui.label(
-                                    design::display("Select a workspace file", 24.0_f32)
+                                    design::semibold("Select a workspace file", theme::HEADING_TEXT)
                                         .color(vp_p.text),
                                 );
                                 ui.add_space(4.0_f32);
@@ -2877,7 +2922,10 @@ impl App {
                     }
                 });
                 ui.add_space(2.0_f32);
-                ui.label(design::display("Select an artifact", 26.0_f32).color(palette.text));
+                ui.label(
+                    design::semibold("Select an artifact", theme::HEADING_TEXT)
+                        .color(palette.text),
+                );
 
                 // Quiet borderless factual summary + inline Show all N toggle when >12 in scope.
                 ui.horizontal_wrapped(|ui| {
@@ -3002,7 +3050,11 @@ impl App {
                                 .corner_radius(7)
                                 .inner_margin(egui::Margin::symmetric(11, 9))
                                 .show(ui, |ui| {
-                                    ui.set_width((card_w - 22.0_f32).max(190.0_f32));
+                                    let inner_card_w = (card_w - 22.0_f32)
+                                        .min(ui.available_width())
+                                        .max(160.0_f32);
+                                    ui.set_width(inner_card_w);
+                                    ui.set_max_width(inner_card_w);
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 5.0_f32;
 

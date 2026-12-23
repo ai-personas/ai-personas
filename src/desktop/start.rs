@@ -509,7 +509,6 @@ pub struct App {
     colab: super::colab_ui::ColabPanel,
     fabric: super::fabric::StudioFabricState,
     enable_gemini_workcell: bool,
-    enable_acp_workcell: bool,
     personas: Vec<PersonaDraft>,
     initial_invitees: BTreeSet<String>,
     invitees_unassigned: bool,
@@ -579,10 +578,10 @@ fn field_with_hint(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &st
     let p = theme::palette(ui);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0_f32;
-        let title = ui.label(design::semibold(label, 13.0_f32).color(p.text));
+        let title = ui.label(design::semibold(label, theme::BODY_TEXT).color(p.text));
         ui.add(
             egui::TextEdit::singleline(value)
-                .font(egui::FontId::proportional(14.0_f32))
+                .font(egui::FontId::proportional(theme::BODY_TEXT))
                 .hint_text(hint)
                 .desired_width(f32::INFINITY),
         )
@@ -671,7 +670,7 @@ fn path_field(
         .is_some_and(|(active, _)| *active == target);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0_f32;
-        let title = ui.label(design::semibold(label, 13.0_f32).color(p.text));
+        let title = ui.label(design::semibold(label, theme::BODY_TEXT).color(p.text));
         let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
         ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let btn_label = if picking_this { "Choosing…" } else { button_label };
@@ -691,7 +690,7 @@ fn path_field(
                 .add_sized(
                     size,
                     egui::TextEdit::singleline(value)
-                        .font(egui::FontId::proportional(14.0_f32))
+                        .font(egui::FontId::proportional(theme::BODY_TEXT))
                         .hint_text(hint),
                 )
                 .labelled_by(title.id)
@@ -811,11 +810,15 @@ fn onboarding_card(
                         });
                     }
                 });
-                ui.label(design::safe_display(title, 22.0_f32, p.text));
+                ui.label(design::semibold(title, theme::HEADING_TEXT).color(p.text));
                 if !subtitle.is_empty() {
                     ui.add(
-                        egui::Label::new(RichText::new(subtitle).size(12.0_f32).color(p.muted))
-                            .wrap(),
+                        egui::Label::new(
+                            RichText::new(subtitle)
+                                .size(theme::SMALL_TEXT)
+                                .color(p.muted),
+                        )
+                        .wrap(),
                     );
                 }
             });
@@ -2070,7 +2073,6 @@ impl App {
                 f
             },
             enable_gemini_workcell: true,
-            enable_acp_workcell: true,
             personas: initial_personas,
             initial_invitees,
             invitees_unassigned: false,
@@ -2118,7 +2120,6 @@ impl App {
         self.local_llm_needs_probe = true;
         self.colab_needs_probe = true;
         self.enable_gemini_workcell = true;
-        self.enable_acp_workcell = true;
         self.fabric.refresh_async();
         self.opening_kind = OpeningKind::Task;
         self.invitees_customized = false;
@@ -2481,7 +2482,6 @@ impl App {
             effort
         };
         let enable_gemini_workcell = self.enable_gemini_workcell;
-        let enable_acp_workcell = self.enable_acp_workcell;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -2492,15 +2492,6 @@ impl App {
                     );
                     let _ = registry.set_surface_enabled("gemini_web_tasks", enable_gemini_workcell);
                     let _ = registry.set_surface_enabled("gemini_web_chat", enable_gemini_workcell);
-                    for acp_surface in [
-                        "antigravity",
-                        "codex",
-                        "claude",
-                        "claude_subscription",
-                        "opencode",
-                    ] {
-                        let _ = registry.set_surface_enabled(acp_surface, enable_acp_workcell);
-                    }
                 }
                 if root.exists()
                     && std::fs::read_dir(&root)
@@ -3034,11 +3025,13 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(if wide { 22 } else { 14 }, 5)),
             )
             .show(ctx, |ui| {
-                let width = ui.available_width().min(1340.0_f32);
-                let indent = ((ui.available_width() - width) * 0.5_f32).max(0.0_f32);
+                let avail_w = ui.available_width();
+                let width = avail_w.min(1180.0_f32);
+                let indent = ((avail_w - width) * 0.5_f32).max(0.0_f32);
                 ui.horizontal_centered(|ui| {
-                    if indent > 1.0_f32 {
-                        ui.add_space(indent - ui.spacing().item_spacing.x);
+                    ui.spacing_mut().item_spacing.x = 0.0_f32;
+                    if indent > 0.5_f32 {
+                        ui.add_space(indent);
                     }
                     ui.allocate_ui_with_layout(
                         egui::vec2(width, 24.0_f32),
@@ -3291,19 +3284,21 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(if wide { 24 } else { 14 }, 8)),
             )
             .show(ctx, |ui| {
-                let width = ui.available_width().min(1340.0_f32);
-                let indent = ((ui.available_width() - width) * 0.5_f32).max(0.0_f32);
+                let avail_w = ui.available_width();
+                let width = avail_w.min(1180.0_f32);
+                let indent = ((avail_w - width) * 0.5_f32).max(0.0_f32);
                 ui.horizontal_centered(|ui| {
-                    if indent > 1.0_f32 {
-                        ui.add_space(indent - ui.spacing().item_spacing.x);
+                    ui.spacing_mut().item_spacing.x = 0.0_f32;
+                    if indent > 0.5_f32 {
+                        ui.add_space(indent);
                     }
                     ui.allocate_ui_with_layout(
-                        egui::vec2(width, ui.spacing().interact_size.y.max(32.0_f32)),
+                        egui::vec2(width, ui.spacing().interact_size.y.max(theme::CONTROL_H)),
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0_f32;
                             ui.scope(|ui| {
-                                ui.spacing_mut().button_padding = egui::vec2(16.0_f32, 6.0_f32);
+                                ui.spacing_mut().button_padding = egui::vec2(14.0_f32, 5.0_f32);
                                 if ui
                                     .add_enabled_ui(!self.busy && !self.closing && valid, |ui| {
                                         theme::primary_btn(ui, primary_label.as_ref())
@@ -3424,7 +3419,7 @@ impl App {
                                         };
                                         let workcell_suffix = match (
                                             self.enable_gemini_workcell,
-                                            self.enable_acp_workcell,
+                                            self.any_acp_workcell_enabled(),
                                         ) {
                                             (true, true) => " + Gemini Tasks & ACP",
                                             (true, false) => " + Gemini Tasks",
@@ -3751,11 +3746,11 @@ impl App {
         // Compact author credit row with origin attribution cue
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
-            let lbl = ui.label(design::semibold("Author credit", 12.5_f32).color(p.text));
+            let lbl = ui.label(design::semibold("Author credit", theme::BUTTON_TEXT).color(p.text));
             let edit_w = (ui.available_width() * 0.42_f32).clamp(130.0_f32, 200.0_f32);
             ui.add(
                 egui::TextEdit::singleline(&mut self.operator)
-                    .font(egui::FontId::proportional(14.0_f32))
+                    .font(egui::FontId::proportional(theme::BODY_TEXT))
                     .hint_text("Your name on E0 seed scrolls")
                     .desired_width(edit_w),
             )
@@ -4343,11 +4338,11 @@ impl App {
                 );
                 ui.add_space(6.0_f32);
                 let key_lbl = ui.label(
-                    design::semibold("OpenRouter API key", 12.5_f32).color(p.text),
+                    design::semibold("OpenRouter API key", theme::BUTTON_TEXT).color(p.text),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.openrouter_key_input)
-                        .font(egui::FontId::proportional(14.0_f32))
+                        .font(egui::FontId::proportional(theme::BODY_TEXT))
                         .password(true)
                         .hint_text("sk-or-v1-… (or leave blank to use the key file below)")
                         .desired_width(f32::INFINITY),
@@ -4863,31 +4858,53 @@ impl App {
         }
     }
 
-    fn sync_workcell_selection_to_fabric(&self) {
+    fn any_acp_workcell_enabled(&self) -> bool {
+        if self.fabric.pools.is_empty() && self.fabric.entitlements.is_none() {
+            return true;
+        }
+        self.fabric.google_lanes.antigravity_acp
+            || self.fabric.pools.iter().any(|pool| {
+                pool.enabled
+                    && matches!(
+                        pool.surface.as_str(),
+                        "antigravity"
+                            | "gemini_cli"
+                            | "codex"
+                            | "claude"
+                            | "claude_subscription"
+                            | "opencode"
+                    )
+            })
+    }
+
+    fn sync_gemini_workcell_to_fabric(&mut self) {
         let gemini = self.enable_gemini_workcell;
-        let acp = self.enable_acp_workcell;
+        self.fabric.google_lanes.gemini_tasks_connected_app = gemini;
+        for pool in &mut self.fabric.pools {
+            if matches!(pool.surface.as_str(), "gemini_web_tasks" | "gemini_web_chat") {
+                pool.enabled = gemini;
+            }
+        }
         std::thread::spawn(move || {
             if let Ok(registry) = ai_personas::fabric::FabricRegistry::open_default() {
                 let _ = ai_personas::fabric::discover_and_enroll_logged_in_subscriptions(&registry);
                 let _ = registry.set_surface_enabled("gemini_web_tasks", gemini);
                 let _ = registry.set_surface_enabled("gemini_web_chat", gemini);
-                for surf in [
-                    "antigravity",
-                    "codex",
-                    "claude",
-                    "claude_subscription",
-                    "opencode",
-                ] {
-                    let _ = registry.set_surface_enabled(surf, acp);
-                }
             }
         });
     }
 
     fn setup_workcell_delegation_card(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui);
-        let both_on = self.enable_gemini_workcell && self.enable_acp_workcell;
-        let any_on = self.enable_gemini_workcell || self.enable_acp_workcell;
+        if self.fabric.entitlements.is_none()
+            && !self.fabric.probing
+            && self.fabric.last_error.is_none()
+        {
+            self.fabric.refresh_async();
+        }
+        let acp_on = self.any_acp_workcell_enabled();
+        let both_on = self.enable_gemini_workcell && acp_on;
+        let any_on = self.enable_gemini_workcell || acp_on;
         let badge_text = if both_on {
             "Default active"
         } else if any_on {
@@ -4902,25 +4919,6 @@ impl App {
             .as_ref()
             .and_then(|e| e.google_oauth_email.as_deref())
             .map(str::to_owned);
-        let installed_acp: Vec<String> = self
-            .fabric
-            .entitlements
-            .as_ref()
-            .map(|e| {
-                e.acp_agents
-                    .iter()
-                    .filter(|a| a.installed)
-                    .map(|a| a.display_name.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let agy_pct = self
-            .fabric
-            .entitlements
-            .as_ref()
-            .and_then(|e| e.agy_remaining_fraction)
-            .map(|f| format!(" · {:.0}% quota", (f * 100.0).clamp(0.0, 100.0)))
-            .unwrap_or_default();
 
         egui::Frame::new()
             .fill(p.field)
@@ -4941,7 +4939,7 @@ impl App {
                     ui.label(
                         RichText::new("DELEGATED WORKCELLS")
                             .monospace()
-                            .size(10.5_f32)
+                            .size(theme::CAPTION_TEXT)
                             .color(p.ink(theme::GREEN)),
                     );
                     design::pill_tag(ui, badge_text, badge_color, true, false);
@@ -4951,15 +4949,15 @@ impl App {
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "Personas dispatch multi-step research & specialist work to Gemini Browser Tasks and ACP harnesses by default, streaming live progress onto the Stage.",
+                            "Personas dispatch multi-step research & specialist work to Gemini Browser Tasks and local ACP harnesses by default, streaming live progress onto the Stage.",
                         )
-                        .size(12.0_f32)
+                        .size(theme::SMALL_TEXT)
                         .color(p.muted),
                     )
                     .wrap(),
                 );
                 ui.add_space(6.0_f32);
-                let mut changed = false;
+                let mut gemini_changed = false;
                 ui.horizontal_wrapped(|ui| {
                     let gemini_label = match &google_hint {
                         Some(email) => format!("Gemini Browser Tasks & Chat ({email})"),
@@ -4969,29 +4967,19 @@ impl App {
                         .checkbox(&mut self.enable_gemini_workcell, gemini_label)
                         .changed()
                     {
-                        changed = true;
+                        gemini_changed = true;
                     }
                 });
-                ui.add_space(2.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    let acp_label = if installed_acp.is_empty() {
-                        "ACP Specialist Harness (Antigravity / Codex / Claude)".to_owned()
-                    } else {
-                        format!(
-                            "ACP Specialist Harness ({}{agy_pct})",
-                            installed_acp.join(", ")
-                        )
-                    };
-                    if ui
-                        .checkbox(&mut self.enable_acp_workcell, acp_label)
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                });
-                if changed {
-                    self.sync_workcell_selection_to_fabric();
+                if gemini_changed {
+                    self.sync_gemini_workcell_to_fabric();
                 }
+                ui.add_space(4.0_f32);
+                crate::desktop::fabric::render_acp_agents_section(
+                    ui,
+                    &p,
+                    &mut self.fabric,
+                    true,
+                );
             });
     }
 
@@ -5080,7 +5068,7 @@ impl App {
                 };
                 let brief_resp = ui.add(
                     egui::TextEdit::multiline(&mut self.initial_brief)
-                        .font(egui::FontId::proportional(14.0_f32))
+                        .font(egui::FontId::proportional(theme::BODY_TEXT))
                         .desired_rows(2)
                         .desired_width(f32::INFINITY)
                         .hint_text(hint_text),
@@ -6065,7 +6053,7 @@ fn render_full_persona_card(
                                             .min((left_w - 8.0_f32).max(40.0_f32));
                                         ui.add(
                                             egui::TextEdit::singleline(&mut persona.name)
-                                                .font(egui::FontId::proportional(14.0_f32))
+                                                .font(egui::FontId::proportional(theme::BODY_TEXT))
                                                 .hint_text(format!("Persona {}", i + 1))
                                                 .desired_width(name_w),
                                         );
@@ -6311,7 +6299,7 @@ fn render_full_persona_card(
                     ui.add_space(4.0_f32);
                     ui.add(
                         egui::TextEdit::multiline(&mut persona.profile)
-                            .font(egui::FontId::proportional(14.0_f32))
+                            .font(egui::FontId::proportional(theme::BODY_TEXT))
                             .desired_rows(4)
                             .desired_width(f32::INFINITY)
                             .hint_text(
@@ -6379,7 +6367,7 @@ fn render_full_persona_card(
                             }
                             ui.add(
                                 egui::TextEdit::singleline(&mut persona.model)
-                                    .font(egui::FontId::proportional(14.0_f32))
+                                    .font(egui::FontId::proportional(theme::BODY_TEXT))
                                     .hint_text("Inherit workspace default model")
                                     .desired_width(210.0_f32),
                             );

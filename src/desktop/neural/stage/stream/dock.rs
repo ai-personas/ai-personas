@@ -41,7 +41,7 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 ///
 /// - When `in_central_panel == false`:
 ///   - `DockSize::Ticker`: renders a sleek `34px` bottom ticker panel.
-///   - `DockSize::Docked`: renders a resizable bottom dock (`default_height 228px`).
+///   - `DockSize::Docked`: renders a resizable bottom dock (`default_height 218px`).
 ///   - `DockSize::Expanded`: returns immediately so the caller renders in `CentralPanel`.
 /// - When `in_central_panel == true`: renders directly as a full Stage `CentralPanel`
 ///   takeover (zero popup/scrim).
@@ -124,7 +124,7 @@ pub(crate) fn show_live_dock(
         DockSize::Docked => {
             let panel_resp = egui::TopBottomPanel::bottom("stage-live-dock-panel")
                 .resizable(true)
-                .default_height(252.0_f32)
+                .default_height(218.0_f32)
                 .height_range(176.0_f32..=460.0_f32)
                 .show_separator_line(false)
                 .frame(
@@ -2681,9 +2681,9 @@ fn show_mode_live_and_changes(
         let usable_split_w = (avail_w - sep_w).max(520.0_f32);
         let all_changes_noop = !latest_cards.is_empty()
             && latest_cards.iter().all(|c| is_noop_metadata_change(c.rev));
-        // Priority for all 4 living minds: auto-tuck `CHANGES` to its sleek rail when all diffs
-        // are `0 B` metadata no-ops OR when split width is too tight to show all 4 minds + CHANGES.
-        let four_minds_min_w = 4.0_f32 * 184.0_f32 + 3.0_f32 * 8.0_f32 + 4.0_f32; // 764px
+        // Priority for readable living minds (`min_card_w = 220px`): auto-tuck `CHANGES` to its
+        // sleek rail when all diffs are `0 B` metadata no-ops OR when split width is too tight.
+        let four_minds_min_w = 4.0_f32 * 220.0_f32 + 3.0_f32 * 8.0_f32 + 4.0_f32; // 908px
         let default_collapse = all_changes_noop
             || (visible.len() == 4 && usable_split_w < four_minds_min_w + 188.0_f32);
         let changes_collapsed =
@@ -2715,7 +2715,7 @@ fn show_mode_live_and_changes(
                 256.0_f32
             };
             let target_cols = card_count.clamp(1, 4);
-            let per_card_target = if target_cols >= 4 { 198.0_f32 } else { 204.0_f32 };
+            let per_card_target = if target_cols >= 4 { 224.0_f32 } else { 228.0_f32 };
             let cards_min_left = (target_cols as f32) * per_card_target
                 + (target_cols.saturating_sub(1) as f32) * 8.0_f32
                 + 4.0_f32;
@@ -2747,11 +2747,11 @@ fn show_mode_live_and_changes(
 
                         let est_pane_scroll_h = (avail_h - sub_hdr_h - 2.0_f32).max(0.0_f32);
                         let expanded_vgrid = in_central_panel && est_pane_scroll_h >= 320.0_f32;
-                        let expanded_cols: usize = if visible.len() >= 4 && left_w >= 764.0_f32 {
+                        let expanded_cols: usize = if visible.len() >= 4 && left_w >= 916.0_f32 {
                             4
-                        } else if visible.len() >= 3 && left_w >= 572.0_f32 {
+                        } else if visible.len() >= 3 && left_w >= 686.0_f32 {
                             3
-                        } else if visible.len() >= 2 && left_w >= 380.0_f32 {
+                        } else if visible.len() >= 2 && left_w >= 456.0_f32 {
                             2
                         } else {
                             1
@@ -2802,7 +2802,7 @@ fn show_mode_live_and_changes(
                             avail_w: left_w,
                             desired_start: minds_saved_start,
                             anchor_to_end: false,
-                            min_card_w: 184.0_f32,
+                            min_card_w: 220.0_f32,
                             max_card_w: minds_max_w,
                             gap: minds_gap,
                             edge_pad_x: minds_edge_pad,
@@ -2943,7 +2943,7 @@ fn show_mode_live_and_changes(
                                 - gap_x * cols.saturating_sub(1) as f32)
                                 / cols.max(1) as f32)
                                 .floor()
-                                .max(184.0_f32);
+                                .max(220.0_f32);
                             let mut vscroll = egui::ScrollArea::vertical()
                                 .id_salt("stage-live-minds-expanded-vscroll")
                                 .max_height(pane_scroll_h)
@@ -3517,14 +3517,14 @@ fn show_mode_live_and_changes(
         return;
     }
 
-    // Expanded unified view: up to 4-col vertical grid so all 4+ live personas are visible side-by-side!
+    // Expanded unified view: up to 4-col vertical grid so live personas stay >= 220px wide!
     if in_central_panel {
         let gap_x = 8.0_f32;
-        let cols: usize = if visible.len() >= 4 && avail_w >= 818.0_f32 {
+        let cols: usize = if visible.len() >= 4 && avail_w >= 916.0_f32 {
             4
-        } else if visible.len() >= 3 && avail_w >= 614.0_f32 {
+        } else if visible.len() >= 3 && avail_w >= 686.0_f32 {
             3
-        } else if visible.len() >= 2 && avail_w >= 410.0_f32 {
+        } else if visible.len() >= 2 && avail_w >= 456.0_f32 {
             2
         } else {
             1
@@ -3536,11 +3536,11 @@ fn show_mode_live_and_changes(
             expanded_mind_card_height((avail_h - 216.0_f32).max(320.0_f32), row_count)
         };
         let mind_card_w = if cols == 1 {
-            (avail_w - 10.0_f32).clamp(196.0_f32, 680.0_f32)
+            (avail_w - 10.0_f32).clamp(220.0_f32, 680.0_f32)
         } else {
             ((avail_w - 10.0_f32 - gap_x * cols.saturating_sub(1) as f32) / cols as f32)
                 .floor()
-                .max(196.0_f32)
+                .max(220.0_f32)
         };
         let delta_cols: usize = if avail_w >= 860.0_f32 {
             3
@@ -3730,7 +3730,7 @@ fn show_mode_live_and_changes(
     } else {
         404.0_f32
     };
-    let unified_min_w = 184.0_f32;
+    let unified_min_w = 220.0_f32;
     let unified_win_id = egui::Id::new((
         "stage-live-unified-start",
         view.scope_work,

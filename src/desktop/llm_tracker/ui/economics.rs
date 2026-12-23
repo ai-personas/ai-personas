@@ -4,7 +4,7 @@ use super::{
     charts::{paint_sparkline, SparklineSpec},
     compact_tokens,
     fmt::{
-        badge, billing_color, clip_str, colab_cu_balance_tone, colab_live_status_badge,
+        badge, billing_color, colab_cu_balance_tone, colab_live_status_badge,
         colab_unprobed_status_badge, fmt_billed_usd, fmt_market_equiv_usd, fmt_raw_bytes_summary,
         fmt_row_billed, fmt_tok_s, fmt_tokens_with_unknown, fmt_usd_compact_delta,
         format_colab_accelerator_headline, format_colab_memory_spec, frameless_link, legend_dot,
@@ -801,7 +801,10 @@ fn show_econ_overview_pillar(
     // Section A: Real Observed Provider Accounts & Live-Retrieved Funding Provenance (READ-ONLY — NEVER FAKE!)
     show_section_card(ui, p, Some(p.teal), |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(design::semibold("Observed Provider Accounts", 15.0_f32).color(p.text));
+            ui.label(
+                design::semibold("Observed Provider Accounts", theme::SUBHEADING_TEXT)
+                    .color(p.text),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::tinted_btn(ui, "Refresh live plans", p.accent)
                     .on_hover_text(
@@ -1376,8 +1379,11 @@ fn show_econ_overview_pillar(
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
-                            design::semibold("Cloud Credits & Deployed LLMs", 15.0_f32)
-                                .color(p.text),
+                            design::semibold(
+                                "Cloud Credits & Deployed LLMs",
+                                theme::SUBHEADING_TEXT,
+                            )
+                            .color(p.text),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if frameless_link(ui, "Manage Cloud & Credits →", p.blue, p) {
@@ -1487,7 +1493,8 @@ fn show_econ_overview_pillar(
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
-                            design::semibold("Local Hardware Usage", 15.0_f32).color(p.text),
+                            design::semibold("Local Hardware Usage", theme::SUBHEADING_TEXT)
+                                .color(p.text),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if frameless_link(ui, "Inspect Local Hardware →", p.teal, p) {
@@ -1592,7 +1599,7 @@ fn show_econ_colab_section(
             ui.label(
                 design::semibold(
                     "Google Colab CLI — Live Compute Units & GPU / TPU Runtimes",
-                    15.0_f32,
+                    theme::SUBHEADING_TEXT,
                 )
                 .color(p.text),
             );
@@ -2047,14 +2054,15 @@ fn show_econ_colab_section(
                                     rt.models_observed.len(),
                                     if rt.models_observed.len() == 1 { "" } else { "s" }
                                 ),
-                                if rt.session_names.is_empty() {
-                                    clip_str(&rt.models_observed.join(", "), 64)
-                                } else {
-                                    format!(
-                                        "{} · session: {}",
-                                        clip_str(&rt.models_observed.join(", "), 42),
-                                        rt.session_names.join(", ")
-                                    )
+                                {
+                                    let models = rt.models_observed.join(", ");
+                                    if rt.session_names.is_empty() {
+                                        models
+                                    } else if models.is_empty() {
+                                        format!("session: {}", rt.session_names.join(", "))
+                                    } else {
+                                        format!("{models} · session: {}", rt.session_names.join(", "))
+                                    }
                                 },
                                 p.muted,
                             ),
@@ -2177,7 +2185,9 @@ fn show_econ_cloud_pillar(
     // ── Section 2: Where Your Cloud Credits Live & How Much Is Used ──
     show_section_card(ui, p, Some(p.green), |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(design::semibold("Cloud Credit Accounts", 15.0_f32).color(p.text));
+            ui.label(
+                design::semibold("Cloud Credit Accounts", theme::SUBHEADING_TEXT).color(p.text),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 badge(
                     ui,
@@ -2518,7 +2528,10 @@ fn show_econ_cloud_pillar(
     // ── Section B: Deployed Cloud LLM API Instances (Actual Token Volume, Instance Cost & Hypothetical API Price) ──
     show_section_card(ui, p, Some(p.blue), |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(design::semibold("Deployed LLM API Instances", 15.0_f32).color(p.text));
+            ui.label(
+                design::semibold("Deployed LLM API Instances", theme::SUBHEADING_TEXT)
+                    .color(p.text),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let btn_lbl = if ctrl.adding_cloud_instance {
                     "Close form"
@@ -3090,7 +3103,9 @@ fn show_econ_local_pillar(
     show_section_card(ui, p, Some(p.green), |ui| {
         let overall_speed = fmt_tok_s(ls.avg_measured_decode_tok_s, ls.effective_output_tok_s);
         ui.horizontal_wrapped(|ui| {
-            ui.label(design::semibold("Actual Local LLM Usage", 15.0_f32).color(p.text));
+            ui.label(
+                design::semibold("Actual Local LLM Usage", theme::SUBHEADING_TEXT).color(p.text),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 badge(
                     ui,
@@ -3327,7 +3342,9 @@ fn show_econ_local_pillar(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(design::mono_bold(&lm.model, 12.0_f32).color(p.text));
+                            ui.label(
+                                design::mono_bold(&lm.model, theme::MONO_TEXT).color(p.text),
+                            );
                             if let Some(spd) = &lm_speed {
                                 badge(ui, spd, p.teal, p);
                             }
@@ -3367,7 +3384,9 @@ fn show_live_vitals_dock(
 ) {
     show_instrument_card(ui, p, Some(p.blue), |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(design::semibold("Live Hardware Vitals", 15.0_f32).color(p.text));
+            ui.label(
+                design::semibold("Live Hardware Vitals", theme::SUBHEADING_TEXT).color(p.text),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let sample_n = ctrl.live_vitals.len();
                 badge(
@@ -3642,7 +3661,7 @@ fn show_live_vitals_dock(
                         ui.label(
                             RichText::new("·")
                                 .size(11.0)
-                                .color(p.muted.gamma_multiply(0.55)),
+                                .color(p.muted_subtle()),
                         );
                     }
                     ui.label(design::caption(title, p.muted));
@@ -3666,7 +3685,10 @@ fn show_econ_rates_pillar(
 ) -> bool {
     let mut changed = false;
     show_section_card(ui, p, Some(p.accent), |ui| {
-        ui.label(design::semibold("Market Rates & Billing Overrides", 15.0_f32).color(p.text));
+        ui.label(
+            design::semibold("Market Rates & Billing Overrides", theme::SUBHEADING_TEXT)
+                .color(p.text),
+        );
         ui.label(
             RichText::new(
                 "When actual spend is $0 (Free API, OAuth Subscription, Local LLM, Cloud GPU, or Google Colab Compute Units), these per-1M-token rates calculate the commercial API equivalent value. Live OpenRouter catalog rates apply automatically.",
@@ -3829,7 +3851,10 @@ fn show_econ_rates_pillar(
                             }
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(design::mono_bold(&m.model, 11.0_f32).color(p.text));
+                                ui.label(
+                                    design::mono_bold(&m.model, theme::MONO_TEXT).color(p.text),
+                                )
+                                .on_hover_text(&m.model);
                                 ui.label(
                                     RichText::new(format!("({})", m.provider_label))
                                         .size(11.0)

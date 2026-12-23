@@ -1501,7 +1501,16 @@ pub(super) fn resolve_work_status_chip(
 }
 
 fn actor_display_name(view: &View, actor: &str, is_operator: bool) -> String {
-    if is_operator || actor.eq_ignore_ascii_case("user") || actor.starts_with("operator:") {
+    if let Some(rest) = actor.strip_prefix("workcell:") {
+        let clean = rest.trim();
+        if clean.is_empty() {
+            "Workcell".to_owned()
+        } else if clean.starts_with("wc_") {
+            "Workcell".to_owned()
+        } else {
+            ai_personas::protocol::acp::workcell_surface_label(clean, false)
+        }
+    } else if is_operator || actor.eq_ignore_ascii_case("user") || actor.starts_with("operator:") {
         let trimmed = actor.strip_prefix("operator:").unwrap_or(actor).trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("user") {
             "You".to_owned()
@@ -1516,7 +1525,9 @@ fn actor_display_name(view: &View, actor: &str, is_operator: bool) -> String {
 }
 
 fn actor_tone(view: &View, actor: &str, is_operator: bool, p: theme::Palette) -> Color32 {
-    if is_operator || actor.eq_ignore_ascii_case("user") || actor.starts_with("operator:") {
+    if actor.starts_with("workcell:") {
+        p.teal
+    } else if is_operator || actor.eq_ignore_ascii_case("user") || actor.starts_with("operator:") {
         p.accent
     } else if actor.is_empty() {
         p.muted

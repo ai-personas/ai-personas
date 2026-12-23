@@ -980,13 +980,11 @@ impl App {
                                         }
                                     });
                                     let display_name = if trimmed_name.is_empty() {
-                                        design::safe_display_italic(
-                                            "Untitled persona",
-                                            24.0_f32,
-                                            p.muted_subtle(),
-                                        )
+                                        design::italic("Untitled persona", theme::HEADING_TEXT)
+                                            .color(p.muted_subtle())
                                     } else {
-                                        design::safe_display(trimmed_name, 24.0_f32, hue_ink)
+                                        design::semibold(trimmed_name, theme::HEADING_TEXT)
+                                            .color(hue_ink)
                                     };
                                     ui.add(egui::Label::new(display_name).truncate());
                                     let trait_line = if let Some(preset) = matched_preset {
@@ -1810,12 +1808,12 @@ impl App {
                                         )
                                     };
                                     let btn = egui::Button::new(
-                                        design::semibold(label, 13.5_f32).color(btn_text),
+                                        design::semibold(label, theme::BUTTON_TEXT).color(btn_text),
                                     )
                                     .fill(btn_fill)
                                     .stroke(Stroke::new(1.0_f32, btn_stroke))
                                     .corner_radius(7)
-                                    .min_size(egui::vec2(0.0_f32, 28.0_f32));
+                                    .min_size(egui::vec2(0.0_f32, theme::CONTROL_H));
                                     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
                                 } else {
                                     theme::primary_btn(ui, label)
@@ -1840,7 +1838,7 @@ impl App {
                             let enabled = !self.busy && footer.secondary_enabled;
                             let mut resp = ui.add_enabled(
                                 enabled,
-                                egui::Button::new(design::medium(sec, 13.5_f32)),
+                                egui::Button::new(design::medium(sec, theme::BUTTON_TEXT)),
                             );
                             if enabled {
                                 resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);

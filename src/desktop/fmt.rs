@@ -1,4 +1,4 @@
-//! Shared formatting, truncation, path, ASCII search, hashing, and color helpers
+//! Shared formatting, truncation, path, ASCII search, and hashing helpers
 //! for the Persona Studio desktop UI.
 
 use std::borrow::Cow;
@@ -239,12 +239,4 @@ pub const fn fnv1a_64_mix(mut hash: u64, bytes: &[u8]) -> u64 {
 #[inline]
 pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
     fnv1a_64_mix(FNV1A_64_OFFSET_BASIS, bytes)
-}
-
-/// Converts a linear RGB channel value in `[0.0, 1.0]` to an 8-bit sRGB channel
-/// using the standard IEC 61966-2-1 transfer function (for OKLCH persona hues).
-#[inline]
-#[allow(dead_code)]
-pub fn linear_to_srgb_u8(v: f32) -> u8 {
-    super::theme::linear_to_srgb_u8(v)
 }

@@ -25,7 +25,7 @@ pub const MCP_CONSULT_POLL_AFTER_MS: u64 = 2500;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkcellDispatchInput {
-    /// Target workcell surface: `antigravity`, `gemini_web_tasks`, `gemini_web_chat`, `codex`, `claude`, or `browser_envelope`.
+    /// Target workcell surface: `antigravity`, `gemini_cli`, `opencode`, `gemini_web_tasks`, `gemini_web_chat`, `codex`, `claude`, or `browser_envelope`.
     pub surface: String,
     /// Optional short title summarizing the delegated task or plan.
     #[serde(default)]
@@ -552,6 +552,8 @@ pub struct ClaimedTaskView {
     pub expected_output: Option<String>,
     pub brief_digest: String,
     pub workspace_context_summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_files: Vec<String>,
     pub lease_expires_at: i64,
     pub revision: i64,
 }
@@ -588,7 +590,7 @@ struct VerifiedTaskRow {
 }
 
 fn verify_task_lease_row(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     task_id: Option<&str>,
     lease_token: &str,
     gateway_verified: bool,
@@ -738,6 +740,10 @@ pub fn claim_task_with_auth(
         "work={} actor={} surface={} events={}",
         row.work, row.actor, row.surface, event_count
     );
+    let workspace_files = resolve_task_workdir_from_conn(tx)
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
+        .map(|canon| list_workspace_files_bounded(&canon, &canon, 3, 40))
+        .unwrap_or_default();
 
     let claim_payload = json!({
         "task_id": row.task_id,
@@ -761,9 +767,134 @@ pub fn claim_task_with_auth(
         expected_output,
         brief_digest: row.brief_digest,
         workspace_context_summary,
+        workspace_files,
         lease_expires_at: row.lease_expires_at,
         revision,
     })
+}
+
+fn resolve_task_workdir_from_conn(db: &Connection) -> Option<std::path::PathBuf> {
+    store::head(db, "config", "runtime")
+        .ok()
+        .flatten()
+        .and_then(|c| c.body["working_directory"].as_str().map(std::path::PathBuf::from))
+        .filter(|p| p.exists())
+        .or_else(|| workspace_root_from_conn(db))
+}
+
+/// Verify an active workcell lease and return its confined project working directory.
+pub fn resolve_authorized_task_workdir(
+    db: &Connection,
+    task_id: Option<&str>,
+    lease_token: &str,
+    gateway_verified: bool,
+) -> Result<std::path::PathBuf> {
+    let ts = now();
+    let row = verify_task_lease_row(db, task_id, lease_token, gateway_verified, ts)?;
+    if matches!(
+        row.status.as_str(),
+        "completed" | "failed" | "cancelled" | "uncertain"
+    ) {
+        return Err(failure(format!(
+            "cannot access workspace for task '{}' in terminal state '{}'",
+            row.task_id, row.status
+        )));
+    }
+    resolve_task_workdir_from_conn(db)
+        .ok_or_else(|| failure("workspace working directory unavailable"))
+}
+
+/// Deterministically list non-sensitive files/directories inside `scan_root` relative to
+/// `canon_root`, skipping symlinks, dot-directories, and build artifacts.
+pub fn list_workspace_files_bounded(
+    canon_root: &std::path::Path,
+    scan_root: &std::path::Path,
+    max_depth: usize,
+    max_entries: usize,
+) -> Vec<String> {
+    fn walk(
+        canon_root: &std::path::Path,
+        dir: &std::path::Path,
+        depth: usize,
+        max_depth: usize,
+        max_entries: usize,
+        out: &mut Vec<String>,
+    ) {
+        if depth > max_depth || out.len() >= max_entries {
+            return;
+        }
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<std::fs::DirEntry> = read_dir.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if out.len() >= max_entries {
+                break;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.')
+                || matches!(
+                    name.as_str(),
+                    "target" | "node_modules" | "__pycache__" | ".venv" | "venv"
+                )
+            {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(canon_root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str.is_empty()
+                || crate::secret_hygiene::is_sensitive_workspace_filename(&rel_str)
+            {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                out.push(format!("{rel_str}/"));
+                if depth < max_depth {
+                    walk(canon_root, &path, depth + 1, max_depth, max_entries, out);
+                }
+            } else if meta.file_type().is_file() {
+                out.push(rel_str);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(canon_root, scan_root, 1, max_depth, max_entries, &mut out);
+    out
+}
+
+/// Persist the resolved runtime model ID and optional human display name for a delegated task.
+pub fn update_task_effective_model(
+    db: &Connection,
+    task_id: &str,
+    model_id: &str,
+    model_name: Option<&str>,
+) {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() || !store::Store::delegated_tasks_has_model_columns(db) {
+        return;
+    }
+    let clean_name = model_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let _ = db.execute(
+        "UPDATE delegated_tasks
+         SET effective_model=?2,
+             effective_model_name=COALESCE(?3, effective_model_name),
+             updated=?4
+         WHERE task_id=?1",
+        params![task_id, trimmed, clean_name, now()],
+    );
 }
 
 pub fn report_task_progress(
@@ -883,7 +1014,16 @@ fn enrich_and_ingest_workcell_artifacts(
 
     let mut out = Vec::with_capacity(artifacts.len());
     for item in artifacts {
-        let mut cloned = item.clone();
+        let mut cloned = match item {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                json!({ "path": trimmed })
+            }
+            other => other.clone(),
+        };
         if let Some(obj) = cloned.as_object_mut() {
             if obj.get("content_reference").is_none() {
                 if let Some(path_str) = obj
@@ -961,7 +1101,16 @@ pub fn complete_task_via_mcp_with_auth(
     summary: &str,
     artifacts: &[Value],
 ) -> Result<TaskCompletionReceipt> {
-    complete_task_inner(tx, task_id, lease_token, gateway_verified, false, summary, artifacts)
+    complete_task_inner(
+        tx,
+        task_id,
+        lease_token,
+        gateway_verified,
+        false,
+        "completed",
+        summary,
+        artifacts,
+    )
 }
 
 fn complete_task_internal(
@@ -970,15 +1119,43 @@ fn complete_task_internal(
     summary: &str,
     artifacts: &[Value],
 ) -> Result<TaskCompletionReceipt> {
-    complete_task_inner(tx, task_id, "", true, true, summary, artifacts)
+    complete_task_inner(
+        tx,
+        task_id,
+        "",
+        true,
+        true,
+        "completed",
+        summary,
+        artifacts,
+    )
 }
 
+fn fail_task_internal(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    error_summary: &str,
+) -> Result<TaskCompletionReceipt> {
+    complete_task_inner(
+        tx,
+        task_id,
+        "",
+        true,
+        true,
+        "failed",
+        error_summary,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn complete_task_inner(
     tx: &Transaction<'_>,
     task_id: &str,
     lease_token: &str,
     gateway_verified: bool,
     ignore_lease_expiry: bool,
+    terminal_status: &str,
     summary: &str,
     artifacts: &[Value],
 ) -> Result<TaskCompletionReceipt> {
@@ -1025,12 +1202,29 @@ fn complete_task_inner(
     } else {
         verify_task_lease_row(tx, Some(task_id), lease_token, gateway_verified, ts)?
     };
-    if matches!(row.status.as_str(), "completed" | "cancelled" | "uncertain") {
+    if matches!(
+        row.status.as_str(),
+        "completed" | "failed" | "cancelled" | "uncertain"
+    ) {
         return Err(failure(format!(
             "cannot complete task '{}' in terminal state '{}'",
             row.task_id, row.status
         )));
     }
+    let (eff_model, eff_model_name): (Option<String>, Option<String>) =
+        if store::Store::delegated_tasks_has_model_columns(tx) {
+            tx.query_row(
+                "SELECT effective_model, effective_model_name FROM delegated_tasks WHERE task_id=?1",
+                params![row.task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
     // Reserve event_seq via temporary placeholder insert or ingest artifacts with next seq cleanly:
     // insert event after putting enriched payload, then record object_provenance for result_digest + artifacts.
     let provisional_seq: i64 = tx
@@ -1040,6 +1234,10 @@ fn complete_task_inner(
         enrich_and_ingest_workcell_artifacts(tx, &row.work, &row.actor, provisional_seq, artifacts);
     let result_payload = json!({
         "task_id": row.task_id,
+        "surface": row.surface,
+        "status": terminal_status,
+        "effective_model": eff_model,
+        "effective_model_name": eff_model_name,
         "summary": summary_trimmed,
         "artifacts": enriched_artifacts,
         "completed_at": ts,
@@ -1047,8 +1245,8 @@ fn complete_task_inner(
     let result_digest =
         store::put_bytes(tx, "application/json", &serde_json::to_vec(&result_payload)?)?;
     tx.execute(
-        "UPDATE delegated_tasks SET status='completed', result_digest=?2, revision=revision+1, updated=?3 WHERE task_id=?1",
-        params![row.task_id, result_digest, ts],
+        "UPDATE delegated_tasks SET status=?4, result_digest=?2, revision=revision+1, updated=?3 WHERE task_id=?1",
+        params![row.task_id, result_digest, ts, terminal_status],
     )?;
     // Expire any unanswered consultations belonging to this now-terminal workcell so the owning
     // persona never wastes a turn answering a dead consultation or sleeping on a finished task.
@@ -1075,7 +1273,7 @@ fn complete_task_inner(
     );
     Ok(TaskCompletionReceipt {
         task_id: row.task_id,
-        status: "completed".to_owned(),
+        status: terminal_status.to_owned(),
         result_digest,
         event_seq,
         revision: row.revision + 1,
@@ -1273,21 +1471,17 @@ fn resolve_web_surface(surface_lower: &str) -> Option<crate::neural::web_handoff
 }
 
 fn resolve_acp_surface_id(surface_lower: &str) -> Option<&'static str> {
-    match surface_lower {
-        "antigravity" | "agy" => Some("antigravity"),
-        "codex" | "chatgpt_codex_responses" => Some("codex"),
-        "claude" | "claude_subscription" => Some("claude"),
-        "opencode" => Some("opencode"),
-        _ => None,
-    }
+    crate::protocol::acp::find_acp_surface(surface_lower).map(|spec| spec.id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_acp_execution_prompt(
     task_id: &str,
     actor: &str,
     mode: &str,
     model: Option<&str>,
     working_directory: &std::path::Path,
+    workspace_files: &[String],
     brief: &str,
     expected_output: Option<&str>,
 ) -> String {
@@ -1301,13 +1495,22 @@ fn format_acp_execution_prompt(
         .filter(|s| !s.is_empty())
         .map(|e| format!("\nExpected output: {e}"))
         .unwrap_or_default();
+    let file_listing = if workspace_files.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nExisting workspace files (bounded snapshot): {}\n",
+            workspace_files.join(", ")
+        )
+    };
     format!(
         "Delegated workcell task `{task_id}` owned by persona `{actor}` in `{mode}` mode{model_note}.\n\
-         Project working directory: `{}` (write any created report/code files inside this directory, never in `.agents/`).\n\
-         Use built-in web search, MCP, and file read/write tools inside the working directory (arbitrary shell/terminal commands like curl/bash are blocked by sandbox policy).\n\
+         Project working directory: `{}` (write any created report/code files inside this directory, never in `.agents/`).{file_listing}\
+         IMPORTANT SANDBOX RULE: Do NOT invoke shell/terminal/bash commands (like `ls`, `find`, `grep`, `cat`, `curl`) — shell execution is blocked and triggers session cancellation.\n\
+         Use the `ai-personas` MCP tools (`personas_workspace_list`, `personas_workspace_search`, `personas_workspace_read`) or built-in file read/write/web search tools inside the working directory.\n\
          1. Call `personas_claim_delegated_task` with task_id=\"{task_id}\" to claim your lease.\n\
          2. Execute the brief below; call `personas_report_progress` on key milestones and `personas_consult_persona` (with target_persona=\"{actor}\", polling via `personas_poll_consultation` if pending) on any open question.\n\
-         3. Call `personas_complete_task` with a grounded summary and artifacts (including relative file paths written under the working directory) when done.\n\n\
+         3. Call `personas_complete_task` with a grounded summary and artifacts (relative file paths written under the working directory) when done.\n\n\
          Brief:\n{brief}{expected}",
         working_directory.display()
     )
@@ -1489,7 +1692,7 @@ fn execute_workcell_actuation_with_store(
                 .ok()
                 .is_none_or(|raw| !raw.contains(url.as_str()));
         if needs_refresh {
-            crate::protocol::acp::write_workspace_agents_mcp_config(root, url, &item.lease_token)
+            crate::protocol::acp::write_workspace_agents_mcp_config(root, url, "")
                 .ok()
         } else {
             Some(shared_mcp_config_path)
@@ -1563,12 +1766,17 @@ fn execute_workcell_actuation_with_store(
             .find(|d| d.id == agent_id && d.installed);
         match (installed_desc, item.mcp_url.clone(), mcp_config_path) {
             (Some(desc), Some(url), Some(cfg_path)) => {
+                let workspace_files = std::fs::canonicalize(effective_workdir)
+                    .ok()
+                    .map(|canon| list_workspace_files_bounded(&canon, &canon, 3, 40))
+                    .unwrap_or_default();
                 let agent_prompt = format_acp_execution_prompt(
                     &item.task_id,
                     &item.actor,
                     &item.effective_mode,
                     item.effective_model.as_deref(),
                     effective_workdir,
+                    &workspace_files,
                     &item.brief,
                     item.expected_output.as_deref(),
                 );
@@ -1580,7 +1788,7 @@ fn execute_workcell_actuation_with_store(
                 let surface_owned = item.surface.clone();
                 let cancel_flag = register_workcell_cancel(&item.task_id);
                 let init_msg = format!("ACP ({agent_id}) starting delegated session…");
-                super::live::write_workcell_progress(
+                super::live::write_workcell_progress_with_model(
                     root,
                     &item.task_id,
                     &item.surface,
@@ -1588,6 +1796,8 @@ fn execute_workcell_actuation_with_store(
                     Some(init_msg),
                     None,
                     Some(super::live::LivePreviewKind::Thinking),
+                    item.effective_model.clone(),
+                    None,
                 );
                 // Mark running BEFORE spawning the thread so fast MCP completions cannot be overwritten.
                 if let Some(st) = store_opt.as_deref_mut() {
@@ -1623,23 +1833,30 @@ fn execute_workcell_actuation_with_store(
                         }
 
                         const MAX_CLEAN_OUTPUT_BYTES: usize = 64 * 1024;
-                        let mut total_bytes: u64 = 0;
+                        let total_bytes = std::sync::atomic::AtomicU64::new(0);
                         let mut reasoning_buf = String::new();
                         let mut clean_reasoning_buf = String::new();
                         let mut message_buf = String::new();
                         let mut clean_output_buf = String::new();
+                        let active_model_state = std::sync::Arc::new(std::sync::Mutex::new((
+                            model_owned.clone(),
+                            None::<String>,
+                        )));
                         let mut last_flush = std::time::Instant::now()
                             .checked_sub(std::time::Duration::from_secs(1))
                             .unwrap_or_else(std::time::Instant::now);
 
+                        let model_state_for_chunk = std::sync::Arc::clone(&active_model_state);
                         let mut emit_chunk =
                             |chunk: &crate::protocol::acp::AcpPreviewChunk, force: bool| {
                                 if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
                                     return;
                                 }
                                 if !chunk.text.is_empty() {
-                                    total_bytes =
-                                        total_bytes.saturating_add(chunk.text.len() as u64);
+                                    total_bytes.fetch_add(
+                                        chunk.text.len() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
                                     if chunk.is_thought {
                                         append_tail(&mut reasoning_buf, &chunk.text, 1800);
                                         if clean_reasoning_buf.len() < MAX_CLEAN_OUTPUT_BYTES {
@@ -1687,17 +1904,72 @@ fn execute_workcell_actuation_with_store(
                                     } else {
                                         Some(super::live::LivePreviewKind::Thinking)
                                     };
-                                    super::live::write_workcell_progress(
+                                    let (m_id, m_name) = model_state_for_chunk
+                                        .lock()
+                                        .ok()
+                                        .map(|g| g.clone())
+                                        .unwrap_or((None, None));
+                                    super::live::write_workcell_progress_with_model(
                                         &root_owned,
                                         &task_id_owned,
                                         &surface_owned,
-                                        total_bytes.max(1),
+                                        total_bytes.load(std::sync::atomic::Ordering::Relaxed).max(1),
                                         preview,
                                         reasoning,
                                         kind,
+                                        m_id,
+                                        m_name,
                                     );
                                 }
                             };
+
+                        let record_active_model = |model_id: &str, model_name: Option<&str>| {
+                            let clean_id = model_id.trim();
+                            if clean_id.is_empty() {
+                                return;
+                            }
+                            let clean_name = model_name
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
+                            let changed = if let Ok(mut guard) = active_model_state.lock() {
+                                let diff = guard.0.as_deref() != Some(clean_id)
+                                    || (clean_name.is_some() && guard.1 != clean_name);
+                                guard.0 = Some(clean_id.to_owned());
+                                if clean_name.is_some() {
+                                    guard.1 = clean_name.clone();
+                                }
+                                diff
+                            } else {
+                                true
+                            };
+                            if changed {
+                                if let Ok(st) = super::store::Store::open(&root_owned) {
+                                    update_task_effective_model(
+                                        &st.db,
+                                        &task_id_owned,
+                                        clean_id,
+                                        clean_name.as_deref(),
+                                    );
+                                }
+                                let (m_id, m_name) = active_model_state
+                                    .lock()
+                                    .ok()
+                                    .map(|g| g.clone())
+                                    .unwrap_or((Some(clean_id.to_owned()), clean_name));
+                                super::live::write_workcell_progress_with_model(
+                                    &root_owned,
+                                    &task_id_owned,
+                                    &surface_owned,
+                                    total_bytes.load(std::sync::atomic::Ordering::Relaxed).max(1),
+                                    None,
+                                    None,
+                                    Some(super::live::LivePreviewKind::Thinking),
+                                    m_id,
+                                    m_name,
+                                );
+                            }
+                        };
 
                         let mut acp_err: Option<String> = None;
                         if desc.transport == crate::protocol::acp::AcpTransport::ClaudeHeadless {
@@ -1765,6 +2037,13 @@ fn execute_workcell_actuation_with_store(
                                                 raw_ndjson.push('\n');
                                             }
                                             if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                                                if let Some(m) =
+                                                    crate::protocol::acp::extract_claude_stream_model(
+                                                        &val,
+                                                    )
+                                                {
+                                                    record_active_model(&m, None);
+                                                }
                                                 if let Some(chunk) =
                                                     crate::protocol::acp::extract_claude_stream_chunk(
                                                         &val,
@@ -1781,6 +2060,9 @@ fn execute_workcell_actuation_with_store(
                                     }
                                     let report =
                                         crate::protocol::acp::parse_claude_stream_json(&raw_ndjson);
+                                    if let Some(ref rm) = report.resolved_model {
+                                        record_active_model(rm, None);
+                                    }
                                     if report.is_error || !report.mcp_server_errors.is_empty() {
                                         let err_detail = if !report.mcp_server_errors.is_empty() {
                                             report.mcp_server_errors.join("; ")
@@ -1811,7 +2093,7 @@ fn execute_workcell_actuation_with_store(
                             == crate::protocol::acp::AcpTransport::CodexAppServer
                         {
                             acp_err = Some(
-                                "codex-acp is not installed (installed `codex app-server` uses Codex JSON-RPC rather than ACP); install `codex-acp` or dispatch `antigravity` / `claude` / `opencode` / `gemini_web_tasks`."
+                                "codex-acp is not installed (installed `codex app-server` uses Codex JSON-RPC rather than ACP); install `codex-acp` or dispatch `antigravity` / `gemini_cli` / `claude` / `opencode` / `gemini_web_tasks`."
                                     .to_owned(),
                             );
                         } else {
@@ -1824,7 +2106,7 @@ fn execute_workcell_actuation_with_store(
                                         crate::protocol::acp::StdioAcpSessionConfig::default();
                                     cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_flag));
                                     let run_res = rt.block_on(
-                                        crate::protocol::acp::StdioAcpSession::run_single_turn_with_updates(
+                                        crate::protocol::acp::StdioAcpSession::run_single_turn_with_callbacks(
                                             &desc,
                                             &workdir_owned,
                                             &url,
@@ -1841,6 +2123,13 @@ fn execute_workcell_actuation_with_store(
                                                 {
                                                     emit_chunk(&chunk, false);
                                                 }
+                                            },
+                                            |model_id, model_name, all_models| {
+                                                crate::protocol::acp::cache_acp_models(
+                                                    &desc,
+                                                    all_models.clone(),
+                                                );
+                                                record_active_model(model_id, model_name);
                                             },
                                         ),
                                     );
@@ -1867,7 +2156,28 @@ fn execute_workcell_actuation_with_store(
                         unregister_workcell_cancel(&task_id_owned);
 
                         if !cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            if let Ok(mut st) = super::store::Store::open(&root_owned) {
+                            let final_model = active_model_state
+                                .lock()
+                                .ok()
+                                .map(|g| g.clone())
+                                .unwrap_or((None, None));
+                            for attempt in 0..3u64 {
+                                if attempt > 0 {
+                                    std::thread::sleep(std::time::Duration::from_millis(
+                                        120 * attempt,
+                                    ));
+                                }
+                                let Ok(mut st) = super::store::Store::open(&root_owned) else {
+                                    continue;
+                                };
+                                if let Some(ref m_id) = final_model.0 {
+                                    update_task_effective_model(
+                                        &st.db,
+                                        &task_id_owned,
+                                        m_id,
+                                        final_model.1.as_deref(),
+                                    );
+                                }
                                 let still_open: bool = st
                                     .db
                                     .query_row(
@@ -1882,34 +2192,47 @@ fn execute_workcell_actuation_with_store(
                                             "queued" | "running" | "waiting_consultation"
                                         )
                                     });
-                                if still_open {
-                                    let primary_text = if !clean_output_buf.trim().is_empty() {
-                                        clean_output_buf.trim().to_owned()
-                                    } else if !clean_reasoning_buf.trim().is_empty() {
-                                        clean_reasoning_buf.trim().to_owned()
+                                if !still_open {
+                                    break;
+                                }
+                                let primary_text = if !clean_output_buf.trim().is_empty() {
+                                    clean_output_buf.trim().to_owned()
+                                } else if !clean_reasoning_buf.trim().is_empty() {
+                                    clean_reasoning_buf.trim().to_owned()
+                                } else {
+                                    String::new()
+                                };
+                                let tx_res = if primary_text.is_empty() {
+                                    if let Some(ref err) = acp_err {
+                                        let msg = format!("ACP workcell error: {err}");
+                                        st.transaction(|tx| {
+                                            fail_task_internal(tx, &task_id_owned, &msg)
+                                        })
                                     } else {
-                                        String::new()
-                                    };
-                                    let summary_text = match (primary_text.is_empty(), acp_err.as_deref()) {
-                                        (false, Some(err)) => {
+                                        let msg = "ACP workcell exited without returning output or calling personas_complete_task.";
+                                        st.transaction(|tx| {
+                                            fail_task_internal(tx, &task_id_owned, msg)
+                                        })
+                                    }
+                                } else {
+                                    let summary_text = match acp_err.as_deref() {
+                                        Some(err) => {
                                             format!("{primary_text}\n\n[ACP workcell interrupted with error: {err}]")
                                         }
-                                        (false, None) => primary_text,
-                                        (true, Some(err)) => format!("ACP workcell error: {err}"),
-                                        (true, None) => {
-                                            "ACP workcell exited without returning output or calling personas_complete_task."
-                                                .to_owned()
-                                        }
+                                        None => primary_text,
                                     };
-                                    let _ = st.transaction(|tx| {
+                                    st.transaction(|tx| {
                                         complete_task_internal(
                                             tx,
                                             &task_id_owned,
                                             &summary_text,
                                             &[],
                                         )
-                                    });
+                                    })
+                                };
+                                if tx_res.is_ok() {
                                     super::runner::notify_workspace_wakeup(&root_owned);
+                                    break;
                                 }
                             }
                         }
@@ -2048,7 +2371,12 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            crate::fabric::FabricRegistry::open_default()
+                .ok()
+                .and_then(|reg| reg.preferred_surface_model(canonical_surface))
+        });
 
     let brief_payload = json!({
         "surface": input.surface,
@@ -2292,24 +2620,76 @@ pub fn list_tasks_and_consultations(db: &Connection, work: Option<&str>) -> Resu
     let ts = now();
     let work_filter = work.map(str::trim).filter(|s| !s.is_empty());
 
+    let has_model_cols = store::Store::delegated_tasks_has_model_columns(db);
     let mut tasks = Vec::new();
-    let sql_tasks = if work_filter.is_some() {
-        "SELECT task_id, work, actor, invocation, surface, status, brief_digest, result_digest, lease_expires_at, revision, created, updated FROM delegated_tasks WHERE work=?1 ORDER BY updated DESC, task_id ASC"
-    } else {
-        "SELECT task_id, work, actor, invocation, surface, status, brief_digest, result_digest, lease_expires_at, revision, created, updated FROM delegated_tasks ORDER BY updated DESC, task_id ASC"
+    let sql_tasks = match (work_filter.is_some(), has_model_cols) {
+        (true, true) => "SELECT task_id, work, actor, invocation, surface, status, brief_digest, result_digest, lease_expires_at, revision, created, updated, effective_model, effective_model_name FROM delegated_tasks WHERE work=?1 ORDER BY updated DESC, task_id ASC",
+        (false, true) => "SELECT task_id, work, actor, invocation, surface, status, brief_digest, result_digest, lease_expires_at, revision, created, updated, effective_model, effective_model_name FROM delegated_tasks ORDER BY updated DESC, task_id ASC",
+        (true, false) => "SELECT task_id, work, actor, invocation, surface, status, brief_digest, result_digest, lease_expires_at, revision, created, updated, NULL, NULL FROM delegated_tasks WHERE work=?1 ORDER BY updated DESC, task_id ASC",
+        (false, false) => "SELECT task_id, work, actor, invocation, surface, status, brief_digest, result_digest, lease_expires_at, revision, created, updated, NULL, NULL FROM delegated_tasks ORDER BY updated DESC, task_id ASC",
     };
     let mut stmt = db.prepare(sql_tasks)?;
-    let map_task = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, String, String, String, String, String, Option<String>, i64, i64, i64, i64)> {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?))
+    type TaskRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+    );
+    let map_task = |r: &rusqlite::Row<'_>| -> rusqlite::Result<TaskRow> {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
+            r.get(9)?,
+            r.get(10)?,
+            r.get(11)?,
+            r.get(12)?,
+            r.get(13)?,
+        ))
     };
     let rows: Vec<_> = if let Some(w) = work_filter {
         stmt.query_map(params![w], map_task)?.collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         stmt.query_map([], map_task)?.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (tid, w, actor, inv, surf, st, bd, rd, exp, rev, cr, up) in rows {
+    for (tid, w, actor, inv, surf, st, bd, rd, exp, rev, cr, up, eff_model, eff_model_name) in rows {
         let brief_obj = load_json_object(db, &bd);
         let res_obj = rd.as_deref().and_then(|d| load_json_object(db, d));
+        let requested_model = brief_obj
+            .as_ref()
+            .and_then(|v| v.get("model").and_then(Value::as_str))
+            .map(str::to_owned);
+        let resolved_model = eff_model
+            .clone()
+            .or_else(|| {
+                res_obj
+                    .as_ref()
+                    .and_then(|v| v.get("effective_model").and_then(Value::as_str))
+                    .map(str::to_owned)
+            })
+            .or_else(|| requested_model.clone());
+        let resolved_model_name = eff_model_name.clone().or_else(|| {
+            res_obj
+                .as_ref()
+                .and_then(|v| v.get("effective_model_name").and_then(Value::as_str))
+                .map(str::to_owned)
+        });
         let mut progress_milestones = Vec::new();
         if let Ok(mut pstmt) = db.prepare(
             "SELECT seq, digest, created FROM events WHERE work=?1 AND actor=?2 AND kind=?3 ORDER BY seq ASC",
@@ -2337,7 +2717,10 @@ pub fn list_tasks_and_consultations(db: &Connection, work: Option<&str>) -> Resu
             "invocation": inv,
             "surface": surf,
             "mode": brief_obj.as_ref().and_then(|v| v.get("mode")).cloned(),
-            "model": brief_obj.as_ref().and_then(|v| v.get("model")).cloned(),
+            "requested_model": requested_model,
+            "effective_model": resolved_model,
+            "effective_model_name": resolved_model_name,
+            "model": resolved_model,
             "title": brief_obj.as_ref().and_then(|v| v.get("title")).cloned(),
             "parent_task_id": brief_obj.as_ref().and_then(|v| v.get("parent_task_id")).cloned(),
             "status": st,

@@ -5,17 +5,19 @@ use super::{
         composer_invite_pill, paint_team_agreements_section, room_composer_ex, work_has_invitable,
     },
     count_label, delivery_card, delta_rev_headline, drawer_scroll_body_resettable, editorial_card,
-    entry_semantic_micro_tag, hairline_divider, heading, humanize_tool_name,
-    live_dock_action_label, micro_source_tag, mono_badge, non_empty,
-    revision_source_description, revision_source_tag, sanitize_diagnostic_text, secondary_link,
-    status_pill, utf8_tail_ellipsis, OverviewDeltaGroup, OverviewDeltasCache, OverviewScopeCache,
-    State, CORAL, TEAL,
+    entry_semantic_micro_tag, hairline_divider, heading, humanize_token, humanize_tool_name,
+    live_dock_action_label, micro_source_tag, mono_badge, non_empty, paint_model_chip,
+    paint_model_chip_raw, paint_pulse_status_pill, paint_workcell_badge_chip, revision_source_description,
+    revision_source_tag, sanitize_diagnostic_text, secondary_link, status_pill, utf8_tail_ellipsis,
+    workcell_hover_tooltip, workcell_owner_persona, workcell_status_tone, workcell_surface_name,
+    OverviewDeltaGroup, OverviewDeltasCache, OverviewScopeCache, State, CORAL, TEAL,
 };
 use super::super::{
     canvas::StageDeltaView,
     clock,
     model::{
         clip, outcome_is_withdrawn, Entry, EntryKind, NeedKind, NowState, PersonaNow, WorkNode,
+        WorkcellSummary,
     },
     state_color,
     stream::{self, StreamMonitorState},
@@ -271,65 +273,7 @@ fn cached_overview_scope(
         })
         .count();
     let scoped_uncertain = scoped_uncertain_personas.max(scoped_uncertain_needs);
-
-    let mut status_parts: Vec<String> = Vec::new();
-    if scoped_live > 0 {
-        status_parts.push(format!("{scoped_live} live"));
-    }
-    if scoped_uncertain > 0 {
-        status_parts.push(format!("{scoped_uncertain} uncertain"));
-    }
-    if scoped_requests > 0 {
-        status_parts.push(count_label(scoped_requests, "request", "requests"));
-    }
-    if scoped_paused > 0 {
-        status_parts.push(format!("{scoped_paused} paused"));
-    }
-    if scoped_rejections > 0 && status_parts.len() < 3 {
-        status_parts.push(format!("{scoped_rejections} stalled"));
-    }
-    if scoped_awaiting_review > 0 && status_parts.len() < 3 {
-        status_parts.push(format!("{scoped_awaiting_review} awaiting review"));
-    }
     let total_scoped_personas = scoped_persona_indices.len();
-    let status_title = if !status_parts.is_empty() {
-        status_parts.truncate(3);
-        status_parts.join(" · ")
-    } else if total_scoped_personas == 0 {
-        "No personas yet".to_owned()
-    } else if scoped_stopped > 0 && scoped_stopped == total_scoped_personas {
-        "All stopped".to_owned()
-    } else if scoped_retired > 0 && scoped_retired == total_scoped_personas {
-        "All retired".to_owned()
-    } else if scoped_waiting > 0 || scoped_stopped > 0 {
-        let mut parts: Vec<String> = Vec::with_capacity(3);
-        if scoped_waiting > 0 {
-            if scoped_stopped > 0 || scoped_idle > 0 {
-                parts.push(format!("{scoped_waiting} wait"));
-            } else {
-                parts.push(format!("{scoped_waiting} waiting"));
-            }
-        }
-        if scoped_stopped > 0 {
-            if scoped_waiting > 0 || scoped_idle > 0 {
-                parts.push(format!("{scoped_stopped} stop"));
-            } else {
-                parts.push(format!("{scoped_stopped} stopped"));
-            }
-        }
-        if scoped_idle > 0 {
-            parts.push(format!("{scoped_idle} quiet"));
-        }
-        parts.join(" · ")
-    } else if open_work_indices.is_empty() {
-        if dissolved_work_indices.is_empty() {
-            "Ready for a brief".to_owned()
-        } else {
-            "All work complete".to_owned()
-        }
-    } else {
-        "All quiet".to_owned()
-    };
 
     let now_meta = if total_scoped_personas == 0 {
         "none".to_owned()
@@ -477,16 +421,18 @@ fn cached_overview_scope(
         non_active_persona_indices,
         scoped_outcomes_count,
         scoped_live,
+        scoped_uncertain,
         scoped_paused,
         scoped_waiting,
         scoped_stopped,
+        scoped_idle,
+        scoped_retired,
         scoped_rejections,
         scoped_requests,
         scoped_awaiting_review,
         scoped_social_only,
         scoped_social_exchanges,
         peer_dialogue_seqs,
-        status_title,
         now_meta,
     });
     state.overview_scope_cache = Some(Arc::clone(&built));
@@ -522,18 +468,7 @@ pub(super) fn overview(
         .scope_work
         .and_then(|wid| model.work(wid))
         .map(|w| w.title.as_str());
-    let has_scoped_uncertain = scope
-        .scoped_persona_indices
-        .iter()
-        .filter_map(|&idx| model.personas.get(idx))
-        .map(|base| model.persona_for_scope(&base.id, view.scope_work).unwrap_or(base))
-        .any(|person| person.state == NowState::Uncertain)
-        || model.needs.iter().any(|n| {
-            n.kind == NeedKind::UncertainEffect
-                && view
-                    .scope_work
-                    .is_none_or(|wid| n.work.as_deref() == Some(wid))
-        });
+    let has_scoped_uncertain = scope.scoped_uncertain > 0;
     let eyebrow_tone = if scope.scoped_live > 0 {
         Some(TEAL)
     } else if has_scoped_uncertain || scope.scoped_rejections > 0 {
@@ -546,7 +481,10 @@ pub(super) fn overview(
     } else {
         None
     };
-    let header_w = ui.available_width().max(80.0_f32);
+    let header_w = ui
+        .available_width()
+        .min(ui.clip_rect().width())
+        .max(80.0_f32);
     ui.allocate_ui_with_layout(
         vec2(header_w, 0.0_f32),
         egui::Layout::top_down(egui::Align::Min),
@@ -558,15 +496,120 @@ pub(super) fn overview(
                 "Ensemble pulse",
                 eyebrow_tone,
                 None,
-                &scope.status_title,
+                "",
                 focus,
                 actions,
                 false,
             );
+            // Semantic status pills (11.5pt Inter SemiBold with colored dots — zero giant serif)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
+                let mut painted_any = false;
+                if scope.scoped_live > 0 {
+                    paint_pulse_status_pill(
+                        ui,
+                        &format!("{} live", scope.scoped_live),
+                        theme::GREEN,
+                        true,
+                    );
+                    painted_any = true;
+                }
+                if scope.scoped_uncertain > 0 {
+                    paint_pulse_status_pill(
+                        ui,
+                        &format!("{} uncertain", scope.scoped_uncertain),
+                        p.amber,
+                        true,
+                    );
+                    painted_any = true;
+                }
+                if scope.scoped_rejections > 0 {
+                    paint_pulse_status_pill(
+                        ui,
+                        &format!("{} stalled", scope.scoped_rejections),
+                        p.muted,
+                        true,
+                    );
+                    painted_any = true;
+                }
+                if scope.scoped_requests > 0 {
+                    paint_pulse_status_pill(
+                        ui,
+                        &count_label(scope.scoped_requests, "request", "requests"),
+                        p.amber,
+                        true,
+                    );
+                    painted_any = true;
+                }
+                if scope.scoped_paused > 0 {
+                    paint_pulse_status_pill(
+                        ui,
+                        &format!("{} paused", scope.scoped_paused),
+                        p.amber,
+                        true,
+                    );
+                    painted_any = true;
+                }
+                if scope.scoped_awaiting_review > 0 {
+                    paint_pulse_status_pill(
+                        ui,
+                        &format!("{} awaiting review", scope.scoped_awaiting_review),
+                        p.accent,
+                        true,
+                    );
+                    painted_any = true;
+                }
+                if !painted_any {
+                    let total_personas = scope.scoped_persona_indices.len();
+                    if total_personas == 0 {
+                        paint_pulse_status_pill(ui, "No personas yet", p.muted, true);
+                    } else if scope.scoped_stopped > 0 && scope.scoped_stopped == total_personas {
+                        paint_pulse_status_pill(ui, "All stopped", p.muted, true);
+                    } else if scope.scoped_retired > 0 && scope.scoped_retired == total_personas {
+                        paint_pulse_status_pill(ui, "All retired", p.muted, true);
+                    } else if scope.scoped_waiting > 0 || scope.scoped_stopped > 0 {
+                        if scope.scoped_waiting > 0 {
+                            paint_pulse_status_pill(
+                                ui,
+                                &format!("{} waiting", scope.scoped_waiting),
+                                p.amber,
+                                true,
+                            );
+                        }
+                        if scope.scoped_stopped > 0 {
+                            paint_pulse_status_pill(
+                                ui,
+                                &format!("{} stopped", scope.scoped_stopped),
+                                p.muted,
+                                true,
+                            );
+                        }
+                        if scope.scoped_idle > 0 {
+                            paint_pulse_status_pill(
+                                ui,
+                                &format!("{} quiet", scope.scoped_idle),
+                                p.muted,
+                                true,
+                            );
+                        }
+                    } else if scope.open_work_indices.is_empty() {
+                        let lbl = if scope.dissolved_work_indices.is_empty() {
+                            "Ready for a brief"
+                        } else {
+                            "All work complete"
+                        };
+                        paint_pulse_status_pill(ui, lbl, p.muted, true);
+                    } else {
+                        paint_pulse_status_pill(ui, "All quiet", p.muted, true);
+                    }
+                }
+            });
+            ui.add_space(4.0_f32);
+
             // Full-width wrapped scoped work title directly beneath `ENSEMBLE PULSE`
             // so long workshop prompts never truncate on the narrow eyebrow row.
             if let Some(crumb) = scope_crumb.map(str::trim).filter(|s| !s.is_empty()) {
-                ui.add_space(2.0_f32);
+                ui.add_space(1.0_f32);
                 ui.add(
                     egui::Label::new(design::medium(crumb, 12.2_f32).color(p.text))
                         .wrap()
@@ -575,11 +618,10 @@ pub(super) fn overview(
                 ui.add_space(2.0_f32);
             }
 
-            // Compact stat strip (pinned with header above the scrollable body so
-            // scrolled-out text descenders never bleed across the Ensemble Pulse header)
+            // Compact stat strip with individually wrapped tokens so narrow drawers never clip mid-token
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
-                let stats = if let Some(w) = view
+                ui.spacing_mut().item_spacing = vec2(4.0_f32, 2.0_f32);
+                let tokens: Vec<String> = if let Some(w) = view
                     .scope_work
                     .and_then(|wid| model.work(wid))
                     .filter(|w| w.is_social())
@@ -605,27 +647,38 @@ pub(super) fn overview(
                             "deliveries",
                         ));
                     }
-                    parts.join(" · ")
+                    parts
                 } else if scope.scoped_social_only
                     && scope.scoped_outcomes_count == 0
                     && scope.scoped_delivery_indices.is_empty()
                 {
-                    format!(
-                        "{} · {} · {}",
+                    vec![
                         count_label(scope.scoped_persona_indices.len(), "persona", "personas"),
                         count_label(scope.open_work_indices.len(), "tea room", "tea rooms"),
                         count_label(scope.scoped_social_exchanges, "exchange", "exchanges"),
-                    )
+                    ]
                 } else {
-                    format!(
-                        "{} · {} · {} · {}",
+                    vec![
                         count_label(scope.scoped_persona_indices.len(), "persona", "personas"),
                         count_label(scope.open_work_indices.len(), "open work", "open works"),
                         count_label(scope.scoped_outcomes_count, "outcome", "outcomes"),
                         count_label(scope.scoped_delivery_indices.len(), "delivery", "deliveries"),
-                    )
+                    ]
                 };
-                ui.label(RichText::new(stats).size(11.5_f32).color(p.muted));
+                for (i, tok) in tokens.iter().enumerate() {
+                    if i > 0 {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("·").size(11.5_f32).color(p.muted_subtle()),
+                            )
+                            .selectable(false),
+                        );
+                    }
+                    ui.add(
+                        egui::Label::new(RichText::new(tok).size(11.5_f32).color(p.muted))
+                            .selectable(false),
+                    );
+                }
             });
             ui.add_space(4.0_f32);
             hairline_divider(ui);
@@ -650,6 +703,12 @@ pub(super) fn overview(
                 bottom: 2,
             }))
             .show_inside(ui, |ui| {
+                let composer_w = ui
+                    .available_width()
+                    .min(ui.clip_rect().width())
+                    .max(80.0_f32);
+                ui.set_width(composer_w);
+                ui.set_max_width(composer_w);
                 hairline_divider(ui);
                 let composer_heading = if w.is_social() {
                     "Message room"
@@ -898,51 +957,81 @@ fn paint_overview_body(
                     None
                 };
 
-                let row_scope = ui.scope(|ui| {
-                    egui::Sides::new()
-                        .height(28.0_f32)
-                        .shrink_left()
-                        .spacing(6.0_f32)
-                        .show(
-                            ui,
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                let (sigil_rect, _) = ui.allocate_exact_size(
-                                    vec2(24.0_f32, 24.0_f32),
-                                    Sense::hover(),
-                                );
-                                view.paint_sigil(ui, sigil_rect, &person.id);
+                let primary_model = person
+                    .active_call_model
+                    .as_deref()
+                    .and_then(non_empty)
+                    .or_else(|| non_empty(&person.model));
+                let roster_workcell = person
+                    .active_workcell
+                    .as_ref()
+                    .or(person.recent_workcell.as_ref());
+                let show_tool_badge = person
+                    .tool
+                    .as_deref()
+                    .and_then(non_empty)
+                    .filter(|t| !(*t == "workcell.dispatch" && person.active_workcell.is_some()));
+
+                let row_scope = ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    let (sigil_rect, _) =
+                        ui.allocate_exact_size(vec2(24.0_f32, 24.0_f32), Sense::hover());
+                    view.paint_sigil(ui, sigil_rect, &person.id);
+                    ui.vertical(|ui| {
+                        let col_w = ui
+                            .available_width()
+                            .min((ui.clip_rect().right() - ui.cursor().left()).max(40.0_f32))
+                            .max(40.0_f32);
+                        ui.set_width(col_w);
+                        ui.set_max_width(col_w);
+                        ui.spacing_mut().item_spacing.y = 2.5_f32;
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.5_f32);
+                            ui.add(
+                                egui::Label::new(
+                                    design::semibold(&person.label, 12.5_f32)
+                                        .color(p.ink(hue)),
+                                )
+                                .selectable(false),
+                            );
+                            if person.epoch == 0 {
+                                mono_badge(ui, "E0", p.amber);
+                            }
+                            status_pill(ui, &cog_label, pill_tone, person.state.is_live());
+                            if let Some(ref metric) = quiet_metric {
                                 ui.add(
                                     egui::Label::new(
-                                        design::semibold(&person.label, 12.5_f32)
-                                            .color(p.ink(hue)),
+                                        RichText::new(metric)
+                                            .monospace()
+                                            .size(10.0_f32)
+                                            .color(p.muted),
                                     )
-                                    .truncate()
                                     .selectable(false),
                                 );
-                                if person.epoch == 0 {
-                                    mono_badge(ui, "E0", p.amber);
-                                }
-                                status_pill(ui, &cog_label, pill_tone, person.state.is_live());
-                            },
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                if let Some(ref metric) = quiet_metric {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(metric)
-                                                .monospace()
-                                                .size(10.0_f32)
-                                                .color(p.muted),
-                                        )
-                                        .selectable(false),
+                            }
+                            if let Some(tool) = show_tool_badge {
+                                mono_badge(ui, &humanize_tool_name(tool), TEAL);
+                            }
+                        });
+
+                        if primary_model.is_some() || roster_workcell.is_some() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0_f32, 2.5_f32);
+                                if let Some(raw_model) = primary_model {
+                                    paint_model_chip(
+                                        ui,
+                                        raw_model,
+                                        non_empty(&person.provider_route),
+                                        p.muted,
                                     );
                                 }
-                                if let Some(tool) = person.tool.as_deref().and_then(non_empty) {
-                                    mono_badge(ui, &humanize_tool_name(tool), TEAL);
+                                if let Some(wc) = roster_workcell {
+                                    paint_workcell_badge_chip(ui, wc, Some(&person.label), p);
                                 }
-                            },
-                        );
+                            });
+                        }
+                    });
                 });
                 let row_rect = row_scope.response.rect.expand2(vec2(3.0_f32, 1.5_f32));
                 let hit = ui
@@ -1022,6 +1111,110 @@ fn paint_overview_body(
             actions,
             p,
         );
+    }
+
+    // Active Delegated Workcells summary strip (ACP agent + resolved model + owner persona)
+    if !model.active_workcells.is_empty() {
+        let active_wcs: Vec<&WorkcellSummary> = model
+            .active_workcells
+            .iter()
+            .filter(|wc| view.scope_work.is_none_or(|wid| wc.work == wid))
+            .collect();
+        if !active_wcs.is_empty() {
+            overview_section_with_meta(
+                ui,
+                "Delegated workcells",
+                Some(&format!("{} active", active_wcs.len())),
+            );
+            editorial_card(ui, Some(TEAL), |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0_f32;
+                for (idx, wc) in active_wcs.iter().enumerate() {
+                    if idx > 0 {
+                        hairline_divider(ui);
+                    }
+                    let owner = workcell_owner_persona(model, wc, view.scope_work);
+                    let owner_label = owner
+                        .map(|o| o.label.as_str())
+                        .or_else(|| non_empty(&wc.actor).map(|a| model.label(a)));
+                    let st_tone = workcell_status_tone(wc, p);
+                    let surface = workcell_surface_name(wc);
+                    let status_lbl = non_empty(&wc.status)
+                        .map(humanize_token)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Active".to_owned());
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.5_f32);
+                        let (dot_r, _) =
+                            ui.allocate_exact_size(vec2(8.0_f32, 14.0_f32), Sense::hover());
+                        let dot_col = p.ink(st_tone);
+                        ui.painter().circle_filled(
+                            dot_r.center(),
+                            3.6_f32,
+                            dot_col.gamma_multiply(0.24_f32),
+                        );
+                        ui.painter().circle_filled(dot_r.center(), 2.2_f32, dot_col);
+
+                        ui.add(
+                            egui::Label::new(
+                                design::semibold(surface, 11.8_f32).color(p.ink(TEAL)),
+                            )
+                            .selectable(false),
+                        )
+                        .on_hover_text(workcell_hover_tooltip(wc, owner_label));
+
+                        if let Some(dm) = wc.display_model().and_then(non_empty) {
+                            paint_model_chip_raw(ui, dm, TEAL)
+                                .on_hover_text(workcell_hover_tooltip(wc, owner_label));
+                        } else {
+                            mono_badge(ui, &status_lbl, st_tone);
+                        }
+
+                        if let Some(own) = owner {
+                            let own_hue = view.color(&own.id);
+                            let own_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        design::medium(
+                                            format!("· {}", own.label),
+                                            11.5_f32,
+                                        )
+                                        .color(p.ink(own_hue)),
+                                    )
+                                    .selectable(false)
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "Owner: {}\nClick to inspect persona",
+                                    own.label
+                                ));
+                            if own_resp.clicked() {
+                                *focus = Focus::Persona(own.id.clone());
+                            }
+                        } else if let Some(lbl) = owner_label {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("· {lbl}"))
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                )
+                                .selectable(false),
+                            );
+                        }
+                    });
+                    if let Some(title) = wc.brief_title.as_deref().and_then(non_empty) {
+                        let ex = document::excerpt(title, 108);
+                        ui.add(
+                            egui::Label::new(RichText::new(ex).size(11.0_f32).color(p.muted))
+                                .wrap()
+                                .selectable(false),
+                        )
+                        .on_hover_text(workcell_hover_tooltip(wc, owner_label));
+                    }
+                }
+            });
+        }
     }
 
     // Compact Live Compass / VAD Divergence Strip (only when >=2 scoped personas carry VAD
@@ -1617,17 +1810,32 @@ fn paint_non_active_personas_card(
             } else {
                 clean_reason.as_str()
             };
-            let reason_excerpt = document::excerpt(reason_src, 96);
-            let inner = ui.horizontal(|ui| {
+            let reason_excerpt = document::excerpt(reason_src, 128);
+            let primary_model = person
+                .active_call_model
+                .as_deref()
+                .and_then(non_empty)
+                .or_else(|| non_empty(&person.model));
+            let roster_workcell = person
+                .active_workcell
+                .as_ref()
+                .or(person.recent_workcell.as_ref());
+            let inner = ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
                 let (sigil_rect, _) =
                     ui.allocate_exact_size(vec2(22.0_f32, 22.0_f32), Sense::hover());
                 view.paint_sigil(ui, sigil_rect, &person.id);
                 ui.vertical(|ui| {
-                    ui.set_width(ui.available_width().max(80.0_f32));
-                    ui.spacing_mut().item_spacing.y = 2.0_f32;
+                    let col_w = ui
+                        .available_width()
+                        .min((ui.clip_rect().right() - ui.cursor().left()).max(40.0_f32))
+                        .max(40.0_f32);
+                    ui.set_width(col_w);
+                    ui.set_max_width(col_w);
+                    ui.spacing_mut().item_spacing.y = 2.5_f32;
                     ui.spacing_mut().interact_size.y = 20.0_f32;
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
+                        ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.5_f32);
                         ui.add(
                             egui::Label::new(
                                 design::semibold(&person.label, 12.5_f32)
@@ -1646,11 +1854,27 @@ fn paint_non_active_personas_card(
                             status_pill(ui, person.state.label(), tone, false);
                         }
                     });
+                    if primary_model.is_some() || roster_workcell.is_some() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0_f32, 2.5_f32);
+                            if let Some(raw_model) = primary_model {
+                                paint_model_chip(
+                                    ui,
+                                    raw_model,
+                                    non_empty(&person.provider_route),
+                                    p.muted,
+                                );
+                            }
+                            if let Some(wc) = roster_workcell {
+                                paint_workcell_badge_chip(ui, wc, Some(&person.label), p);
+                            }
+                        });
+                    }
                     ui.add(
                         egui::Label::new(
                             RichText::new(&reason_excerpt).size(11.5_f32).color(p.muted),
                         )
-                        .truncate()
+                        .wrap()
                         .selectable(false),
                     );
                 });

@@ -326,6 +326,8 @@ struct StreamSigEntry {
     live_peer_target: Option<String>,
     live_peer_text: Option<String>,
     live_kind: Option<ai_personas::neural::live::LivePreviewKind>,
+    workcell_model: Option<String>,
+    workcell_model_name: Option<String>,
 }
 type StreamSig = Vec<StreamSigEntry>;
 fn stream_sigs(streams: &BTreeMap<String, ai_personas::neural::live::Progress>) -> StreamSig {
@@ -344,6 +346,8 @@ fn stream_sigs(streams: &BTreeMap<String, ai_personas::neural::live::Progress>) 
             live_peer_target: p.live_peer_target.clone(),
             live_peer_text: p.live_peer_text.clone(),
             live_kind: p.live_kind,
+            workcell_model: p.workcell_model.clone(),
+            workcell_model_name: p.workcell_model_name.clone(),
         })
         .collect()
 }
@@ -787,7 +791,9 @@ impl App {
                             if is_live {
                                 fast_burst_until = None;
                             }
-                            let any_pending = !active.is_empty() || !active_effects.is_empty();
+                            let any_pending = !active.is_empty()
+                                || !active_effects.is_empty()
+                                || fresh.streams.keys().any(|k| k.starts_with("workcell:"));
                             let in_burst =
                                 fast_burst_until.is_some_and(|until| Instant::now() < until);
                             let err_cleared = last_error.take().is_some();
@@ -2119,6 +2125,56 @@ impl App {
                             }
                         }
                     }
+                    // Preserve live `"workcell:*"` stream model resolution onto cached
+                    // `delegated_tasks` even on stream-only ticks without a DB snapshot.
+                    for (key, progress) in &streams {
+                        if !key.starts_with("workcell:") {
+                            continue;
+                        }
+                        let wc_model = progress
+                            .workcell_model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let wc_model_name = progress
+                            .workcell_model_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if wc_model.is_none() && wc_model_name.is_none() {
+                            continue;
+                        }
+                        let tag_task_id = progress
+                            .invocation_tag()
+                            .and_then(|t| t.strip_prefix("workcell:"))
+                            .and_then(|rest| rest.split(':').next())
+                            .filter(|tid| !tid.is_empty());
+                        let key_work_actor = key
+                            .strip_prefix("workcell:")
+                            .and_then(|rest| rest.rsplit_once(':'));
+                        for task in &mut app.snapshot.delegated_tasks {
+                            let matches_task = tag_task_id
+                                .is_some_and(|tid| task.task_id == tid)
+                                || (tag_task_id.is_none()
+                                    && key_work_actor.is_some_and(|(w, a)| {
+                                        task.work == w && task.actor == a && task.is_active()
+                                    }));
+                            if !matches_task {
+                                continue;
+                            }
+                            let live_newer = progress.observed_at >= task.updated;
+                            if let Some(m) = wc_model {
+                                if task.effective_model.is_none() || live_newer {
+                                    task.effective_model = Some(m.to_owned());
+                                }
+                            }
+                            if let Some(name) = wc_model_name {
+                                if task.effective_model_name.is_none() || live_newer {
+                                    task.effective_model_name = Some(name.to_owned());
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if pending.any_snapshot_applied {
@@ -2164,12 +2220,24 @@ impl App {
                                         .older_events
                                         .push(std::mem::take(&mut snapshot.older_events));
                                 }
-                                let has_live_workcell_wake = !snapshot.is_backfill_only
+                                let prev_cursor = self.cursor;
+                                let has_live_workcell_wake = cursor_before > 0
+                                    && prev_cursor > 0
+                                    && !snapshot.is_backfill_only
                                     && snapshot.events.iter().any(|ev| {
-                                        matches!(
-                                            ev.get("kind").and_then(Value::as_str),
-                                            Some("delegated_consultation" | "delegated_task_completed")
-                                        )
+                                        let seq = ev
+                                            .get("event")
+                                            .and_then(Value::as_i64)
+                                            .or_else(|| ev.get("seq").and_then(Value::as_i64))
+                                            .unwrap_or(0);
+                                        seq > prev_cursor
+                                            && matches!(
+                                                ev.get("kind").and_then(Value::as_str),
+                                                Some(
+                                                    "delegated_consultation"
+                                                        | "delegated_task_completed"
+                                                )
+                                            )
                                     });
                                 if !snapshot.events.is_empty() {
                                     pending
@@ -2188,10 +2256,22 @@ impl App {
                                         c["state"] != "running"
                                             && matches!(s(c, "scope"), "global" | "admission")
                                     });
+                                    let pending_runner_blocks = matches!(
+                                        pending.runner,
+                                        Some(
+                                            ai_personas::neural::live::RunnerObservation::Observed {
+                                                ..
+                                            } | ai_personas::neural::live::RunnerObservation::Unavailable {
+                                                ..
+                                            }
+                                        )
+                                    );
                                     if !self.closing
                                         && !global_paused
                                         && !self.running
+                                        && self.following.is_none()
                                         && !self.runner_observed()
+                                        && !pending_runner_blocks
                                         && !self.busy
                                     {
                                         self.spawn_follow(ctx, None);

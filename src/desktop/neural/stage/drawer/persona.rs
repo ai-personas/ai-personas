@@ -5,17 +5,21 @@ use super::{
     composer::direct_inline_composer,
     count_label, dedup_timeline_indices, delivery_card, delta_pill_button, delta_rev_headline,
     drawer_message_markdown, drawer_scroll_body, editorial_card, format_elapsed_ms,
-    hairline_divider, heading, heading_with_link, humanize_tool_name, live_dock_action_label,
-    micro_source_tag, mono_badge, non_empty, outcome_row, revision_source_description,
-    revision_source_tag, sanitize_diagnostic_text, secondary_link, section, section_with_meta,
-    status_pill, subtle_expand_button, timeline_entry_index, timeline_list, work_chip,
-    DirectionalPeerRow, DrawerOutputStreamTab, DrawerPassFilter, MindPeersCache,
-    PersonaActivityCache, PersonaChapter, State, CORAL, TEAL,
+    hairline_divider, heading, heading_with_link, humanize_token, humanize_tool_name,
+    live_dock_action_label, micro_source_tag, mono_badge, non_empty, outcome_row,
+    revision_source_description, revision_source_tag, sanitize_diagnostic_text, secondary_link,
+    section, section_with_meta, status_pill, subtle_expand_button, timeline_entry_index,
+    timeline_list, work_chip, workcell_hover_tooltip, workcell_status_tone,
+    workcell_surface_name, DirectionalPeerRow, DrawerOutputStreamTab, DrawerPassFilter,
+    MindPeersCache, PersonaActivityCache, PersonaChapter, State, CORAL, TEAL,
 };
 use super::super::{
     canvas::StageDeltaView,
     chip, clock,
-    model::{clip, outcome_is_withdrawn, EntryKind, NeedKind, Node, NowState, PersonaNow, StageModel},
+    model::{
+        clip, outcome_is_withdrawn, EntryKind, NeedKind, Node, NowState, PersonaNow, StageModel,
+        WorkcellSummary,
+    },
     state_color,
     stream::{self, StreamMonitorState},
     Action, Actions, Focus, Tool, View,
@@ -381,7 +385,10 @@ pub(super) fn persona(
 
     // Pin the entire top header + chapter tab strip inside a width-locked block
     // so switching between tabs never shifts drawer width or header height.
-    let header_w = ui.available_width().max(80.0_f32);
+    let header_w = ui
+        .available_width()
+        .min(ui.clip_rect().width())
+        .max(80.0_f32);
     let prev_chapter = state.persona_chapter;
     ui.allocate_ui_with_layout(
         vec2(header_w, 0.0_f32),
@@ -411,13 +418,21 @@ pub(super) fn persona(
                     ui.allocate_exact_size(vec2(54.0_f32, 54.0_f32), Sense::hover());
                 view.paint_sigil(ui, sigil_rect, id);
                 ui.add_space(4.0_f32);
-                let hero_meta_w = ui.available_width().max(40.0_f32);
+                let hero_meta_w = ui
+                    .available_width()
+                    .min((ui.clip_rect().right() - ui.cursor().left()).max(40.0_f32))
+                    .max(40.0_f32);
                 ui.vertical(|ui| {
                     ui.set_width(hero_meta_w);
                     ui.set_max_width(hero_meta_w);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0_f32, 2.0_f32);
-                        ui.label(design::safe_display(&person.label, 22.0_f32, p.text));
+                        ui.add(
+                            egui::Label::new(
+                                design::semibold(&person.label, theme::HEADING_TEXT).color(p.text),
+                            )
+                            .wrap(),
+                        );
                         paint_persona_epoch_badge(ui, person.epoch, hue, p, dark);
                     });
                     let route = person.provider_route.trim();
@@ -759,7 +774,10 @@ pub(super) fn persona(
                     bottom: 2,
                 }))
                 .show_inside(ui, |ui| {
-                    let composer_w = ui.available_width().max(80.0_f32);
+                    let composer_w = ui
+                        .available_width()
+                        .min(ui.clip_rect().width())
+                        .max(80.0_f32);
                     ui.set_width(composer_w);
                     ui.set_max_width(composer_w);
                     hairline_divider(ui);
@@ -975,7 +993,10 @@ fn paint_persona_alert_banner(
             bottom: 7,
         })
         .show(ui, |ui| {
-            let banner_w = ui.available_width().max(40.0_f32);
+            let banner_w = ui
+                .available_width()
+                .min((ui.clip_rect().right() - ui.cursor().left()).max(40.0_f32))
+                .max(40.0_f32);
             ui.set_width(banner_w);
             ui.set_max_width(banner_w);
             ui.spacing_mut().item_spacing.y = 3.0_f32;
@@ -1481,6 +1502,272 @@ fn paint_persona_chapter_bar(
     ui.add_space(4.0_f32);
 }
 
+fn paint_persona_workcell_entry(
+    ui: &mut Ui,
+    wc: &WorkcellSummary,
+    tag: &str,
+    owner_label: &str,
+    p: theme::Palette,
+) {
+    let st_tone = workcell_status_tone(wc, p);
+    let surface = workcell_surface_name(wc);
+    let status_lbl = non_empty(&wc.status)
+        .map(humanize_token)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if wc.is_active {
+                "Active".to_owned()
+            } else {
+                "Completed".to_owned()
+            }
+        });
+    let tag_tone = if wc.is_active { TEAL } else { p.muted };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.5_f32);
+        let (dot_r, _) = ui.allocate_exact_size(vec2(8.0_f32, 14.0_f32), Sense::hover());
+        let dot_col = p.ink(st_tone);
+        if wc.is_active {
+            ui.painter().circle_filled(
+                dot_r.center(),
+                3.6_f32,
+                dot_col.gamma_multiply(0.24_f32),
+            );
+        }
+        ui.painter().circle_filled(dot_r.center(), 2.2_f32, dot_col);
+        mono_badge(ui, tag, tag_tone);
+        ui.add(
+            egui::Label::new(
+                design::semibold(surface, 12.0_f32)
+                    .color(if wc.is_active { p.ink(TEAL) } else { p.text }),
+            )
+            .selectable(false),
+        )
+        .on_hover_text(workcell_hover_tooltip(wc, Some(owner_label)));
+        status_pill(ui, &status_lbl, st_tone, wc.is_active);
+    });
+
+    let model_name = wc.model_name.as_deref().and_then(non_empty);
+    let model_id = wc.model_id.as_deref().and_then(non_empty);
+    let display_model = wc.display_model().and_then(non_empty);
+    if model_name.is_some() || model_id.is_some() || display_model.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
+            match (model_name, model_id) {
+                (Some(name), Some(mid)) if !name.eq_ignore_ascii_case(mid) => {
+                    ui.add(
+                        egui::Label::new(design::semibold(name, 11.5_f32).color(p.text)).wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(mid)
+                                .monospace()
+                                .size(theme::CAPTION_TEXT)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                }
+                (Some(name), _) => {
+                    ui.add(
+                        egui::Label::new(design::semibold(name, 11.5_f32).color(p.text)).wrap(),
+                    );
+                }
+                (None, Some(mid)) => {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(mid)
+                                .monospace()
+                                .size(theme::CAPTION_TEXT)
+                                .color(p.text),
+                        )
+                        .wrap(),
+                    );
+                }
+                (None, None) => {
+                    if let Some(dm) = display_model {
+                        ui.add(
+                            egui::Label::new(design::semibold(dm, 11.5_f32).color(p.text)).wrap(),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    let tid = non_empty(&wc.task_id);
+    if tid.is_some() || wc.updated > 0 {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
+            if let Some(id_str) = tid {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(id_str)
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted_subtle()),
+                    )
+                    .wrap(),
+                );
+            }
+            if wc.updated > 0 {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("· {} UTC", clock(wc.updated)))
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted_subtle()),
+                    )
+                    .selectable(false),
+                );
+            }
+        });
+    }
+
+    if let Some(title) = wc.brief_title.as_deref().and_then(non_empty) {
+        ui.add(
+            egui::Label::new(RichText::new(title).size(11.5_f32).color(p.muted)).wrap(),
+        );
+    }
+}
+
+fn paint_persona_model_and_workcells_section(
+    ui: &mut Ui,
+    view: &View,
+    person: &PersonaNow,
+    hue: Color32,
+    p: theme::Palette,
+) {
+    let model = view.model;
+    let active_wc = person.active_workcell.as_ref();
+    let active_tid = active_wc.and_then(|w| non_empty(&w.task_id));
+
+    // Collect recent completed ACP workcells for this persona (deduplicated by task_id).
+    let mut recent_wcs: Vec<&WorkcellSummary> = Vec::new();
+    let mut seen_tids: Vec<&str> = Vec::new();
+    if let Some(tid) = active_tid {
+        seen_tids.push(tid);
+    }
+    if let Some(rwc) = person.recent_workcell.as_ref() {
+        let tid = non_empty(&rwc.task_id);
+        if tid.is_none_or(|t| !seen_tids.contains(&t)) {
+            if let Some(t) = tid {
+                seen_tids.push(t);
+            }
+            recent_wcs.push(rwc);
+        }
+    }
+    let eff_work = view.scope_work.or(person.work.as_deref());
+    for w in model.works.iter() {
+        if eff_work.is_some_and(|wid| w.id != wid) {
+            continue;
+        }
+        for wc in &w.delegated_tasks {
+            if wc.is_active || wc.actor != person.id {
+                continue;
+            }
+            let tid = non_empty(&wc.task_id);
+            if tid.is_some_and(|t| seen_tids.contains(&t)) {
+                continue;
+            }
+            if let Some(t) = tid {
+                seen_tids.push(t);
+            }
+            recent_wcs.push(wc);
+            if recent_wcs.len() >= 3 {
+                break;
+            }
+        }
+        if recent_wcs.len() >= 3 {
+            break;
+        }
+    }
+
+    let meta = if active_wc.is_some() {
+        Some("1 active ACP".to_owned())
+    } else if !recent_wcs.is_empty() {
+        Some(count_label(recent_wcs.len(), "recent ACP", "recent ACP"))
+    } else {
+        None
+    };
+
+    section_with_meta(ui, "Model & delegated workcells", meta.as_deref());
+    editorial_card(ui, active_wc.map(|_| TEAL), |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0_f32;
+
+        // Primary DirectWire model (full ID + provider mode)
+        let route = non_empty(&person.provider_route);
+        let configured_model = non_empty(&person.model);
+        let active_call_model = person.active_call_model.as_deref().and_then(non_empty);
+        let primary_model = active_call_model.or(configured_model);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.5_f32);
+            mono_badge(ui, "DIRECTWIRE", hue);
+            if let Some(r) = route {
+                let r_tone = match r {
+                    "Local LLM" => p.green,
+                    "Google Colab CLI" | "Google Colab" => p.blue,
+                    _ => p.muted,
+                };
+                mono_badge(ui, r, r_tone);
+            }
+        });
+        if let Some(m) = primary_model {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(m)
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(p.text),
+                )
+                .wrap(),
+            );
+            if let (Some(am), Some(cm)) = (active_call_model, configured_model) {
+                if !am.eq_ignore_ascii_case(cm) {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Configured: {cm}"))
+                                .monospace()
+                                .size(theme::CAPTION_TEXT)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+        } else {
+            ui.label(
+                RichText::new("Default configured DirectWire model")
+                    .size(11.5_f32)
+                    .color(p.muted),
+            );
+        }
+
+        if let Some(wc) = active_wc {
+            hairline_divider(ui);
+            paint_persona_workcell_entry(ui, wc, "ACTIVE ACP", &person.label, p);
+        }
+
+        for rwc in &recent_wcs {
+            hairline_divider(ui);
+            paint_persona_workcell_entry(ui, rwc, "RECENT ACP", &person.label, p);
+        }
+
+        if active_wc.is_none() && recent_wcs.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("No delegated ACP workcells recorded for this persona.")
+                        .size(theme::CAPTION_TEXT)
+                        .color(p.muted_subtle()),
+                )
+                .wrap()
+                .selectable(false),
+            );
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_persona_chapter_voice_now(
     ui: &mut Ui,
@@ -1498,6 +1785,8 @@ fn paint_persona_chapter_voice_now(
     dark: bool,
 ) {
     let id = person.id.as_str();
+
+    paint_persona_model_and_workcells_section(ui, view, person, hue, p);
 
     let active_tool = person.tool.as_deref().and_then(non_empty);
     let phase_detail = person.active_phase_detail.as_deref().and_then(non_empty);
@@ -2795,7 +3084,17 @@ pub(super) fn mini_mono_pill(ui: &mut Ui, text: &str, tone: Color32, max_h: f32)
     let border = dual_border(p, dark, tone);
     let ink = p.ink_on(tone, fill);
     let rich = design::mono_bold(text, 9.5_f32).color(ink);
-    let max_w = (ui.max_rect().width() - 10.0_f32).max(28.0_f32);
+    let budget_w = if ui.layout().main_wrap() {
+        ui.max_rect()
+            .width()
+            .min(ui.clip_rect().width())
+            .max(38.0_f32)
+    } else {
+        ui.available_width()
+            .min((ui.clip_rect().right() - ui.cursor().left()).max(38.0_f32))
+            .max(38.0_f32)
+    };
+    let max_w = (budget_w - 10.0_f32).max(24.0_f32);
     let galley = egui::WidgetText::from(rich).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
@@ -2889,6 +3188,7 @@ pub(super) fn relay_target_badge(target: &RelayTarget, view: &View, p: theme::Pa
                 (format!("→ {}", clip(clean, 14)), p.blue)
             }
         }
+        RelayTarget::Workcell(label) => (format!("→ {}", clip(label, 14)), TEAL),
         RelayTarget::Runtime => ("→ Runtime".to_owned(), p.muted),
     }
 }
@@ -2993,6 +3293,14 @@ pub(super) fn relay_kind_badge(relay: &FlowRelay, p: theme::Palette) -> (String,
             "DELIV".to_owned(),
             if relay.problem { p.coral } else { p.purple },
         ),
+        FlowRelayKind::Workcell => {
+            let lbl = match lower.as_str() {
+                "consult" | "consultation" => "CONSULT".to_owned(),
+                "" => "WORKCELL".to_owned(),
+                _ => raw.to_ascii_uppercase(),
+            };
+            (lbl, if relay.problem { p.coral } else { TEAL })
+        }
     }
 }
 

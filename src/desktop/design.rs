@@ -10,12 +10,9 @@ fn rich_with_font(text: String, size: f32, family: FontFamily) -> RichText {
     RichText::new(text).font(FontId::new(size, family))
 }
 
+#[allow(dead_code)]
 pub fn display(text: impl Into<String>, size: f32) -> RichText {
     rich_with_font(text.into(), size, theme::font_display())
-}
-
-fn display_italic(text: impl Into<String>, size: f32) -> RichText {
-    rich_with_font(text.into(), size, theme::font_display_italic())
 }
 
 pub fn medium(text: impl Into<String>, size: f32) -> RichText {
@@ -34,6 +31,7 @@ pub fn mono_bold(text: impl Into<String>, size: f32) -> RichText {
     rich_with_font(text.into(), size, theme::font_mono_bold())
 }
 
+#[allow(dead_code)]
 fn is_editorial_latin(c: char) -> bool {
     c.is_ascii()
         || matches!(
@@ -45,6 +43,7 @@ fn is_editorial_latin(c: char) -> bool {
         )
 }
 
+#[allow(dead_code)]
 pub fn is_display_safe(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.starts_with(['$', '~', '+', '-']) {
@@ -175,41 +174,70 @@ pub fn is_display_safe(text: &str) -> bool {
     true
 }
 
-fn safe_display_inner(text: String, size: f32, color: Color32) -> RichText {
-    if size.is_finite() && size >= 22.0_f32 && is_display_safe(&text) {
-        rich_with_font(text, size, theme::font_display()).color(color)
+fn operational_display_size(size: f32) -> f32 {
+    if !size.is_finite() {
+        return theme::HEADING_TEXT;
+    }
+    let scaled = if size > theme::SUBHEADING_TEXT {
+        theme::SUBHEADING_TEXT + (size - theme::SUBHEADING_TEXT) * 0.45_f32
     } else {
-        let fallback_size = if size.is_finite() {
-            (size * 0.88_f32).clamp(13.0_f32, size.max(13.0_f32))
-        } else {
-            13.0_f32
-        };
-        semibold(text, fallback_size).color(color)
+        size
+    };
+    scaled.clamp(theme::BODY_TEXT, theme::DISPLAY_TEXT)
+}
+
+fn operational_italic_size(size: f32) -> f32 {
+    if !size.is_finite() {
+        return theme::BODY_TEXT;
+    }
+    let scaled = if size > theme::SUBHEADING_TEXT {
+        theme::SUBHEADING_TEXT + (size - theme::SUBHEADING_TEXT) * 0.45_f32
+    } else {
+        size
+    };
+    scaled.clamp(theme::MICRO_TEXT, theme::DISPLAY_TEXT)
+}
+
+fn operational_heading_tracking(effective_size: f32) -> f32 {
+    if effective_size >= 18.0_f32 {
+        -0.30_f32
+    } else if effective_size >= 15.0_f32 {
+        -0.18_f32
+    } else {
+        0.0_f32
     }
 }
 
-/// Editorial display serif (`Instrument Serif`) for clean Latin titles at `>= 22pt`,
-/// gracefully falling back to Inter SemiBold at smaller sizes or for non-Latin,
-/// slug/path/hash, or telemetry strings.
+fn safe_display_inner(text: String, size: f32, color: Color32) -> RichText {
+    let effective = operational_display_size(size);
+    let tracking = operational_heading_tracking(effective);
+    let rt = semibold(text, effective).color(color);
+    if tracking != 0.0_f32 {
+        rt.extra_letter_spacing(tracking)
+    } else {
+        rt
+    }
+}
+
+/// Crisp operational display title (`Inter SemiBold`) with tight optical tracking and
+/// capped sizing across the Studio scale (`BODY_TEXT`..`DISPLAY_TEXT`).
 pub fn safe_display(text: impl Into<String>, size: f32, color: egui::Color32) -> egui::RichText {
     safe_display_inner(text.into(), size, color)
 }
 
 fn safe_display_italic_inner(text: String, size: f32, color: Color32) -> RichText {
-    if size.is_finite() && size >= 18.0_f32 && is_display_safe(&text) {
-        display_italic(text, size).color(color)
+    let effective = operational_italic_size(size);
+    let tracking = operational_heading_tracking(effective);
+    let rt = italic(text, effective).color(color);
+    if tracking != 0.0_f32 {
+        rt.extra_letter_spacing(tracking)
     } else {
-        let fallback_size = if size.is_finite() {
-            (size * 0.88_f32).clamp(13.0_f32, size.max(13.0_f32))
-        } else {
-            13.0_f32
-        };
-        italic(text, fallback_size).color(color)
+        rt
     }
 }
 
-/// Editorial display italic (`Instrument Serif Italic`) for clean Latin text at `>= 18pt`,
-/// gracefully falling back to `Inter Italic` at smaller sizes or for non-Latin/code strings.
+/// Crisp operational display italic (`Inter Italic`) with tight tracking at heading sizes
+/// and sensible capped sizing.
 pub fn safe_display_italic(
     text: impl Into<String>,
     size: f32,
@@ -218,45 +246,74 @@ pub fn safe_display_italic(
     safe_display_italic_inner(text.into(), size, color)
 }
 
-fn safe_display_serif_inner(text: String, size: f32, color: Color32) -> RichText {
-    if size.is_finite() && size >= 18.0_f32 && is_display_safe(&text) {
-        rich_with_font(text, size, theme::font_display()).color(color)
-    } else {
-        let fallback_size = if size.is_finite() {
-            (size * 0.88_f32).clamp(13.0_f32, size.max(13.0_f32))
-        } else {
-            13.0_f32
-        };
-        semibold(text, fallback_size).color(color)
-    }
-}
-
-/// Editorial display serif (`Instrument Serif`) for clean Latin headings and names
-/// down to `18pt`, gracefully falling back to Inter SemiBold below `18pt` or for
-/// non-Latin, slug/path/hash, or telemetry strings.
+/// Crisp operational heading (`Inter SemiBold`) with tight optical tracking and capped
+/// sizing (backwards-compatible successor to the retired serif display helper).
 pub fn safe_display_serif(
     text: impl Into<String>,
     size: f32,
     color: Color32,
 ) -> RichText {
-    safe_display_serif_inner(text.into(), size, color)
+    safe_display_inner(text.into(), size, color)
 }
 
-/// Resolve an editorial italic `FontId` (`Instrument Serif Italic` at `>= 14pt` for
-/// clean Latin prose, gracefully falling back to `Inter Italic` otherwise).
-pub fn display_italic_font_for(text: &str, size: f32) -> FontId {
-    if size.is_finite() && size >= 14.0_f32 && (text.trim().is_empty() || is_display_safe(text)) {
-        FontId::new(size, theme::font_display_italic())
-    } else {
-        let fallback_size = if !size.is_finite() {
-            13.0_f32
-        } else if size >= 14.0_f32 {
-            (size * 0.88_f32).clamp(12.5_f32, size)
-        } else {
-            size.max(10.0_f32)
-        };
-        FontId::new(fallback_size, theme::font_italic())
+/// Resolve a crisp operational italic `FontId` (`Inter Italic`) with sensible capped
+/// sizing for inner thoughts, cards, and editorial snippets.
+pub fn display_italic_font_for(_text: &str, size: f32) -> FontId {
+    FontId::new(operational_italic_size(size), theme::font_italic())
+}
+
+/// Compact, readable model identifier for pills and headers (e.g. `"Qwen/Qwen3.5-9B-Instruct-GGUF"` -> `"Qwen3.5-9B"`, `"openai/gpt-5.6-luna"` -> `"gpt-5.6-luna"`).
+#[allow(dead_code)]
+pub fn short_model_badge(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
+    let without_trailing_slash = trimmed.trim_end_matches('/');
+    let mut name = without_trailing_slash
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+
+    // Strip Ollama / GGUF quantization tags (e.g. `Qwen3.5-9B-GGUF:Q4_K_M` -> `Qwen3.5-9B-GGUF`).
+    if let Some((base, tag)) = name.rsplit_once(':') {
+        let tag_up = tag.trim().to_ascii_uppercase();
+        if base.chars().count() >= 6
+            && (tag_up.starts_with('Q')
+                || tag_up.starts_with("IQ")
+                || tag_up.starts_with("F16")
+                || tag_up.starts_with("BF16")
+                || tag_up.starts_with("FP8")
+                || tag_up == "LATEST")
+        {
+            name = base.trim_end();
+        }
+    }
+
+    const SUFFIXES: &[&str] = &["-gguf", ".gguf", "-instruct", "-preview"];
+    loop {
+        let mut stripped = false;
+        for &suffix in SUFFIXES {
+            if name.len() > suffix.len() {
+                let split = name.len() - suffix.len();
+                if name.is_char_boundary(split) && name[split..].eq_ignore_ascii_case(suffix) {
+                    let candidate = name[..split].trim_end();
+                    if candidate.chars().count() >= 6 {
+                        name = candidate;
+                        stripped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    super::fmt::truncate_chars(name, 24)
 }
 
 /// Asymmetric organic breath curve in `[0.0, 1.0]` with a brisk `38%` smoothstep inhale
@@ -279,8 +336,8 @@ pub fn organic_breath(time: f64, period_secs: f64, phase: f64) -> f32 {
 
 pub fn caption(text: &str, color: Color32) -> RichText {
     RichText::new(text.to_uppercase())
-        .font(FontId::new(11.0_f32, FontFamily::Monospace))
-        .extra_letter_spacing(1.05_f32)
+        .font(FontId::new(theme::CAPTION_TEXT, FontFamily::Monospace))
+        .extra_letter_spacing(0.9_f32)
         .color(color)
 }
 
@@ -495,18 +552,9 @@ impl PersonaSigilSpec {
 }
 
 /// Deterministic FNV-1a + Murmur3 avalanche seed so neighboring names disperse cleanly.
+#[inline]
 fn sigil_seed(label: &str) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for byte in label.as_bytes() {
-        h ^= u32::from(*byte);
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85eb_ca6b);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xc2b2_ae35);
-    h ^= h >> 16;
-    h
+    theme::persona_seed(label)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2895,170 +2943,6 @@ pub fn segmented_tabs<T: PartialEq + Copy>(
     changed
 }
 
-/// Editorial borderless underline tab strip anchored to a full-width 1px `p.hairline` rule,
-/// with optional per-tab numeric badges. Uses a two-pass allocate-then-paint layout so the
-/// active underline moves immediately on the click frame and never lags behind the body.
-/// Returns `true` when the active selection changed.
-#[allow(dead_code)]
-pub fn underline_tabs<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    id_salt: impl std::hash::Hash,
-    active: &mut T,
-    items: &[(T, &str, Option<usize>)],
-    accent: Color32,
-) -> bool {
-    let p = theme::palette(ui);
-    let accent_ink = p.ink(accent);
-    let full_w = ui.available_width().max(1.0_f32);
-    let mut changed = false;
-
-    ui.push_id(id_salt, |ui| {
-        let mut active_underline: Option<(f32, f32, f32)> = None;
-        let mut hover_underline: Option<(f32, f32, f32)> = None;
-        let row_resp = ui
-            .horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(20.0_f32, 4.0_f32);
-                let mut slots = Vec::with_capacity(items.len());
-                for &(value, label, count) in items {
-                    let measure_galley =
-                        egui::WidgetText::from(semibold(label, 13.5_f32)).into_galley(
-                            ui,
-                            Some(egui::TextWrapMode::Extend),
-                            f32::INFINITY,
-                            egui::FontSelection::Default,
-                        );
-                    let count_galley = count.map(|n| {
-                        let txt = n.to_string();
-                        egui::WidgetText::from(RichText::new(txt).monospace().size(10.5_f32))
-                            .into_galley(
-                                ui,
-                                Some(egui::TextWrapMode::Extend),
-                                f32::INFINITY,
-                                egui::FontSelection::Default,
-                            )
-                    });
-                    let pad_x = 2.0_f32;
-                    let badge_extra = count_galley
-                        .as_ref()
-                        .map_or(0.0_f32, |cg| 5.0_f32 + cg.size().x + 9.0_f32);
-                    let sz = egui::vec2(
-                        (measure_galley.size().x + pad_x * 2.0_f32 + badge_extra).ceil(),
-                        (measure_galley.size().y + 12.0_f32).max(28.0_f32).ceil(),
-                    );
-                    let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.clicked() && *active != value {
-                        *active = value;
-                        changed = true;
-                        ui.ctx().request_repaint();
-                    }
-                    slots.push((value, label, count_galley, rect, resp));
-                }
-
-                for (value, label, count_galley, rect, resp) in slots {
-                    let is_active = *active == value;
-                    let hovered = resp.hovered();
-                    let focused = resp.has_focus();
-                    let rich = if is_active {
-                        semibold(label, 13.5_f32)
-                    } else {
-                        medium(label, 13.5_f32)
-                    };
-                    let galley = egui::WidgetText::from(rich).into_galley(
-                        ui,
-                        Some(egui::TextWrapMode::Extend),
-                        f32::INFINITY,
-                        egui::FontSelection::Default,
-                    );
-                    let fg = if is_active || hovered || focused {
-                        p.text
-                    } else {
-                        p.muted
-                    };
-                    if ui.is_rect_visible(rect) {
-                        if focused {
-                            ui.painter().rect_stroke(
-                                rect.expand2(egui::vec2(3.0_f32, 0.0_f32)),
-                                4.0_f32,
-                                Stroke::new(1.25_f32, accent_ink),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        let content_cy = rect.center().y - 1.0_f32;
-                        let gy = content_cy - galley.size().y * 0.5_f32;
-                        if let Some(cg) = count_galley {
-                            let pad_x = 2.0_f32;
-                            let gx = rect.left() + pad_x;
-                            ui.painter().galley(egui::pos2(gx, gy), galley, fg);
-                            let badge_w = cg.size().x + 9.0_f32;
-                            let badge_h = (cg.size().y + 3.0_f32).min(rect.height() - 8.0_f32);
-                            let badge_rect = Rect::from_center_size(
-                                egui::pos2(rect.right() - pad_x - badge_w * 0.5_f32, content_cy),
-                                egui::vec2(badge_w, badge_h),
-                            );
-                            let (badge_fill, badge_ink) = if is_active {
-                                let bf = p.wash(accent);
-                                (bf, p.ink_on(accent, bf))
-                            } else {
-                                (if p.dark { p.plinth } else { p.header }, p.muted)
-                            };
-                            ui.painter().rect_filled(badge_rect, 4.0_f32, badge_fill);
-                            let cg_sz = cg.size();
-                            ui.painter().galley(
-                                egui::pos2(
-                                    badge_rect.center().x - cg_sz.x * 0.5_f32,
-                                    badge_rect.center().y - cg_sz.y * 0.5_f32,
-                                ),
-                                cg,
-                                badge_ink,
-                            );
-                        } else {
-                            let gx = rect.center().x - galley.size().x * 0.5_f32;
-                            ui.painter().galley(egui::pos2(gx, gy), galley, fg);
-                        }
-                        if is_active {
-                            active_underline = Some((rect.left(), rect.right(), rect.bottom()));
-                        } else if hovered {
-                            hover_underline = Some((rect.left(), rect.right(), rect.bottom()));
-                        }
-                    }
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::SelectableLabel,
-                            ui.is_enabled(),
-                            is_active,
-                            label,
-                        )
-                    });
-                }
-            })
-            .response;
-        let track_y = row_resp.rect.bottom();
-        let track_right = (row_resp.rect.left() + full_w).max(row_resp.rect.right());
-        ui.painter().line_segment(
-            [
-                egui::pos2(row_resp.rect.left(), track_y),
-                egui::pos2(track_right, track_y),
-            ],
-            Stroke::new(1.0_f32, p.hairline),
-        );
-        if let Some((x0, x1, y)) = hover_underline {
-            ui.painter().line_segment(
-                [egui::pos2(x0, y - 0.5_f32), egui::pos2(x1, y - 0.5_f32)],
-                Stroke::new(2.0_f32, p.border),
-            );
-        }
-        if let Some((x0, x1, y)) = active_underline {
-            ui.painter().line_segment(
-                [egui::pos2(x0, y - 0.5_f32), egui::pos2(x1, y - 0.5_f32)],
-                Stroke::new(2.0_f32, accent_ink),
-            );
-        }
-    });
-
-    changed
-}
-
 /// Editorial uppercase tracked section header with optional right-aligned metadata and hairline rule.
 pub fn section_header(ui: &mut Ui, title: &str, meta: Option<&str>) {
     let p = theme::palette(ui);
@@ -3136,7 +3020,7 @@ pub fn search_field(
     let frame = egui::Frame::new()
         .fill(p.field)
         .stroke(stroke)
-        .corner_radius(6)
+        .corner_radius(theme::RADIUS_SM)
         .inner_margin(egui::Margin::symmetric(8, 4));
     let frame_margin_x = frame.total_margin().sum().x.max(18.0_f32);
     let inner_w = (total_w - frame_margin_x).max(40.0_f32);
@@ -3161,6 +3045,7 @@ pub fn search_field(
             let resp = ui.add(
                 egui::TextEdit::singleline(query)
                     .id(edit_id)
+                    .font(FontId::proportional(theme::BODY_TEXT))
                     .frame(false)
                     .margin(egui::Margin::ZERO)
                     .hint_text(hint)
@@ -3654,7 +3539,10 @@ pub fn state_card(
                 }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0_f32;
-                    ui.add(egui::Label::new(semibold(title, 15.0_f32).color(title_col)).wrap());
+                    ui.add(
+                        egui::Label::new(semibold(title, theme::SUBHEADING_TEXT).color(title_col))
+                            .wrap(),
+                    );
                     if !detail.is_empty() {
                         ui.add(
                             egui::Label::new(
@@ -4172,13 +4060,22 @@ pub fn sheet_header_bar(
                 paint_keycap(ui, "ESC", p);
             }
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(safe_display(title, 22.0_f32, p.text)).truncate());
+                ui.add(
+                    egui::Label::new(
+                        semibold(title, theme::HEADING_TEXT)
+                            .extra_letter_spacing(-0.2_f32)
+                            .color(p.text),
+                    )
+                    .truncate(),
+                );
             });
         });
     });
     if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
         ui.add_space(1.0_f32);
-        ui.add(egui::Label::new(RichText::new(sub).size(12.5_f32).color(p.muted)).wrap());
+        ui.add(
+            egui::Label::new(RichText::new(sub).size(theme::SMALL_TEXT).color(p.muted)).wrap(),
+        );
     }
     ui.add_space(5.0_f32);
     divider_h(ui);
@@ -4345,7 +4242,7 @@ impl<'a> ModalSheetSpec<'a> {
             order: egui::Order::Foreground,
             surface: ModalSurface::Canvas,
             chrome: ModalChrome::AccentDefault,
-            corner_radius: 10,
+            corner_radius: theme::RADIUS_MD as u8,
             inner_margin: egui::Margin::symmetric(16, 14),
             viewport_margin: 14.0_f32,
             default_size: egui::vec2(640.0_f32, 520.0_f32),

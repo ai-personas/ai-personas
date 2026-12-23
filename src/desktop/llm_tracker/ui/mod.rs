@@ -790,7 +790,7 @@ fn show_unified_context_strip(
             ui.label(
                 RichText::new("·")
                     .size(11.0)
-                    .color(p.muted.gamma_multiply(0.55)),
+                    .color(p.muted_subtle()),
             );
             if scope_chip(ui, "Workspace", is_ws, p) && !is_ws {
                 ctrl.scope = TrackerScope::Workspace(cur_ws.clone());
@@ -799,7 +799,7 @@ fn show_unified_context_strip(
             ui.label(
                 RichText::new("·")
                     .size(11.0)
-                    .color(p.muted.gamma_multiply(0.55)),
+                    .color(p.muted_subtle()),
             );
             let global_lbl = format!("Global ({})", ctrl.workspaces.len().max(1));
             if scope_chip(ui, &global_lbl, is_global, p) && !is_global {
@@ -899,7 +899,7 @@ fn show_unified_context_strip(
                 ui.label(
                     RichText::new("·")
                         .size(11.0)
-                        .color(p.muted.gamma_multiply(0.55)),
+                        .color(p.muted_subtle()),
                 );
             }
             if scope_chip(ui, time_window_short_label(w), ctrl.window == w, p) && ctrl.window != w {

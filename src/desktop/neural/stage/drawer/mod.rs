@@ -16,7 +16,7 @@ use super::{
     chip, clock,
     model::{
         clip, outcome_is_withdrawn, DeliveryArtifact, DeliveryNode, Entry, EntryKind, Node,
-        NowState, OutcomeNode, StageModel, WorkNode,
+        NowState, OutcomeNode, PersonaNow, StageModel, WorkNode, WorkcellSummary,
     },
     stream::{self, StreamMonitorState},
     Action, Actions, Focus, Tool, View,
@@ -88,16 +88,18 @@ struct OverviewScopeCache {
     non_active_persona_indices: Vec<usize>,
     scoped_outcomes_count: usize,
     scoped_live: usize,
+    scoped_uncertain: usize,
     scoped_paused: usize,
     scoped_waiting: usize,
     scoped_stopped: usize,
+    scoped_idle: usize,
+    scoped_retired: usize,
     scoped_rejections: usize,
     scoped_requests: usize,
     scoped_awaiting_review: usize,
     scoped_social_only: bool,
     scoped_social_exchanges: usize,
     peer_dialogue_seqs: Vec<i64>,
-    status_title: String,
     now_meta: String,
 }
 
@@ -372,7 +374,10 @@ pub(crate) fn show(
         }
         state.last_focus = Some(focus.clone());
     }
-    let drawer_w = ui.available_width().max(80.0_f32);
+    let drawer_w = ui
+        .available_width()
+        .min(ui.clip_rect().width())
+        .max(80.0_f32);
     ui.set_max_width(drawer_w);
     match focus.clone() {
         Focus::None => overview::overview(
@@ -619,9 +624,6 @@ pub(super) fn drawer_scroll_body_resettable(
                         }
                         scroll.show(ui, |ui| {
                             let content_top = ui.cursor().top();
-                            let inner_w = (scroll_w - 14.0_f32)
-                                .max(120.0_f32)
-                                .min((scroll_w - 10.0_f32).max(40.0_f32));
                             egui::Frame::new()
                                 .inner_margin(egui::Margin {
                                     left: 0,
@@ -630,8 +632,13 @@ pub(super) fn drawer_scroll_body_resettable(
                                     bottom: 0,
                                 })
                                 .show(ui, |ui| {
-                                    ui.set_width(inner_w);
-                                    ui.set_max_width(inner_w);
+                                    let safe_w = ui
+                                        .available_width()
+                                        .min((ui.clip_rect().right() - ui.cursor().left()).max(40.0_f32))
+                                        .min((scroll_w - 12.0_f32).max(40.0_f32))
+                                        .max(40.0_f32);
+                                    ui.set_width(safe_w);
+                                    ui.set_max_width(safe_w);
                                     add_contents(ui);
                                     let real_content_bottom = ui.min_rect().bottom();
                                     real_content_h =
@@ -1403,7 +1410,10 @@ fn heading_with_link(
 ) {
     let p = theme::palette(ui);
     let dark = palette_is_dark(p);
-    let row_w = ui.available_width().max(80.0_f32);
+    let row_w = ui
+        .available_width()
+        .min(ui.clip_rect().width())
+        .max(80.0_f32);
     ui.allocate_ui_with_layout(
         vec2(row_w, 22.0_f32),
         egui::Layout::right_to_left(egui::Align::Center),
@@ -1613,7 +1623,9 @@ fn heading_with_link(
     );
     if !title.is_empty() {
         ui.add_space(2.0_f32);
-        ui.add(egui::Label::new(design::safe_display(title, 22.0_f32, p.text)).wrap());
+        ui.add(
+            egui::Label::new(design::semibold(title, theme::HEADING_TEXT).color(p.text)).wrap(),
+        );
     }
     ui.add_space(6.0_f32);
 }
@@ -1650,7 +1662,15 @@ fn section_with_meta(ui: &mut Ui, label: &str, meta: Option<&str>) {
 }
 
 fn editorial_card(ui: &mut Ui, tone: Option<Color32>, body: impl FnOnce(&mut Ui)) {
-    let _ = design::editorial_card(ui, tone, body);
+    let _ = design::editorial_card(ui, tone, |ui| {
+        let card_w = ui
+            .available_width()
+            .min((ui.clip_rect().right() - ui.cursor().left()).max(40.0_f32))
+            .max(40.0_f32);
+        ui.set_width(card_w);
+        ui.set_max_width(card_w);
+        body(ui);
+    });
 }
 
 fn drawer_markdown(ui: &mut Ui, text: &str) {
@@ -1707,7 +1727,12 @@ fn clickable_card(
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let card_w = ui
+                .available_width()
+                .min((ui.clip_rect().right() - ui.cursor().left()).max(40.0_f32))
+                .max(40.0_f32);
+            ui.set_width(card_w);
+            ui.set_max_width(card_w);
             body(ui);
         });
     let rect = inner.response.rect;
@@ -1758,6 +1783,28 @@ fn status_pill(ui: &mut Ui, text: &str, tone: Color32, with_dot: bool) {
     pill_label(ui, text, fill, border, ink, with_dot.then_some(ink));
 }
 
+fn pill_budget_width(ui: &Ui) -> f32 {
+    if ui.layout().main_wrap() {
+        ui.max_rect()
+            .width()
+            .min(ui.clip_rect().width())
+            .max(48.0_f32)
+    } else {
+        ui.available_width()
+            .min((ui.clip_rect().right() - ui.cursor().left()).max(48.0_f32))
+            .max(48.0_f32)
+    }
+}
+
+pub(super) fn paint_pulse_status_pill(ui: &mut Ui, text: &str, tone: Color32, with_dot: bool) {
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let fill = dual_wash(p, dark, tone);
+    let border = dual_border(p, dark, tone);
+    let ink = p.ink_on(tone, fill);
+    pill_label_sized(ui, text, 11.5_f32, fill, border, ink, with_dot.then_some(ink));
+}
+
 fn pill_label(
     ui: &mut Ui,
     text: &str,
@@ -1766,11 +1813,23 @@ fn pill_label(
     ink: Color32,
     dot: Option<Color32>,
 ) {
-    let rich = design::semibold(text, 11.0_f32).color(ink);
+    pill_label_sized(ui, text, 11.0_f32, fill, border, ink, dot);
+}
+
+fn pill_label_sized(
+    ui: &mut Ui,
+    text: &str,
+    font_size: f32,
+    fill: Color32,
+    border: Color32,
+    ink: Color32,
+    dot: Option<Color32>,
+) {
+    let rich = design::semibold(text, font_size).color(ink);
     let pad_l = if dot.is_some() { 14.0_f32 } else { 7.0_f32 };
     let pad_r = 7.0_f32;
-    let pad_y = 2.0_f32;
-    let max_text_w = (ui.available_width() - pad_l - pad_r).max(32.0_f32);
+    let pad_y = 2.5_f32;
+    let max_text_w = (pill_budget_width(ui) - pad_l - pad_r).max(24.0_f32);
     let galley = egui::WidgetText::from(rich).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
@@ -1785,7 +1844,7 @@ fn pill_label(
     let painter = ui.painter();
     painter.rect(
         rect,
-        6,
+        theme::RADIUS_SM,
         fill,
         Stroke::new(0.8_f32, border),
         egui::StrokeKind::Inside,
@@ -1809,7 +1868,7 @@ fn mono_badge(ui: &mut Ui, text: &str, tone: Color32) {
     let border = dual_border(p, dark, tone);
     let ink = p.ink_on(tone, fill);
     let rich = design::mono_bold(text, 10.0_f32).color(ink);
-    let max_w = (ui.max_rect().width() - 12.0_f32).max(32.0_f32);
+    let max_w = (pill_budget_width(ui) - 10.0_f32).max(24.0_f32);
     let galley = egui::WidgetText::from(rich).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
@@ -1820,7 +1879,7 @@ fn mono_badge(ui: &mut Ui, text: &str, tone: Color32) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect(
         rect,
-        4,
+        theme::RADIUS_XS,
         fill,
         Stroke::new(0.75_f32, border),
         egui::StrokeKind::Inside,
@@ -1830,6 +1889,209 @@ fn mono_badge(ui: &mut Ui, text: &str, tone: Color32) {
         galley,
         ink,
     );
+}
+
+pub(super) fn workcell_status_tone(wc: &WorkcellSummary, p: theme::Palette) -> Color32 {
+    let st = wc.status.trim();
+    if wc.is_active {
+        if st.eq_ignore_ascii_case("waiting_consultation") || st.eq_ignore_ascii_case("queued") {
+            p.amber
+        } else {
+            TEAL
+        }
+    } else if st.eq_ignore_ascii_case("completed") {
+        theme::GREEN
+    } else if st.eq_ignore_ascii_case("failed")
+        || st.eq_ignore_ascii_case("cancelled")
+        || st.eq_ignore_ascii_case("expired")
+        || st.eq_ignore_ascii_case("uncertain")
+    {
+        CORAL
+    } else {
+        p.muted
+    }
+}
+
+pub(super) fn workcell_surface_name(wc: &WorkcellSummary) -> &str {
+    non_empty(&wc.surface_label)
+        .or_else(|| non_empty(&wc.surface))
+        .unwrap_or("ACP Workcell")
+}
+
+pub(super) fn workcell_owner_persona<'a>(
+    model: &'a StageModel,
+    wc: &WorkcellSummary,
+    scope_work: Option<&str>,
+) -> Option<&'a PersonaNow> {
+    if let Some(actor) = non_empty(&wc.actor) {
+        let effective_work = scope_work.or_else(|| non_empty(&wc.work));
+        if let Some(p) = model.persona_for_scope(actor, effective_work) {
+            return Some(p);
+        }
+    }
+    let tid = non_empty(&wc.task_id)?;
+    model.personas.iter().find(|p| {
+        p.active_workcell
+            .as_ref()
+            .is_some_and(|w| w.task_id == tid)
+            || p.recent_workcell
+                .as_ref()
+                .is_some_and(|w| w.task_id == tid)
+    })
+}
+
+pub(super) fn workcell_hover_tooltip(wc: &WorkcellSummary, owner_label: Option<&str>) -> String {
+    let surface = workcell_surface_name(wc);
+    let status = non_empty(&wc.status)
+        .map(humanize_token)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if wc.is_active {
+                "Active".to_owned()
+            } else {
+                "Completed".to_owned()
+            }
+        });
+    let mut lines = vec![format!("{surface} · {status}")];
+    if let Some(owner) = owner_label.and_then(non_empty) {
+        lines.push(format!("Owner: {owner}"));
+    }
+    match (
+        wc.model_name.as_deref().and_then(non_empty),
+        wc.model_id.as_deref().and_then(non_empty),
+    ) {
+        (Some(name), Some(id)) if !name.eq_ignore_ascii_case(id) => {
+            lines.push(format!("Model: {name} ({id})"));
+        }
+        (Some(name), _) => lines.push(format!("Model: {name}")),
+        (None, Some(id)) => lines.push(format!("Model: {id}")),
+        (None, None) => {
+            if let Some(dm) = wc.display_model().and_then(non_empty) {
+                lines.push(format!("Model: {dm}"));
+            }
+        }
+    }
+    if let Some(tid) = non_empty(&wc.task_id) {
+        lines.push(format!("Task: {tid}"));
+    }
+    if let Some(title) = wc.brief_title.as_deref().and_then(non_empty) {
+        lines.push(format!("Brief: {}", document::excerpt(title, 140)));
+    }
+    if wc.updated > 0 {
+        lines.push(format!("Updated: {} UTC", clock(wc.updated)));
+    }
+    lines.join("\n")
+}
+
+pub(super) fn paint_model_chip_raw(ui: &mut Ui, raw_model: &str, tone: Color32) -> egui::Response {
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let short = design::short_model_badge(raw_model);
+    let label = if short.trim().is_empty() {
+        raw_model.trim()
+    } else {
+        short.as_str()
+    };
+    let fill = dual_wash(p, dark, tone);
+    let border = dual_border(p, dark, tone);
+    let ink = p.ink_on(tone, fill);
+    let rich = RichText::new(label)
+        .monospace()
+        .size(theme::CAPTION_TEXT)
+        .color(ink);
+    let max_w = (pill_budget_width(ui) - 10.0_f32).max(24.0_f32);
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_w,
+        egui::FontSelection::Default,
+    );
+    let size = vec2(
+        (galley.size().x + 9.0_f32).ceil(),
+        (galley.size().y + 3.0_f32).ceil(),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect(
+        rect,
+        theme::RADIUS_XS,
+        fill,
+        Stroke::new(0.75_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(
+            rect.left() + 4.5_f32,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    resp
+}
+
+pub(super) fn paint_model_chip(
+    ui: &mut Ui,
+    raw_model: &str,
+    route: Option<&str>,
+    tone: Color32,
+) -> egui::Response {
+    let resp = paint_model_chip_raw(ui, raw_model, tone);
+    let tip = match route.and_then(non_empty) {
+        Some(r) => format!("{r} · {}", raw_model.trim()),
+        None => raw_model.trim().to_owned(),
+    };
+    resp.on_hover_text(tip)
+}
+
+pub(super) fn paint_workcell_badge_chip(
+    ui: &mut Ui,
+    wc: &WorkcellSummary,
+    owner_label: Option<&str>,
+    p: theme::Palette,
+) -> egui::Response {
+    let dark = palette_is_dark(p);
+    let tone = if wc.is_active { TEAL } else { p.muted };
+    let fill = dual_wash(p, dark, tone);
+    let border = dual_border(p, dark, tone);
+    let ink = p.ink_on(tone, fill);
+    let badge_text = wc.badge_label();
+    let rich = design::semibold(&badge_text, theme::CAPTION_TEXT).color(ink);
+    let pad_l = if wc.is_active { 12.5_f32 } else { 5.5_f32 };
+    let pad_r = 5.5_f32;
+    let max_w = (pill_budget_width(ui) - pad_l - pad_r).max(28.0_f32);
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_w,
+        egui::FontSelection::Default,
+    );
+    let size = vec2(
+        (galley.size().x + pad_l + pad_r).ceil(),
+        (galley.size().y + 3.0_f32).ceil(),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        theme::RADIUS_XS,
+        fill,
+        Stroke::new(0.75_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    if wc.is_active {
+        let dot_c = pos2(rect.left() + 6.5_f32, rect.center().y);
+        painter.circle_filled(dot_c, 3.2_f32, ink.gamma_multiply(0.24_f32));
+        painter.circle_filled(dot_c, 2.0_f32, ink);
+    }
+    painter.galley(
+        pos2(
+            rect.left() + pad_l,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    resp.on_hover_text(workcell_hover_tooltip(wc, owner_label))
 }
 
 fn secondary_link(ui: &mut Ui, label: &str) -> egui::Response {
@@ -2068,6 +2330,8 @@ fn entry_semantic_micro_tag(entry: &Entry, p: theme::Palette) -> Option<(&'stati
             };
             Some(("REVIEW", tone))
         }
+        "delegated_consultation" => Some(("CONSULT", TEAL)),
+        k if k.starts_with("delegated_") => Some(("WORKCELL", TEAL)),
         _ => None,
     }
 }
@@ -3252,6 +3516,12 @@ fn request(
                 bottom: 2,
             }))
             .show_inside(ui, |ui| {
+                let composer_w = ui
+                    .available_width()
+                    .min(ui.clip_rect().width())
+                    .max(80.0_f32);
+                ui.set_width(composer_w);
+                ui.set_max_width(composer_w);
                 hairline_divider(ui);
                 section(ui, "Human action");
                 editorial_card(ui, Some(p.amber), |ui| {

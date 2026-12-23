@@ -922,32 +922,41 @@ pub fn is_sensitive_workspace_filename(rel_path: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower == ".git/config"
-        || lower.ends_with("/.git/config")
-        || lower == ".aws/credentials"
-        || lower.ends_with("/.aws/credentials")
-        || lower == ".kube/config"
-        || lower.ends_with("/.kube/config")
-        || lower == ".docker/config.json"
-        || lower.ends_with("/.docker/config.json")
-        || lower == ".agents"
-        || lower.starts_with(".agents/")
-        || lower.contains("/.agents/")
-        || lower.ends_with("/.claude/.credentials.json")
-        || lower == ".claude/.credentials.json"
-        || lower.ends_with("/.gemini/oauth_creds.json")
-        || lower == ".gemini/oauth_creds.json"
-    {
-        return true;
+    for sensitive_dir in [
+        ".git",
+        ".agents",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        ".docker",
+        ".claude",
+        ".gemini",
+        ".codex",
+    ] {
+        let slash = format!("{sensitive_dir}/");
+        let nested = format!("/{sensitive_dir}/");
+        let suffix = format!("/{sensitive_dir}");
+        if lower == sensitive_dir
+            || lower.starts_with(&slash)
+            || lower.contains(&nested)
+            || lower.ends_with(&suffix)
+        {
+            return true;
+        }
     }
     let basename = lower.rsplit('/').next().unwrap_or(&lower);
-    if basename == ".env"
-        || basename.starts_with(".env.")
+    let is_env_template = matches!(
+        basename,
+        ".env.example" | ".env.template" | ".env.sample" | ".env.dist"
+    );
+    if (!is_env_template && (basename == ".env" || basename.starts_with(".env.")))
         || basename == "neural.sqlite"
         || basename.starts_with("neural.sqlite-")
         || basename == "fabric.sqlite"
         || basename.starts_with("fabric.sqlite-")
         || basename.starts_with(".stream-")
+        || basename.starts_with("id_")
     {
         return true;
     }
@@ -965,6 +974,9 @@ pub fn is_sensitive_workspace_filename(rel_path: &str) -> bool {
             | ".pgpass"
             | "provider-credentials.json"
             | "auth.json"
+            | "credentials.json"
+            | "secrets.json"
+            | "plugin-secrets.json"
     ) {
         return true;
     }
@@ -2322,5 +2334,75 @@ pub fn redact_text(text: &str, live: &LiveSecretSet) -> RedactionResult {
         text: out,
         redacted_count,
         kinds: kinds.into_iter().collect(),
+    }
+}
+
+#[cfg(test)]
+mod sensitive_workspace_filename_tests {
+    use super::*;
+
+    #[test]
+    fn flags_sensitive_workspace_paths_and_allows_templates_and_source_files() {
+        let sensitive = [
+            ".git/hooks/pre-commit",
+            ".git/config",
+            ".agents/workcells/wc_1.json",
+            ".ssh/id_ed25519",
+            ".aws/credentials",
+            ".gemini/oauth_creds.json",
+            "credentials.json",
+            ".env",
+            ".env.local",
+            "./.git/config",
+            "nested/.agents/mcp_config.json",
+            "subdir\\.ssh\\id_ed25519",
+            "neural.sqlite",
+            "neural.sqlite-wal",
+            "server.pem",
+            "private.key",
+        ];
+        for path in sensitive {
+            assert!(
+                is_sensitive_workspace_filename(path),
+                "expected '{path}' to be flagged sensitive"
+            );
+        }
+
+        let safe = [
+            ".env.example",
+            ".env.template",
+            ".env.sample",
+            ".env.dist",
+            "README.md",
+            "src/main.rs",
+            "notes/target.txt",
+            "config/.env.example",
+        ];
+        for path in safe {
+            assert!(
+                !is_sensitive_workspace_filename(path),
+                "expected '{path}' NOT to be flagged sensitive"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_openai_and_google_api_keys_idempotently() {
+        let live = LiveSecretSet::default();
+        let openai_key = "sk-proj-Ab9Cd8Ef7Gh6Ij5Kl4Mn3Op2Qr1St0UvWx";
+        let google_key = "AIzaSyB7kL9mN2pQ4rS6tU8vW0xY1zA3bC5dE7f";
+        let input = format!("safe=NONCE_VERIFY_42 openai={openai_key} google={google_key}");
+
+        let first = redact_text(&input, &live);
+        assert_eq!(first.redacted_count, 2);
+        assert!(first.text.contains("NONCE_VERIFY_42"));
+        assert!(!first.text.contains(openai_key));
+        assert!(!first.text.contains(google_key));
+        assert!(first.text.contains("[REDACTED:open_ai_api_key]"));
+        assert!(first.text.contains("[REDACTED:google_api_key]"));
+
+        let second = redact_text(&first.text, &live);
+        assert_eq!(second.redacted_count, 0);
+        assert_eq!(second.text, first.text);
     }
 }

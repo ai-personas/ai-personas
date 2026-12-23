@@ -5,9 +5,10 @@ use super::{
         load_decisions_chunk, load_decisions_live, load_evaluations, load_event_seeds,
         load_events_after, load_events_before, load_events_newest,
     },
+    read_fast_json,
     status::{enrich_status, fast_status, load_status_cached},
-    BackfillPhase, BackfillPriority, HydrationState, Monitor, ReadTxGuard, Refresh, Snapshot,
-    SnapshotCache,
+    BackfillPhase, BackfillPriority, DelegatedTaskSummary, HydrationState, Monitor, ReadTxGuard,
+    Refresh, Snapshot, SnapshotCache,
 };
 use ai_personas::neural::{self, store};
 use rusqlite::{Connection, OpenFlags};
@@ -24,6 +25,200 @@ use std::{
 const INITIAL_EVENT_WINDOW: i64 = 300;
 const BACKFILL_EVENT_CHUNK: i64 = 2500;
 const BACKFILL_DECISION_CHUNK: i64 = 1200;
+const MAX_RECENT_INACTIVE_DELEGATED_TASKS: i64 = 24;
+
+fn clean_opt_str(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn table_exists(db: &Connection, name: &str) -> bool {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn load_delegated_tasks_db(db: &Connection) -> Vec<DelegatedTaskSummary> {
+    if !table_exists(db, "delegated_tasks") {
+        return Vec::new();
+    }
+    let has_model_cols = store::Store::delegated_tasks_has_model_columns(db);
+    let active_sql = if has_model_cols {
+        "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
+                created, updated, effective_model, effective_model_name
+         FROM delegated_tasks
+         WHERE status IN ('queued', 'running', 'waiting_consultation')
+         ORDER BY updated DESC, task_id ASC"
+    } else {
+        "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
+                created, updated, NULL, NULL
+         FROM delegated_tasks
+         WHERE status IN ('queued', 'running', 'waiting_consultation')
+         ORDER BY updated DESC, task_id ASC"
+    };
+    let recent_sql = if has_model_cols {
+        "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
+                created, updated, effective_model, effective_model_name
+         FROM delegated_tasks
+         WHERE status NOT IN ('queued', 'running', 'waiting_consultation')
+         ORDER BY updated DESC, task_id ASC
+         LIMIT ?1"
+    } else {
+        "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
+                created, updated, NULL, NULL
+         FROM delegated_tasks
+         WHERE status NOT IN ('queued', 'running', 'waiting_consultation')
+         ORDER BY updated DESC, task_id ASC
+         LIMIT ?1"
+    };
+
+    type RawRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+    );
+
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RawRow> {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
+            r.get(9)?,
+            r.get(10)?,
+        ))
+    };
+
+    let mut raw_rows: Vec<RawRow> = Vec::new();
+    if let Ok(mut stmt) = db.prepare_cached(active_sql) {
+        if let Ok(rows) = stmt.query_map([], map_row) {
+            raw_rows.extend(rows.flatten());
+        }
+    }
+    if let Ok(mut stmt) = db.prepare_cached(recent_sql) {
+        if let Ok(rows) = stmt.query_map([MAX_RECENT_INACTIVE_DELEGATED_TASKS], map_row) {
+            raw_rows.extend(rows.flatten());
+        }
+    }
+
+    let mut tasks = Vec::with_capacity(raw_rows.len());
+    for (
+        task_id,
+        work,
+        actor,
+        surface,
+        status,
+        brief_digest,
+        result_digest,
+        created,
+        updated,
+        col_model,
+        col_model_name,
+    ) in raw_rows
+    {
+        let brief_obj = read_fast_json(db, &brief_digest).ok();
+        let requested_model = brief_obj
+            .as_ref()
+            .and_then(|v| v.get("model").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let brief_title = brief_obj
+            .as_ref()
+            .and_then(|v| v.get("title").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let res_obj = result_digest
+            .as_deref()
+            .and_then(|d| read_fast_json(db, d).ok());
+        let effective_model = clean_opt_str(col_model).or_else(|| {
+            res_obj
+                .as_ref()
+                .and_then(|v| v.get("effective_model").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let effective_model_name = clean_opt_str(col_model_name).or_else(|| {
+            res_obj
+                .as_ref()
+                .and_then(|v| v.get("effective_model_name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+
+        tasks.push(DelegatedTaskSummary {
+            task_id,
+            work,
+            actor,
+            surface,
+            status,
+            requested_model,
+            effective_model,
+            effective_model_name,
+            brief_title,
+            created,
+            updated,
+        });
+    }
+    tasks
+}
+
+fn merge_live_workcells(root: &Path, tasks: &mut [DelegatedTaskSummary]) {
+    for task in tasks {
+        if !task.is_active()
+            && task.effective_model.is_some()
+            && task.effective_model_name.is_some()
+        {
+            continue;
+        }
+        let Some(live_wc) = neural::live::read_workcell(root, &task.task_id) else {
+            continue;
+        };
+        let live_newer = live_wc.observed_at >= task.updated;
+        if let Some(m) = live_wc
+            .workcell_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if task.effective_model.is_none() || live_newer {
+                task.effective_model = Some(m.to_owned());
+            }
+        }
+        if let Some(name) = live_wc
+            .workcell_model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if task.effective_model_name.is_none() || live_newer {
+                task.effective_model_name = Some(name.to_owned());
+            }
+        }
+    }
+}
 
 struct ToolchainInFlightGuard(Arc<AtomicBool>);
 
@@ -54,6 +249,7 @@ impl Monitor {
         self.last_active.clear();
         self.last_uncertain_calls.clear();
         self.last_active_effects.clear();
+        self.last_delegated_tasks.clear();
         self.working_directory.clear();
         self.last_toolchain_scan = None;
         self.last_toolchain = None;
@@ -104,7 +300,7 @@ impl Monitor {
         let snapshot = match self.phase {
             BackfillPhase::InitialFast if after == 0 => {
                 let db = self.connection.as_ref().unwrap();
-                let outcome = match phase0_initial_fast(db, &mut self.cache) {
+                let outcome = match phase0_initial_fast(db, root, &mut self.cache) {
                     Ok(outcome) => outcome,
                     Err(err) => {
                         self.connection = None;
@@ -127,6 +323,7 @@ impl Monitor {
                 self.last_active = outcome.snapshot.active.clone();
                 self.last_uncertain_calls = outcome.snapshot.uncertain_calls.clone();
                 self.last_active_effects = outcome.snapshot.active_effects.clone();
+                self.last_delegated_tasks = outcome.snapshot.delegated_tasks.clone();
                 if self.working_directory != outcome.snapshot.directory {
                     self.working_directory = outcome.snapshot.directory.clone();
                     dir_changed = true;
@@ -137,6 +334,7 @@ impl Monitor {
                 let db = self.connection.as_ref().unwrap();
                 let outcome = match steady_state_snapshot(
                     db,
+                    root,
                     after,
                     known,
                     &mut self.cache,
@@ -171,6 +369,7 @@ impl Monitor {
                 self.last_active = outcome.snapshot.active.clone();
                 self.last_uncertain_calls = outcome.snapshot.uncertain_calls.clone();
                 self.last_active_effects = outcome.snapshot.active_effects.clone();
+                self.last_delegated_tasks = outcome.snapshot.delegated_tasks.clone();
                 if self.working_directory != outcome.snapshot.directory {
                     self.working_directory = outcome.snapshot.directory.clone();
                     dir_changed = true;
@@ -181,6 +380,7 @@ impl Monitor {
                 let db = self.connection.as_ref().unwrap();
                 let outcome = match phase1_heavy_metadata(
                     db,
+                    root,
                     after,
                     known,
                     version_changed,
@@ -224,6 +424,7 @@ impl Monitor {
                 self.last_active = outcome.snapshot.active.clone();
                 self.last_uncertain_calls = outcome.snapshot.uncertain_calls.clone();
                 self.last_active_effects = outcome.snapshot.active_effects.clone();
+                self.last_delegated_tasks = outcome.snapshot.delegated_tasks.clone();
                 if self.working_directory != outcome.snapshot.directory {
                     self.working_directory = outcome.snapshot.directory.clone();
                     dir_changed = true;
@@ -240,6 +441,7 @@ impl Monitor {
                         let db = self.connection.as_ref().unwrap();
                         let outcome = match steady_state_snapshot(
                             db,
+                            root,
                             after,
                             known,
                             &mut self.cache,
@@ -274,6 +476,7 @@ impl Monitor {
                         self.last_active = outcome.snapshot.active.clone();
                         self.last_uncertain_calls = outcome.snapshot.uncertain_calls.clone();
                         self.last_active_effects = outcome.snapshot.active_effects.clone();
+                        self.last_delegated_tasks = outcome.snapshot.delegated_tasks.clone();
                         if self.working_directory != outcome.snapshot.directory {
                             self.working_directory = outcome.snapshot.directory.clone();
                             dir_changed = true;
@@ -285,6 +488,7 @@ impl Monitor {
                     let db = self.connection.as_ref().unwrap();
                     let outcome = match steady_state_snapshot(
                         db,
+                        root,
                         after,
                         known,
                         &mut self.cache,
@@ -332,6 +536,7 @@ impl Monitor {
                     self.last_active = outcome.snapshot.active.clone();
                     self.last_uncertain_calls = outcome.snapshot.uncertain_calls.clone();
                     self.last_active_effects = outcome.snapshot.active_effects.clone();
+                    self.last_delegated_tasks = outcome.snapshot.delegated_tasks.clone();
                     if self.working_directory != outcome.snapshot.directory {
                         self.working_directory = outcome.snapshot.directory.clone();
                         dir_changed = true;
@@ -354,6 +559,7 @@ impl Monitor {
                         &self.last_active,
                         &self.last_uncertain_calls,
                         &self.last_active_effects,
+                        &self.last_delegated_tasks,
                         &self.working_directory,
                     ) {
                         Ok(outcome) => outcome,
@@ -384,6 +590,7 @@ impl Monitor {
                     let db = self.connection.as_ref().unwrap();
                     let outcome = match steady_state_snapshot(
                         db,
+                        root,
                         after,
                         known,
                         &mut self.cache,
@@ -418,6 +625,7 @@ impl Monitor {
                     self.last_active = outcome.snapshot.active.clone();
                     self.last_uncertain_calls = outcome.snapshot.uncertain_calls.clone();
                     self.last_active_effects = outcome.snapshot.active_effects.clone();
+                    self.last_delegated_tasks = outcome.snapshot.delegated_tasks.clone();
                     if self.working_directory != outcome.snapshot.directory {
                         self.working_directory = outcome.snapshot.directory.clone();
                         dir_changed = true;
@@ -525,56 +733,63 @@ impl Monitor {
         // Cards update in real time while a workcell is active (strictly scoped by work + actor,
         // preferring actively streaming workcells with the freshest observed_at and preserving
         // each task's true `created` timestamp so the live elapsed timer never resets to 00:00).
-        if let Ok(mut stmt) = db.prepare_cached(
-            "SELECT task_id, work, actor, surface, status, created, updated
-             FROM delegated_tasks
-             WHERE status IN ('queued', 'running', 'waiting_consultation')
-             ORDER BY updated DESC
-             LIMIT 32",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))
-            }) {
-                for (task_id, work, actor, surface, status, created, updated) in rows.flatten() {
-                    let key = format!("workcell:{work}:{actor}");
-                    let progress = neural::live::read_workcell(root, &task_id)
-                        .unwrap_or_else(|| {
-                            let label = match surface.as_str() {
-                                "gemini_web_tasks" => "Gemini Browser Task",
-                                "gemini_web_chat" => "Gemini Browser Chat",
-                                "antigravity" => "Antigravity ACP",
-                                "codex" => "Codex ACP",
-                                "claude" | "claude_subscription" => "Claude ACP",
-                                "opencode" => "OpenCode ACP",
-                                other => other,
-                            };
-                            neural::live::Progress::workcell_placeholder(
-                                &task_id,
-                                &surface,
-                                updated,
-                                format!("{label} · {status}"),
-                            )
-                        })
-                        .with_workcell_created(&task_id, &surface, created);
-                    let should_insert = match streams.get(&key) {
-                        None => true,
-                        Some(existing) => {
-                            (progress.stream_bytes > 0 && existing.stream_bytes == 0)
-                                || progress.observed_at > existing.observed_at
-                        }
+        let active_delegated_tasks = snapshot
+            .as_ref()
+            .map_or(self.last_delegated_tasks.as_slice(), |s| {
+                s.delegated_tasks.as_slice()
+            });
+        for task in active_delegated_tasks
+            .iter()
+            .filter(|t| t.is_active())
+            .take(32)
+        {
+            let key = format!("workcell:{}:{}", task.work, task.actor);
+            let mut progress = neural::live::read_workcell(root, &task.task_id)
+                .unwrap_or_else(|| {
+                    let label =
+                        ai_personas::protocol::acp::workcell_surface_label(&task.surface, true);
+                    let preview = match task.display_model() {
+                        Some(m) => format!(
+                            "{label} · {} · {}",
+                            crate::desktop::design::short_model_badge(m),
+                            task.status
+                        ),
+                        None => format!("{label} · {}", task.status),
                     };
-                    if should_insert {
-                        streams.insert(key, progress);
-                    }
+                    neural::live::Progress::workcell_placeholder(
+                        &task.task_id,
+                        &task.surface,
+                        task.updated,
+                        preview,
+                    )
+                })
+                .with_workcell_created(&task.task_id, &task.surface, task.created);
+            if progress
+                .workcell_model
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                progress.workcell_model = task
+                    .effective_model
+                    .clone()
+                    .or_else(|| task.requested_model.clone());
+            }
+            if progress
+                .workcell_model_name
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                progress.workcell_model_name = task.effective_model_name.clone();
+            }
+            let should_insert = match streams.get(&key) {
+                None => true,
+                Some(existing) => {
+                    (progress.stream_bytes > 0 && existing.stream_bytes == 0)
+                        || progress.observed_at > existing.observed_at
                 }
+            };
+            if should_insert {
+                streams.insert(key, progress);
             }
         }
         Ok(Refresh { snapshot, streams, runner, toolchain, stage: None, home_index: None })
@@ -601,12 +816,14 @@ struct Phase0Outcome {
 
 fn phase0_initial_fast(
     db: &Connection,
+    root: &Path,
     cache: &mut SnapshotCache,
 ) -> neural::Result<Phase0Outcome> {
     let tx = ReadTxGuard::begin(db)?;
     let (status, directory) = fast_status(db)?;
     let (active, uncertain_calls) = load_active_calls(db, cache)?;
     let active_effects = load_active_effects(db, &status)?;
+    let mut delegated_tasks = load_delegated_tasks_db(db);
     let cursor: i64 = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
     let total_events: usize = db
         .query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))?
@@ -640,6 +857,7 @@ fn phase0_initial_fast(
         |r| r.get(0),
     )?;
     tx.commit()?;
+    merge_live_workcells(root, &mut delegated_tasks);
 
     let hydration = HydrationState {
         status_complete: false,
@@ -672,6 +890,7 @@ fn phase0_initial_fast(
             uncertain_calls,
             inference_recovery,
             active_effects,
+            delegated_tasks,
             directory,
         },
         total_events,
@@ -694,6 +913,7 @@ struct Phase1Outcome {
 #[allow(clippy::too_many_arguments)]
 fn phase1_heavy_metadata(
     db: &Connection,
+    root: &Path,
     after: i64,
     known_decisions: &BTreeSet<String>,
     version_changed: bool,
@@ -731,7 +951,9 @@ fn phase1_heavy_metadata(
     };
     let (active, uncertain_calls) = load_active_calls(db, cache)?;
     let active_effects = load_active_effects(db, &status)?;
+    let mut delegated_tasks = load_delegated_tasks_db(db);
     tx.commit()?;
+    merge_live_workcells(root, &mut delegated_tasks);
 
     let loaded_events = prior_loaded_events + events.len();
     let total_events = (prior_total_events + events.len()).max(loaded_events);
@@ -775,6 +997,7 @@ fn phase1_heavy_metadata(
             uncertain_calls,
             inference_recovery,
             active_effects,
+            delegated_tasks,
             directory,
         },
         decision_live_after_updated: next_updated,
@@ -820,6 +1043,7 @@ fn phase2_backfill_chunk(
     last_active: &[Value],
     last_uncertain_calls: &[Value],
     last_active_effects: &[Value],
+    last_delegated_tasks: &[DelegatedTaskSummary],
     working_directory: &Path,
 ) -> neural::Result<BackfillChunkOutcome> {
     let tx = ReadTxGuard::begin(db)?;
@@ -897,6 +1121,7 @@ fn phase2_backfill_chunk(
             uncertain_calls: last_uncertain_calls.to_vec(),
             inference_recovery: BTreeMap::new(),
             active_effects: last_active_effects.to_vec(),
+            delegated_tasks: last_delegated_tasks.to_vec(),
             directory: working_directory.to_path_buf(),
         },
         loaded_events,
@@ -926,6 +1151,7 @@ struct SteadyOutcome {
 #[allow(clippy::too_many_arguments)]
 fn steady_state_snapshot(
     db: &Connection,
+    root: &Path,
     after: i64,
     known_decisions: &BTreeSet<String>,
     cache: &mut SnapshotCache,
@@ -1049,7 +1275,9 @@ fn steady_state_snapshot(
 
     let (active, uncertain_calls) = load_active_calls(db, cache)?;
     let active_effects = load_active_effects(db, &status)?;
+    let mut delegated_tasks = load_delegated_tasks_db(db);
     tx.commit()?;
+    merge_live_workcells(root, &mut delegated_tasks);
 
     hydration.loaded_events = loaded_events;
     hydration.total_events = total_events;
@@ -1076,6 +1304,7 @@ fn steady_state_snapshot(
             uncertain_calls,
             inference_recovery,
             active_effects,
+            delegated_tasks,
             directory,
         },
         decision_live_after_updated: next_updated,

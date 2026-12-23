@@ -66,7 +66,7 @@ pub const ACTIVE_CONTRACT: &str = concat!(
 
 ## Task Workbench Mode
 - Claim-Before-Explore: Inspect claimed_work_summary, shared_commission, open_user_communications, and peer_open_human_requests first. Claim ONE distinct slice via work.outcome(state:"open", artifacts:[], ...) (or work.assume unowned work, or audit/strengthen an existing draft) before exploring or writing — never duplicate an active peer slice. Set "claimed_complete" only after saving verified deliverables; review peers' assets via result.review before final delivery.
-- Live Sources, Delegated Workcells & Parallel Multi-Surface Fan-Out: Read now_utc for today's date. When `shared_commission.capability_fabric.delegation_avenues` lists multiple enabled `delegated_workcell` surfaces (e.g. `gemini_web_tasks` AND `antigravity`/`claude`/`opencode` ACP), fan out distinct work slices in parallel across complementary idle surfaces — inspect `shared_commission.capability_fabric.surface_occupancy` and `delegated_workcells.active_tasks` so Peer A can use `gemini_web_tasks` while Peer B uses `antigravity`/`claude` ACP and Peer C handles direct T4 verification/synthesis, never duplicating the same surface on the same slice and never sitting idle while another surface is free. After calling `workcell.dispatch`, wait with `continuation:{"kind":"wait","on_events":["delegated_consultation","delegated_task_completed","peer_message","user_message"]}` and answer consultations in your own voice via `workcell.answer_consultation`. For quick direct lookups or when no delegated workcell is enabled, use concise 4–7 word web.search queries targeting authoritative primary sources. Reuse peers' recent_web_evidence captures and completed workcell `result_reference` objects via asset.read instead of redoing work. Co-author shared files via workspace.open + workspace.edit(expected_sha256:...) or workspace.write(expected_sha256:... / null for new; peer-authored files always require expected_sha256).
+- Live Sources, Delegated Workcells & Parallel Multi-Surface Fan-Out: Read now_utc for today's date. When `shared_commission.capability_fabric.delegation_avenues` lists multiple enabled `delegated_workcell` surfaces (e.g. `antigravity`, `gemini_cli`, `opencode`, `claude`, `codex`, `gemini_web_tasks`), fan out distinct work slices in parallel across complementary idle surfaces — inspect `shared_commission.capability_fabric.surface_occupancy` and `delegated_workcells.active_tasks` so Peer A can use `antigravity` while Peer B uses `gemini_cli`/`opencode`/`gemini_web_tasks` and Peer C handles direct T4 verification/synthesis, never duplicating the same surface on the same slice and never sitting idle while another surface is free. After calling `workcell.dispatch`, wait with `continuation:{"kind":"wait","on_events":["delegated_consultation","delegated_task_completed","peer_message","user_message"]}` and answer consultations in your own voice via `workcell.answer_consultation`. For quick direct lookups or when no delegated workcell is enabled, use concise 4–7 word web.search queries targeting authoritative primary sources. Reuse peers' recent_web_evidence captures and completed workcell `result_reference` objects via asset.read instead of redoing work. Co-author shared files via workspace.open + workspace.edit(expected_sha256:...) or workspace.write(expected_sha256:... / null for new; peer-authored files always require expected_sha256). Check `shared_commission.active_asset_paths` before `asset.save` so you never collide on an existing peer asset path.
 - Sparse Briefs & No Duplicate Replies: If peers already messaged the user (unanswered_peer_count > 0), set reply:null and advance provisional work under [unverified premise: ...] flags instead of repeating questions. When none have asked yet, at most one colleague (high clarification) may ask 2–3 surgical questions in reply while still continuing (continuation:ready) on provisional work; never wait silently on user_message with reply:null and zero provisional work.
 - 1-Turn Publish & Deliver (Including Workcell Outputs): Completed workcell outputs (`object:<result_digest>`) are raw inputs, NOT formal deliverables — their full body arrives in `delegated_task_completed` (or via `asset.read` with `continuation:ready`). Synthesize and publish in ONE turn: `asset.save(id:"a1", path:"reports/<slice>.md", base:null, text:"...", cues:[...])` then `result.deliver(id:"d1", title:"...", scope:"partial"|"claimed_complete", artifacts:["$a1"], supported_use:"...", evidence:["object:<result_digest>"], remaining:[...])` with `maintenance:{"kind":"no_change"}` and `continuation:{"kind":"wait","on_events":["user_message","peer_message"]}` (or `stop` for `claimed_complete`). Cite `"$a1"` ONLY when `id:"a1"` precedes it same-turn; never invent `asset:op-...` handles or prefix operation ids with `"$"`. Once a peer-verified claimed_complete delivery covers the brief, review/endorse, wait, or stop. Agreements bind only signatories (check endorsement_summary).
 - Tools & Human Requests: tools.search searches the studio catalog (not the web). Reserve human.request strictly for outside-workspace human actions (hardware, credentials, external sign-offs); ordinary clarification uses top-level reply."#
@@ -621,9 +621,10 @@ impl From<SnapshotWire> for Snapshot {
     }
 }
 
-/// Epoch-static & work-shared top-level snapshot keys placed BEFORE `stable_user_prefix_bytes`.
-/// Work-shared fields (`host_working_directory`..`core_tool_cards` -> `shared_commission`) sit
-/// BEFORE the KV checkpoint at `identity` so all sibling personas share the entire work-shared prefix.
+/// Epoch-static top-level snapshot keys placed BEFORE `stable_user_prefix_bytes`.
+/// Immutable work-shared fields (`host_working_directory`..`core_tool_cards`) stay shared
+/// across all sibling personas, while per-persona `identity` + `tray_1_compass` +
+/// `tray_3_chosen_pages` stay KV-cache-hot ahead of volatile `shared_commission` registers.
 const TIER_1_EPOCH_STATIC: &[&str] = &[
     "host_working_directory",
     "receiving_toolchain",
@@ -632,7 +633,6 @@ const TIER_1_EPOCH_STATIC: &[&str] = &[
     "colab_llm_api",
     "work",
     "core_tool_cards",
-    "shared_commission",
     "initial_seed",
     "identity",
 ];
@@ -662,6 +662,7 @@ fn format_utc_date(unix_secs: i64) -> String {
 const TRAY_AND_FOOTER_KEYS: &[&str] = &[
     "tray_1_compass",
     "tray_3_chosen_pages",
+    "shared_commission",
     "tray_2_commission",
     "tray_4_receipt",
     "control_versions",
@@ -709,6 +710,7 @@ const SHARED_COMMISSION_KEY_ORDER: &[&str] = &[
     "controls",
     "human_task_roles",
     "capability_fabric",
+    "active_asset_paths",
     "outcomes",
     "deliveries",
     "peer_verified_complete_deliveries_count",
@@ -1216,11 +1218,14 @@ fn render_data_with_splits(snapshot: &Snapshot) -> Result<RenderedData> {
         // and `tray_3_chosen_pages` stay KV-cache-hot across turns.
         if matches!(
             name.as_str(),
-            "shared_commission" | "initial_seed" | "identity" | "tray_1_compass"
+            "initial_seed" | "identity" | "tray_1_compass"
         ) {
             checkpoints.push(out.len());
         } else if !passed_t2_volatile_split
-            && matches!(name.as_str(), "tray_3_chosen_pages" | "tray_2_commission")
+            && matches!(
+                name.as_str(),
+                "tray_3_chosen_pages" | "shared_commission" | "tray_2_commission"
+            )
             && out.len().saturating_sub(checkpoints.last().copied().unwrap_or(0)) >= 512
         {
             checkpoints.push(out.len());
@@ -1228,7 +1233,8 @@ fn render_data_with_splits(snapshot: &Snapshot) -> Result<RenderedData> {
         if fallback_split.is_none()
             && matches!(
                 name.as_str(),
-                "tray_2_commission"
+                "shared_commission"
+                    | "tray_2_commission"
                     | "tray_4_receipt"
                     | "control_versions"
                     | "invocation"
@@ -5168,14 +5174,23 @@ pub fn build_persona_fabric_and_workcell_context(
 
     let mut active_tasks: Vec<Value> = Vec::new();
     let mut recent_completed_tasks: Vec<Value> = Vec::new();
-    if let Ok(mut stmt) = db.prepare_cached(
+    let has_model_cols = store::Store::delegated_tasks_has_model_columns(db);
+    let task_sql = if has_model_cols {
         "SELECT task_id, actor, surface, status, brief_digest, result_digest,
-                revision, created, updated
+                revision, created, updated, effective_model, effective_model_name
          FROM delegated_tasks
          WHERE work=?1
          ORDER BY updated DESC
-         LIMIT 20",
-    ) {
+         LIMIT 20"
+    } else {
+        "SELECT task_id, actor, surface, status, brief_digest, result_digest,
+                revision, created, updated, NULL, NULL
+         FROM delegated_tasks
+         WHERE work=?1
+         ORDER BY updated DESC
+         LIMIT 20"
+    };
+    if let Ok(mut stmt) = db.prepare_cached(task_sql) {
         if let Ok(rows) = stmt.query_map(params![work], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -5187,10 +5202,23 @@ pub fn build_persona_fabric_and_workcell_context(
                 row.get::<_, i64>(6)?,
                 row.get::<_, i64>(7)?,
                 row.get::<_, i64>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
             ))
         }) {
-            for (tid, owner, surface, status, brief_digest, result_digest, rev, created, updated) in
-                rows.flatten()
+            for (
+                tid,
+                owner,
+                surface,
+                status,
+                brief_digest,
+                result_digest,
+                rev,
+                created,
+                updated,
+                eff_model,
+                eff_model_name,
+            ) in rows.flatten()
             {
                 let brief_json = load_cas_json_compact(db, &brief_digest);
                 let brief_preview = brief_json
@@ -5201,13 +5229,27 @@ pub fn build_persona_fabric_and_workcell_context(
                     .as_ref()
                     .and_then(|v| v.get("mode").and_then(Value::as_str))
                     .map(str::to_owned);
-                let model_val = brief_json
+                let requested_model = brief_json
                     .as_ref()
                     .and_then(|v| v.get("model").and_then(Value::as_str))
                     .map(str::to_owned);
                 let result_json = result_digest
                     .as_deref()
                     .and_then(|d| load_cas_json_compact(db, d));
+                let resolved_model = eff_model
+                    .or_else(|| {
+                        result_json
+                            .as_ref()
+                            .and_then(|v| v.get("effective_model").and_then(Value::as_str))
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| requested_model.clone());
+                let resolved_model_name = eff_model_name.or_else(|| {
+                    result_json
+                        .as_ref()
+                        .and_then(|v| v.get("effective_model_name").and_then(Value::as_str))
+                        .map(str::to_owned)
+                });
                 let result_preview = result_json
                     .as_ref()
                     .and_then(|v| {
@@ -5227,7 +5269,9 @@ pub fn build_persona_fabric_and_workcell_context(
                     "actor": owner,
                     "surface": surface,
                     "mode": mode_val,
-                    "model": model_val,
+                    "model": resolved_model,
+                    "effective_model": resolved_model,
+                    "effective_model_name": resolved_model_name,
                     "status": status,
                     "brief_reference": format!("object:{brief_digest}"),
                     "brief_preview": brief_preview,
@@ -5275,15 +5319,18 @@ pub fn build_persona_fabric_and_workcell_context(
             let entry = surface_occupancy_map.entry(canon.clone()).or_default();
             entry.2 += 1;
             if surface_seen_latest.insert(canon.clone()) {
-                let err_hit = t
-                    .get("summary_preview")
-                    .or_else(|| t.get("summary"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|txt| {
-                        let low = txt.to_ascii_lowercase();
-                        low.starts_with("acp workcell error:")
-                            || low.contains("authentication required")
-                    });
+                let status_failed = t.get("status").and_then(Value::as_str) == Some("failed");
+                let err_hit = status_failed
+                    || t.get("result_preview")
+                        .or_else(|| t.get("summary_preview"))
+                        .or_else(|| t.get("summary"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|txt| {
+                            let low = txt.to_ascii_lowercase();
+                            low.starts_with("acp workcell error:")
+                                || low.contains("authentication required")
+                                || low.contains("cancelcascadeinvocation")
+                        });
                 if err_hit {
                     surface_recent_error.insert(canon);
                 }
@@ -5307,6 +5354,7 @@ pub fn build_persona_fabric_and_workcell_context(
             .get(&canon)
             .map(|e| e.0)
             .unwrap_or(0);
+        let default_model = pool.get("default_model").cloned().unwrap_or(Value::Null);
         match canon.as_str() {
             "gemini_web_tasks" => {
                 if seen_avenue_surfaces.insert("gemini_web_tasks".to_owned()) {
@@ -5314,6 +5362,7 @@ pub fn build_persona_fabric_and_workcell_context(
                         "tool": "workcell.dispatch",
                         "surface": "gemini_web_tasks",
                         "modes": ["task", "planning"],
+                        "default_model": default_model,
                         "active_tasks": active_count,
                         "use_for": "Multi-step external research, deep web discovery, and structured Gemini Browser task execution",
                     }));
@@ -5326,6 +5375,7 @@ pub fn build_persona_fabric_and_workcell_context(
                         "tool": "workcell.dispatch",
                         "surface": "gemini_web_chat",
                         "modes": ["chat"],
+                        "default_model": default_model,
                         "active_tasks": active_count,
                         "use_for": "Conversational brainstorming, rapid Q&A, and exploratory framing in Gemini",
                     }));
@@ -5337,11 +5387,27 @@ pub fn build_persona_fabric_and_workcell_context(
                         "tool": "workcell.dispatch",
                         "surface": "antigravity",
                         "modes": ["task"],
+                        "default_model": default_model,
                         "active_tasks": active_count,
-                        "use_for": "Autonomous specialist agent (web search, structured matrices, analysis, synthesis, coding, verification, and parallel research tracks alongside Gemini)",
+                        "use_for": "Autonomous Antigravity ACP specialist (web search, structured matrices, analysis, synthesis, coding, verification)",
                     }));
                     if active_count == 0 {
                         idle_dispatch_surfaces.push("antigravity".to_owned());
+                    }
+                }
+            }
+            "gemini_cli" => {
+                if seen_avenue_surfaces.insert("gemini_cli".to_owned()) {
+                    delegation_avenues.push(json!({
+                        "tool": "workcell.dispatch",
+                        "surface": "gemini_cli",
+                        "modes": ["task"],
+                        "default_model": default_model,
+                        "active_tasks": active_count,
+                        "use_for": "Autonomous Gemini CLI ACP specialist (fast grounded research, workspace synthesis, structured verification)",
+                    }));
+                    if active_count == 0 {
+                        idle_dispatch_surfaces.push("gemini_cli".to_owned());
                     }
                 }
             }
@@ -5351,6 +5417,7 @@ pub fn build_persona_fabric_and_workcell_context(
                         "tool": "workcell.dispatch",
                         "surface": "claude",
                         "modes": ["task"],
+                        "default_model": default_model,
                         "active_tasks": active_count,
                         "use_for": "Autonomous Claude specialist agent for deep analysis, synthesis, review, coding, and parallel research tracks",
                     }));
@@ -5365,11 +5432,27 @@ pub fn build_persona_fabric_and_workcell_context(
                         "tool": "workcell.dispatch",
                         "surface": "opencode",
                         "modes": ["task"],
+                        "default_model": default_model,
                         "active_tasks": active_count,
                         "use_for": "Autonomous OpenCode ACP specialist for structured reports, coding, verification, and parallel tracks",
                     }));
                     if active_count == 0 {
                         idle_dispatch_surfaces.push("opencode".to_owned());
+                    }
+                }
+            }
+            "codex_acp" | "codex" => {
+                if seen_avenue_surfaces.insert("codex".to_owned()) {
+                    delegation_avenues.push(json!({
+                        "tool": "workcell.dispatch",
+                        "surface": "codex",
+                        "modes": ["task"],
+                        "default_model": default_model,
+                        "active_tasks": active_count,
+                        "use_for": "Autonomous Codex ACP specialist for coding, refactoring, and structured verification",
+                    }));
+                    if active_count == 0 {
+                        idle_dispatch_surfaces.push("codex".to_owned());
                     }
                 }
             }
@@ -5379,6 +5462,7 @@ pub fn build_persona_fabric_and_workcell_context(
                         "tool": "workcell.dispatch",
                         "surface": other,
                         "modes": ["task"],
+                        "default_model": default_model,
                         "active_tasks": active_count,
                         "use_for": "Autonomous delegated specialist workcell for parallel execution, research, or verification",
                     }));
@@ -5407,20 +5491,25 @@ pub fn build_persona_fabric_and_workcell_context(
     // Prefer healthy autonomous headless ACP surfaces first, then interactive browser surfaces,
     // and push any surface whose latest completion errored to the back.
     idle_dispatch_surfaces.sort_by_key(|s| {
-        let err_penalty = if surface_recent_error.contains(s) { 10 } else { 0 };
+        let canon = crate::fabric::PoolSurfaceKind::canonical_preference_slug(s);
+        let err_penalty = if surface_recent_error.contains(&canon) { 10 } else { 0 };
         let tier = match s.as_str() {
             "antigravity" => 0,
-            "opencode" => 1,
-            "claude" => 2,
-            "codex" => 3,
-            "gemini_web_tasks" => 4,
-            _ => 5,
+            "gemini_cli" => 1,
+            "opencode" => 2,
+            "claude" => 3,
+            "codex" => 4,
+            "gemini_web_tasks" => 5,
+            _ => 6,
         };
         err_penalty + tier
     });
     let recommended_parallel_surface = idle_dispatch_surfaces
         .iter()
-        .find(|s| !surface_recent_error.contains(*s))
+        .find(|s| {
+            let canon = crate::fabric::PoolSurfaceKind::canonical_preference_slug(s);
+            !surface_recent_error.contains(&canon)
+        })
         .or_else(|| idle_dispatch_surfaces.first())
         .cloned();
 
@@ -6749,6 +6838,44 @@ fn build_prepared_snapshot(
                 allow_disk_io,
                 &mut shared_commission,
             )?;
+            let mut active_asset_paths: Vec<Value> = Vec::new();
+            if let Ok(mut stmt) = db.prepare_cached(
+                "SELECT h.id, h.revision,
+                        COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.path'), ''),
+                        COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.owner'), '')
+                 FROM heads h
+                 JOIN objects o ON o.digest = h.digest
+                 WHERE h.kind = 'asset'
+                   AND json_valid(CAST(o.bytes AS TEXT))
+                   AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
+                   AND COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.retired'), 0) = 0
+                   AND COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.deleted'), 0) = 0
+                 ORDER BY json_extract(CAST(o.bytes AS TEXT), '$.path') ASC, h.id ASC
+                 LIMIT 40",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![work_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                }) {
+                    for (aid, rev, path, owner) in rows.flatten() {
+                        if !path.is_empty() {
+                            active_asset_paths.push(json!({
+                                "path": path,
+                                "reference": format!("asset:{aid}@{rev}"),
+                                "owner": owner,
+                            }));
+                        }
+                    }
+                }
+            }
+            if !active_asset_paths.is_empty() {
+                shared_commission
+                    .insert("active_asset_paths".into(), json!(active_asset_paths));
+            }
         }
         if !recovering && !is_social {
             let ws_heads = shared_commission

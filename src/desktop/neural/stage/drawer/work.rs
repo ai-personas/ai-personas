@@ -6,10 +6,11 @@ use super::{
     },
     count_label, dedup_timeline_indices, delivery_card, drawer_markdown, drawer_message_markdown,
     drawer_scroll_body, editorial_card, hairline_divider, heading, humanize_token, mono_badge,
-    non_empty, outcome_display_status, outcome_row, ownership_state_color, persona_chip,
-    sanitize_diagnostic_text, secondary_link, section, section_with_meta,
+    non_empty, outcome_display_status, outcome_row, ownership_state_color, paint_model_chip_raw,
+    persona_chip, sanitize_diagnostic_text, secondary_link, section, section_with_meta,
     should_show_ownership_badge, status_pill, subtle_expand_button, timeline_entry_index,
-    timeline_for_node, timeline_list, work_chip, OutcomeLinkedDeliveriesCache, State, CORAL, TEAL,
+    timeline_for_node, timeline_list, work_chip, workcell_hover_tooltip, workcell_owner_persona,
+    workcell_status_tone, workcell_surface_name, OutcomeLinkedDeliveriesCache, State, CORAL, TEAL,
 };
 use super::super::{
     clock,
@@ -307,7 +308,10 @@ pub(super) fn work(
     } else {
         work_title
     };
-    let header_w = ui.available_width().max(80.0_f32);
+    let header_w = ui
+        .available_width()
+        .min(ui.clip_rect().width())
+        .max(80.0_f32);
     ui.allocate_ui_with_layout(
         vec2(header_w, 0.0_f32),
         egui::Layout::top_down(egui::Align::Min),
@@ -317,7 +321,10 @@ pub(super) fn work(
             if heading_title.chars().count() > 60 {
                 heading(ui, &eyebrow, phase_tone, None, "", focus, actions, true);
                 ui.add(
-                    egui::Label::new(design::safe_display(heading_title, 18.8_f32, p.text)).wrap(),
+                    egui::Label::new(
+                        design::semibold(heading_title, theme::SUBHEADING_TEXT).color(p.text),
+                    )
+                    .wrap(),
                 );
                 ui.add_space(6.0_f32);
             } else {
@@ -357,7 +364,10 @@ pub(super) fn work(
                     bottom: 2,
                 }))
                 .show_inside(ui, |ui| {
-                    let composer_w = ui.available_width().max(80.0_f32);
+                    let composer_w = ui
+                        .available_width()
+                        .min(ui.clip_rect().width())
+                        .max(80.0_f32);
                     ui.set_width(composer_w);
                     ui.set_max_width(composer_w);
                     hairline_divider(ui);
@@ -790,6 +800,122 @@ pub(super) fn work(
                     )
                     .wrap(),
                 );
+            }
+        });
+    }
+
+    // Delegated Workcells (ACP specialist tasks belonging to this work)
+    if !w.delegated_tasks.is_empty() {
+        let active_n = w.delegated_tasks.iter().filter(|t| t.is_active).count();
+        let wc_meta = if active_n > 0 {
+            format!("{active_n} active · {} total", w.delegated_tasks.len())
+        } else {
+            format!("{} total", w.delegated_tasks.len())
+        };
+        section_with_meta(ui, "Delegated workcells", Some(&wc_meta));
+        editorial_card(ui, (active_n > 0).then_some(TEAL), |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0_f32;
+            for (idx, wc) in w.delegated_tasks.iter().enumerate() {
+                if idx > 0 {
+                    hairline_divider(ui);
+                }
+                let owner = workcell_owner_persona(model, wc, Some(id));
+                let owner_label = owner
+                    .map(|o| o.label.as_str())
+                    .or_else(|| non_empty(&wc.actor).map(|a| model.label(a)));
+                let st_tone = workcell_status_tone(wc, p);
+                let surface = workcell_surface_name(wc);
+                let status_lbl = non_empty(&wc.status)
+                    .map(humanize_token)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if wc.is_active {
+                            "Active".to_owned()
+                        } else {
+                            "Completed".to_owned()
+                        }
+                    });
+                let tip = workcell_hover_tooltip(wc, owner_label);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.5_f32);
+                    let (dot_r, _) =
+                        ui.allocate_exact_size(vec2(8.0_f32, 14.0_f32), Sense::hover());
+                    let dot_col = p.ink(st_tone);
+                    if wc.is_active {
+                        ui.painter().circle_filled(
+                            dot_r.center(),
+                            3.6_f32,
+                            dot_col.gamma_multiply(0.24_f32),
+                        );
+                    }
+                    ui.painter().circle_filled(dot_r.center(), 2.2_f32, dot_col);
+
+                    if let Some(own) = owner {
+                        let own_hue = view.color(&own.id);
+                        let own_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    design::semibold(&own.label, 11.8_f32).color(p.ink(own_hue)),
+                                )
+                                .selectable(false)
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Owning persona: {}\nClick to inspect", own.label));
+                        if own_resp.clicked() {
+                            *focus = Focus::Persona(own.id.clone());
+                        }
+                    } else if let Some(lbl) = owner_label {
+                        ui.add(
+                            egui::Label::new(design::semibold(lbl, 11.8_f32).color(p.text))
+                                .selectable(false),
+                        );
+                    }
+
+                    ui.add(
+                        egui::Label::new(
+                            design::semibold(surface, 11.5_f32)
+                                .color(if wc.is_active { p.ink(TEAL) } else { p.text }),
+                        )
+                        .selectable(false),
+                    )
+                    .on_hover_text(&tip);
+
+                    if let Some(dm) = wc.display_model().and_then(non_empty) {
+                        paint_model_chip_raw(
+                            ui,
+                            dm,
+                            if wc.is_active { TEAL } else { p.muted },
+                        )
+                        .on_hover_text(&tip);
+                    }
+
+                    status_pill(ui, &status_lbl, st_tone, wc.is_active);
+                    if wc.updated > 0 {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(clock(wc.updated))
+                                    .monospace()
+                                    .size(9.8_f32)
+                                    .color(p.muted_subtle()),
+                            )
+                            .selectable(false),
+                        );
+                    }
+                });
+
+                let task_title = wc
+                    .brief_title
+                    .as_deref()
+                    .and_then(non_empty)
+                    .or_else(|| non_empty(&wc.task_id))
+                    .unwrap_or("Delegated workcell task");
+                ui.add(
+                    egui::Label::new(RichText::new(task_title).size(11.5_f32).color(p.muted))
+                        .wrap(),
+                )
+                .on_hover_text(&tip);
             }
         });
     }
@@ -1391,7 +1517,10 @@ pub(super) fn outcome(
     } else {
         format!("Outcome · {state_label}")
     };
-    let header_w = ui.available_width().max(80.0_f32);
+    let header_w = ui
+        .available_width()
+        .min(ui.clip_rect().width())
+        .max(80.0_f32);
     ui.allocate_ui_with_layout(
         vec2(header_w, 0.0_f32),
         egui::Layout::top_down(egui::Align::Min),

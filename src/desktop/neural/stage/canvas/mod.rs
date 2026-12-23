@@ -237,8 +237,8 @@ impl LayoutMetrics {
         let min_cols_sum = MIN_COL1_W + MIN_COL2_W + MIN_COL3_W;
         let cols_w = (avail_w - gutter_w - gap1_w - gap2_w).max(min_cols_sum);
         let extra = (cols_w - min_cols_sum).max(0.0_f32);
-        let col1_w = MIN_COL1_W + extra * 0.39_f32;
-        let col2_w = MIN_COL2_W + extra * 0.27_f32;
+        let col1_w = MIN_COL1_W + extra * 0.36_f32;
+        let col2_w = MIN_COL2_W + extra * 0.32_f32;
         let col3_w = (cols_w - col1_w - col2_w).max(MIN_COL3_W);
 
         let gutter_x0 = stage.left();

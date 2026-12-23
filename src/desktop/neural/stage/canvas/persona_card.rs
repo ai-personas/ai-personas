@@ -3,7 +3,7 @@
 //! Optical Loupe, Active Wing vs Quiet Hallway sorting, and Birth Sanctum fidelity.
 use super::super::super::{radar, widgets, TEAL};
 use super::super::{
-    model::{clip, Entry, Node, NowState, PersonaNow, StageModel, WorkNode},
+    model::{clip, Entry, Node, NowState, PersonaNow, StageModel, WorkNode, WorkcellSummary},
     state_color,
     stream::{self, StreamMonitorState},
     Action, Actions, Focus, View,
@@ -29,13 +29,13 @@ use eframe::egui::{
 };
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-const SIGIL_SIZE: f32 = 46.0_f32;
-const SIGIL_COMPACT_SIZE: f32 = 38.0_f32;
-const SIGIL_RAIL_SIZE: f32 = 34.0_f32;
-const PERSONA_MIN_H: f32 = 76.0_f32;
+const SIGIL_SIZE: f32 = 40.0_f32;
+const SIGIL_COMPACT_SIZE: f32 = 34.0_f32;
+const SIGIL_RAIL_SIZE: f32 = 32.0_f32;
+const PERSONA_MIN_H: f32 = 64.0_f32;
 const FOOTER_BAR_H: f32 = 22.0_f32;
-const DIRECTIONAL_FOOTER_H: f32 = 18.0_f32;
-const DIRECTIONAL_FOOTER_TIGHT_H: f32 = 15.5_f32;
+const DIRECTIONAL_FOOTER_H: f32 = 19.0_f32;
+const DIRECTIONAL_FOOTER_TIGHT_H: f32 = 17.5_f32;
 
 fn active_social_work<'a>(view: &View<'a>, person: &PersonaNow) -> Option<&'a WorkNode> {
     if let Some(wid) = view.scope_work {
@@ -339,9 +339,10 @@ pub(super) fn paint_personas_column<'a>(
     } else {
         f32::INFINITY
     };
-    let tight_vertical = !in_delta_rail && per_card_budget < 152.0_f32;
-    let hide_idle_telemetry = !in_delta_rail && per_card_budget < 112.0_f32;
-    let card_gap = if tight_vertical { 5.5_f32 } else { 10.0_f32 };
+    let tight_vertical =
+        !in_delta_rail && (sorted_personas.len() >= 6 || per_card_budget < 152.0_f32);
+    let hide_idle_telemetry = !in_delta_rail && per_card_budget < 104.0_f32;
+    let card_gap = if tight_vertical { 5.0_f32 } else { 8.0_f32 };
     let nudge_id = ui.id().with(if in_delta_rail {
         "stage-personas-delta-rail-nudge"
     } else {
@@ -1594,23 +1595,27 @@ fn paint_persona_card(
         } else {
             SIGIL_SIZE
         };
-        let medallion_pad = if in_delta_rail { 0.0_f32 } else { 4.0_f32 };
-        let medallion_outer_sz = sigil_sz + medallion_pad * 2.0_f32;
-        let col_gap_x = if compact_card {
-            8.0_f32
+        let medallion_pad = if in_delta_rail {
+            0.0_f32
         } else if tight_vertical {
-            9.0_f32
+            2.0_f32
         } else {
-            10.0_f32
+            3.0_f32
+        };
+        let medallion_outer_sz = sigil_sz + medallion_pad * 2.0_f32;
+        let col_gap_x = if compact_card || tight_vertical {
+            8.0_f32
+        } else {
+            9.0_f32
         };
         let inner_margin = if in_delta_rail {
-            Margin { left: 11, right: 9, top: 7, bottom: 7 }
+            Margin { left: 10, right: 8, top: 6, bottom: 6 }
         } else if tight_vertical {
-            Margin { left: 11, right: 10, top: 5, bottom: 5 }
+            Margin { left: 10, right: 9, top: 6, bottom: 6 }
         } else if compact_card {
-            Margin { left: 11, right: 9, top: 8, bottom: 8 }
+            Margin { left: 10, right: 9, top: 7, bottom: 7 }
         } else {
-            Margin { left: 13, right: 12, top: 10, bottom: 9 }
+            Margin { left: 11, right: 10, top: 8, bottom: 8 }
         };
         let inner_w = (card_w - f32::from(inner_margin.left + inner_margin.right) - 2.0_f32).max(60.0_f32);
         let content_w = (inner_w - medallion_outer_sz - col_gap_x).max(48.0_f32);
@@ -1620,6 +1625,8 @@ fn paint_persona_card(
         let mut vad_tip_hit: Option<(Rect, String)> = None;
         let mut change_strip_hit: Option<(Rect, &FileRevision, Option<Arc<DeltaResult>>)> = None;
         let mut tool_tip_hit: Option<(Rect, String)> = None;
+        let mut workcell_badge_hit: Option<(Rect, String)> = None;
+        let mut model_chip_hit: Option<(Rect, String)> = None;
         let mut self_iter_tip_hit: Option<Rect> = None;
         let mut footer_epoch: Option<u64> = None;
         let mut rejection_pill_hit: Option<Rect> = None;
@@ -1669,7 +1676,7 @@ fn paint_persona_card(
                 if min_card_h > 0.0_f32 {
                     ui.set_min_height(min_card_h);
                 }
-                ui.spacing_mut().item_spacing.y = if tight_vertical { 2.0_f32 } else { 5.0_f32 };
+                ui.spacing_mut().item_spacing.y = if tight_vertical { 2.5_f32 } else { 4.0_f32 };
 
                 if in_delta_rail {
                     // Compact Delta Rail filter card: sigil + name + status + clean `N diffs` count + active author cue
@@ -1796,7 +1803,8 @@ fn paint_persona_card(
                         egui::Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(content_w);
-                            ui.spacing_mut().item_spacing.y = if tight_vertical { 2.0_f32 } else { 4.5_f32 };
+                            ui.spacing_mut().item_spacing.y =
+                                if tight_vertical { 2.0_f32 } else { 3.5_f32 };
 
                             // Row 1: Editorial Instrument Serif Name · M{n} Epoch · optional `↻ N` · Status Pill · optional rejection pill · `8t · 7s`
                             let display_turn = if in_social_room && !person_primary_in_scope {
@@ -1958,7 +1966,7 @@ fn paint_persona_card(
                                     | NowState::Departed
                                     | NowState::Retired => p.muted,
                                 };
-                                let doing_size = if tight_vertical { 12.0_f32 } else { 12.4_f32 };
+                                let doing_size = if tight_vertical { 11.5_f32 } else { 12.0_f32 };
                                 let doing_wrap = if tight_vertical {
                                     TextWrapMode::Truncate
                                 } else {
@@ -2051,6 +2059,31 @@ fn paint_persona_card(
                     );
                 });
 
+                // Prominent teal ACP badge for live workcells, or subtle muted chip for recent completed ACP workcells
+                if let Some(wc) = person.active_workcell.as_ref() {
+                    workcell_badge_hit = Some(paint_workcell_badge(
+                        ui,
+                        wc,
+                        true,
+                        inner_w,
+                        time,
+                        animating,
+                        p,
+                        dark,
+                    ));
+                } else if let Some(wc) = person.recent_workcell.as_ref() {
+                    workcell_badge_hit = Some(paint_workcell_badge(
+                        ui,
+                        wc,
+                        false,
+                        inner_w,
+                        time,
+                        false,
+                        p,
+                        dark,
+                    ));
+                }
+
                 // Full-width clickable Change Strip (24px tall) — real thumb ONLY for visual media, crisp format pill otherwise
                 if let Some(newest) = latest_rev {
                     let (strip_rect, latest_delta) = paint_persona_change_strip(
@@ -2097,7 +2130,7 @@ fn paint_persona_card(
                 } else {
                     None
                 };
-                paint_persona_footer(
+                model_chip_hit = paint_persona_footer(
                     ui,
                     person,
                     display_state,
@@ -2291,6 +2324,36 @@ fn paint_persona_card(
                 ),
                 allow_tooltips,
                 tip_txt,
+            );
+            if resp.hovered() {
+                child_hovered = true;
+            }
+        }
+
+        if let Some((wc_rect, wc_tip)) = workcell_badge_hit {
+            let resp = stage_hover_text(
+                ui.interact(
+                    wc_rect,
+                    ui.id().with(("persona-workcell-tip", &person.id)),
+                    Sense::hover(),
+                ),
+                allow_tooltips,
+                wc_tip,
+            );
+            if resp.hovered() {
+                child_hovered = true;
+            }
+        }
+
+        if let Some((m_rect, m_tip)) = model_chip_hit {
+            let resp = stage_hover_text(
+                ui.interact(
+                    m_rect,
+                    ui.id().with(("persona-model-tip", &person.id)),
+                    Sense::hover(),
+                ),
+                allow_tooltips,
+                m_tip,
             );
             if resp.hovered() {
                 child_hovered = true;
@@ -3468,9 +3531,9 @@ fn paint_optical_loupe_popover(
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 6.0_f32;
 
-                    // Header: Editorial Instrument Serif Name + `M{n}`/`E0` · `{eval_basis}`
+                    // Header: Crisp Inter SemiBold Name + `M{n}`/`E0` · `{eval_basis}`
                     ui.horizontal(|ui| {
-                        ui.label(design::safe_display_serif(&person.label, 19.0_f32, p.text));
+                        ui.label(design::semibold(&person.label, 14.0_f32).color(p.text));
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             let basis_tone = if person.eval_basis == "Contextual" {
                                 p.teal
@@ -4604,8 +4667,8 @@ fn paint_persona_header(
 ) -> (Option<Rect>, Option<Rect>, bool, Option<(Rect, &'static str)>) {
     const MIN_NAME_W: f32 = 66.0_f32;
     let compact_hdr = content_w < 192.0_f32;
-    let row_h = if compact_hdr { 21.0_f32 } else { 24.0_f32 };
-    let name_sz = if compact_hdr { 18.5_f32 } else { 20.5_f32 };
+    let row_h = if compact_hdr { 19.0_f32 } else { 20.5_f32 };
+    let name_sz = if compact_hdr { 13.5_f32 } else { 14.0_f32 };
 
     // Always show `E0` for unborn seeds and `M{epoch - 1}` for adopted epochs (`epoch >= 1`).
     let has_epoch_badge = true;
@@ -4717,8 +4780,8 @@ fn paint_persona_header(
     let name_max_w = (content_w - counter_w - fixed_badges_w)
         .max(MIN_NAME_W.min(content_w - 18.0_f32).max(40.0_f32));
 
-    // Editorial Instrument Serif Persona Name (`20.5pt` standard / `18.5pt` compact)
-    let name_galley = WidgetText::from(design::safe_display_serif(&person.label, name_sz, p.text))
+    // Crisp Inter SemiBold Persona Name (`14.0pt` standard / `13.5pt` compact)
+    let name_galley = WidgetText::from(design::semibold(&person.label, name_sz).color(p.text))
         .into_galley(ui, Some(TextWrapMode::Truncate), name_max_w, TextStyle::Body);
     let name_w = name_galley.size().x.min(name_max_w);
 
@@ -4813,10 +4876,118 @@ fn paint_persona_header(
     )
 }
 
-/// Fixed-height (`18px`) flush-left directional & next-step footer:
+/// Render a live (prominent crisp teal) or recent (subtle muted) ACP workcell attribution badge
+/// displaying `wc.badge_label()` with full surface & resolved model ID/name on hover.
+#[allow(clippy::too_many_arguments)]
+fn paint_workcell_badge(
+    ui: &mut Ui,
+    wc: &WorkcellSummary,
+    is_active: bool,
+    max_w: f32,
+    time: f64,
+    animating: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> (Rect, String) {
+    let badge = wc.badge_label();
+    let label = if badge.trim().is_empty() {
+        "ACP Workcell".to_owned()
+    } else {
+        badge
+    };
+    let fill = if is_active {
+        widgets::dual_wash(p, dark, TEAL)
+    } else {
+        p.field
+    };
+    let ink = if is_active {
+        p.ink_on(TEAL, fill)
+    } else {
+        p.muted
+    };
+    let stroke = if is_active {
+        Stroke::new(0.9_f32, p.border_for(TEAL))
+    } else {
+        Stroke::new(0.75_f32, p.hairline)
+    };
+    let dot_zone = 12.0_f32;
+    let chrome_w = dot_zone + 12.0_f32;
+    let max_text_w = (max_w - chrome_w).max(40.0_f32);
+    let rt = if is_active {
+        design::semibold(&label, theme::CAPTION_TEXT).color(ink)
+    } else {
+        RichText::new(&label)
+            .size(theme::CAPTION_TEXT)
+            .color(ink)
+    };
+    let galley =
+        WidgetText::from(rt).into_galley(ui, Some(TextWrapMode::Truncate), max_text_w, TextStyle::Small);
+    let sz = galley.size();
+    let pill_w = (chrome_w + sz.x.min(max_text_w)).ceil().min(max_w);
+    let pill_h = if is_active { 18.5_f32 } else { 17.5_f32 };
+    let (rect, _) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+        painter.rect(rect, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
+        let cy = rect.center().y;
+        let dot_c = pos2(rect.left() + 8.5_f32, cy);
+        if is_active {
+            let phase = if animating {
+                0.45_f32 + 0.55_f32 * design::organic_breath(time, 2.8_f64, 0.0_f64)
+            } else {
+                0.75_f32
+            };
+            painter.circle_filled(dot_c, 4.0_f32, ink.gamma_multiply(0.26_f32 * phase));
+            painter.circle_filled(dot_c, 2.3_f32, ink);
+        } else {
+            let quiet_teal = p.ink_on(TEAL, fill).gamma_multiply(0.65_f32);
+            painter.circle_filled(dot_c, 2.0_f32, quiet_teal);
+        }
+        painter.galley(
+            pos2(rect.left() + 6.0_f32 + dot_zone, cy - sz.y * 0.5_f32),
+            galley,
+            ink,
+        );
+    }
+
+    let surface = if wc.surface_label.trim().is_empty() {
+        "ACP"
+    } else {
+        wc.surface_label.trim()
+    };
+    let resolved = match (
+        wc.model_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        wc.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(name), Some(id)) if !name.eq_ignore_ascii_case(id) => format!("{name} ({id})"),
+        (Some(name), _) => name.to_owned(),
+        (None, Some(id)) => id.to_owned(),
+        (None, None) => wc
+            .display_model()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(if is_active {
+                "Resolving model…"
+            } else {
+                "Model unavailable"
+            })
+            .to_owned(),
+    };
+    let heading = if is_active {
+        "Live ACP Workcell"
+    } else {
+        "Recent ACP Workcell"
+    };
+    let tip = format!(
+        "{heading}\nSurface: {surface}\nModel: {resolved}\nStatus: {}",
+        wc.status
+    );
+    (rect, tip)
+}
+
+/// Fixed-height (`19px` / `17.5px`) flush-left directional & primary-model footer:
 /// - Replaces `ui.add_sized` with direct flush-left `into_galley` + `painter().galley` (fixes Kestrel centered-footer bug!)
 /// - Never shows stale `Next ·` queue strings on `NowState::Stopped` (shows calm `Asleep · stopped cleanly`)
-/// - Reserves fixed `18px` slot on active-wing cards so cards never jump vertically mid-stream
+/// - Shows the persona's primary model (`CAPTION_TEXT` 10.5pt subtle mono chip via `design::short_model_badge`) on the right
 /// - Humanizes `next_step` (`peer_review` → `Peer review`, `result.deliver` → `Delivering package`) & enforces word-boundary truncation.
 #[allow(clippy::too_many_arguments)]
 fn paint_persona_footer(
@@ -4832,8 +5003,20 @@ fn paint_persona_footer(
     folded_epoch: Option<u64>,
     content_w: f32,
     p: theme::Palette,
-) {
+) -> Option<(Rect, String)> {
     let epoch_tag = folded_epoch.map(model_epoch_tag);
+    let primary_model_raw = person
+        .active_call_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let m = person.model.trim();
+            (!m.is_empty()).then_some(m)
+        });
+    let model_badge = primary_model_raw
+        .map(design::short_model_badge)
+        .filter(|s| !s.is_empty());
     let in_active_wing = persona_wing_tier(person) <= 3;
     let footer_h = if tight_vertical {
         DIRECTIONAL_FOOTER_TIGHT_H
@@ -4873,8 +5056,12 @@ fn paint_persona_footer(
             .map(|s| clip_words(&humanize_studio_prose(s, root), 112))
     };
 
-    if left_line.is_none() && epoch_tag.is_none() && (!in_active_wing || tight_vertical) {
-        return;
+    if left_line.is_none()
+        && epoch_tag.is_none()
+        && model_badge.is_none()
+        && (!in_active_wing || tight_vertical)
+    {
+        return None;
     }
 
     ui.add_space(1.0_f32);
@@ -4882,13 +5069,40 @@ fn paint_persona_footer(
         WidgetText::from(RichText::new(txt).monospace().size(10.0_f32).color(p.muted))
             .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
     });
-    let right_w = counts_galley.as_ref().map_or(0.0_f32, |g| g.size().x + 6.0_f32);
-    let left_w = if counts_galley.is_some() {
+    let max_model_w = (content_w * 0.56_f32).clamp(64.0_f32, 148.0_f32);
+    let model_galley = model_badge.as_deref().map(|txt| {
+        WidgetText::from(
+            RichText::new(txt)
+                .monospace()
+                .size(theme::CAPTION_TEXT)
+                .color(p.muted),
+        )
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            (max_model_w - 10.0_f32).max(32.0_f32),
+            TextStyle::Small,
+        )
+    });
+    let model_chip_w = model_galley
+        .as_ref()
+        .map_or(0.0_f32, |g| (g.size().x + 10.0_f32).ceil());
+    let epoch_w = counts_galley
+        .as_ref()
+        .map_or(0.0_f32, |g| g.size().x.ceil());
+    let right_gap = if model_galley.is_some() && counts_galley.is_some() {
+        5.0_f32
+    } else {
+        0.0_f32
+    };
+    let right_w = model_chip_w + epoch_w + right_gap;
+    let left_w = if right_w > 0.0_f32 {
         (content_w - right_w - 6.0_f32).max(0.0_f32)
     } else {
         content_w
     };
 
+    let mut model_hit: Option<(Rect, String)> = None;
     ui.allocate_ui_with_layout(
         vec2(content_w, footer_h),
         egui::Layout::left_to_right(Align::Center),
@@ -4897,9 +5111,9 @@ fn paint_persona_footer(
             ui.set_min_height(footer_h);
             ui.spacing_mut().item_spacing.x = 4.0_f32;
             if let Some(ref line) = left_line {
-                if left_w >= 20.0_f32 {
+                if left_w >= 24.0_f32 {
                     let galley = WidgetText::from(
-                        RichText::new(line).size(10.8_f32).color(p.muted),
+                        RichText::new(line).size(theme::CAPTION_TEXT).color(p.muted),
                     )
                     .into_galley(ui, Some(TextWrapMode::Truncate), left_w, TextStyle::Small);
                     let sz = galley.size();
@@ -4911,24 +5125,58 @@ fn paint_persona_footer(
                         p.muted,
                     );
                 }
-            } else if in_active_wing {
+            } else if in_active_wing && left_w >= 1.0_f32 {
                 // Fixed-height directional footer reservation prevents vertical layout jitter mid-stream
-                ui.allocate_exact_size(vec2(left_w.max(1.0_f32), footer_h), Sense::hover());
+                ui.allocate_exact_size(vec2(left_w, footer_h), Sense::hover());
             }
-            if let Some(galley) = counts_galley {
+            if model_galley.is_some() || counts_galley.is_some() {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let sz = galley.size();
-                    let (r, _) =
-                        ui.allocate_exact_size(vec2(sz.x, footer_h), Sense::hover());
-                    ui.painter().galley(
-                        pos2(r.left(), r.center().y - sz.y * 0.5_f32),
-                        galley,
-                        p.muted,
-                    );
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    if let Some(mg) = model_galley {
+                        let msz = mg.size();
+                        let chip_h = (msz.y + 3.0_f32).clamp(15.0_f32, footer_h);
+                        let (mr, _) =
+                            ui.allocate_exact_size(vec2(model_chip_w, chip_h), Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect(
+                            mr,
+                            CornerRadius::same(4),
+                            p.field,
+                            Stroke::new(0.65_f32, p.hairline),
+                            StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            pos2(mr.center().x - msz.x * 0.5_f32, mr.center().y - msz.y * 0.5_f32),
+                            mg,
+                            p.muted,
+                        );
+                        if let Some(raw_model) = primary_model_raw {
+                            let tip = if person.provider_route.trim().is_empty() {
+                                format!("Primary model: {raw_model}")
+                            } else {
+                                format!(
+                                    "Primary model: {raw_model}\nRoute: {}",
+                                    person.provider_route.trim()
+                                )
+                            };
+                            model_hit = Some((mr, tip));
+                        }
+                    }
+                    if let Some(galley) = counts_galley {
+                        let sz = galley.size();
+                        let (r, _) =
+                            ui.allocate_exact_size(vec2(sz.x, footer_h), Sense::hover());
+                        ui.painter().galley(
+                            pos2(r.left(), r.center().y - sz.y * 0.5_f32),
+                            galley,
+                            p.muted,
+                        );
+                    }
                 });
             }
         },
     );
+    model_hit
 }
 
 fn paint_self_iter_badge_galley(

@@ -13,6 +13,8 @@ impl App {
         let mut pick_folder_bar = false;
         let mut open_restore_bar = false;
         let mut toggle_theme_bar = false;
+        let create_mode = self.create_mode;
+        let busy = self.busy;
 
         let bar = egui::TopBottomPanel::top("library-header")
             .min_height(42.0_f32)
@@ -23,41 +25,56 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(14, 7)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0_f32;
-                    ui.spacing_mut().button_padding = egui::vec2(10.0_f32, 3.5_f32);
-                    paint_studio_monogram(ui, p);
-                    if self.create_mode {
-                        if ui
-                            .add_enabled(
-                                !self.busy,
-                                egui::Button::new(
+                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                ui.spacing_mut().button_padding = egui::vec2(10.0_f32, 3.5_f32);
+                let (back_to_workspaces, ()) = egui::Sides::new()
+                    .shrink_left()
+                    .height(28.0_f32)
+                    .spacing(8.0_f32)
+                    .show(
+                        ui,
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0_f32;
+                            paint_studio_monogram(ui, p);
+                            let mut back = false;
+                            if create_mode {
+                                if ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(
+                                            design::semibold("Persona Studio", 14.0_f32)
+                                                .color(p.text),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Back to workspaces")
+                                    .clicked()
+                                {
+                                    back = true;
+                                }
+                            } else {
+                                ui.label(
                                     design::semibold("Persona Studio", 14.0_f32).color(p.text),
+                                );
+                            }
+                            top_bar_divider(ui, p);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(if create_mode {
+                                        "New workspace"
+                                    } else {
+                                        "Workspaces"
+                                    })
+                                    .size(theme::BUTTON_TEXT)
+                                    .color(p.muted),
                                 )
-                                .frame(false),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Back to workspaces")
-                            .clicked()
-                        {
-                            self.create_mode = false;
-                        }
-                    } else {
-                        ui.label(design::semibold("Persona Studio", 14.0_f32).color(p.text));
-                    }
-                    top_bar_divider(ui, p);
-                    ui.label(
-                        RichText::new(if self.create_mode {
-                            "New workspace"
-                        } else {
-                            "Workspaces"
-                        })
-                        .size(12.5_f32)
-                        .color(p.muted),
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                .truncate(),
+                            );
+                            back
+                        },
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0_f32;
                         let (theme_label, theme_hover) = if dark {
                             (
                                 "Graphite",
@@ -359,8 +376,11 @@ impl App {
                             }
                             ctx.request_repaint();
                         }
-                    });
-                });
+                        },
+                    );
+                if back_to_workspaces {
+                    self.create_mode = false;
+                }
             });
         let bar_rect = bar.response.rect;
         ctx.layer_painter(bar.response.layer_id).line_segment(
@@ -402,13 +422,17 @@ impl App {
                     .id_salt(("library-content", self.create_mode))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let width = ui.available_width().min(1340.0_f32);
-                        let indent = ((ui.available_width() - width) * 0.5_f32).max(0.0_f32);
+                        let avail_w = ui.available_width();
+                        let width = avail_w.min(1180.0_f32);
+                        let indent = ((avail_w - width) * 0.5_f32).max(0.0_f32);
+                        let saved_spacing_x = ui.spacing().item_spacing.x;
                         ui.horizontal_top(|ui| {
-                            if indent > 1.0_f32 {
-                                ui.add_space(indent - ui.spacing().item_spacing.x);
+                            ui.spacing_mut().item_spacing.x = 0.0_f32;
+                            if indent > 0.5_f32 {
+                                ui.add_space(indent);
                             }
                             ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.x = saved_spacing_x;
                                 ui.set_width(width);
                                 if self.create_mode {
                                     self.connection_status(ui);
@@ -704,7 +728,10 @@ impl App {
                 paint_empty_astrolabe_emblem(ui, p, dark);
                 ui.add_space(16.0_f32);
                 if scanning_index {
-                    ui.label(design::safe_display("Reading your studios…", 30.0_f32, p.text));
+                    ui.label(
+                        design::semibold("Reading your studios…", theme::DISPLAY_TEXT)
+                            .color(p.text),
+                    );
                     ui.add_space(8.0_f32);
                     ui.horizontal(|ui| {
                         let row_w = 290.0_f32.min(ui.available_width());
@@ -713,16 +740,15 @@ impl App {
                         design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                         ui.label(
                             RichText::new("Scanning local studio folders on this computer.")
-                                .size(13.0_f32)
+                                .size(theme::BODY_TEXT)
                                 .color(p.muted),
                         );
                     });
                 } else {
-                    ui.label(design::safe_display(
-                        "Assemble your first studio",
-                        34.0_f32,
-                        p.text,
-                    ));
+                    ui.label(
+                        design::semibold("Assemble your first studio", theme::DISPLAY_TEXT)
+                            .color(p.text),
+                    );
                     ui.add_space(6.0_f32);
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width().min(480.0_f32), 0.0_f32),
@@ -733,7 +759,7 @@ impl App {
                                     RichText::new(
                                         "Seed a continuing ensemble of AI personas, connect a model, and inspect deliveries locally.",
                                     )
-                                    .size(13.5_f32)
+                                    .size(theme::BODY_TEXT)
                                     .color(p.muted),
                                 )
                                 .wrap(),
@@ -742,7 +768,7 @@ impl App {
                     );
                     ui.add_space(18.0_f32);
                     ui.scope(|ui| {
-                        ui.spacing_mut().button_padding = egui::vec2(18.0_f32, 8.0_f32);
+                        ui.spacing_mut().button_padding = egui::vec2(14.0_f32, 6.0_f32);
                         if ui
                             .add_enabled_ui(!self.busy, |ui| {
                                 theme::primary_btn(ui, "+ New workspace")
@@ -871,19 +897,17 @@ impl App {
                             },
                             p.ink_on(p.amber, hero_fill),
                         ));
-                        ui.add_space(1.0_f32);
-                        ui.label(design::safe_display(
-                            "Your studios",
-                            if wide_hero { 36.0_f32 } else { 30.0_f32 },
-                            p.text,
-                        ));
                         ui.add_space(2.0_f32);
+                        ui.label(
+                            design::semibold("Your studios", theme::DISPLAY_TEXT).color(p.text),
+                        );
+                        ui.add_space(3.0_f32);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
                                     "Pick up a saved studio, inspect deliveries, or launch a new workspace.",
                                 )
-                                .size(13.0_f32)
+                                .size(theme::BODY_TEXT)
                                 .color(p.muted),
                             )
                             .wrap(),
@@ -1077,15 +1101,21 @@ impl App {
 
                     if wide_hero {
                         let gap = 18.0_f32;
-                        let art_w = (avail_w * 0.45_f32).clamp(310.0_f32, 540.0_f32);
-                        let left_w = (avail_w - art_w - gap).max(260.0_f32);
-                        let art_h = 152.0_f32;
+                        let max_art_w = (avail_w * 0.42_f32).floor().min(480.0_f32);
+                        let art_w = max_art_w
+                            .min((avail_w - 280.0_f32 - gap).max(200.0_f32))
+                            .max(200.0_f32.min(max_art_w));
+                        let left_w = (avail_w - art_w - gap).max(240.0_f32);
+                        let art_h = 148.0_f32;
+                        let prev_sp = ui.spacing().item_spacing.x;
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0_f32;
                             ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.x = prev_sp;
                                 ui.set_width(left_w);
                                 draw_folio_copy(ui, &mut open_hero);
                             });
-                            ui.add_space((gap - ui.spacing().item_spacing.x).max(0.0_f32));
+                            ui.add_space(gap);
                             if paint_studio_spotlight(
                                 ui,
                                 egui::vec2(art_w, art_h),
@@ -1244,8 +1274,12 @@ impl App {
         let show_sort_control = |ui: &mut Ui, sort: &mut LibrarySort, salt: &str| -> bool {
             let mut changed = false;
             egui::ComboBox::from_id_salt(salt)
-                .selected_text(format!("Sort: {}", sort.label()))
-                .width(126.0_f32)
+                .selected_text(
+                    RichText::new(format!("Sort: {}", sort.label()))
+                        .size(12.0_f32)
+                        .color(p.text),
+                )
+                .width(136.0_f32)
                 .show_ui(ui, |ui| {
                     for choice in [
                         LibrarySort::Recent,
@@ -1254,7 +1288,11 @@ impl App {
                         LibrarySort::Alpha,
                     ] {
                         if ui
-                            .selectable_value(sort, choice, choice.label())
+                            .selectable_value(
+                                sort,
+                                choice,
+                                RichText::new(choice.label()).size(12.0_f32),
+                            )
                             .changed()
                         {
                             changed = true;
@@ -1263,13 +1301,13 @@ impl App {
                 });
             changed
         };
-        let mut show_search = |ui: &mut Ui, desired_w: f32| -> bool {
+        let show_search = |ui: &mut Ui, library_filter: &mut String, desired_w: f32| -> bool {
             let edit_id = ui.id().with(("studio-search-field", "library-search"));
             if search_focus_req {
                 ui.memory_mut(|m| m.request_focus(edit_id));
             }
             let focused = ui.memory(|m| m.has_focus(edit_id));
-            let has_text = !self.library_filter.is_empty();
+            let has_text = !library_filter.is_empty();
             let mut changed = false;
             let stroke = if focused {
                 Stroke::new(1.2_f32, p.accent)
@@ -1314,11 +1352,11 @@ impl App {
             let clear_reserve = if has_text { 24.0_f32 } else { 0.0_f32 };
             let edit_w = (inner.available_width() - clear_reserve).max(40.0_f32);
             let resp = inner.add(
-                egui::TextEdit::singleline(&mut self.library_filter)
+                egui::TextEdit::singleline(library_filter)
                     .id(edit_id)
                     .frame(false)
                     .margin(egui::Margin::ZERO)
-                    .font(FontId::proportional(13.0_f32))
+                    .font(FontId::proportional(theme::BODY_TEXT))
                     .vertical_align(egui::Align::Center)
                     .min_size(egui::vec2(edit_w, height - 2.0_f32))
                     .desired_width(edit_w)
@@ -1345,7 +1383,7 @@ impl App {
                     if clear_resp.hovered() { p.text } else { p.muted },
                 );
                 if clear_resp.clicked() {
-                    self.library_filter.clear();
+                    library_filter.clear();
                     changed = true;
                     inner.memory_mut(|m| m.request_focus(edit_id));
                 }
@@ -1353,28 +1391,43 @@ impl App {
             changed
         };
 
-        // Clean single-row triage + sort + search bar
-        if ui.available_width() >= 780.0_f32 {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0_f32;
-                if show_needs_you_chip(ui, &mut self.library_needs_you) {
-                    filter_changed = true;
-                }
-                ui.label(
-                    RichText::new(&count_detail)
-                        .size(12.0_f32)
-                        .color(p.muted),
+        // Clean single-row triage + sort + search bar using Sides::shrink_left so controls never clip.
+        if ui.available_width() >= 680.0_f32 {
+            let search_w = if ui.available_width() >= 860.0_f32 {
+                248.0_f32
+            } else {
+                200.0_f32
+            };
+            let (left_changed, right_changed) = egui::Sides::new()
+                .shrink_left()
+                .height(28.0_f32)
+                .spacing(8.0_f32)
+                .show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                        let changed = show_needs_you_chip(ui, &mut self.library_needs_you);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&count_detail)
+                                    .size(12.0_f32)
+                                    .color(p.muted),
+                            )
+                            .truncate(),
+                        );
+                        changed
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                        let sort_changed =
+                            show_sort_control(ui, &mut self.library_sort, "library-sort-wide");
+                        let search_changed = show_search(ui, &mut self.library_filter, search_w);
+                        sort_changed || search_changed
+                    },
                 );
-                design::action_at_right(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0_f32;
-                    if show_sort_control(ui, &mut self.library_sort, "library-sort-wide") {
-                        filter_changed = true;
-                    }
-                    if show_search(ui, 248.0_f32) {
-                        filter_changed = true;
-                    }
-                });
-            });
+            if left_changed || right_changed {
+                filter_changed = true;
+            }
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 6.0_f32);
@@ -1392,7 +1445,7 @@ impl App {
             });
             ui.add_space(6.0_f32);
             let compact_w = ui.available_width();
-            if show_search(ui, compact_w) {
+            if show_search(ui, &mut self.library_filter, compact_w) {
                 filter_changed = true;
             }
         }
@@ -1814,7 +1867,7 @@ fn fit_title_label(
     size: f32,
     color: Color32,
 ) -> std::sync::Arc<egui::Galley> {
-    fit_slug_galley(ui, name, max_width, |s| design::safe_display(s, size, color))
+    fit_slug_galley(ui, name, max_width, |s| design::semibold(s, size).color(color))
 }
 
 fn fit_inline_slug_galley(
@@ -2152,7 +2205,7 @@ fn paint_studio_spotlight(
     let top_bar_h = 24.0_f32;
     let label_band_h = 22.0_f32;
     let single_two_col = shown == 1 && rect.width() >= 270.0_f32;
-    let extra_reserve = if extra_people > 0 { 32.0_f32 } else { 0.0_f32 };
+    let extra_reserve = if extra_people > 0 { 38.0_f32 } else { 0.0_f32 };
     let usable_w = (rect.width() - 20.0_f32 - extra_reserve).max(40.0_f32);
     let slot_w = if shown > 0 {
         usable_w / shown as f32
@@ -3417,9 +3470,9 @@ fn workspace_tile(
 
     let divider_y = r.bottom() - 44.0_f32;
 
-    // Row 2: Workspace title with real `Instrument Serif` (23pt >= 22pt threshold) and middle-elision for long slugs.
+    // Row 2: Workspace title in crisp Inter SemiBold (`theme::SUBHEADING_TEXT`) with middle-elision for long slugs.
     let title_y = r.top() + 38.0_f32;
-    let title_galley = fit_title_label(ui_ref, name, inner_w, 23.0_f32, p.text);
+    let title_galley = fit_title_label(ui_ref, name, inner_w, theme::SUBHEADING_TEXT, p.text);
     let title_h = title_galley.size().y;
     let body_clip = painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_min_max(
         Pos2::new(inner_left, r.top() + 34.0_f32),
@@ -3480,20 +3533,23 @@ fn workspace_tile(
         }
     }
 
-    // Row 4: Merged single-LayoutJob telemetry strip (clean spacing + colored dots, zero `· •` stutter).
-    let telemetry_cy = ((content_bottom + divider_y) * 0.5_f32)
-        .max(content_bottom + 10.0_f32)
-        .min(divider_y - 11.0_f32);
+    // Row 4: Compact single-LayoutJob telemetry strip (`theme::CAPTION_TEXT` mono) that wraps
+    // cleanly at metric boundaries so values like `"0 deliveries"` never clip mid-word.
     let mut row4_job = egui::text::LayoutJob::default();
-    row4_job.wrap = egui::text::TextWrapping::truncate_at_width(inner_w);
+    row4_job.wrap = egui::text::TextWrapping {
+        max_width: inner_w,
+        max_rows: 2,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
     let append_metric =
         |job: &mut egui::text::LayoutJob, idx: usize, label: &str, hue: Color32, is_active: bool| {
             if idx > 0 {
                 job.append(
-                    "   ",
+                    "  ",
                     0.0_f32,
                     egui::TextFormat {
-                        font_id: FontId::proportional(11.0_f32),
+                        font_id: FontId::proportional(theme::CAPTION_TEXT),
                         color: p.muted,
                         ..Default::default()
                     },
@@ -3506,10 +3562,10 @@ fn workspace_tile(
                 p.muted
             };
             job.append(
-                "• ",
+                "•\u{00A0}",
                 0.0_f32,
                 egui::TextFormat {
-                    font_id: FontId::proportional(11.5_f32),
+                    font_id: FontId::proportional(theme::CAPTION_TEXT),
                     color: dot_col,
                     ..Default::default()
                 },
@@ -3518,20 +3574,23 @@ fn workspace_tile(
                 label,
                 0.0_f32,
                 egui::TextFormat {
-                    font_id: FontId::monospace(11.0_f32),
+                    font_id: FontId::monospace(theme::CAPTION_TEXT),
                     color: text_col,
                     ..Default::default()
                 },
             );
         };
     let p_n = entry.people.len();
-    let p_lbl = format!("{p_n} {}", if p_n == 1 { "persona" } else { "personas" });
+    let p_lbl = format!(
+        "{p_n}\u{00A0}{}",
+        if p_n == 1 { "persona" } else { "personas" }
+    );
     append_metric(&mut row4_job, 0, &p_lbl, accent, p_n > 0);
     let w_lbl = if entry.open_works > 0 {
-        format!("{} open", entry.open_works)
+        format!("{}\u{00A0}open", entry.open_works)
     } else {
         let w_n = entry.tasks;
-        format!("{w_n} {}", if w_n == 1 { "work" } else { "works" })
+        format!("{w_n}\u{00A0}{}", if w_n == 1 { "work" } else { "works" })
     };
     append_metric(
         &mut row4_job,
@@ -3542,16 +3601,17 @@ fn workspace_tile(
     );
     let d_n = entry.deliveries;
     let d_lbl = format!(
-        "{d_n} {}",
+        "{d_n}\u{00A0}{}",
         if d_n == 1 { "delivery" } else { "deliveries" }
     );
     append_metric(&mut row4_job, 2, &d_lbl, p.green, d_n > 0);
     let row4_galley = painter.layout_job(row4_job);
-    body_clip.galley(
-        Pos2::new(inner_left, telemetry_cy - row4_galley.size().y * 0.5_f32),
-        row4_galley,
-        p.muted,
-    );
+    let row4_h = row4_galley.size().y;
+    let telemetry_cy = (content_bottom + divider_y) * 0.5_f32;
+    let telemetry_y = (telemetry_cy - row4_h * 0.5_f32)
+        .max(content_bottom + 4.0_f32)
+        .min((divider_y - row4_h - 4.0_f32).max(content_bottom + 2.0_f32));
+    body_clip.galley(Pos2::new(inner_left, telemetry_y), row4_galley, p.muted);
 
     // Crisp hairline divider above the color-tinted persona identity footer.
     if r.width() > pad_x * 2.0_f32 {

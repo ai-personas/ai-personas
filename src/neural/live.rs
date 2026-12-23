@@ -46,6 +46,10 @@ pub struct Progress {
         deserialize_with = "deserialize_opt_live_kind"
     )]
     pub live_kind: Option<LivePreviewKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workcell_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workcell_model_name: Option<String>,
 }
 
 impl Progress {
@@ -78,6 +82,20 @@ impl Progress {
         self
     }
 
+    pub fn with_workcell_model(
+        mut self,
+        model: Option<String>,
+        model_name: Option<String>,
+    ) -> Self {
+        if model.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            self.workcell_model = model;
+        }
+        if model_name.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            self.workcell_model_name = model_name;
+        }
+        self
+    }
+
     pub fn workcell_placeholder(
         task_id: &str,
         surface: &str,
@@ -94,6 +112,8 @@ impl Progress {
             live_peer_target: None,
             live_peer_text: None,
             live_kind: Some(LivePreviewKind::Decision),
+            workcell_model: None,
+            workcell_model_name: None,
         }
     }
 }
@@ -144,7 +164,8 @@ fn workcell_address(root: &Path, task_id: &str) -> PathBuf {
 }
 
 /// Best-effort ephemeral live progress file for an active delegated workcell
-/// (ACP session chunks or MCP / Gemini browser milestones).
+/// (ACP session chunks or MCP / Gemini browser milestones). Preserves any previously
+/// recorded `workcell_model` / `workcell_model_name` when callers do not pass explicit model info.
 pub fn write_workcell_progress(
     root: &Path,
     task_id: &str,
@@ -153,6 +174,34 @@ pub fn write_workcell_progress(
     live_preview: Option<String>,
     live_reasoning: Option<String>,
     live_kind: Option<LivePreviewKind>,
+) {
+    let prev = read_workcell(root, task_id);
+    let prev_model = prev.as_ref().and_then(|p| p.workcell_model.clone());
+    let prev_model_name = prev.as_ref().and_then(|p| p.workcell_model_name.clone());
+    write_workcell_progress_with_model(
+        root,
+        task_id,
+        surface,
+        stream_bytes,
+        live_preview,
+        live_reasoning,
+        live_kind,
+        prev_model,
+        prev_model_name,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_workcell_progress_with_model(
+    root: &Path,
+    task_id: &str,
+    surface: &str,
+    stream_bytes: u64,
+    live_preview: Option<String>,
+    live_reasoning: Option<String>,
+    live_kind: Option<LivePreviewKind>,
+    workcell_model: Option<String>,
+    workcell_model_name: Option<String>,
 ) {
     let path = workcell_address(root, task_id);
     let progress = Progress {
@@ -165,6 +214,8 @@ pub fn write_workcell_progress(
         live_peer_target: None,
         live_peer_text: None,
         live_kind,
+        workcell_model: workcell_model.filter(|s| !s.trim().is_empty()),
+        workcell_model_name: workcell_model_name.filter(|s| !s.trim().is_empty()),
     };
     let Ok(encoded) = serde_json::to_vec(&progress) else {
         return;
@@ -442,6 +493,8 @@ impl Publisher {
             live_peer_target,
             live_peer_text,
             live_kind,
+            workcell_model: None,
+            workcell_model_name: None,
         };
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {

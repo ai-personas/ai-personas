@@ -449,6 +449,7 @@ fn apply_hot_tool_regex_constraints(name: &str, inp: &mut Value) {
                             "gemini_web_tasks",
                             "gemini_web_chat",
                             "antigravity",
+                            "gemini_cli",
                             "codex",
                             "claude",
                             "claude_subscription",

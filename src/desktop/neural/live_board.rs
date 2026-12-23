@@ -700,6 +700,7 @@ fn timeline_accent(event: &Value, p: theme::Palette) -> Option<Color32> {
         } else {
             p.ink(theme::ACCENT)
         }),
+        k if k.starts_with("delegated_") => Some(p.ink(TEAL)),
         _ => None,
     }
 }
@@ -945,13 +946,75 @@ pub(super) fn foreground_details(ui: &mut Ui, effect: &Value, now: i64) -> Optio
         .clicked().then(|| decision.to_owned())
 }
 
+fn humanize_acp_surface(surface: &str) -> &str {
+    match surface.trim() {
+        "antigravity" => "Antigravity",
+        "codex" => "Codex",
+        "claude" | "claude_subscription" => "Claude",
+        "opencode" => "OpenCode",
+        "gemini_cli" => "Gemini CLI",
+        "gemini_web_tasks" => "Gemini Tasks",
+        "gemini_web_chat" => "Gemini Chat",
+        "browser_envelope" => "Browser",
+        other => other,
+    }
+}
+
+fn workcell_tooltip_live(wc: &stage::model::WorkcellSummary) -> String {
+    let sl = wc.surface_label.trim();
+    let surface = if !sl.is_empty() {
+        sl
+    } else if !wc.surface.trim().is_empty() {
+        humanize_acp_surface(&wc.surface)
+    } else {
+        "ACP Workcell"
+    };
+    let st = wc.status.trim();
+    let status = if !st.is_empty() {
+        st
+    } else if wc.is_active {
+        "active"
+    } else {
+        "completed"
+    };
+    let mut lines = vec![format!("{surface} · {status}")];
+    let mn = wc.model_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mi = wc.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    match (mn, mi) {
+        (Some(name), Some(id)) if !name.eq_ignore_ascii_case(id) => {
+            lines.push(format!("Model: {name} ({id})"));
+        }
+        (Some(name), _) => lines.push(format!("Model: {name}")),
+        (None, Some(id)) => lines.push(format!("Model: {id}")),
+        (None, None) => {
+            if let Some(dm) = wc.display_model().filter(|s| !s.trim().is_empty()) {
+                lines.push(format!("Model: {dm}"));
+            }
+        }
+    }
+    if !wc.task_id.trim().is_empty() {
+        lines.push(format!("Task: {}", wc.task_id.trim()));
+    }
+    if let Some(bt) = wc.brief_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("Brief: {}", excerpt(bt, 120)));
+    }
+    lines.join("\n")
+}
+
 pub(super) fn prepared_selection(ui: &mut Ui, call: &Value) {
     let selection = &call["prepared_selection"];
     let (Some(model), Some(effort)) = (selection["model"].as_str(), selection["effort"].as_str()) else { return };
     let route = selection["transport_profile"].as_str().and_then(crate::desktop::providers::transport_label);
-    let line = format!("{model} · {effort} · {}", route.unwrap_or("Configured provider"));
-    ui.add(egui::Label::new(RichText::new(&line).small()).truncate())
-        .on_hover_text(format!("{line}\nSelected at preparation from {}. This is not a provider report.", s(selection, "source")));
+    let short_model = design::short_model_badge(model);
+    let shown_model = if short_model.trim().is_empty() {
+        model
+    } else {
+        short_model.as_str()
+    };
+    let shown = format!("{shown_model} · {effort} · {}", route.unwrap_or("Configured provider"));
+    let full = format!("{model} · {effort} · {}", route.unwrap_or("Configured provider"));
+    ui.add(egui::Label::new(RichText::new(&shown).small()).truncate())
+        .on_hover_text(format!("{full}\nSelected at preparation from {}. This is not a provider report.", s(selection, "source")));
 }
 
 fn has_recent_bytes(call: &Value, now: i64) -> bool {
@@ -2081,7 +2144,12 @@ impl App {
                 bottom: 5,
             })
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                let ribbon_w = ui
+                    .available_width()
+                    .min(ui.clip_rect().width())
+                    .max(120.0_f32);
+                ui.set_min_width(ribbon_w);
+                ui.set_max_width(ribbon_w);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                     live_dot(ui, state_ink, has_live_stream);
@@ -2918,7 +2986,12 @@ impl App {
                         .min_scrolled_height(0.0_f32)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.set_width(scroll_w);
+                            let content_w = ui
+                                .available_width()
+                                .min((scroll_w - 8.0_f32).max(80.0_f32))
+                                .max(80.0_f32);
+                            ui.set_width(content_w);
+                            ui.set_max_width(content_w);
                             if !self.toolchain.is_empty() {
                                 widgets::toolchain_strip(ui, &self.toolchain, "live", 10, true);
                                 ui.add_space(5.0_f32);
@@ -2960,7 +3033,12 @@ impl App {
                                             bottom: 5,
                                         })
                                         .show(ui, |ui| {
-                                            ui.set_min_width(ui.available_width());
+                                            let card_w = ui
+                                                .available_width()
+                                                .min((ui.clip_rect().right() - ui.cursor().left()).max(60.0_f32))
+                                                .max(60.0_f32);
+                                            ui.set_width(card_w);
+                                            ui.set_max_width(card_w);
                                             self.live_person(ui, person, now);
                                         });
                                     let rect = inner.response.rect.shrink(1.0_f32);
@@ -3015,7 +3093,16 @@ impl App {
             .active_effects
             .iter()
             .any(|e| e["work"] == self.work && e["actor"] == person);
-        let is_live = worker || has_active_call || has_active_effect;
+        let stage_person = self
+            .stage
+            .model
+            .persona_in_work(person, &self.work)
+            .or_else(|| self.stage.model.persona(person))
+            .cloned();
+        let has_active_workcell = stage_person
+            .as_ref()
+            .is_some_and(|sp| sp.active_workcell.is_some());
+        let is_live = worker || has_active_call || has_active_effect || has_active_workcell;
         let filtered = self.live_board.person == person;
         let epoch = self
             .records("personas")
@@ -3122,6 +3209,41 @@ impl App {
                     }
                 },
             );
+
+        // Compact primary model + ACP delegated workcell chip row (when available from StageModel)
+        if let Some(ref sp) = stage_person {
+            let raw_model = sp
+                .active_call_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!sp.model.trim().is_empty()).then_some(sp.model.trim()));
+            let roster_wc = sp
+                .active_workcell
+                .as_ref()
+                .or(sp.recent_workcell.as_ref());
+            if raw_model.is_some() || roster_wc.is_some() {
+                ui.add_space(2.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 2.5_f32);
+                    if let Some(m) = raw_model {
+                        let short = design::short_model_badge(m);
+                        let lbl = if short.trim().is_empty() { m } else { short.as_str() };
+                        let tip = if !sp.provider_route.trim().is_empty() {
+                            format!("{} · {m}", sp.provider_route.trim())
+                        } else {
+                            m.to_owned()
+                        };
+                        compact_pill(ui, lbl, p.muted, true, &tip);
+                    }
+                    if let Some(wc) = roster_wc {
+                        let wc_tone = if wc.is_active { TEAL } else { p.muted };
+                        let tip = workcell_tooltip_live(wc);
+                        compact_pill(ui, &wc.badge_label(), wc_tone, false, &tip);
+                    }
+                });
+            }
+        }
 
         // Row 2 (~20px): compact 2-drive micro-bar on left + right-aligned Resume… / Wake… / Enable (zero orphan wrap!)
         ui.add_space(2.0_f32);
@@ -3669,7 +3791,12 @@ impl App {
             .corner_radius(7)
             .inner_margin(10)
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                let tl_w = ui
+                    .available_width()
+                    .min(ui.clip_rect().width())
+                    .max(120.0_f32);
+                ui.set_min_width(tl_w);
+                ui.set_max_width(tl_w);
                 ui.set_max_height((avail_h - 20.0_f32).max(40.0_f32));
                 let before = (self.live_board.filter, self.live_board.search.clone());
                 let option_label = |filter: Filter| -> String {
@@ -3790,6 +3917,12 @@ impl App {
                 }
                 let mut action = None;
                 let result = scroll.show(ui, |ui| {
+                    let rows_w = ui
+                        .available_width()
+                        .min((scroll_w - 8.0_f32).max(80.0_f32))
+                        .max(80.0_f32);
+                    ui.set_width(rows_w);
+                    ui.set_max_width(rows_w);
                     if end == 0 {
                         let pal = theme::palette(ui);
                         ui.add_space(14.0_f32);
@@ -4351,7 +4484,12 @@ impl App {
                     );
                 }
                 ui.vertical(|ui| {
-                    ui.set_width(ui.available_width());
+                    let body_col_w = ui
+                        .available_width()
+                        .min((ui.clip_rect().right() - ui.cursor().left()).max(60.0_f32))
+                        .max(60.0_f32);
+                    ui.set_width(body_col_w);
+                    ui.set_max_width(body_col_w);
                     let time_width = 62.0_f32;
                     match card_voice {
                         CardVoice::Dialogue => {
@@ -4369,8 +4507,11 @@ impl App {
                                         if self.live_board.hold.is_some_and(|h| h.at == seq) {
                                             theme::badge(ui, &format!("#{seq}"), p.accent);
                                         }
-                                        ui.label(design::safe_display(&who, 20.0_f32, tint))
-                                            .on_hover_text(actor);
+                                        ui.label(
+                                            design::semibold(&who, theme::SUBHEADING_TEXT)
+                                                .color(tint),
+                                        )
+                                        .on_hover_text(actor);
                                         let to = recipient(event);
                                         if broadcast {
                                             broadcast_chip(ui);
@@ -4564,8 +4705,105 @@ impl App {
                                         if self.live_board.hold.is_some_and(|h| h.at == seq) {
                                             theme::badge(ui, &format!("#{seq}"), p.accent);
                                         }
+                                        if kind.starts_with("delegated_") {
+                                            let stamp_lbl = if kind == "delegated_consultation" {
+                                                "CONSULT"
+                                            } else {
+                                                "WORKCELL"
+                                            };
+                                            mono_stamp(ui, stamp_lbl, TEAL);
+                                        }
                                         ui.label(design::semibold(&who, 14.0_f32).color(tint))
                                             .on_hover_text(actor);
+                                        if kind.starts_with("delegated_") {
+                                            let task_id = body["task_id"]
+                                                .as_str()
+                                                .filter(|v| !v.trim().is_empty())
+                                                .or_else(|| actor.strip_prefix("workcell:"));
+                                            let matched_wc = task_id.and_then(|tid| {
+                                                self.stage
+                                                    .model
+                                                    .work(&self.work)
+                                                    .and_then(|w| {
+                                                        w.delegated_tasks
+                                                            .iter()
+                                                            .find(|t| t.task_id == tid)
+                                                    })
+                                                    .or_else(|| {
+                                                        self.stage
+                                                            .model
+                                                            .active_workcells
+                                                            .iter()
+                                                            .find(|t| t.task_id == tid)
+                                                    })
+                                            });
+                                            let surface_str = body["surface"]
+                                                .as_str()
+                                                .map(humanize_acp_surface)
+                                                .filter(|s| !s.is_empty())
+                                                .or_else(|| {
+                                                    matched_wc.and_then(|wc| {
+                                                        let sl = wc.surface_label.trim();
+                                                        if !sl.is_empty() {
+                                                            Some(sl)
+                                                        } else if !wc.surface.trim().is_empty() {
+                                                            Some(humanize_acp_surface(&wc.surface))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
+                                                });
+                                            let model_name_str = body["effective_model_name"]
+                                                .as_str()
+                                                .filter(|s| !s.trim().is_empty())
+                                                .or_else(|| {
+                                                    matched_wc.and_then(|wc| {
+                                                        wc.model_name
+                                                            .as_deref()
+                                                            .map(str::trim)
+                                                            .filter(|s| !s.is_empty())
+                                                    })
+                                                });
+                                            let model_id_str = body["effective_model"]
+                                                .as_str()
+                                                .or_else(|| body["model"].as_str())
+                                                .filter(|s| !s.trim().is_empty())
+                                                .or_else(|| {
+                                                    matched_wc.and_then(|wc| {
+                                                        wc.model_id
+                                                            .as_deref()
+                                                            .map(str::trim)
+                                                            .filter(|s| !s.is_empty())
+                                                    })
+                                                });
+                                            let raw_m = model_name_str
+                                                .or(model_id_str)
+                                                .or_else(|| {
+                                                    matched_wc.and_then(|wc| wc.display_model())
+                                                });
+                                            let short_m = raw_m
+                                                .map(design::short_model_badge)
+                                                .filter(|s| !s.is_empty());
+                                            let pill_txt = match (surface_str, short_m.as_deref()) {
+                                                (Some(s), Some(m)) => Some(format!("{s} · {m}")),
+                                                (Some(s), None) => Some(s.to_owned()),
+                                                (None, Some(m)) => Some(m.to_owned()),
+                                                (None, None) => None,
+                                            };
+                                            if let Some(txt) = pill_txt {
+                                                let hover = match (model_name_str, model_id_str) {
+                                                    (Some(n), Some(id))
+                                                        if !n.eq_ignore_ascii_case(id) =>
+                                                    {
+                                                        format!("Model: {n} ({id})")
+                                                    }
+                                                    (Some(n), _) => format!("Model: {n}"),
+                                                    (None, Some(id)) => format!("Model: {id}"),
+                                                    (None, None) => txt.clone(),
+                                                };
+                                                compact_pill(ui, &txt, TEAL, false, &hover);
+                                            }
+                                        }
                                         if !heading.is_empty() {
                                             ui.label(
                                                 RichText::new(&heading)
@@ -5447,6 +5685,11 @@ impl App {
             "decision_rejected" => format!("rejected a decision from {target}"),
             "explicit_resume" => format!("requested a decision from {target}"),
             "requirements_amended" => "amended the brief".into(),
+            "delegated_consultation" => format!("consulted {target}"),
+            "delegated_task_claimed" => "claimed delegated workcell task".into(),
+            "delegated_task_progress" => "reported workcell progress".into(),
+            "delegated_task_completed" => "completed delegated workcell task".into(),
+            "delegated_task_cancelled" => "cancelled delegated workcell task".into(),
             "activity_dissolved" => "ended the activity".into(),
             "activity_reopened" => "reopened the activity".into(),
             "tool_result" => {

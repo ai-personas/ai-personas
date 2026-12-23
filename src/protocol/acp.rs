@@ -124,10 +124,39 @@ pub struct ClaudeHeadlessReport {
     pub is_error: bool,
     pub mcp_server_errors: Vec<String>,
     pub final_result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_model: Option<String>,
+}
+
+/// Extract resolved model identifier from a Claude CLI `stream-json` NDJSON event line
+/// (`system/init.model`, `assistant.message.model`, or `result.modelUsage` key).
+pub fn extract_claude_stream_model(val: &Value) -> Option<String> {
+    match val.get("type").and_then(Value::as_str) {
+        Some("system") if val.get("subtype").and_then(Value::as_str) == Some("init") => val
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        Some("assistant") => val
+            .get("message")
+            .and_then(|m| m.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        Some("result") => val
+            .get("modelUsage")
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.keys().next())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
 }
 
 /// Inspect newline-delimited JSON events emitted by `claude -p --output-format stream-json --verbose`,
-/// surfacing `system/init.mcp_server_errors` and `is_error` flags cleanly.
+/// surfacing `system/init.mcp_server_errors`, `is_error`, and `resolved_model` cleanly.
 pub fn parse_claude_stream_json(ndjson: &str) -> ClaudeHeadlessReport {
     let mut report = ClaudeHeadlessReport::default();
     for line in ndjson.lines() {
@@ -138,6 +167,9 @@ pub fn parse_claude_stream_json(ndjson: &str) -> ClaudeHeadlessReport {
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
+        if let Some(m) = extract_claude_stream_model(&val) {
+            report.resolved_model = Some(m);
+        }
         if val.get("is_error").and_then(Value::as_bool) == Some(true) {
             report.is_error = true;
         }
@@ -190,7 +222,9 @@ pub fn build_claude_workcell_command(
         "--verbose",
         "--include-partial-messages",
         "--allowedTools",
-        "mcp__ai-personas__*,Read,Grep,Glob,WebSearch,WebFetch",
+        "mcp__ai-personas__*,Read,Write,Edit,Grep,Glob,WebSearch,WebFetch",
+        "--disallowedTools",
+        "Bash,NotebookEdit",
         "--mcp-config",
     ])
     .arg(mcp_config_path)
@@ -337,6 +371,150 @@ fn resolve_binary_in_dirs(bin: &str, dirs: &[std::path::PathBuf]) -> Option<std:
     None
 }
 
+/// Single-source metadata specification for every built-in ACP harness surface.
+#[derive(Clone, Copy, Debug)]
+pub struct AcpSurfaceSpec {
+    pub id: &'static str,
+    pub fabric_surface: &'static str,
+    pub aliases: &'static [&'static str],
+    pub short_label: &'static str,
+    pub stage_badge: &'static str,
+    pub use_for: &'static str,
+    pub dispatch_priority: u8,
+}
+
+pub const BUILTIN_ACP_SURFACES: &[AcpSurfaceSpec] = &[
+    AcpSurfaceSpec {
+        id: "antigravity",
+        fabric_surface: "antigravity",
+        aliases: &["antigravity", "agy", "antigravity_acp"],
+        short_label: "Antigravity",
+        stage_badge: "ACP · Antigravity",
+        use_for: "Autonomous specialist agent (web search, structured matrices, analysis, synthesis, coding, verification, and parallel research tracks)",
+        dispatch_priority: 0,
+    },
+    AcpSurfaceSpec {
+        id: "gemini_cli",
+        fabric_surface: "gemini_cli",
+        aliases: &["gemini_cli", "gemini-cli", "gemini_acp", "gemini-acp"],
+        short_label: "Gemini CLI",
+        stage_badge: "ACP · Gemini CLI",
+        use_for: "Autonomous Gemini CLI ACP specialist (long-context analysis, web search, workspace reading/editing, and verification)",
+        dispatch_priority: 1,
+    },
+    AcpSurfaceSpec {
+        id: "opencode",
+        fabric_surface: "opencode",
+        aliases: &["opencode", "opencode_acp", "opencode-acp"],
+        short_label: "OpenCode",
+        stage_badge: "ACP · OpenCode",
+        use_for: "Autonomous OpenCode ACP specialist (multi-provider coding, structured reports, verification, and parallel tracks)",
+        dispatch_priority: 2,
+    },
+    AcpSurfaceSpec {
+        id: "claude",
+        fabric_surface: "claude_subscription",
+        aliases: &["claude", "claude_code", "claude_acp", "claude_subscription"],
+        short_label: "Claude",
+        stage_badge: "ACP · Claude",
+        use_for: "Autonomous Claude specialist agent for deep analysis, synthesis, review, coding, and parallel research tracks",
+        dispatch_priority: 3,
+    },
+    AcpSurfaceSpec {
+        id: "codex",
+        fabric_surface: "codex_acp",
+        aliases: &["codex", "codex_acp", "codex-acp"],
+        short_label: "Codex",
+        stage_badge: "ACP · Codex",
+        use_for: "Autonomous Codex ACP coding and verification specialist",
+        dispatch_priority: 4,
+    },
+];
+
+pub fn find_acp_surface(raw: &str) -> Option<&'static AcpSurfaceSpec> {
+    let norm = raw.trim().to_ascii_lowercase();
+    BUILTIN_ACP_SURFACES
+        .iter()
+        .find(|spec| spec.id == norm || spec.fabric_surface == norm || spec.aliases.contains(&norm.as_str()))
+}
+
+pub fn workcell_surface_label(raw: &str, stage_badge: bool) -> String {
+    if let Some(spec) = find_acp_surface(raw) {
+        return if stage_badge {
+            spec.stage_badge.to_owned()
+        } else {
+            spec.short_label.to_owned()
+        };
+    }
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gemini_web_tasks" | "gemini_tasks" | "gemini" => {
+            if stage_badge {
+                "Gemini Browser Task".to_owned()
+            } else {
+                "Gemini Web".to_owned()
+            }
+        }
+        "gemini_web_chat" | "gemini_chat" => {
+            if stage_badge {
+                "Gemini Browser Chat".to_owned()
+            } else {
+                "Gemini Chat".to_owned()
+            }
+        }
+        "browser_envelope" => "Browser Handoff".to_owned(),
+        other if !other.is_empty() => {
+            if stage_badge {
+                format!("ACP · {other}")
+            } else {
+                other.to_owned()
+            }
+        }
+        _ => "Workcell".to_owned(),
+    }
+}
+
+/// Discovered ACP model metadata from `session/new` (`configOptions` and/or `models`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpModelInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Model control & catalog snapshot discovered from an ACP agent's `session/new` response.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpSessionModels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available: Vec<AcpModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_option_id: Option<String>,
+    #[serde(default)]
+    pub has_legacy_models: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+}
+
+impl AcpSessionModels {
+    pub fn display_name_for(&self, model_id: &str) -> Option<String> {
+        let needle = model_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.available
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(needle))
+            .and_then(|m| m.name.clone())
+    }
+
+    pub fn model_ids(&self) -> Vec<String> {
+        self.available.iter().map(|m| m.id.clone()).collect()
+    }
+}
+
 pub fn scan_installed_acp_agents() -> Vec<AcpAgentDescriptor> {
     let dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
         .map(|v| std::env::split_paths(&v).collect())
@@ -348,7 +526,7 @@ pub fn scan_installed_acp_agents_in_dirs(
     dirs: &[std::path::PathBuf],
     custom: &[AcpAgentDescriptor],
 ) -> Vec<AcpAgentDescriptor> {
-    let mut results = Vec::with_capacity(4 + custom.len());
+    let mut results = Vec::with_capacity(5 + custom.len());
 
     let agy_bin = resolve_agy_bin();
     let agy_path = resolve_binary_in_dirs(&agy_bin, dirs);
@@ -363,32 +541,36 @@ pub fn scan_installed_acp_agents_in_dirs(
         custom: false,
     });
 
-    let codex_acp_bin = env_bin_or("CODEX_ACP_BIN", "codex-acp");
-    if let Some(p) = resolve_binary_in_dirs(&codex_acp_bin, dirs) {
-        results.push(AcpAgentDescriptor {
-            id: "codex".to_owned(),
-            display_name: "OpenAI Codex (codex-acp)".to_owned(),
-            transport: AcpTransport::StdioAcp,
-            bin: codex_acp_bin,
-            args: Vec::new(),
-            resolved_path: Some(p),
-            installed: true,
-            custom: false,
-        });
-    } else {
-        let codex_bin = env_bin_or("CODEX_BIN", "codex");
-        let codex_path = resolve_binary_in_dirs(&codex_bin, dirs);
-        results.push(AcpAgentDescriptor {
-            id: "codex".to_owned(),
-            display_name: "OpenAI Codex (codex app-server)".to_owned(),
-            transport: AcpTransport::CodexAppServer,
-            bin: codex_bin,
-            args: vec!["app-server".to_owned()],
-            installed: codex_path.is_some(),
-            resolved_path: codex_path,
-            custom: false,
-        });
-    }
+    let gemini_bin = env_bin_or("GEMINI_CLI_BIN", "gemini");
+    let gemini_path = resolve_binary_in_dirs(&gemini_bin, dirs);
+    results.push(AcpAgentDescriptor {
+        id: "gemini_cli".to_owned(),
+        display_name: "Google Gemini CLI (gemini --acp)".to_owned(),
+        transport: AcpTransport::StdioAcp,
+        bin: gemini_bin,
+        args: vec![
+            "--acp".to_owned(),
+            "--skip-trust".to_owned(),
+            "--allowed-mcp-server-names".to_owned(),
+            "ai-personas".to_owned(),
+        ],
+        installed: gemini_path.is_some(),
+        resolved_path: gemini_path,
+        custom: false,
+    });
+
+    let opencode_bin = env_bin_or("OPENCODE_BIN", "opencode");
+    let opencode_path = resolve_binary_in_dirs(&opencode_bin, dirs);
+    results.push(AcpAgentDescriptor {
+        id: "opencode".to_owned(),
+        display_name: "OpenCode (opencode acp)".to_owned(),
+        transport: AcpTransport::StdioAcp,
+        bin: opencode_bin,
+        args: vec!["acp".to_owned()],
+        installed: opencode_path.is_some(),
+        resolved_path: opencode_path,
+        custom: false,
+    });
 
     let claude_acp_bin = env_bin_or("CLAUDE_AGENT_ACP_BIN", "claude-agent-acp");
     if let Some(p) = resolve_binary_in_dirs(&claude_acp_bin, dirs) {
@@ -422,18 +604,32 @@ pub fn scan_installed_acp_agents_in_dirs(
         });
     }
 
-    let opencode_bin = env_bin_or("OPENCODE_BIN", "opencode");
-    let opencode_path = resolve_binary_in_dirs(&opencode_bin, dirs);
-    results.push(AcpAgentDescriptor {
-        id: "opencode".to_owned(),
-        display_name: "OpenCode (opencode acp)".to_owned(),
-        transport: AcpTransport::StdioAcp,
-        bin: opencode_bin,
-        args: vec!["acp".to_owned()],
-        installed: opencode_path.is_some(),
-        resolved_path: opencode_path,
-        custom: false,
-    });
+    let codex_acp_bin = env_bin_or("CODEX_ACP_BIN", "codex-acp");
+    if let Some(p) = resolve_binary_in_dirs(&codex_acp_bin, dirs) {
+        results.push(AcpAgentDescriptor {
+            id: "codex".to_owned(),
+            display_name: "OpenAI Codex (codex-acp)".to_owned(),
+            transport: AcpTransport::StdioAcp,
+            bin: codex_acp_bin,
+            args: Vec::new(),
+            resolved_path: Some(p),
+            installed: true,
+            custom: false,
+        });
+    } else {
+        let codex_bin = env_bin_or("CODEX_BIN", "codex");
+        let codex_path = resolve_binary_in_dirs(&codex_bin, dirs);
+        results.push(AcpAgentDescriptor {
+            id: "codex".to_owned(),
+            display_name: "OpenAI Codex (codex app-server)".to_owned(),
+            transport: AcpTransport::CodexAppServer,
+            bin: codex_bin,
+            args: vec!["app-server".to_owned()],
+            installed: codex_path.is_some(),
+            resolved_path: codex_path,
+            custom: false,
+        });
+    }
 
     for desc in custom {
         let mut entry = desc.clone();
@@ -445,7 +641,12 @@ pub fn scan_installed_acp_agents_in_dirs(
     results
 }
 
-pub fn build_initialize_request(id: u64, client_name: &str, client_version: &str) -> Value {
+pub fn build_initialize_request_with_caps(
+    id: u64,
+    client_name: &str,
+    client_version: &str,
+    allow_fs_read: bool,
+) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -453,12 +654,16 @@ pub fn build_initialize_request(id: u64, client_name: &str, client_version: &str
         "params": {
             "protocolVersion": 1,
             "clientCapabilities": {
-                "fs": { "readTextFile": false, "writeTextFile": false },
+                "fs": { "readTextFile": allow_fs_read, "writeTextFile": false },
                 "terminal": false
             },
             "clientInfo": { "name": client_name, "version": client_version }
         }
     })
+}
+
+pub fn build_initialize_request(id: u64, client_name: &str, client_version: &str) -> Value {
+    build_initialize_request_with_caps(id, client_name, client_version, false)
 }
 
 pub fn build_initialized_notification() -> Value {
@@ -469,14 +674,25 @@ pub fn build_auth_status_request(id: u64) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "method": "auth/status", "params": {} })
 }
 
-pub fn build_session_new_request(
+pub fn build_session_new_request_opt(
     id: u64,
     cwd: &Path,
-    local_mcp_url: &str,
+    local_mcp_url: Option<&str>,
     lease_token: Option<&str>,
 ) -> Value {
-    let headers = match lease_token {
-        Some(tok) => json!([{ "name": "Authorization", "value": format!("Bearer {tok}") }]),
+    let mcp_servers = match local_mcp_url.filter(|u| !u.trim().is_empty()) {
+        Some(url) => {
+            let headers = match lease_token {
+                Some(tok) => json!([{ "name": "Authorization", "value": format!("Bearer {tok}") }]),
+                None => json!([]),
+            };
+            json!([{
+                "type": "http",
+                "name": "ai-personas",
+                "url": url,
+                "headers": headers
+            }])
+        }
         None => json!([]),
     };
     json!({
@@ -485,24 +701,45 @@ pub fn build_session_new_request(
         "method": "session/new",
         "params": {
             "cwd": cwd.to_string_lossy(),
-            "mcpServers": [{
-                "type": "http",
-                "name": "ai-personas",
-                "serverUrl": local_mcp_url,
-                "url": local_mcp_url,
-                "headers": headers
-            }]
+            "mcpServers": mcp_servers
         }
     })
 }
 
-pub fn build_set_model_config_request(id: u64, session_id: &str, model: &str) -> Value {
+pub fn build_session_new_request(
+    id: u64,
+    cwd: &Path,
+    local_mcp_url: &str,
+    lease_token: Option<&str>,
+) -> Value {
+    build_session_new_request_opt(id, cwd, Some(local_mcp_url), lease_token)
+}
+
+pub fn build_set_config_option_request(
+    id: u64,
+    session_id: &str,
+    config_id: &str,
+    value: &str,
+) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "session/set_config_option",
-        "params": { "sessionId": session_id, "configId": "model", "value": model }
+        "params": { "sessionId": session_id, "configId": config_id, "value": value }
     })
+}
+
+pub fn build_set_model_request(id: u64, session_id: &str, model_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/set_model",
+        "params": { "sessionId": session_id, "modelId": model_id }
+    })
+}
+
+pub fn build_set_model_config_request(id: u64, session_id: &str, model: &str) -> Value {
+    build_set_config_option_request(id, session_id, "model", model)
 }
 
 pub fn build_set_effort_or_speed_config_request(
@@ -511,11 +748,14 @@ pub fn build_set_effort_or_speed_config_request(
     option_name: &str,
     value: &str,
 ) -> Value {
+    build_set_config_option_request(id, session_id, option_name, value)
+}
+
+pub fn build_session_cancel_notification(session_id: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
-        "id": id,
-        "method": "session/set_config_option",
-        "params": { "sessionId": session_id, "configId": option_name, "value": value }
+        "method": "session/cancel",
+        "params": { "sessionId": session_id }
     })
 }
 
@@ -554,7 +794,7 @@ impl Default for StdioAcpSessionConfig {
         Self {
             client_name: "ai-personas".to_owned(),
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
-            request_timeout: std::time::Duration::from_secs(15),
+            request_timeout: std::time::Duration::from_secs(45),
             prompt_timeout: std::time::Duration::from_secs(900),
             max_line_bytes: DEFAULT_MAX_ACP_LINE_BYTES,
             allow_fs_read: false,
@@ -568,6 +808,12 @@ pub struct AcpPromptOutcome {
     pub session_id: String,
     pub result: Value,
     pub notifications: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_models: Vec<AcpModelInfo>,
 }
 
 fn is_path_confined_and_safe(worktree_root: &Path, raw_path: &str) -> Option<std::path::PathBuf> {
@@ -610,11 +856,23 @@ fn is_location_safe_for_worktree(worktree_root: &Path, raw_path: &str) -> bool {
     let Ok(canonical_root) = std::fs::canonicalize(worktree_root) else {
         return false;
     };
+    // Reject any symlink component inside `worktree_root` (including dangling symlinks).
     let joined = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
         canonical_root.join(candidate)
     };
+    if let Ok(rel_pre) = joined.strip_prefix(&canonical_root) {
+        let mut walk = canonical_root.clone();
+        for comp in rel_pre.components() {
+            walk.push(comp.as_os_str());
+            if let Ok(meta) = std::fs::symlink_metadata(&walk) {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+        }
+    }
     // For existing files, verify canonical target; for new files, verify nearest existing ancestor.
     let resolved = std::fs::canonicalize(&joined).ok().or_else(|| {
         let mut cur = joined.as_path();
@@ -644,6 +902,120 @@ fn is_location_safe_for_worktree(worktree_root: &Path, raw_path: &str) -> bool {
     !crate::secret_hygiene::is_sensitive_workspace_filename(&rel_str)
 }
 
+const ALLOWLISTED_AI_PERSONAS_MCP_TOOLS: &[&str] = &[
+    "personas_claim_delegated_task",
+    "personas_claim_task",
+    "personas_consult_persona",
+    "personas_poll_consultation",
+    "personas_report_progress",
+    "personas_complete_task",
+    "personas_workspace_list",
+    "personas_workspace_search",
+    "personas_workspace_read",
+];
+
+fn is_exact_ai_personas_mcp_call(tool_call: &Value, kind_low: &str, title_low: &str) -> bool {
+    let name_low = tool_call
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if let Some(mcp_meta) = tool_call.pointer("/_meta/gemini-cli/mcp") {
+        let server = mcp_meta
+            .get("server_name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let tool = mcp_meta
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        if let (Some(srv), Some(t)) = (server, tool) {
+            return srv == "ai-personas" && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&t.as_str());
+        }
+    }
+    for payload_key in ["rawInput", "raw_input", "args"] {
+        let Some(payload) = tool_call.get(payload_key) else {
+            continue;
+        };
+        // Never allow any payload carrying shell command arguments.
+        if payload.get("CommandLine").is_some()
+            || payload.get("command").is_some()
+            || payload.get("cmd").is_some()
+            || payload.get("script").is_some()
+        {
+            return false;
+        }
+        let server = payload
+            .get("ServerName")
+            .or_else(|| payload.get("server_name"))
+            .or_else(|| payload.get("serverName"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let tool = payload
+            .get("ToolName")
+            .or_else(|| payload.get("tool_name"))
+            .or_else(|| payload.get("toolName"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        if let Some(ref t) = tool {
+            let server_ok = if name_low == "call_mcp_tool" {
+                server.as_deref() == Some("ai-personas")
+            } else {
+                server.as_deref().is_none_or(|s| s == "ai-personas")
+            };
+            if server_ok && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&t.as_str()) {
+                return true;
+            }
+        }
+    }
+    for &allowed in ALLOWLISTED_AI_PERSONAS_MCP_TOOLS {
+        if name_low == allowed
+            || name_low == format!("mcp__ai-personas__{allowed}")
+            || name_low == format!("ai-personas/{allowed}")
+        {
+            return true;
+        }
+        if kind_low != "execute"
+            && (title_low == allowed
+                || title_low.contains(&format!("mcp__ai-personas__{allowed}"))
+                || title_low.contains(&format!("ai-personas/{allowed}"))
+                || title_low
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|tok| tok == allowed))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_patch_text_paths(patch: &str) -> Option<Vec<String>> {
+    let mut paths = Vec::new();
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("*** Delete File:") {
+            return None;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("*** Update File:")
+            .or_else(|| trimmed.strip_prefix("*** Add File:"))
+            .or_else(|| trimmed.strip_prefix("*** Move to:"))
+        {
+            let p = rest.trim();
+            if !p.is_empty() {
+                paths.push(p.to_owned());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("+++ ").or_else(|| trimmed.strip_prefix("--- ")) {
+            let p = rest.split('\t').next().unwrap_or("").trim();
+            let clean = p.strip_prefix("a/").or_else(|| p.strip_prefix("b/")).unwrap_or(p);
+            if !clean.is_empty() && clean != "/dev/null" {
+                paths.push(clean.to_owned());
+            }
+        }
+    }
+    Some(paths)
+}
+
 fn evaluate_acp_permission(params: Option<&Value>, worktree_root: &Path) -> bool {
     let Some(tool_call) = params.and_then(|p| p.get("toolCall").or_else(|| p.get("tool_call")))
     else {
@@ -659,52 +1031,110 @@ fn evaluate_acp_permission(params: Option<&Value>, worktree_root: &Path) -> bool
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
+    let tool_name = tool_call
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
 
-    // Always allow bounded `ai-personas` MCP callbacks.
-    if title.contains("personas_claim_delegated_task")
-        || title.contains("personas_consult_persona")
-        || title.contains("personas_poll_consultation")
-        || title.contains("personas_report_progress")
-        || title.contains("personas_complete_task")
-        || title.contains("ai-personas")
-    {
-        return true;
-    }
-
-    // Explicitly deny shell/terminal/delete/arbitrary execution by default.
+    // 1. Always-deny shell, terminal, delete, and move names/kinds FIRST.
+    let is_exec_or_delete_name = matches!(
+        tool_name.as_str(),
+        "run_command" | "bash" | "sh" | "terminal" | "shell" | "delete_file" | "remove_file"
+    ) || title.starts_with("run_command")
+        || title.starts_with("bash")
+        || title.starts_with("delete_file")
+        || title.starts_with("remove_file")
+        || title.contains("run_command(");
     if matches!(
         kind.as_str(),
-        "execute" | "command" | "terminal" | "shell" | "delete" | "remove"
-    ) || title.contains("run_command")
-        || title.contains("bash")
-        || title.contains("terminal")
+        "command" | "terminal" | "shell" | "delete" | "remove" | "move"
+    ) || is_exec_or_delete_name
     {
         return false;
     }
 
-    // Verify every declared file location stays strictly inside `worktree_root` and out of sensitive paths.
+    // 2. Allow exact allowlisted `ai-personas` MCP tool calls (including `agy acp`'s
+    // `call_mcp_tool` wrapper, which carries `kind: "execute"` + `ServerName: "ai-personas"`).
+    if is_exact_ai_personas_mcp_call(tool_call, &kind, &title) {
+        return true;
+    }
+
+    // 3. Deny any remaining `execute` kind (shell/unknown execution).
+    if kind == "execute" {
+        return false;
+    }
+
+    // 3. Collect & verify every declared file path strictly inside `worktree_root` and out of sensitive dirs.
+    let mut extracted_paths: Vec<String> = Vec::new();
     if let Some(locs) = tool_call.get("locations").and_then(Value::as_array) {
         for loc in locs {
             if let Some(p) = loc.get("path").and_then(Value::as_str) {
-                if !is_location_safe_for_worktree(worktree_root, p) {
-                    return false;
-                }
+                extracted_paths.push(p.to_owned());
             }
         }
     }
     if let Some(raw_input) = tool_call.get("rawInput").or_else(|| tool_call.get("raw_input")) {
-        for key in ["path", "file_path", "target_file", "TargetFile", "Path"] {
+        for key in [
+            "path",
+            "file_path",
+            "filePath",
+            "filepath",
+            "target_file",
+            "TargetFile",
+            "Path",
+            "dir_path",
+            "directory",
+            "DirectoryPath",
+            "SearchDirectory",
+            "SearchPath",
+            "absolute_path",
+            "AbsolutePath",
+            "CodeFilePath",
+            "notebook_path",
+            "uri",
+            "Uri",
+        ] {
             if let Some(p) = raw_input.get(key).and_then(Value::as_str) {
-                if !is_location_safe_for_worktree(worktree_root, p) {
-                    return false;
+                let clean = p.strip_prefix("file://").unwrap_or(p);
+                if !clean.trim().is_empty() {
+                    extracted_paths.push(clean.to_owned());
                 }
+            }
+        }
+        if let Some(arr) = raw_input.get("paths").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(p) = item.as_str() {
+                    extracted_paths.push(p.to_owned());
+                }
+            }
+        }
+        if let Some(patch) = raw_input
+            .get("patchText")
+            .or_else(|| raw_input.get("patch_text"))
+            .and_then(Value::as_str)
+        {
+            match extract_patch_text_paths(patch) {
+                Some(ps) if !ps.is_empty() => extracted_paths.extend(ps),
+                _ => return false,
             }
         }
     }
 
+    for p in &extracted_paths {
+        if !is_location_safe_for_worktree(worktree_root, p) {
+            return false;
+        }
+    }
+
+    // Fail closed for file read/edit/write calls that declare zero verifiable paths.
+    if matches!(kind.as_str(), "read" | "edit" | "write") && extracted_paths.is_empty() {
+        return false;
+    }
+
     matches!(
         kind.as_str(),
-        "read" | "search" | "fetch" | "web_search" | "edit" | "write" | "think" | "other"
+        "read" | "search" | "fetch" | "web_search" | "edit" | "write" | "think" | "switch_mode"
     )
 }
 
@@ -718,8 +1148,8 @@ pub struct StdioAcpSession {
     stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     next_id: u64,
     session_id: Option<String>,
-    current_model: Option<String>,
-    available_models: Vec<String>,
+    agent_version: Option<String>,
+    models: AcpSessionModels,
     config: StdioAcpSessionConfig,
 }
 
@@ -805,8 +1235,8 @@ impl StdioAcpSession {
             stderr_tail,
             next_id: 1,
             session_id: None,
-            current_model: None,
-            available_models: Vec::new(),
+            agent_version: None,
+            models: AcpSessionModels::default(),
             config,
         })
     }
@@ -852,13 +1282,15 @@ impl StdioAcpSession {
         expected_id: u64,
         limit: std::time::Duration,
     ) -> Result<(Value, Vec<Value>), String> {
-        self.read_response_with_updates(expected_id, limit, |_| {}).await
+        self.read_response_with_updates(expected_id, limit, None, |_| {})
+            .await
     }
 
     async fn read_response_with_updates<F>(
         &mut self,
         expected_id: u64,
         limit: std::time::Duration,
+        first_progress_timeout: Option<std::time::Duration>,
         mut on_update: F,
     ) -> Result<(Value, Vec<Value>), String>
     where
@@ -868,16 +1300,43 @@ impl StdioAcpSession {
         let max_bytes = self.config.max_line_bytes.max(1024);
         let mut notifications = Vec::new();
         let mut raw = Vec::new();
+        let started_at = tokio::time::Instant::now();
+        let mut saw_progress = false;
         let res = tokio::time::timeout(limit, async {
             loop {
                 raw.clear();
                 let mut total = 0usize;
                 loop {
-                    let chunk = self
-                        .stdout
-                        .fill_buf()
-                        .await
-                        .map_err(|e| format!("ACP read failed: {e}"))?;
+                    if self
+                        .config
+                        .cancel_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        if let Some(ref sid) = self.session_id {
+                            let _ = self.write_frame(&build_session_cancel_notification(sid)).await;
+                        }
+                        return Err("ACP workcell cancelled by persona/operator".to_owned());
+                    }
+                    if !saw_progress
+                        && first_progress_timeout.is_some_and(|t| started_at.elapsed() >= t)
+                    {
+                        if let Some(ref sid) = self.session_id {
+                            let _ = self.write_frame(&build_session_cancel_notification(sid)).await;
+                        }
+                        return Err(format!(
+                            "ACP prompt stalled before first update ({}s)",
+                            first_progress_timeout.unwrap().as_secs()
+                        ));
+                    }
+                    let fill_res = tokio::select! {
+                        r = self.stdout.fill_buf() => Some(r),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => None,
+                    };
+                    let Some(fill_res) = fill_res else {
+                        continue;
+                    };
+                    let chunk = fill_res.map_err(|e| format!("ACP read failed: {e}"))?;
                     if chunk.is_empty() {
                         break;
                     }
@@ -952,6 +1411,7 @@ impl StdioAcpSession {
                     msg.get("method").and_then(Value::as_str),
                 ) {
                     // Handle server->client ACP JSON-RPC requests strictly under scoped policy.
+                    saw_progress = true;
                     let reply = match method {
                         "session/request_permission" => {
                             let allow = evaluate_acp_permission(
@@ -966,8 +1426,16 @@ impl StdioAcpSession {
                                 options.and_then(|arr| {
                                     arr.iter()
                                         .find(|o| {
-                                            o.get("kind").and_then(Value::as_str)
-                                                == Some("allow_once")
+                                            matches!(
+                                                o.get("kind").and_then(Value::as_str),
+                                                Some("allow_once" | "allow")
+                                            )
+                                        })
+                                        .or_else(|| {
+                                            arr.iter().find(|o| {
+                                                o.get("kind").and_then(Value::as_str)
+                                                    == Some("allow_always")
+                                            })
                                         })
                                         .and_then(|o| {
                                             o.get("optionId")
@@ -981,7 +1449,7 @@ impl StdioAcpSession {
                                         .find(|o| {
                                             matches!(
                                                 o.get("kind").and_then(Value::as_str),
-                                                Some("reject_once" | "reject_always")
+                                                Some("reject_once" | "reject_always" | "reject")
                                             )
                                         })
                                         .and_then(|o| {
@@ -1050,7 +1518,14 @@ impl StdioAcpSession {
                                     }),
                                     Some(safe_path) => {
                                         use std::io::Read;
-                                        match std::fs::File::open(&safe_path).and_then(|f| {
+                                        let mut open_opts = std::fs::OpenOptions::new();
+                                        open_opts.read(true);
+                                        #[cfg(unix)]
+                                        {
+                                            use std::os::unix::fs::OpenOptionsExt;
+                                            open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                                        }
+                                        match open_opts.open(&safe_path).and_then(|f| {
                                             let meta = f.metadata()?;
                                             if !meta.is_file() {
                                                 return Err(std::io::Error::new(
@@ -1087,10 +1562,15 @@ impl StdioAcpSession {
                                                 } else {
                                                     content
                                                 };
+                                                let redacted = crate::secret_hygiene::redact_text(
+                                                    &sliced,
+                                                    &crate::secret_hygiene::LiveSecretSet::default(),
+                                                )
+                                                .text;
                                                 json!({
                                                     "jsonrpc": "2.0",
                                                     "id": req_id,
-                                                    "result": { "content": sliced }
+                                                    "result": { "content": redacted }
                                                 })
                                             }
                                             Err(e) => json!({
@@ -1115,6 +1595,19 @@ impl StdioAcpSession {
                     self.write_frame(&reply).await?;
                     continue;
                 }
+                if !saw_progress {
+                    let su = msg
+                        .pointer("/params/update/sessionUpdate")
+                        .or_else(|| msg.pointer("/params/update/session_update"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !matches!(
+                        su,
+                        "" | "available_commands_update" | "session_info_update" | "usage_update"
+                    ) {
+                        saw_progress = true;
+                    }
+                }
                 on_update(&msg);
                 notifications.push(msg);
             }
@@ -1138,21 +1631,32 @@ impl StdioAcpSession {
 
     pub async fn initialize(&mut self) -> Result<Value, String> {
         let id = self.alloc_id();
-        let req = build_initialize_request(id, &self.config.client_name, &self.config.client_version);
+        let req = build_initialize_request_with_caps(
+            id,
+            &self.config.client_name,
+            &self.config.client_version,
+            self.config.allow_fs_read,
+        );
         self.write_frame(&req).await?;
         let (res, _) = self.read_response(id, self.config.request_timeout).await?;
-        self.write_frame(&build_initialized_notification()).await?;
+        // ACP v1 does not define an LSP-style `initialized` notification (gemini --acp logs -32601 on it).
+        self.agent_version = res
+            .get("agentInfo")
+            .or_else(|| res.get("agent_info"))
+            .and_then(|ai| ai.get("version"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         Ok(res)
     }
 
-    pub async fn new_session(
+    pub async fn new_session_opt(
         &mut self,
         cwd: &Path,
-        local_mcp_url: &str,
+        local_mcp_url: Option<&str>,
         lease_token: Option<&str>,
     ) -> Result<String, String> {
         let id = self.alloc_id();
-        let req = build_session_new_request(id, cwd, local_mcp_url, lease_token);
+        let req = build_session_new_request_opt(id, cwd, local_mcp_url, lease_token);
         self.write_frame(&req).await?;
         let (res, _) = self.read_response(id, self.config.request_timeout).await?;
         let sid = res
@@ -1162,19 +1666,86 @@ impl StdioAcpSession {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("ACP session/new missing sessionId: {res}"))?
             .to_owned();
-        let (cur_model, avail_models) = extract_acp_model_options(&res);
+        let mut models = extract_acp_session_models(&res);
+        models.agent_version = self.agent_version.clone();
         self.session_id = Some(sid.clone());
-        self.current_model = cur_model;
-        self.available_models = avail_models;
+        self.models = models;
         Ok(sid)
+    }
+
+    pub async fn new_session(
+        &mut self,
+        cwd: &Path,
+        local_mcp_url: &str,
+        lease_token: Option<&str>,
+    ) -> Result<String, String> {
+        self.new_session_opt(cwd, Some(local_mcp_url), lease_token).await
+    }
+
+    pub fn session_models(&self) -> &AcpSessionModels {
+        &self.models
+    }
+
+    async fn try_set_config_model(
+        &mut self,
+        sid: &str,
+        cfg_id: &str,
+        val: &str,
+    ) -> Result<Value, String> {
+        let id = self.alloc_id();
+        let req = build_set_config_option_request(id, sid, cfg_id, val);
+        self.write_frame(&req).await?;
+        self.read_response(id, self.config.request_timeout)
+            .await
+            .map(|(r, _)| r)
+    }
+
+    async fn try_set_legacy_model(&mut self, sid: &str, val: &str) -> Result<Value, String> {
+        let id = self.alloc_id();
+        let req = build_set_model_request(id, sid, val);
+        self.write_frame(&req).await?;
+        self.read_response(id, self.config.request_timeout)
+            .await
+            .map(|(r, _)| r)
     }
 
     pub async fn set_model(&mut self, model: &str) -> Result<Value, String> {
         let sid = self.session_id.clone().ok_or_else(|| "no active ACP session".to_owned())?;
-        let id = self.alloc_id();
-        let req = build_set_model_config_request(id, &sid, model);
-        self.write_frame(&req).await?;
-        let (res, _) = self.read_response(id, self.config.request_timeout).await?;
+        let resolved = resolve_requested_model(model, &self.models.available);
+
+        let res = if let Some(cfg_id) = self.models.config_option_id.clone() {
+            match self.try_set_config_model(&sid, &cfg_id, &resolved).await {
+                Ok(r) => Ok(r),
+                Err(e) if e.contains("-32601") && self.models.has_legacy_models => {
+                    self.try_set_legacy_model(&sid, &resolved).await
+                }
+                Err(e) => Err(e),
+            }
+        } else if self.models.has_legacy_models {
+            match self.try_set_legacy_model(&sid, &resolved).await {
+                Ok(r) => Ok(r),
+                Err(e) if e.contains("-32601") => {
+                    self.try_set_config_model(&sid, "model", &resolved).await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            match self.try_set_config_model(&sid, "model", &resolved).await {
+                Ok(r) => Ok(r),
+                Err(e) if e.contains("-32601") => self.try_set_legacy_model(&sid, &resolved).await,
+                Err(e) => Err(e),
+            }
+        }?;
+
+        let updated = extract_acp_session_models(&res);
+        if let Some(cur) = updated.current_model_id {
+            self.models.current_model_id = Some(cur);
+        } else {
+            self.models.current_model_id = Some(resolved);
+        }
+        if !updated.available.is_empty() {
+            self.models.available = updated.available;
+        }
         Ok(res)
     }
 
@@ -1204,12 +1775,26 @@ impl StdioAcpSession {
         let req = build_session_prompt_request(id, &sid, prompt);
         self.write_frame(&req).await?;
         let (result, notifications) = self
-            .read_response_with_updates(id, self.config.prompt_timeout, on_update)
+            .read_response_with_updates(
+                id,
+                self.config.prompt_timeout,
+                Some(std::time::Duration::from_secs(40)),
+                on_update,
+            )
             .await?;
+        // Capture any runtime-reported model (e.g. Gemini CLI `_meta.quota.model_usage` when `auto`).
+        let meta_model = extract_prompt_result_model(&result);
+        let resolved_model = meta_model.or_else(|| self.models.current_model_id.clone());
+        let resolved_model_name = resolved_model
+            .as_deref()
+            .and_then(|m| self.models.display_name_for(m));
         Ok(AcpPromptOutcome {
             session_id: sid,
             result,
             notifications,
+            resolved_model,
+            resolved_model_name,
+            available_models: self.models.available.clone(),
         })
     }
 
@@ -1224,7 +1809,7 @@ impl StdioAcpSession {
         prompt: &str,
         config: StdioAcpSessionConfig,
     ) -> Result<AcpPromptOutcome, String> {
-        Self::run_single_turn_with_updates(
+        Self::run_single_turn_with_callbacks(
             descriptor,
             worktree_dir,
             local_mcp_url,
@@ -1234,6 +1819,7 @@ impl StdioAcpSession {
             prompt,
             config,
             |_| {},
+            |_, _, _| {},
         )
         .await
     }
@@ -1253,38 +1839,122 @@ impl StdioAcpSession {
     where
         F: FnMut(&Value),
     {
-        let mut session = Self::spawn(descriptor, worktree_dir, config)?;
-        let mut on_update = on_update;
+        Self::run_single_turn_with_callbacks(
+            descriptor,
+            worktree_dir,
+            local_mcp_url,
+            lease_token,
+            model,
+            effort,
+            prompt,
+            config,
+            on_update,
+            |_, _, _| {},
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_single_turn_with_callbacks<F, M>(
+        descriptor: &AcpAgentDescriptor,
+        worktree_dir: &Path,
+        local_mcp_url: &str,
+        lease_token: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        prompt: &str,
+        config: StdioAcpSessionConfig,
+        mut on_update: F,
+        mut on_model_active: M,
+    ) -> Result<AcpPromptOutcome, String>
+    where
+        F: FnMut(&Value),
+        M: FnMut(&str, Option<&str>, &AcpSessionModels),
+    {
+        let mut session = Self::spawn(descriptor, worktree_dir, config.clone())?;
         let outcome = async {
             session.initialize().await?;
             session.new_session(worktree_dir, local_mcp_url, lease_token).await?;
             // Model and effort overrides are best-effort hints: never abort the entire ACP
             // turn when an agent uses different model IDs or omits `session/set_config_option`.
-            let mut active_model = session.current_model.clone();
             if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-                if session.set_model(m).await.is_ok() {
-                    active_model = Some(m.to_owned());
+                let _ = session.set_model(m).await;
+            } else if descriptor.id == "gemini_cli"
+                && session
+                    .models
+                    .current_model_id
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("auto"))
+            {
+                // Avoid Gemini CLI's `"auto"` router stalling on free-tier Pro 429 retries;
+                // default to an explicit concrete Flash model when no override was requested.
+                if let Some(preferred_flash) = session
+                    .models
+                    .available
+                    .iter()
+                    .find(|m| m.id.eq_ignore_ascii_case("gemini-3-flash-preview"))
+                    .or_else(|| {
+                        session.models.available.iter().find(|m| {
+                            let low = m.id.to_ascii_lowercase();
+                            low.contains("flash") && !low.contains("lite")
+                        })
+                    })
+                    .map(|m| m.id.clone())
+                {
+                    let _ = session.set_model(&preferred_flash).await;
                 }
             }
             if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
                 let _ = session.set_effort_or_speed("effort", e).await;
             }
+            if let Some(cur) = session.models.current_model_id.clone() {
+                let name = session.models.display_name_for(&cur);
+                on_model_active(&cur, name.as_deref(), &session.models);
+            }
             match session.prompt_with_updates(prompt, &mut on_update).await {
-                Ok(ok) => Ok(ok),
-                Err(first_err) if is_acp_provider_auth_error(&first_err) => {
-                    let candidates = pick_fallback_models_by_provider(
-                        &session.available_models,
-                        active_model.as_deref(),
+                Ok(ok) => {
+                    if let Some(ref rm) = ok.resolved_model {
+                        on_model_active(rm, ok.resolved_model_name.as_deref(), &session.models);
+                    }
+                    Ok(ok)
+                }
+                Err(first_err) if is_acp_retryable_model_or_auth_error(&first_err) => {
+                    let skip_same_provider = is_acp_provider_auth_error(&first_err);
+                    let candidates = pick_fallback_models(
+                        &session.models.available,
+                        session.models.current_model_id.as_deref(),
+                        skip_same_provider,
                     );
                     let mut last_err = first_err;
                     for candidate in candidates {
+                        if last_err.to_ascii_lowercase().contains("stalled before first update") {
+                            session.shutdown().await;
+                            session = Self::spawn(descriptor, worktree_dir, config.clone())?;
+                            session.initialize().await?;
+                            session
+                                .new_session(worktree_dir, local_mcp_url, lease_token)
+                                .await?;
+                        }
                         if session.set_model(&candidate).await.is_err() {
                             continue;
                         }
+                        if let Some(cur) = session.models.current_model_id.clone() {
+                            let name = session.models.display_name_for(&cur);
+                            on_model_active(&cur, name.as_deref(), &session.models);
+                        }
                         match session.prompt_with_updates(prompt, &mut on_update).await {
-                            Ok(ok) => return Ok(ok),
+                            Ok(ok) => {
+                                if let Some(ref rm) = ok.resolved_model {
+                                    on_model_active(
+                                        rm,
+                                        ok.resolved_model_name.as_deref(),
+                                        &session.models,
+                                    );
+                                }
+                                return Ok(ok);
+                            }
                             Err(next_err) => {
-                                let retryable = is_acp_provider_auth_error(&next_err);
+                                let retryable = is_acp_retryable_model_or_auth_error(&next_err);
                                 last_err = next_err;
                                 if !retryable {
                                     break;
@@ -1527,95 +2197,415 @@ pub fn extract_acp_update_preview(notification: &Value) -> Option<(bool, String)
     extract_acp_update_chunk(notification).map(|c| (c.is_thought, c.text))
 }
 
-fn extract_acp_model_options(session_new_result: &Value) -> (Option<String>, Vec<String>) {
-    let mut current: Option<String> = None;
-    let mut models: Vec<String> = Vec::new();
-    let Some(opts) = session_new_result
-        .get("configOptions")
-        .or_else(|| session_new_result.get("config_options"))
-        .and_then(Value::as_array)
-    else {
-        return (None, models);
+/// Parse BOTH `configOptions` (flat & grouped) AND legacy/dual `models` (`currentModelId`,
+/// `availableModels`) from an ACP `session/new` or `session/set_config_option` result.
+pub fn extract_acp_session_models(session_result: &Value) -> AcpSessionModels {
+    let mut out = AcpSessionModels::default();
+    let mut push_model = |id: &str, name: Option<&str>, desc: Option<&str>| {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let clean_name = name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let clean_desc = desc.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        if let Some(existing) = out.available.iter_mut().find(|m| m.id == trimmed) {
+            if existing.name.is_none() {
+                existing.name = clean_name;
+            }
+            if existing.description.is_none() {
+                existing.description = clean_desc;
+            }
+        } else {
+            out.available.push(AcpModelInfo {
+                id: trimmed.to_owned(),
+                name: clean_name,
+                description: clean_desc,
+            });
+        }
     };
-    for opt in opts {
-        let is_model = opt.get("id").and_then(Value::as_str) == Some("model")
-            || opt.get("category").and_then(Value::as_str) == Some("model");
-        if !is_model {
-            continue;
-        }
-        if let Some(cv) = opt
-            .get("currentValue")
-            .or_else(|| opt.get("current_value"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            current = Some(cv.trim().to_owned());
-        }
-        if let Some(arr) = opt.get("options").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(v) = item
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    let trimmed = v.trim().to_owned();
-                    if !models.iter().any(|m| m == &trimmed) {
-                        models.push(trimmed);
+
+    if let Some(opts) = session_result
+        .get("configOptions")
+        .or_else(|| session_result.get("config_options"))
+        .and_then(Value::as_array)
+    {
+        for opt in opts {
+            let opt_id = opt.get("id").and_then(Value::as_str);
+            let is_model = opt_id == Some("model")
+                || opt.get("category").and_then(Value::as_str) == Some("model");
+            if !is_model {
+                continue;
+            }
+            out.config_option_id = Some(opt_id.unwrap_or("model").to_owned());
+            if let Some(cv) = opt
+                .get("currentValue")
+                .or_else(|| opt.get("current_value"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.current_model_id = Some(cv.to_owned());
+            }
+            if let Some(arr) = opt.get("options").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(v) = item.get("value").and_then(Value::as_str) {
+                        push_model(
+                            v,
+                            item.get("name").and_then(Value::as_str),
+                            item.get("description").and_then(Value::as_str),
+                        );
+                    } else if let Some(sub) = item.get("options").and_then(Value::as_array) {
+                        for sub_item in sub {
+                            if let Some(v) = sub_item.get("value").and_then(Value::as_str) {
+                                push_model(
+                                    v,
+                                    sub_item.get("name").and_then(Value::as_str),
+                                    sub_item.get("description").and_then(Value::as_str),
+                                );
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    (current, models)
+
+    if let Some(models_obj) = session_result.get("models").and_then(Value::as_object) {
+        out.has_legacy_models = true;
+        if out.current_model_id.is_none() {
+            if let Some(cm) = models_obj
+                .get("currentModelId")
+                .or_else(|| models_obj.get("current_model_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.current_model_id = Some(cm.to_owned());
+            }
+        }
+        if let Some(arr) = models_obj
+            .get("availableModels")
+            .or_else(|| models_obj.get("available_models"))
+            .and_then(Value::as_array)
+        {
+            for item in arr {
+                if let Some(mid) = item
+                    .get("modelId")
+                    .or_else(|| item.get("model_id"))
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    push_model(
+                        mid,
+                        item.get("name").and_then(Value::as_str),
+                        item.get("description").and_then(Value::as_str),
+                    );
+                }
+            }
+        }
+    }
+
+    // Prefer `models.currentModelId` when more specific than `configOptions.currentValue`
+    // (e.g. agy returns `gemini-4-neon-high` in `models` and base `gemini-4-neon` in `configOptions`).
+    if let Some(cm) = session_result
+        .get("models")
+        .and_then(|m| m.get("currentModelId").or_else(|| m.get("current_model_id")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if out
+            .current_model_id
+            .as_deref()
+            .is_some_and(|base| cm.starts_with(base) && cm.len() > base.len())
+        {
+            out.current_model_id = Some(cm.to_owned());
+        }
+    }
+
+    out
+}
+
+/// Extract runtime-resolved model from `session/prompt` result `_meta.quota.model_usage` (Gemini CLI).
+fn extract_prompt_result_model(result: &Value) -> Option<String> {
+    result
+        .get("_meta")
+        .and_then(|m| m.get("quota"))
+        .and_then(|q| q.get("model_usage"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|entry| entry.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_requested_model(requested: &str, available: &[AcpModelInfo]) -> String {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() || available.is_empty() {
+        return trimmed.to_owned();
+    }
+    if let Some(exact) = available.iter().find(|m| m.id == trimmed) {
+        return exact.id.clone();
+    }
+    if let Some(ci) = available.iter().find(|m| m.id.eq_ignore_ascii_case(trimmed)) {
+        return ci.id.clone();
+    }
+    if let Some(by_name) = available
+        .iter()
+        .find(|m| m.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(trimmed)))
+    {
+        return by_name.id.clone();
+    }
+    let suffix_matches: Vec<&AcpModelInfo> = available
+        .iter()
+        .filter(|m| {
+            m.id.rsplit_once('/')
+                .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(trimmed))
+        })
+        .collect();
+    if suffix_matches.len() == 1 {
+        return suffix_matches[0].id.clone();
+    }
+    trimmed.to_owned()
 }
 
 fn is_acp_provider_auth_error(err: &str) -> bool {
     let low = err.to_ascii_lowercase();
     low.contains("authentication required")
         || low.contains("provider authentication required")
-        || low.contains("\"code\":-32000")
-            && (low.contains("auth") || low.contains("api key") || low.contains("unauthorized"))
+        || (low.contains("\"code\":-32000")
+            && (low.contains("auth") || low.contains("api key") || low.contains("unauthorized")))
 }
 
-fn pick_fallback_models_by_provider(available: &[String], current: Option<&str>) -> Vec<String> {
-    let failed_provider = current
-        .and_then(|m| m.split_once('/'))
-        .map(|(p, _)| p.to_ascii_lowercase());
-    let mut paid_by_provider: Vec<(String, String)> = Vec::new();
-    let mut free_by_provider: Vec<(String, String)> = Vec::new();
-    let mut seen_paid = std::collections::BTreeSet::new();
-    let mut seen_free = std::collections::BTreeSet::new();
-    for m in available {
-        let Some((prov, model_name)) = m.split_once('/') else {
-            continue;
-        };
-        let prov_low = prov.to_ascii_lowercase();
-        if failed_provider.as_deref() == Some(prov_low.as_str()) {
-            continue;
-        }
-        let is_free = model_name.to_ascii_lowercase().ends_with("-free")
-            || prov_low == "opencode";
-        if is_free {
-            if seen_free.insert(prov_low.clone()) {
-                free_by_provider.push((prov_low, m.clone()));
+fn is_acp_retryable_model_or_auth_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    if low.contains("cancelled") || low.contains("timed out") {
+        return false;
+    }
+    is_acp_provider_auth_error(err)
+        || low.contains("model_not_found")
+        || low.contains("is not supported when using")
+        || low.contains("provider.invalid-request")
+        || low.contains("model not found")
+        || low.contains("no longer available")
+        || low.contains("stalled before first update")
+        || low.contains("\"code\":429")
+        || low.contains("quota exceeded")
+        || low.contains("exhausted your daily quota")
+        || low.contains("rate limit")
+        || low.contains("rate-limits")
+        || low.contains("resource_exhausted")
+        || low.contains("too many requests")
+}
+
+fn pick_fallback_models(
+    available: &[AcpModelInfo],
+    current: Option<&str>,
+    skip_same_provider: bool,
+) -> Vec<String> {
+    let has_slash_providers = available.iter().any(|m| m.id.contains('/'));
+    if has_slash_providers {
+        let failed_provider = current
+            .and_then(|m| m.split_once('/'))
+            .map(|(p, _)| p.to_ascii_lowercase());
+        let mut same_provider_alt: Vec<String> = Vec::new();
+        let mut paid_by_provider: Vec<(String, String)> = Vec::new();
+        let mut free_by_provider: Vec<(String, String)> = Vec::new();
+        let mut seen_paid = std::collections::BTreeSet::new();
+        let mut seen_free = std::collections::BTreeSet::new();
+        for info in available {
+            if current.is_some_and(|c| c.eq_ignore_ascii_case(&info.id)) {
+                continue;
             }
-        } else if seen_paid.insert(prov_low.clone()) {
-            paid_by_provider.push((prov_low, m.clone()));
+            let Some((prov, model_name)) = info.id.split_once('/') else {
+                continue;
+            };
+            let prov_low = prov.to_ascii_lowercase();
+            if failed_provider.as_deref() == Some(prov_low.as_str()) {
+                if !skip_same_provider && same_provider_alt.len() < 2 {
+                    same_provider_alt.push(info.id.clone());
+                }
+                continue;
+            }
+            let is_free =
+                model_name.to_ascii_lowercase().ends_with("-free") || prov_low == "opencode";
+            if is_free {
+                if seen_free.insert(prov_low.clone()) {
+                    free_by_provider.push((prov_low, info.id.clone()));
+                }
+            } else if seen_paid.insert(prov_low.clone()) {
+                paid_by_provider.push((prov_low, info.id.clone()));
+            }
+        }
+        paid_by_provider.sort_by_key(|(p, _)| match p.as_str() {
+            "openai" => 0,
+            "anthropic" => 1,
+            "google" | "google-ai-plan" => 2,
+            _ => 3,
+        });
+        same_provider_alt
+            .into_iter()
+            .chain(paid_by_provider.into_iter().map(|(_, m)| m))
+            .chain(free_by_provider.into_iter().map(|(_, m)| m))
+            .take(4)
+            .collect()
+    } else {
+        let mut candidates: Vec<String> = available
+            .iter()
+            .filter(|m| {
+                !current.is_some_and(|c| c.eq_ignore_ascii_case(&m.id))
+                    && !m.id.eq_ignore_ascii_case("auto")
+            })
+            .map(|m| m.id.clone())
+            .collect();
+        candidates.sort_by_key(|id| {
+            let low = id.to_ascii_lowercase();
+            if low.contains("flash") && !low.contains("lite") {
+                0
+            } else if low.contains("flash-lite") {
+                1
+            } else {
+                2
+            }
+        });
+        candidates.truncate(4);
+        candidates
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedAcpModelEntry {
+    fingerprint: (String, u64, u64),
+    probed_unix: i64,
+    result: Result<AcpSessionModels, String>,
+}
+
+fn acp_model_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, CachedAcpModelEntry>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, CachedAcpModelEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn descriptor_fingerprint(desc: &AcpAgentDescriptor) -> (String, u64, u64) {
+    let path = desc
+        .resolved_path
+        .as_deref()
+        .unwrap_or_else(|| Path::new(&desc.bin));
+    let (mtime, size) = std::fs::metadata(path)
+        .ok()
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (mt, m.len())
+        })
+        .unwrap_or((0, 0));
+    (path.to_string_lossy().into_owned(), mtime, size)
+}
+
+/// Record a fresh `AcpSessionModels` snapshot into the in-process binary-fingerprinted cache
+/// (called passively whenever a real ACP workcell connects, or after a zero-token probe).
+pub fn cache_acp_models(desc: &AcpAgentDescriptor, models: AcpSessionModels) {
+    let fp = descriptor_fingerprint(desc);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if let Ok(mut map) = acp_model_cache().lock() {
+        map.insert(
+            desc.id.clone(),
+            CachedAcpModelEntry {
+                fingerprint: fp,
+                probed_unix: now_unix,
+                result: Ok(models),
+            },
+        );
+    }
+}
+
+/// Zero-token ACP model discovery probe (`initialize` -> `session/new(mcpServers: [])` -> `shutdown`).
+pub fn probe_acp_agent_models_blocking(
+    desc: &AcpAgentDescriptor,
+    timeout: std::time::Duration,
+) -> Result<AcpSessionModels, String> {
+    if !desc.installed {
+        return Err(format!("ACP agent `{}` is not installed", desc.id));
+    }
+    if desc.transport != AcpTransport::StdioAcp {
+        return Err(format!(
+            "ACP model probe only supports StdioAcp transport (got {:?})",
+            desc.transport
+        ));
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime for ACP probe: {e}"))?;
+    let cwd = std::env::temp_dir();
+    let mut cfg = StdioAcpSessionConfig::default();
+    cfg.request_timeout = timeout;
+    cfg.prompt_timeout = timeout;
+    let res = rt.block_on(async {
+        let mut session = StdioAcpSession::spawn(desc, &cwd, cfg)?;
+        let out = async {
+            session.initialize().await?;
+            session.new_session_opt(&cwd, None, None).await?;
+            Ok::<AcpSessionModels, String>(session.session_models().clone())
+        }
+        .await;
+        session.shutdown().await;
+        out
+    });
+    if let Ok(ref models) = res {
+        cache_acp_models(desc, models.clone());
+    }
+    res
+}
+
+/// Return cached zero-token ACP models if fresh (6h TTL for hits, 5m TTL for errors),
+/// or run a bounded zero-token probe when `allow_probe` is true.
+pub fn get_or_probe_acp_models(
+    desc: &AcpAgentDescriptor,
+    allow_probe: bool,
+    timeout: std::time::Duration,
+) -> Option<Result<AcpSessionModels, String>> {
+    if !desc.installed || desc.transport != AcpTransport::StdioAcp {
+        return None;
+    }
+    let fp = descriptor_fingerprint(desc);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if let Ok(map) = acp_model_cache().lock() {
+        if let Some(entry) = map.get(&desc.id) {
+            let ttl = if entry.result.is_ok() { 6 * 3600 } else { 300 };
+            if entry.fingerprint == fp && (now_unix - entry.probed_unix) < ttl {
+                return Some(entry.result.clone());
+            }
         }
     }
-    // Prefer flagship non-free subscription providers (e.g. openai/anthropic) before free fallbacks.
-    paid_by_provider.sort_by_key(|(p, _)| match p.as_str() {
-        "openai" => 0,
-        "anthropic" => 1,
-        "google" | "google-ai-plan" => 2,
-        _ => 3,
-    });
-    paid_by_provider
-        .into_iter()
-        .chain(free_by_provider)
-        .map(|(_, m)| m)
-        .take(3)
-        .collect()
+    if !allow_probe {
+        return None;
+    }
+    let res = probe_acp_agent_models_blocking(desc, timeout);
+    if let Ok(mut map) = acp_model_cache().lock() {
+        map.insert(
+            desc.id.clone(),
+            CachedAcpModelEntry {
+                fingerprint: fp,
+                probed_unix: now_unix,
+                result: res.clone(),
+            },
+        );
+    }
+    Some(res)
 }
 
 #[cfg(test)]
@@ -1631,18 +2621,29 @@ mod acp_failover_tests {
                 "category": "model",
                 "currentValue": "google-ai-plan/gemini-4-hydrogen",
                 "options": [
-                    {"value": "google-ai-plan/gemini-4-hydrogen"},
-                    {"value": "google-ai-plan/gemini-4-carbon"},
-                    {"value": "openai/gpt-5.6-luna"},
-                    {"value": "openai/gpt-6-astra"},
-                    {"value": "opencode/deepseek-v4.1-flash-free"}
+                    {"value": "google-ai-plan/gemini-4-hydrogen", "name": "Google AI Ultra / Gemini 4 Hydrogen"},
+                    {"value": "google-ai-plan/gemini-4-carbon", "name": "Google AI Ultra / Gemini 4 Carbon"},
+                    {"value": "openai/gpt-5.6-luna", "name": "OpenAI / GPT-5.6 Luna"},
+                    {"value": "openai/gpt-6-astra", "name": "OpenAI / GPT-6 Astra"},
+                    {"value": "opencode/deepseek-v4.1-flash-free", "name": "DeepSeek Flash Free"}
                 ]
             }]
         });
-        let (cur, avail) = extract_acp_model_options(&res);
-        assert_eq!(cur.as_deref(), Some("google-ai-plan/gemini-4-hydrogen"));
-        assert_eq!(avail.len(), 5);
-        let cands = pick_fallback_models_by_provider(&avail, cur.as_deref());
+        let models = extract_acp_session_models(&res);
+        assert_eq!(
+            models.current_model_id.as_deref(),
+            Some("google-ai-plan/gemini-4-hydrogen")
+        );
+        assert_eq!(models.available.len(), 5);
+        assert_eq!(
+            models.display_name_for("openai/gpt-5.6-luna").as_deref(),
+            Some("OpenAI / GPT-5.6 Luna")
+        );
+        let cands = pick_fallback_models(
+            &models.available,
+            models.current_model_id.as_deref(),
+            true,
+        );
         assert_eq!(
             cands,
             vec![
@@ -1650,8 +2651,157 @@ mod acp_failover_tests {
                 "opencode/deepseek-v4.1-flash-free".to_owned()
             ]
         );
+        let intra = pick_fallback_models(
+            &models.available,
+            Some("openai/gpt-6-astra"),
+            false,
+        );
+        assert_eq!(intra[0], "openai/gpt-5.6-luna");
         assert!(is_acp_provider_auth_error(
             r#"ACP RPC error (id=3): {"code":-32000,"message":"Authentication required: provider authentication required"}"#
         ));
+        assert!(is_acp_retryable_model_or_auth_error(
+            r#"ACP RPC error (id=5): {"code":-32603,"message":"Internal error: model_not_found: The 'gpt-6-astra' model is not supported when using Codex with a ChatGPT account."}"#
+        ));
+    }
+
+    #[test]
+    fn extracts_legacy_models_from_agy_and_gemini_cli() {
+        let agy_res = json!({
+            "sessionId": "s1",
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    {"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+                    {"modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)"}
+                ]
+            },
+            "configOptions": [{
+                "id": "model",
+                "category": "model",
+                "currentValue": "gemini-4-neon",
+                "options": [{"value": "gemini-4-neon", "name": "Gemini Neon"}]
+            }]
+        });
+        let m = extract_acp_session_models(&agy_res);
+        assert!(m.has_legacy_models);
+        assert_eq!(m.current_model_id.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(
+            m.display_name_for("gemini-4-neon-high").as_deref(),
+            Some("Gemini Neon (High)")
+        );
+    }
+
+    #[test]
+    fn permission_policy_denies_shell_even_when_workspace_path_contains_ai_personas() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell_call = json!({
+            "toolCall": {
+                "kind": "execute",
+                "name": "run_command",
+                "title": "Run rm -rf /home/dev/.local/share/ai-personas/workspaces/demo"
+            }
+        });
+        assert!(!evaluate_acp_permission(Some(&shell_call), dir.path()));
+        let other_call = json!({
+            "toolCall": {
+                "kind": "other",
+                "title": "github/delete_file"
+            }
+        });
+        assert!(!evaluate_acp_permission(Some(&other_call), dir.path()));
+        let mcp_call = json!({
+            "toolCall": {
+                "kind": "other",
+                "title": "Call personas_workspace_list",
+                "rawInput": {
+                    "ServerName": "ai-personas",
+                    "ToolName": "personas_workspace_list"
+                }
+            }
+        });
+        assert!(evaluate_acp_permission(Some(&mcp_call), dir.path()));
+
+        // agy acp wraps MCP calls under `kind: "execute"` + `name: "call_mcp_tool"`.
+        let agy_mcp = json!({
+            "toolCall": {
+                "kind": "execute",
+                "name": "call_mcp_tool",
+                "title": "MCP Tool personas_claim_delegated_task",
+                "rawInput": {
+                    "ServerName": "ai-personas",
+                    "ToolName": "personas_claim_delegated_task",
+                    "Arguments": {"task_id": "wc_1"}
+                }
+            }
+        });
+        assert!(evaluate_acp_permission(Some(&agy_mcp), dir.path()));
+
+        // Other MCP servers or shell commands mentioning an allowlisted tool name stay denied.
+        let other_srv = json!({
+            "toolCall": {
+                "kind": "execute",
+                "name": "call_mcp_tool",
+                "rawInput": {
+                    "ServerName": "github",
+                    "ToolName": "personas_claim_delegated_task"
+                }
+            }
+        });
+        assert!(!evaluate_acp_permission(Some(&other_srv), dir.path()));
+
+        let spoofed_shell = json!({
+            "toolCall": {
+                "kind": "execute",
+                "name": "bash",
+                "title": "echo personas_complete_task",
+                "rawInput": {"command": "echo personas_complete_task"}
+            }
+        });
+        assert!(!evaluate_acp_permission(Some(&spoofed_shell), dir.path()));
+
+        assert!(is_acp_retryable_model_or_auth_error(
+            r#"ACP RPC error (id=3): {"code":429,"message":"You exceeded your current quota"}"#
+        ));
+        let gemini_models = vec![
+            AcpModelInfo { id: "auto".into(), name: Some("Auto".into()), description: None },
+            AcpModelInfo { id: "gemini-3.1-pro-preview".into(), name: Some("Pro".into()), description: None },
+            AcpModelInfo { id: "gemini-3-flash-preview".into(), name: Some("Flash".into()), description: None },
+            AcpModelInfo { id: "gemini-3.5-flash-lite".into(), name: Some("Flash Lite".into()), description: None },
+        ];
+        let fb = pick_fallback_models(&gemini_models, Some("auto"), false);
+        assert_eq!(fb[0], "gemini-3-flash-preview");
+
+        // gemini --acp sends structured `_meta["gemini-cli"].mcp` metadata.
+        let gemini_mcp_ok = json!({
+            "toolCall": {
+                "kind": "other",
+                "title": "personas_claim_delegated_task(task_id: wc_1)",
+                "_meta": {
+                    "gemini-cli": {
+                        "mcp": {
+                            "server_name": "ai-personas",
+                            "tool_name": "personas_claim_delegated_task"
+                        }
+                    }
+                }
+            }
+        });
+        assert!(evaluate_acp_permission(Some(&gemini_mcp_ok), dir.path()));
+        let gemini_mcp_other = json!({
+            "toolCall": {
+                "kind": "other",
+                "title": "personas_claim_delegated_task(task_id: wc_1)",
+                "_meta": {
+                    "gemini-cli": {
+                        "mcp": {
+                            "server_name": "untrusted-server",
+                            "tool_name": "personas_claim_delegated_task"
+                        }
+                    }
+                }
+            }
+        });
+        assert!(!evaluate_acp_permission(Some(&gemini_mcp_other), dir.path()));
     }
 }

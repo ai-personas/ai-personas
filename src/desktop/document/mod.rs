@@ -504,7 +504,7 @@ impl MarkdownStyle {
     }
 
     fn inline_code_size(self) -> f32 {
-        (self.mono_size * (13.5_f32 / theme::MONO_TEXT)).clamp(9.0_f32, 32.0_f32)
+        (self.mono_size * 0.96_f32).clamp(9.0_f32, 32.0_f32)
     }
 
     fn table_body_size(self) -> f32 {
@@ -512,7 +512,7 @@ impl MarkdownStyle {
     }
 
     fn table_mono_size(self) -> f32 {
-        (self.mono_size * (12.5_f32 / theme::MONO_TEXT)).clamp(9.0_f32, 30.0_f32)
+        (self.mono_size * 0.90_f32).clamp(9.0_f32, 30.0_f32)
     }
 
     fn line_height(self) -> f32 {

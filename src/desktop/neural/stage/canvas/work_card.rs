@@ -3,7 +3,10 @@
 //! readiness telemetry.
 use super::super::super::{widgets, TEAL};
 use super::super::{
-    model::{clip, outcome_is_withdrawn, Node, NowState, OutcomeNode, PersonaNow, WorkNode},
+    model::{
+        clip, outcome_is_withdrawn, Node, NowState, OutcomeNode, PersonaNow, WorkNode,
+        WorkcellSummary,
+    },
     stream, Action, Actions, Focus, Tool, View,
 };
 use super::{
@@ -55,7 +58,10 @@ pub(super) fn paint_works_column<'a>(
                     .inner_margin(Margin::symmetric(14, 14))
                     .show(ui, |ui| {
                         ui.set_min_width((card_w - 30.0_f32).max(60.0_f32));
-                        ui.label(design::semibold("No active work yet", 14.5_f32).color(p.text));
+                        ui.label(
+                            design::semibold("No active work yet", theme::SUBHEADING_TEXT)
+                                .color(p.text),
+                        );
                         ui.add_space(3.0_f32);
                         ui.label(
                             RichText::new("Give the ensemble a brief so personas converge here.")
@@ -94,8 +100,8 @@ pub(super) fn paint_works_column<'a>(
     let top_pad = if can_center {
         match prev_measured {
             Some(content_h) if content_h > 20.0_f32 && content_h < col_rect.height() - 24.0_f32 => {
-                ((col_rect.height() - content_h) * 0.36_f32)
-                    .clamp(0.0_f32, col_rect.height() * 0.24_f32)
+                ((col_rect.height() - content_h) * 0.32_f32)
+                    .clamp(0.0_f32, col_rect.height() * 0.22_f32)
             }
             Some(_) => 0.0_f32,
             None => (col_rect.height() * 0.12_f32).clamp(10.0_f32, 72.0_f32),
@@ -358,44 +364,66 @@ fn paint_work_card<'a>(
                         };
                         let social_counts_full = format!("{members_n} in room · {exchange_phrase}");
 
-                        // Lower wide_threshold to 185.0 so `46 exchanges` / `3 peers · 2 deliv` sits cleanly on Row 1!
-                        let wide_threshold = 185.0_f32;
-                        let counts_text = if is_social {
-                            (inner_w >= wide_threshold
-                                && (members_n > 0
+                        // Clean, complete English counts (never chop words like `"deliv"`) and
+                        // exact pixel measurement so counts NEVER silently vanish at 252..305px!
+                        let (counts_full, counts_compact): (Option<String>, Option<String>) =
+                            if is_social {
+                                let has_counts = members_n > 0
                                     || work.social_exchange_count > 0
-                                    || !work.invited_members.is_empty()))
-                            .then(|| {
-                                if inner_w >= 268.0_f32 && work.agreements.is_empty() {
-                                    social_counts_full.clone()
+                                    || !work.invited_members.is_empty();
+                                (
+                                    has_counts.then(|| social_counts_full.clone()),
+                                    has_counts.then(|| exchange_phrase.clone()),
+                                )
+                            } else {
+                                let p_word = if members_n == 1 { "persona" } else { "personas" };
+                                let d_word = if deliveries_n == 1 {
+                                    "delivery"
                                 } else {
-                                    exchange_phrase.clone()
-                                }
-                            })
-                        } else {
-                            (inner_w >= wide_threshold && (members_n > 0 || deliveries_n > 0)).then(
-                                || {
-                                    if inner_w >= 278.0_f32 && work.agreements.is_empty() {
-                                        let p_word =
-                                            if members_n == 1 { "persona" } else { "personas" };
-                                        let d_word = if deliveries_n == 1 {
-                                            "delivery"
-                                        } else {
-                                            "deliveries"
-                                        };
-                                        format!("{members_n} {p_word} · {deliveries_n} {d_word}")
-                                    } else {
-                                        let p_word = if members_n == 1 { "peer" } else { "peers" };
-                                        format!("{members_n} {p_word} · {deliveries_n} deliv")
+                                    "deliveries"
+                                };
+                                let full = match (members_n > 0, deliveries_n > 0) {
+                                    (true, true) => {
+                                        Some(format!("{members_n} {p_word} · {deliveries_n} {d_word}"))
                                     }
-                                },
-                            )
-                        };
+                                    (true, false) => Some(format!("{members_n} {p_word}")),
+                                    (false, true) => Some(format!("{deliveries_n} {d_word}")),
+                                    (false, false) => None,
+                                };
+                                let compact = match (members_n > 0, deliveries_n > 0) {
+                                    (true, true) => Some(format!("{members_n} · {deliveries_n} {d_word}")),
+                                    _ => full.clone(),
+                                };
+                                (full, compact)
+                            };
 
-                        // Row 1: Single emblem/status pill + optional agreements + right-aligned compact counts
-                        let wrap_agreements = !work.agreements.is_empty() && inner_w < 252.0_f32;
-                        let counts_inline = counts_text.is_some()
-                            && (work.agreements.is_empty() || wrap_agreements || inner_w >= 305.0_f32);
+                        let measure_counts_w = |ui: &Ui, txt: &str| -> f32 {
+                            WidgetText::from(
+                                RichText::new(txt)
+                                    .monospace()
+                                    .size(theme::CAPTION_TEXT)
+                                    .color(p.muted),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(TextWrapMode::Extend),
+                                f32::INFINITY,
+                                TextStyle::Small,
+                            )
+                            .size()
+                            .x
+                            .ceil()
+                        };
+                        let full_counts_w = counts_full
+                            .as_deref()
+                            .map(|s| measure_counts_w(ui, s));
+                        let compact_counts_w = counts_compact
+                            .as_deref()
+                            .map(|s| measure_counts_w(ui, s));
+
+                        // Row 1: Single emblem/status pill + inline agreements when room allows + exact-fit right counts
+                        let mut painted_agreements = false;
+                        let mut painted_counts = false;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0_f32;
                             paint_work_phase_pill(
@@ -408,34 +436,89 @@ fn paint_work_card<'a>(
                                 dark,
                             );
 
-                            if !work.agreements.is_empty() && !wrap_agreements {
-                                agree_pill_rect = Some(paint_work_agreements_pill(ui, work, p, dark));
+                            if !work.agreements.is_empty() && ui.available_width() >= 96.0_f32 {
+                                agree_pill_rect =
+                                    Some(paint_work_agreements_pill(ui, work, p, dark));
+                                painted_agreements = true;
                             }
 
-                            if counts_inline {
-                                if let Some(ref counts) = counts_text {
-                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(counts)
-                                                    .monospace()
-                                                    .size(10.0_f32)
-                                                    .color(p.muted),
-                                            )
-                                            .truncate()
-                                            .selectable(false),
-                                        );
-                                    });
+                            let rem_w = ui.available_width();
+                            let inline_choice: Option<&str> = match (
+                                counts_full.as_deref(),
+                                full_counts_w,
+                                counts_compact.as_deref(),
+                                compact_counts_w,
+                            ) {
+                                (Some(full), Some(fw), _, _) if fw + 6.0_f32 <= rem_w => {
+                                    Some(full)
                                 }
+                                (_, _, Some(compact), Some(cw)) if cw + 6.0_f32 <= rem_w => {
+                                    Some(compact)
+                                }
+                                _ => None,
+                            };
+                            if let Some(counts) = inline_choice {
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(counts)
+                                                .monospace()
+                                                .size(theme::CAPTION_TEXT)
+                                                .color(p.muted),
+                                        )
+                                        .extend()
+                                        .selectable(false),
+                                    );
+                                });
+                                painted_counts = true;
                             }
                         });
-                        if wrap_agreements {
-                            ui.horizontal_wrapped(|ui| {
-                                agree_pill_rect = Some(paint_work_agreements_pill(ui, work, p, dark));
+                        if !work.agreements.is_empty() && !painted_agreements {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                agree_pill_rect =
+                                    Some(paint_work_agreements_pill(ui, work, p, dark));
+                                if !painted_counts {
+                                    let rem_w = ui.available_width();
+                                    let sub_choice: Option<&str> = match (
+                                        counts_full.as_deref(),
+                                        full_counts_w,
+                                        counts_compact.as_deref(),
+                                        compact_counts_w,
+                                    ) {
+                                        (Some(full), Some(fw), _, _) if fw + 6.0_f32 <= rem_w => {
+                                            Some(full)
+                                        }
+                                        (_, _, Some(compact), Some(cw))
+                                            if cw + 6.0_f32 <= rem_w =>
+                                        {
+                                            Some(compact)
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(counts) = sub_choice {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(counts)
+                                                            .monospace()
+                                                            .size(theme::CAPTION_TEXT)
+                                                            .color(p.muted),
+                                                    )
+                                                    .extend()
+                                                    .selectable(false),
+                                                );
+                                            },
+                                        );
+                                        painted_counts = true;
+                                    }
+                                }
                             });
                         }
 
-                        // Row 2: Editorial Instrument Serif / Instrument Serif Italic Hearth title
+                        // Row 2: Crisp 14.5pt Inter SemiBold work title (`theme::SUBHEADING_TEXT`)
                         let title_text = if work.title.trim().is_empty() {
                             if is_social {
                                 "Evening Tea"
@@ -445,34 +528,25 @@ fn paint_work_card<'a>(
                         } else {
                             work.title.as_str()
                         };
-                        let title_sz = if card_w < 210.0_f32 || stacked_works {
-                            19.5_f32
-                        } else {
-                            21.5_f32
-                        };
-                        let title_rt = if is_social {
-                            RichText::new(title_text)
-                                .font(design::display_italic_font_for(title_text, title_sz))
-                                .color(p.text)
-                        } else {
-                            design::safe_display_serif(title_text, title_sz, p.text)
-                        };
+                        let title_rt =
+                            design::semibold(title_text, theme::SUBHEADING_TEXT).color(p.text);
                         ui.add(
                             egui::Label::new(title_rt)
                                 .wrap_mode(TextWrapMode::Wrap)
                                 .selectable(false),
                         );
 
-                        if is_social && !counts_inline {
-                            if members_n > 0
-                                || work.social_exchange_count > 0
-                                || !work.invited_members.is_empty()
+                        // Always render counts on a clean metadata line if Row 1 couldn't fit them
+                        // (prevents silent count drops on both task and social cards at every width!)
+                        if !painted_counts {
+                            if let Some(counts) =
+                                counts_full.as_deref().or(counts_compact.as_deref())
                             {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&social_counts_full)
+                                        RichText::new(counts)
                                             .monospace()
-                                            .size(10.0_f32)
+                                            .size(theme::CAPTION_TEXT)
                                             .color(p.muted),
                                     )
                                     .truncate()
@@ -518,6 +592,28 @@ fn paint_work_card<'a>(
                 }
 
                 let allow_tooltips = tooltips_allowed(ui, view);
+
+                // Concise ACP workcell attribution strip (active live workcells in crisp teal;
+                // recent completed workcells in subtle muted chips when none are active).
+                if !work.delegated_tasks.is_empty() {
+                    let (wc_hov, wc_clicked) = paint_work_workcell_strip(
+                        ui,
+                        view,
+                        work,
+                        inner_w,
+                        allow_tooltips,
+                        time,
+                        p,
+                        dark,
+                    );
+                    if wc_hov {
+                        work_hovered = true;
+                    }
+                    if wc_clicked {
+                        work_clicked = true;
+                    }
+                }
+
                 let pointer_on_agree = agree_pill_rect.is_some_and(|r| ui.rect_contains_pointer(r));
                 let header_resp = if header_resp.hovered()
                     && allow_tooltips
@@ -782,6 +878,181 @@ fn paint_member_status_chip(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_work_workcell_strip(
+    ui: &mut Ui,
+    view: &View,
+    work: &WorkNode,
+    inner_w: f32,
+    allow_tooltips: bool,
+    time: f64,
+    p: theme::Palette,
+    dark: bool,
+) -> (bool, bool) {
+    let active_tasks: Vec<&WorkcellSummary> = work
+        .delegated_tasks
+        .iter()
+        .filter(|wc| wc.is_active)
+        .collect();
+    let recent_tasks: Vec<&WorkcellSummary> = work
+        .delegated_tasks
+        .iter()
+        .filter(|wc| !wc.is_active)
+        .collect();
+    if active_tasks.is_empty() && recent_tasks.is_empty() {
+        return (false, false);
+    }
+
+    let showing_active = !active_tasks.is_empty();
+    let (display_list, max_shown) = if showing_active {
+        (&active_tasks, 3usize)
+    } else {
+        (&recent_tasks, 2usize)
+    };
+    let mut any_hovered = false;
+    let mut any_clicked = false;
+    let max_chip_w = (inner_w - 2.0_f32).max(60.0_f32);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
+        for (idx, wc) in display_list.iter().take(max_shown).enumerate() {
+            let badge = wc.badge_label();
+            let label = if badge.trim().is_empty() {
+                "ACP Workcell".to_owned()
+            } else {
+                badge
+            };
+            let fill = if showing_active {
+                widgets::dual_wash(p, dark, TEAL)
+            } else {
+                p.field
+            };
+            let ink = if showing_active {
+                p.ink_on(TEAL, fill)
+            } else {
+                p.muted
+            };
+            let stroke = if showing_active {
+                Stroke::new(0.85_f32, p.border_for(TEAL))
+            } else {
+                Stroke::new(0.7_f32, p.hairline)
+            };
+            let dot_zone = 11.0_f32;
+            let chrome_w = dot_zone + 11.0_f32;
+            let max_text_w = (max_chip_w - chrome_w).max(36.0_f32);
+            let rt = if showing_active {
+                design::semibold(&label, theme::CAPTION_TEXT).color(ink)
+            } else {
+                RichText::new(&label)
+                    .size(theme::CAPTION_TEXT)
+                    .color(ink)
+            };
+            let galley = WidgetText::from(rt).into_galley(
+                ui,
+                Some(TextWrapMode::Truncate),
+                max_text_w,
+                TextStyle::Small,
+            );
+            let sz = galley.size();
+            let chip_w = (chrome_w + sz.x.min(max_text_w)).ceil().min(max_chip_w);
+            let chip_h = if showing_active { 18.0_f32 } else { 17.0_f32 };
+            let (rect, resp) = ui.allocate_exact_size(vec2(chip_w, chip_h), Sense::click());
+            if ui.is_rect_visible(rect) {
+                let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+                painter.rect(rect, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
+                let cy = rect.center().y;
+                let dot_c = pos2(rect.left() + 8.0_f32, cy);
+                if showing_active {
+                    let phase = 0.45_f32
+                        + 0.55_f32 * design::organic_breath(time, 2.8_f64, idx as f64 * 0.35_f64);
+                    painter.circle_filled(dot_c, 3.8_f32, ink.gamma_multiply(0.26_f32 * phase));
+                    painter.circle_filled(dot_c, 2.2_f32, ink);
+                } else {
+                    painter.circle_filled(
+                        dot_c,
+                        1.9_f32,
+                        p.ink_on(TEAL, fill).gamma_multiply(0.62_f32),
+                    );
+                }
+                painter.galley(
+                    pos2(rect.left() + 5.5_f32 + dot_zone, cy - sz.y * 0.5_f32),
+                    galley,
+                    ink,
+                );
+            }
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            let resp = if resp.hovered() {
+                any_hovered = true;
+                if allow_tooltips {
+                    let surface = if wc.surface_label.trim().is_empty() {
+                        "ACP"
+                    } else {
+                        wc.surface_label.trim()
+                    };
+                    let resolved = match (
+                        wc.model_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                        wc.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    ) {
+                        (Some(name), Some(id)) if !name.eq_ignore_ascii_case(id) => {
+                            format!("{name} ({id})")
+                        }
+                        (Some(name), _) => name.to_owned(),
+                        (None, Some(id)) => id.to_owned(),
+                        (None, None) => wc
+                            .display_model()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(if showing_active {
+                                "Resolving model…"
+                            } else {
+                                "Model unavailable"
+                            })
+                            .to_owned(),
+                    };
+                    let hdr = if showing_active {
+                        "Active ACP Workcell"
+                    } else {
+                        "Recent ACP Workcell"
+                    };
+                    let persona_line = if wc.actor.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("\nPersona: {}", view.model.label(&wc.actor))
+                    };
+                    resp.on_hover_text(format!(
+                        "{hdr}{persona_line}\nSurface: {surface}\nModel: {resolved}\nStatus: {}",
+                        wc.status
+                    ))
+                } else {
+                    resp
+                }
+            } else {
+                resp
+            };
+            if resp.clicked() {
+                any_clicked = true;
+            }
+        }
+
+        let extra_shown = display_list.len().saturating_sub(max_shown);
+        if extra_shown > 0 {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("+{extra_shown} more"))
+                        .monospace()
+                        .size(theme::CAPTION_TEXT)
+                        .color(if showing_active {
+                            p.ink(TEAL)
+                        } else {
+                            p.muted
+                        }),
+                )
+                .selectable(false),
+            );
+        }
+    });
+    (any_hovered, any_clicked)
+}
+
 fn paint_work_member_chips(
     ui: &mut Ui,
     view: &View,
@@ -789,13 +1060,13 @@ fn paint_work_member_chips(
     p: theme::Palette,
     dark: bool,
 ) {
-    const MAX_CHIPS: usize = 6;
     let total = work.members.len() + work.invited_members.len();
+    let max_chips: usize = if total <= 10 { 8 } else { 6 };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
         let mut shown = 0usize;
         for mid in &work.members {
-            if shown >= MAX_CHIPS {
+            if shown >= max_chips {
                 break;
             }
             let name = short_member_name(view.model.label(mid));
@@ -803,7 +1074,7 @@ fn paint_work_member_chips(
             shown += 1;
         }
         for mid in &work.invited_members {
-            if shown >= MAX_CHIPS {
+            if shown >= max_chips {
                 break;
             }
             let name = short_member_name(view.model.label(mid));

@@ -938,8 +938,13 @@ async fn handle_connection(
         return Ok(());
     }
 
+    if method == "DELETE" && matches!(path, "/mcp" | "/") {
+        write_http_empty(&mut stream, 204, &cors_headers).await;
+        return Ok(());
+    }
+
     if method == "GET" && matches!(path, "/mcp" | "/") {
-        let extra = format!("Allow: POST, OPTIONS\r\n{cors_headers}");
+        let extra = format!("Allow: POST, DELETE, OPTIONS\r\n{cors_headers}");
         write_http(
             &mut stream,
             405,
@@ -977,13 +982,15 @@ async fn handle_connection(
 
     let incoming_session = headers
         .get("mcp-session-id")
+        .or_else(|| headers.get("x-session"))
         .map(String::as_str)
         .map(str::trim)
         .filter(|s| {
             !s.is_empty()
                 && s.len() <= 128
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                && s.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+                })
         });
 
     if is_jsonrpc_notification(&rpc) {
@@ -1080,8 +1087,9 @@ async fn handle_connection(
         let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
+        let mut is_unknown_tool = false;
         let resp_val = match tool_name {
-            "personas_claim_delegated_task" => {
+            "personas_claim_delegated_task" | "personas_claim_task" => {
                 handle_claim_tool(&cfg.workspace_root, bearer, gateway_verified, &args)
             }
             "personas_consult_persona" => {
@@ -1103,7 +1111,19 @@ async fn handle_connection(
             "personas_complete_task" => {
                 handle_complete_task_tool(&cfg.workspace_root, bearer, gateway_verified, &args)
             }
-            _ => Err(format!("unknown MCP tool '{tool_name}'")),
+            "personas_workspace_list" => {
+                handle_workspace_list_tool(&cfg.workspace_root, bearer, gateway_verified, &args)
+            }
+            "personas_workspace_search" => {
+                handle_workspace_search_tool(&cfg.workspace_root, bearer, gateway_verified, &args)
+            }
+            "personas_workspace_read" => {
+                handle_workspace_read_tool(&cfg.workspace_root, bearer, gateway_verified, &args)
+            }
+            _ => {
+                is_unknown_tool = true;
+                Err(format!("unknown MCP tool '{tool_name}'"))
+            }
         };
 
         let envelope = match resp_val {
@@ -1115,13 +1135,30 @@ async fn handle_connection(
                     "content": [{ "type": "text", "text": payload.to_string() }]
                 }
             }),
+            Err(err) if is_unknown_tool => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": err }
+            }),
             Err(err) => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "error": { "code": -32000, "message": err }
+                "result": {
+                    "resultType": "complete",
+                    "isError": true,
+                    "content": [{ "type": "text", "text": err }]
+                }
             }),
         };
         let mut extra = cors_headers.clone();
+        if let Some(proto) = headers
+            .get("mcp-protocol-version")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 32)
+        {
+            extra.push_str(&format!("MCP-Protocol-Version: {proto}\r\n"));
+        }
         if let Some(sid) = incoming_session {
             extra.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
         }
@@ -1598,8 +1635,8 @@ fn format_cors_headers(origin: Option<&str>, allow_pna: bool, is_preflight: bool
     );
     if is_preflight {
         out.push_str(
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-             Access-Control-Allow-Headers: Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id\r\n\
+            "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name\r\n\
              Access-Control-Max-Age: 600\r\n",
         );
     }
@@ -1931,6 +1968,239 @@ async fn write_http_unauthorized(
     let _ = stream.flush().await;
 }
 
+fn handle_workspace_list_tool(
+    workspace_root: &Path,
+    bearer: &str,
+    gateway_verified: bool,
+    args: &Value,
+) -> Result<Value, String> {
+    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let task_id = args.get("task_id").and_then(Value::as_str);
+    let workdir = workcell::resolve_authorized_task_workdir(
+        &store.db,
+        task_id,
+        bearer,
+        gateway_verified,
+    )
+    .map_err(|e| e.to_string())?;
+    let sub_path = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
+    let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(true);
+    let max_depth = args
+        .get("max_depth")
+        .and_then(Value::as_u64)
+        .unwrap_or(if recursive { 3 } else { 1 })
+        .clamp(1, 4) as usize;
+    let max_entries = args
+        .get("max_entries")
+        .and_then(Value::as_u64)
+        .unwrap_or(150)
+        .clamp(1, 200) as usize;
+    let canon_root = std::fs::canonicalize(&workdir).map_err(|e| e.to_string())?;
+    let scan_root = if sub_path.is_empty() || sub_path == "." {
+        canon_root.clone()
+    } else {
+        let p = Path::new(sub_path);
+        if p.is_absolute()
+            || p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || crate::secret_hygiene::is_sensitive_workspace_filename(sub_path)
+        {
+            return Err("path denied (outside working directory or sensitive)".to_owned());
+        }
+        let target = std::fs::canonicalize(canon_root.join(p))
+            .map_err(|e| format!("cannot resolve path '{sub_path}': {e}"))?;
+        if !target.starts_with(&canon_root) {
+            return Err("path escapes working directory".to_owned());
+        }
+        target
+    };
+    let entries = workcell::list_workspace_files_bounded(&canon_root, &scan_root, max_depth, max_entries);
+    Ok(json!({
+        "working_directory": canon_root.display().to_string(),
+        "count": entries.len(),
+        "entries": entries,
+    }))
+}
+
+fn handle_workspace_search_tool(
+    workspace_root: &Path,
+    bearer: &str,
+    gateway_verified: bool,
+    args: &Value,
+) -> Result<Value, String> {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "query is required".to_owned())?;
+    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let task_id = args.get("task_id").and_then(Value::as_str);
+    let workdir = workcell::resolve_authorized_task_workdir(
+        &store.db,
+        task_id,
+        bearer,
+        gateway_verified,
+    )
+    .map_err(|e| e.to_string())?;
+    let canon_root = std::fs::canonicalize(&workdir).map_err(|e| e.to_string())?;
+    let path_prefix = args
+        .get("path_prefix")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .trim_start_matches("./");
+    let max_matches = args
+        .get("max_matches")
+        .and_then(Value::as_u64)
+        .unwrap_or(30)
+        .clamp(1, 50) as usize;
+    let query_low = query.to_ascii_lowercase();
+    let files = workcell::list_workspace_files_bounded(&canon_root, &canon_root, 4, 250);
+    let live = crate::secret_hygiene::LiveSecretSet::default();
+    let mut matches = Vec::new();
+    for rel in files {
+        if rel.ends_with('/') {
+            continue;
+        }
+        if !path_prefix.is_empty() && !rel.starts_with(path_prefix) {
+            continue;
+        }
+        let full = canon_root.join(&rel);
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&full) else {
+            continue;
+        };
+        if bytes.iter().take(1024).any(|&b| b == 0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        for (idx, line) in text.lines().enumerate() {
+            if line.to_ascii_lowercase().contains(&query_low) {
+                let snippet: String = line.chars().take(240).collect();
+                let redacted = crate::secret_hygiene::redact_text(&snippet, &live).text;
+                matches.push(json!({
+                    "path": rel,
+                    "line": idx + 1,
+                    "excerpt": redacted,
+                }));
+                if matches.len() >= max_matches {
+                    break;
+                }
+            }
+        }
+        if matches.len() >= max_matches {
+            break;
+        }
+    }
+    Ok(json!({
+        "query": query,
+        "count": matches.len(),
+        "matches": matches,
+    }))
+}
+
+fn handle_workspace_read_tool(
+    workspace_root: &Path,
+    bearer: &str,
+    gateway_verified: bool,
+    args: &Value,
+) -> Result<Value, String> {
+    let raw_path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .ok_or_else(|| "path is required".to_owned())?;
+    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let task_id = args.get("task_id").and_then(Value::as_str);
+    let workdir = workcell::resolve_authorized_task_workdir(
+        &store.db,
+        task_id,
+        bearer,
+        gateway_verified,
+    )
+    .map_err(|e| e.to_string())?;
+    let canon_root = std::fs::canonicalize(&workdir).map_err(|e| e.to_string())?;
+    let p = Path::new(raw_path);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("path denied (parent traversal not allowed)".to_owned());
+    }
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        canon_root.join(p)
+    };
+    let canon_target =
+        std::fs::canonicalize(&joined).map_err(|e| format!("cannot open '{raw_path}': {e}"))?;
+    let rel = canon_target
+        .strip_prefix(&canon_root)
+        .map_err(|_| "path escapes working directory".to_owned())?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if rel_str.is_empty() || crate::secret_hygiene::is_sensitive_workspace_filename(&rel_str) {
+        return Err("path denied (sensitive file)".to_owned());
+    }
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts
+        .open(&canon_target)
+        .map_err(|e| format!("open failed: {e}"))?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("target is not a regular file".to_owned());
+    }
+    let mut buf = Vec::new();
+    f.take(2 * 1024 * 1024 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > 2 * 1024 * 1024 {
+        return Err("file exceeds 2 MiB limit".to_owned());
+    }
+    let text = String::from_utf8(buf).map_err(|_| "file is not valid UTF-8 text".to_owned())?;
+    let start_line = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(400)
+        .clamp(1, 1000) as usize;
+    let all_lines: Vec<&str> = text.lines().collect();
+    let total_lines = all_lines.len();
+    let slice: String = all_lines
+        .into_iter()
+        .skip(start_line - 1)
+        .take(limit)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let redacted =
+        crate::secret_hygiene::redact_text(&slice, &crate::secret_hygiene::LiveSecretSet::default())
+            .text;
+    Ok(json!({
+        "path": rel_str,
+        "start_line": start_line,
+        "total_lines": total_lines,
+        "content": redacted,
+    }))
+}
+
 fn http_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -1942,9 +2212,299 @@ fn http_reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         _ => "Error",
+    }
+}
+
+#[cfg(test)]
+mod workspace_tools_tests {
+    use super::*;
+
+    const SAMPLE_OPENAI_KEY: &str = "sk-proj-Ab9Cd8Ef7Gh6Ij5Kl4Mn3Op2Qr1St0UvWx";
+    const SAMPLE_GOOGLE_KEY: &str = "AIzaSyB7kL9mN2pQ4rS6tU8vW0xY1zA3bC5dE7f";
+
+    fn setup_workspace_with_active_task() -> (tempfile::TempDir, PathBuf, String, String) {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let state_dir = tmp.path().join("state");
+        let workdir = tmp.path().join("project");
+        std::fs::create_dir_all(workdir.join("notes")).expect("create notes dir");
+        std::fs::create_dir_all(workdir.join(".git/hooks")).expect("create .git/hooks dir");
+        std::fs::create_dir_all(workdir.join(".agents/workcells"))
+            .expect("create .agents/workcells dir");
+
+        std::fs::write(
+            tmp.path().join("outside_secret.txt"),
+            "OUTSIDE_SECRET_DATA\n",
+        )
+        .expect("write outside file");
+
+        std::fs::write(
+            workdir.join("README.md"),
+            "# Demo Workspace\nSafe project overview.\n",
+        )
+        .expect("write README.md");
+        std::fs::write(
+            workdir.join("notes/target.txt"),
+            format!(
+                "NONCE_VERIFY_42\nopenai={SAMPLE_OPENAI_KEY}\ngoogle={SAMPLE_GOOGLE_KEY}\n"
+            ),
+        )
+        .expect("write notes/target.txt");
+        std::fs::write(workdir.join(".env.example"), "API_KEY=replace-me\n")
+            .expect("write .env.example");
+
+        std::fs::write(
+            workdir.join(".env"),
+            "OPENAI_API_KEY=super-secret-env-value-999\n",
+        )
+        .expect("write .env");
+        std::fs::write(
+            workdir.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .expect("write .git/config");
+        std::fs::write(
+            workdir.join(".git/hooks/pre-commit"),
+            "#!/bin/sh\necho hook\n",
+        )
+        .expect("write .git/hooks/pre-commit");
+        std::fs::write(
+            workdir.join(".agents/workcells/wc_1.json"),
+            r#"{"lease_token":"ap_lease_secret1234567890"}"#,
+        )
+        .expect("write .agents/workcells/wc_1.json");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                tmp.path().join("outside_secret.txt"),
+                workdir.join("escape_link.txt"),
+            )
+            .expect("create escape symlink");
+        }
+
+        let mut task_id = String::new();
+        let mut lease_token = String::new();
+        let workdir_str = workdir.to_string_lossy().into_owned();
+        let _store = Store::create(&state_dir, |tx| {
+            crate::neural::store::write(
+                tx,
+                "config",
+                "runtime",
+                0,
+                &json!({ "working_directory": workdir_str }),
+                None,
+            )?;
+            let snap_digest = crate::neural::store::put(
+                tx,
+                &json!({ "purpose": "work", "work": "w_test" }),
+            )?;
+            let ts = crate::neural::now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_test', 'w_test', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                rusqlite::params![snap_digest, ts],
+            )?;
+            let receipt = workcell::dispatch_task(
+                tx,
+                "w_test",
+                "maya",
+                "inv_test",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "antigravity".to_owned(),
+                    title: Some("Workspace tool verification".to_owned()),
+                    brief: "Read workspace files safely".to_owned(),
+                    expected_output: None,
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: None,
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            task_id = receipt.task_id;
+            lease_token = receipt.lease_token;
+            Ok(())
+        })
+        .expect("create workspace store");
+
+        (tmp, state_dir, task_id, lease_token)
+    }
+
+    #[test]
+    fn workspace_list_returns_safe_files_and_blocks_traversal_and_sensitive_paths() {
+        let (_tmp, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+
+        let listed = handle_workspace_list_tool(
+            &state_dir,
+            &lease_token,
+            false,
+            &json!({ "task_id": task_id }),
+        )
+        .expect("workspace list should succeed");
+        let entries: Vec<&str> = listed["entries"]
+            .as_array()
+            .expect("entries array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(entries.contains(&"README.md"), "got {entries:?}");
+        assert!(entries.contains(&"notes/"), "got {entries:?}");
+        assert!(entries.contains(&"notes/target.txt"), "got {entries:?}");
+        for forbidden in [".env", ".git", ".git/", ".agents", ".agents/", "escape_link.txt"] {
+            assert!(
+                !entries.iter().any(|e| *e == forbidden || e.starts_with(".git/") || e.starts_with(".agents/")),
+                "sensitive or symlink entry leaked in list: {entries:?}"
+            );
+        }
+
+        for denied in ["..", "../state", ".git", ".git/hooks", ".agents", ".env"] {
+            let err = handle_workspace_list_tool(
+                &state_dir,
+                &lease_token,
+                false,
+                &json!({ "task_id": task_id, "path": denied }),
+            );
+            assert!(err.is_err(), "expected workspace_list path '{denied}' to be denied");
+        }
+
+        let bad_auth = handle_workspace_list_tool(
+            &state_dir,
+            "ap_lease_wrong_token",
+            false,
+            &json!({ "task_id": task_id }),
+        );
+        assert!(bad_auth.is_err(), "invalid lease token must be rejected");
+    }
+
+    #[test]
+    fn workspace_search_finds_safe_matches_redacts_secrets_and_skips_sensitive_files() {
+        let (_tmp, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+
+        let nonce_res = handle_workspace_search_tool(
+            &state_dir,
+            &lease_token,
+            false,
+            &json!({ "task_id": task_id, "query": "NONCE_VERIFY_42" }),
+        )
+        .expect("workspace search for nonce should succeed");
+        assert_eq!(nonce_res["count"], 1);
+        assert_eq!(nonce_res["matches"][0]["path"], "notes/target.txt");
+        assert_eq!(nonce_res["matches"][0]["line"], 1);
+
+        let openai_res = handle_workspace_search_tool(
+            &state_dir,
+            &lease_token,
+            false,
+            &json!({ "task_id": task_id, "query": "openai=" }),
+        )
+        .expect("workspace search for openai= should succeed");
+        assert_eq!(openai_res["count"], 1);
+        let openai_excerpt = openai_res["matches"][0]["excerpt"]
+            .as_str()
+            .expect("excerpt string");
+        assert!(!openai_excerpt.contains(SAMPLE_OPENAI_KEY));
+        assert!(openai_excerpt.contains("[REDACTED:open_ai_api_key]"));
+
+        let google_res = handle_workspace_search_tool(
+            &state_dir,
+            &lease_token,
+            false,
+            &json!({ "task_id": task_id, "query": "google=" }),
+        )
+        .expect("workspace search for google= should succeed");
+        assert_eq!(google_res["count"], 1);
+        let google_excerpt = google_res["matches"][0]["excerpt"]
+            .as_str()
+            .expect("excerpt string");
+        assert!(!google_excerpt.contains(SAMPLE_GOOGLE_KEY));
+        assert!(google_excerpt.contains("[REDACTED:google_api_key]"));
+
+        for hidden_needle in [
+            "super-secret-env-value-999",
+            "repositoryformatversion",
+            "ap_lease_secret1234567890",
+            "OUTSIDE_SECRET_DATA",
+        ] {
+            let hidden = handle_workspace_search_tool(
+                &state_dir,
+                &lease_token,
+                false,
+                &json!({ "task_id": task_id, "query": hidden_needle }),
+            )
+            .expect("workspace search should succeed with 0 matches for hidden files");
+            assert_eq!(
+                hidden["count"], 0,
+                "sensitive/outside needle '{hidden_needle}' must not appear in search results"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_read_redacts_secrets_and_blocks_traversal_symlinks_and_sensitive_paths() {
+        let (tmp, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+
+        let target = handle_workspace_read_tool(
+            &state_dir,
+            &lease_token,
+            false,
+            &json!({ "task_id": task_id, "path": "notes/target.txt" }),
+        )
+        .expect("reading notes/target.txt should succeed");
+        assert_eq!(target["path"], "notes/target.txt");
+        assert_eq!(target["total_lines"], 3);
+        let content = target["content"].as_str().expect("content string");
+        assert!(content.contains("NONCE_VERIFY_42"));
+        assert!(!content.contains(SAMPLE_OPENAI_KEY));
+        assert!(!content.contains(SAMPLE_GOOGLE_KEY));
+        assert!(content.contains("[REDACTED:open_ai_api_key]"));
+        assert!(content.contains("[REDACTED:google_api_key]"));
+
+        let env_template = handle_workspace_read_tool(
+            &state_dir,
+            &lease_token,
+            false,
+            &json!({ "task_id": task_id, "path": ".env.example" }),
+        )
+        .expect(".env.example template should remain readable");
+        assert!(env_template["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("API_KEY=replace-me"));
+
+        let outside_abs = tmp.path().join("outside_secret.txt").display().to_string();
+        for denied in [
+            "../outside_secret.txt",
+            "notes/../../outside_secret.txt",
+            outside_abs.as_str(),
+            ".env",
+            ".git/config",
+            ".git/hooks/pre-commit",
+            ".agents/workcells/wc_1.json",
+        ] {
+            let err = handle_workspace_read_tool(
+                &state_dir,
+                &lease_token,
+                false,
+                &json!({ "task_id": task_id, "path": denied }),
+            );
+            assert!(err.is_err(), "expected workspace_read path '{denied}' to be denied");
+        }
+
+        #[cfg(unix)]
+        {
+            let err = handle_workspace_read_tool(
+                &state_dir,
+                &lease_token,
+                false,
+                &json!({ "task_id": task_id, "path": "escape_link.txt" }),
+            );
+            assert!(err.is_err(), "symlink escaping working directory must be denied");
+        }
     }
 }

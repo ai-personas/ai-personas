@@ -3769,6 +3769,54 @@ impl Form {
             }
         }
 
+        ui.add_space(12.0_f32);
+        design::divider_h(ui);
+        ui.add_space(10.0_f32);
+
+        if app.fabric.entitlements.is_none()
+            && !app.fabric.probing
+            && app.fabric.last_error.is_none()
+        {
+            app.fabric.refresh_async();
+            ctx.request_repaint();
+        }
+        if app.fabric.poll() {
+            ctx.request_repaint();
+        }
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0_f32;
+            design::quiet_section_label(ui, "Delegated Workcells & ACP Agents");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let refresh_lbl = if app.fabric.probing {
+                    "Probing…"
+                } else {
+                    "Refresh"
+                };
+                if ui
+                    .add_enabled_ui(!app.fabric.probing, |ui| theme::ghost_btn(ui, refresh_lbl))
+                    .inner
+                    .clicked()
+                {
+                    app.fabric.refresh_async();
+                    ctx.request_repaint();
+                }
+            });
+        });
+        ui.add_space(4.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Enable or disable individual local ACP agents and delegated workcells available to personas for specialist runs.",
+                )
+                .size(theme::SMALL_TEXT)
+                .color(palette.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0_f32);
+        crate::desktop::fabric::render_acp_agents_section(ui, &palette, &mut app.fabric, false);
+
         SettingsBodyOutcome {
             immediate_command: async_cmd,
             start_workspace: false,
@@ -4462,11 +4510,9 @@ impl Form {
                     Stroke::new(0.85_f32, sw.border),
                     egui::StrokeKind::Inside,
                 );
-                let sample_g = egui::WidgetText::from(design::safe_display_serif(
-                    "Studio",
-                    20.0_f32,
-                    sw.text,
-                ))
+                let sample_g = egui::WidgetText::from(
+                    design::semibold("Studio", theme::HEADING_TEXT).color(sw.text),
+                )
                 .into_galley(
                     ui,
                     Some(egui::TextWrapMode::Extend),
@@ -4739,6 +4785,8 @@ impl Form {
         // Live typography scale specimen strip
         ui.add_space(8.0_f32);
         let specimen_ratio = (self.draft_scale / current_scale.max(0.5_f32)).clamp(0.75_f32, 1.65_f32);
+        let body_pt = theme::BODY_TEXT.round() as u32;
+        let mono_pt = theme::MONO_TEXT.round() as u32;
         egui::Frame::new()
             .fill(p.field)
             .stroke(Stroke::new(0.85_f32, p.hairline))
@@ -4748,20 +4796,22 @@ impl Form {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(10.0_f32, 4.0_f32);
-                    ui.label(design::safe_display_serif(
-                        "Editorial Title",
-                        (22.0_f32 * specimen_ratio).clamp(18.0_f32, 34.0_f32),
-                        p.text,
-                    ));
                     ui.label(
-                        RichText::new("Body 16px")
-                            .size((15.0_f32 * specimen_ratio).clamp(11.0_f32, 22.0_f32))
+                        design::semibold(
+                            "Section Heading",
+                            (theme::HEADING_TEXT * specimen_ratio).clamp(13.0_f32, 26.0_f32),
+                        )
+                        .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(format!("Body {body_pt}pt"))
+                            .size((theme::BODY_TEXT * specimen_ratio).clamp(10.0_f32, 20.0_f32))
                             .color(p.text),
                     );
                     ui.label(
-                        RichText::new("Mono 14px")
+                        RichText::new(format!("Mono {mono_pt}pt"))
                             .monospace()
-                            .size((13.5_f32 * specimen_ratio).clamp(10.0_f32, 20.0_f32))
+                            .size((theme::MONO_TEXT * specimen_ratio).clamp(9.5_f32, 18.0_f32))
                             .color(p.ink(TEAL)),
                     );
                     ui.label(design::caption(&format!("SCALE {draft_pct}%"), p.muted_subtle()));

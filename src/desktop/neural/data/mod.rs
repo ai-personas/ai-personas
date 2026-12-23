@@ -89,6 +89,39 @@ pub(super) struct Character {
     pub epoch1: Option<ModelPackage>,
     pub epoch1_baseline: Option<Evaluation>,
 }
+#[derive(Clone, Debug, Default)]
+pub struct DelegatedTaskSummary {
+    pub task_id: String,
+    pub work: String,
+    pub actor: String,
+    pub surface: String,
+    pub status: String,
+    pub requested_model: Option<String>,
+    pub effective_model: Option<String>,
+    pub effective_model_name: Option<String>,
+    pub brief_title: Option<String>,
+    pub created: i64,
+    pub updated: i64,
+}
+
+impl DelegatedTaskSummary {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "queued" | "running" | "waiting_consultation"
+        )
+    }
+
+    pub fn display_model(&self) -> Option<&str> {
+        self.effective_model_name
+            .as_deref()
+            .or(self.effective_model.as_deref())
+            .or(self.requested_model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Snapshot {
     pub status: Value,
@@ -110,6 +143,7 @@ pub(super) struct Snapshot {
     pub uncertain_calls: Vec<Value>,
     pub inference_recovery: BTreeMap<String, Value>,
     pub active_effects: Vec<Value>,
+    pub delegated_tasks: Vec<DelegatedTaskSummary>,
     pub directory: PathBuf,
 }
 pub(super) struct Preview {
@@ -331,6 +365,7 @@ pub(super) struct Monitor {
     last_active: Vec<Value>,
     last_uncertain_calls: Vec<Value>,
     last_active_effects: Vec<Value>,
+    last_delegated_tasks: Vec<DelegatedTaskSummary>,
     working_directory: PathBuf,
     last_toolchain_scan: Option<std::time::Instant>,
     last_toolchain: Option<ai_personas::neural::context::WorkspaceToolchain>,

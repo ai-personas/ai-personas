@@ -2358,7 +2358,26 @@ fn scan_snapshot_observations(
                 if let Some(digest) = event["digest"].as_str().filter(|s| !s.trim().is_empty()) {
                     fully_observed.insert(format!("object:{digest}"));
                 }
+                if let Some(arts) = event["body"]["artifacts"].as_array() {
+                    for art in arts {
+                        for key in ["content_reference", "reference"] {
+                            if let Some(r) = art
+                                .get(key)
+                                .and_then(Value::as_str)
+                                .filter(|s| s.starts_with("object:") || s.starts_with("asset:"))
+                            {
+                                fully_observed.insert(r.to_owned());
+                            }
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    for um in tray::user_messages(data) {
+        if let Some(e) = um["experience"].as_str().filter(|s| !s.trim().is_empty()) {
+            fully_observed.insert(e.to_owned());
         }
     }
 }
@@ -5686,17 +5705,17 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
             ));
         }
         if let Continuation::Wait{wake_at_unix,on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
-            let has_async_or_workcell_or_reply = decision.reply.is_some()
-                || decision.operations.iter().any(|op| {
-                    tools::is_external(&op.tool)
-                        || matches!(
-                            op.tool.as_str(),
-                            "workcell.dispatch"
-                                | "human.request"
-                                | "human.issue_packet"
-                                | "work.request"
-                        )
-                });
+            let has_async_op = decision.operations.iter().any(|op| {
+                tools::is_external(&op.tool)
+                    || matches!(
+                        op.tool.as_str(),
+                        "workcell.dispatch"
+                            | "human.request"
+                            | "human.issue_packet"
+                            | "work.request"
+                    )
+            });
+            let has_async_or_workcell_or_reply = decision.reply.is_some() || has_async_op;
             if !is_social && accepting_this_turn && !has_async_or_workcell_or_reply {
                 return Err(failure(
                     "After accepting a task with peer.respond(accept: true), choose continuation {\"kind\":\"ready\",\"purpose\":\"...\"} to start your active work immediately (or pair with workcell.dispatch, external tools, or a clarifying reply). Do not wait on peer.respond itself.",
@@ -5748,11 +5767,15 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                         | "work.outcomes"
                         | "work.deliveries"
                         | "work.briefs"
+                        | "work.agreements"
+                        | "work.handoffs"
+                        | "work.human_requests"
+                        | "result.reviews"
                         | "workcell.status"
                 )
             });
             if has_internal_read_query
-                && !has_async_or_workcell_or_reply
+                && !has_async_op
                 && !decision.operations.iter().any(|op| op.tool == "result.deliver")
             {
                 let has_live_pending_outbox: bool = db
@@ -6233,7 +6256,6 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
     });
     match tx_result {
         Ok(retained) => {
-            super::workcell::flush_staged_consultation_notifications(call);
             super::workcell::flush_staged_workcell_effects(store, call);
             Ok(retained)
         }

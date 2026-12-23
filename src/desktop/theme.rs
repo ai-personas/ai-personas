@@ -26,13 +26,34 @@ pub fn galley_epoch(ctx: &egui::Context) -> u64 {
 }
 
 pub const ACCENT: Color32 = Color32::from_rgb(236, 170, 118);
+pub const AMBER: Color32 = Color32::from_rgb(234, 184, 104);
 pub const BLUE: Color32 = Color32::from_rgb(118, 178, 244);
 pub const GREEN: Color32 = Color32::from_rgb(116, 210, 158);
 pub const TEAL: Color32 = Color32::from_rgb(100, 206, 178);
 pub const CORAL: Color32 = Color32::from_rgb(240, 128, 134);
-pub const BODY_TEXT: f32 = 16.0;
-pub const SMALL_TEXT: f32 = 13.0;
-pub const MONO_TEXT: f32 = 14.0;
+#[allow(dead_code)]
+pub const DISPLAY_TEXT: f32 = 22.0;
+pub const HEADING_TEXT: f32 = 17.0;
+#[allow(dead_code)]
+pub const SUBHEADING_TEXT: f32 = 14.5;
+pub const BODY_TEXT: f32 = 13.0;
+pub const BUTTON_TEXT: f32 = 12.5;
+pub const MONO_TEXT: f32 = 12.0;
+pub const SMALL_TEXT: f32 = 11.5;
+pub const CAPTION_TEXT: f32 = 10.5;
+#[allow(dead_code)]
+pub const MICRO_TEXT: f32 = 10.0;
+pub const RADIUS_XS: f32 = 4.0;
+pub const RADIUS_SM: f32 = 6.0;
+#[allow(dead_code)]
+pub const RADIUS_MD: f32 = 10.0;
+#[allow(dead_code)]
+pub const RADIUS_LG: f32 = 14.0;
+pub const CONTROL_H: f32 = 26.0;
+#[allow(dead_code)]
+pub const FONT_SEMIBOLD: &str = "Studio semibold";
+#[allow(dead_code)]
+pub const FONT_ITALIC: &str = "Studio italic";
 pub const MIN_ZOOM: f32 = 0.75;
 pub const MAX_ZOOM: f32 = 3.0;
 
@@ -370,16 +391,6 @@ where
     out
 }
 
-/// Convenience single-ID lookup over [`cohort_persona_colors`], falling back to
-/// [`persona_color`] when `id` is absent from `cohort_ids`.
-#[allow(dead_code)]
-pub fn cohort_persona_color(id: &str, cohort_ids: &[&str]) -> Color32 {
-    cohort_persona_colors(cohort_ids.iter().copied())
-        .get(id.trim())
-        .copied()
-        .unwrap_or_else(|| persona_color(id))
-}
-
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
@@ -440,7 +451,7 @@ impl Palette {
                 plinth: Color32::from_rgb(12, 13, 18),
                 specular: Color32::from_rgba_unmultiplied(252, 240, 216, 24),
                 hairline: Color32::from_rgb(40, 44, 58),
-                amber: Color32::from_rgb(234, 184, 104),
+                amber: AMBER,
                 teal: Color32::from_rgb(100, 206, 178),
                 coral: Color32::from_rgb(240, 128, 134),
                 green: Color32::from_rgb(116, 210, 158),
@@ -810,6 +821,7 @@ pub fn palette(ui: &Ui) -> Palette {
     Palette::new(ui.visuals().dark_mode)
 }
 
+#[allow(dead_code)]
 pub fn font_display() -> egui::FontFamily {
     static FAMILY: OnceLock<egui::FontFamily> = OnceLock::new();
     FAMILY
@@ -817,6 +829,7 @@ pub fn font_display() -> egui::FontFamily {
         .clone()
 }
 
+#[allow(dead_code)]
 pub fn font_display_italic() -> egui::FontFamily {
     static FAMILY: OnceLock<egui::FontFamily> = OnceLock::new();
     FAMILY
@@ -834,14 +847,14 @@ pub fn font_medium() -> egui::FontFamily {
 pub fn font_semibold() -> egui::FontFamily {
     static FAMILY: OnceLock<egui::FontFamily> = OnceLock::new();
     FAMILY
-        .get_or_init(|| egui::FontFamily::Name("Studio semibold".into()))
+        .get_or_init(|| egui::FontFamily::Name(FONT_SEMIBOLD.into()))
         .clone()
 }
 
 pub fn font_italic() -> egui::FontFamily {
     static FAMILY: OnceLock<egui::FontFamily> = OnceLock::new();
     FAMILY
-        .get_or_init(|| egui::FontFamily::Name("Studio italic".into()))
+        .get_or_init(|| egui::FontFamily::Name(FONT_ITALIC.into()))
         .clone()
 }
 
@@ -1051,11 +1064,14 @@ pub fn install_fonts(ctx: &egui::Context) {
         .entry(egui::FontFamily::Proportional)
         .or_default();
     prop.insert(0, "Inter".into());
-    prop.insert(1, "DejaVu Sans Mono".into());
-    prop.insert(2, "Fullwidth Fallback".into());
+    prop.insert(1, "Fullwidth Fallback".into());
     if has_system_cjk {
-        prop.push("System CJK Fallback".into());
+        prop.insert(2, "System CJK Fallback".into());
     }
+    // Append embedded DejaVu Sans Mono at the VERY END of Proportional fallback so geometric
+    // UI symbols (`▾`, `▸`, `☐`, `☑`) missing from Inter & stock fallbacks never render as `□`
+    // while normal Latin/CJK text stays 100% proportional Inter.
+    prop.push("DejaVu Sans Mono".into());
 
     let mono = fonts
         .families
@@ -1065,7 +1081,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     mono.insert(1, "DejaVu Sans Mono".into());
     mono.insert(2, "Fullwidth Fallback".into());
     if has_system_cjk {
-        mono.push("System CJK Fallback".into());
+        mono.insert(3, "System CJK Fallback".into());
     }
 
     let prop_chain = fonts.families[&egui::FontFamily::Proportional].clone();
@@ -1104,16 +1120,16 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     } else {
         egui::Visuals::light()
     };
-    style.spacing.item_spacing = egui::vec2(7.0, 5.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.spacing.interact_size = egui::vec2(28.0, 28.0);
+    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+    style.spacing.button_padding = egui::vec2(9.0, 4.0);
+    style.spacing.interact_size = egui::vec2(CONTROL_H, CONTROL_H);
     style.spacing.window_margin = egui::Margin::same(14);
     style.spacing.menu_margin = egui::Margin::same(6);
     style.spacing.tooltip_width = 360.0;
     style.spacing.combo_width = 160.0;
     style.spacing.indent = 16.0;
     style.spacing.scroll.floating = true;
-    style.spacing.scroll.bar_width = 5.0;
+    style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.floating_width = 2.0;
     style.spacing.scroll.floating_allocated_width = 0.0;
     style.spacing.scroll.bar_inner_margin = 3.0;
@@ -1123,9 +1139,9 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     style.spacing.scroll.dormant_background_opacity = 0.0;
     style.spacing.scroll.active_background_opacity = 0.0;
     style.spacing.scroll.interact_background_opacity = 0.22;
-    style.spacing.scroll.dormant_handle_opacity = 0.12;
-    style.spacing.scroll.active_handle_opacity = 0.26;
-    style.spacing.scroll.interact_handle_opacity = 0.48;
+    style.spacing.scroll.dormant_handle_opacity = 0.26;
+    style.spacing.scroll.active_handle_opacity = 0.48;
+    style.spacing.scroll.interact_handle_opacity = 0.72;
     for (text, size) in [
         (egui::TextStyle::Body, BODY_TEXT),
         (egui::TextStyle::Small, SMALL_TEXT),
@@ -1134,10 +1150,10 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     }
     style
         .text_styles
-        .insert(egui::TextStyle::Button, FontId::new(14.5, font_medium()));
+        .insert(egui::TextStyle::Button, FontId::new(BUTTON_TEXT, font_medium()));
     style
         .text_styles
-        .insert(egui::TextStyle::Heading, FontId::new(28.0, font_display()));
+        .insert(egui::TextStyle::Heading, FontId::new(HEADING_TEXT, font_semibold()));
     style
         .text_styles
         .insert(egui::TextStyle::Monospace, FontId::monospace(MONO_TEXT));
@@ -1171,8 +1187,8 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     v.text_cursor.stroke = Stroke::new(2.0_f32, p.accent);
     v.warn_fg_color = p.ink(ACCENT);
     v.error_fg_color = p.ink(CORAL);
-    v.window_corner_radius = egui::CornerRadius::same(9);
-    v.menu_corner_radius = egui::CornerRadius::same(6);
+    v.window_corner_radius = egui::CornerRadius::from(RADIUS_MD);
+    v.menu_corner_radius = egui::CornerRadius::from(RADIUS_SM);
     v.window_stroke = Stroke::new(1.0_f32, p.border);
     v.window_shadow = p.elevated_shadow();
     v.popup_shadow = egui::Shadow {
@@ -1191,7 +1207,7 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
     v.widgets.noninteractive.bg_fill = p.panel;
     v.widgets.noninteractive.weak_bg_fill = p.header;
-    v.widgets.noninteractive.corner_radius = egui::CornerRadius::same(5);
+    v.widgets.noninteractive.corner_radius = egui::CornerRadius::from(RADIUS_SM);
     v.widgets.inactive.weak_bg_fill = p.header;
     v.widgets.inactive.bg_fill = p.header;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, control_border);
@@ -1210,7 +1226,7 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        widget.corner_radius = egui::CornerRadius::same(5);
+        widget.corner_radius = egui::CornerRadius::from(RADIUS_SM);
         widget.expansion = 0.0;
     }
     v.widgets.open.weak_bg_fill = p.header;
@@ -1228,7 +1244,7 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
     let tint = p.ink(color);
     let fill = tint.gamma_multiply(if p.dark { 0.13_f32 } else { 0.10_f32 });
     let ink = p.ink_on(color, fill);
-    let rich = RichText::new(text).size(SMALL_TEXT).color(ink);
+    let rich = RichText::new(text).size(CAPTION_TEXT).color(ink);
     let frame = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(
@@ -1236,7 +1252,7 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
             tint.gamma_multiply(if p.dark { 0.34_f32 } else { 0.28_f32 }),
         ))
         .inner_margin(egui::Margin::symmetric(6, 2))
-        .corner_radius(6);
+        .corner_radius(RADIUS_XS);
     let galley = egui::WidgetText::from(rich).into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
@@ -1304,9 +1320,10 @@ fn disabled_action_btn(ui: &mut Ui, label: &str, p: Palette) -> egui::Response {
         ui.add(
             egui::Button::new(
                 RichText::new(label)
-                    .font(FontId::new(14.2, font_semibold()))
+                    .font(FontId::new(BUTTON_TEXT, font_semibold()))
                     .color(ink),
             )
+            .corner_radius(RADIUS_SM)
             .wrap_mode(egui::TextWrapMode::Extend),
         )
     })
@@ -1342,9 +1359,10 @@ fn filled_action_btn(
         ui.add(
             egui::Button::new(
                 RichText::new(label)
-                    .font(FontId::new(14.2, font_semibold()))
+                    .font(FontId::new(BUTTON_TEXT, font_semibold()))
                     .color(ink),
             )
+            .corner_radius(RADIUS_SM)
             .wrap_mode(egui::TextWrapMode::Extend),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1426,8 +1444,11 @@ pub fn tinted_btn(ui: &mut Ui, label: &str, tone: Color32) -> egui::Response {
         w.active.bg_stroke = Stroke::new(1.25_f32, active_ink);
         w.active.fg_stroke = Stroke::new(1.0_f32, active_ink);
         ui.add(
-            egui::Button::new(RichText::new(label).font(FontId::new(14.2, font_semibold())))
-                .wrap_mode(egui::TextWrapMode::Extend),
+            egui::Button::new(
+                RichText::new(label).font(FontId::new(BUTTON_TEXT, font_semibold())),
+            )
+            .corner_radius(RADIUS_SM)
+            .wrap_mode(egui::TextWrapMode::Extend),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
     })
@@ -1449,7 +1470,8 @@ pub fn ghost_btn(ui: &mut Ui, label: &str) -> egui::Response {
         w.active.bg_stroke = Stroke::new(1.0_f32, p.border);
         w.active.fg_stroke = Stroke::new(1.0_f32, p.text);
         ui.add(
-            egui::Button::new(RichText::new(label).font(FontId::new(14.2, font_medium())))
+            egui::Button::new(RichText::new(label).font(FontId::new(BUTTON_TEXT, font_medium())))
+                .corner_radius(RADIUS_SM)
                 .frame_when_inactive(false)
                 .wrap_mode(egui::TextWrapMode::Extend),
         )
@@ -1648,15 +1670,16 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
     }
 }
 pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(CONTROL_H, CONTROL_H), egui::Sense::click());
     let visuals = ui.style().interact(&response);
     if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, 5, visuals.weak_bg_fill);
+        ui.painter().rect_filled(rect, RADIUS_SM, visuals.weak_bg_fill);
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
-            5,
+            RADIUS_SM,
             Stroke::new(1.0_f32, palette(ui).accent),
             egui::StrokeKind::Inside,
         );
