@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,9 +25,11 @@ const OAUTH_AUTH_CODE_TTL: Duration = Duration::from_secs(300);
 const OAUTH_ACCESS_TOKEN_TTL: Duration = Duration::from_secs(3600);
 const DEFAULT_OAUTH_SCOPE: &str = "workcell:consult workcell:status";
 pub const DEFAULT_EMBEDDED_MCP_PORT: u16 = 18090;
+pub const EMBEDDED_MCP_PORT_POOL_START: u16 = 18090;
+pub const EMBEDDED_MCP_PORT_POOL_END: u16 = 18099;
 pub const BROWSER_BRIDGE_HEADER: &str = "x-ai-personas-bridge";
 pub const BROWSER_BRIDGE_HEADER_VALUE: &str = "gemini-acp-v1";
-const BROWSER_BRIDGE_TTL_SECS: i64 = 20;
+const BROWSER_BRIDGE_TTL_SECS: i64 = 60;
 const MAX_BROWSER_ACP_EVENTS: usize = 512;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -92,27 +95,173 @@ struct BrowserBridgeRuntime {
 
 static BROWSER_BRIDGE_STATES: OnceLock<Mutex<BTreeMap<PathBuf, BrowserBridgeRuntime>>> =
     OnceLock::new();
+static BROWSER_BRIDGE_GEN: AtomicU64 = AtomicU64::new(0);
+static BROWSER_STREAM_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub fn browser_bridge_generation() -> u64 {
+    BROWSER_BRIDGE_GEN.load(Ordering::Acquire)
+}
+
+fn bump_browser_bridge_generation() {
+    BROWSER_BRIDGE_GEN.fetch_add(1, Ordering::Release);
+}
+
+fn browser_bridge_status_path(canonical_root: &Path) -> PathBuf {
+    canonical_root
+        .join(".agents")
+        .join("browser_bridge_status.json")
+}
+
+fn read_persisted_browser_bridge_status(canonical_root: &Path) -> Option<BrowserBridgeStatus> {
+    let raw = std::fs::read(browser_bridge_status_path(canonical_root)).ok()?;
+    serde_json::from_slice::<BrowserBridgeStatus>(&raw).ok()
+}
+
+fn persist_browser_bridge_status(canonical_root: &Path, status: &BrowserBridgeStatus) {
+    let agents_dir = canonical_root.join(".agents");
+    if std::fs::create_dir_all(&agents_dir).is_err() {
+        return;
+    }
+    let path = browser_bridge_status_path(canonical_root);
+    let Ok(serialized) = serde_json::to_string_pretty(status) else {
+        return;
+    };
+    let contents = format!("{serialized}\n");
+    let mut persisted = false;
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&agents_dir) {
+        use std::io::Write;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600));
+        }
+        if tmp.write_all(contents.as_bytes()).is_ok()
+            && tmp.flush().is_ok()
+            && tmp.persist(&path).is_ok()
+        {
+            persisted = true;
+        }
+    }
+    if !persisted && std::fs::write(&path, contents.as_bytes()).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn touch_browser_bridge_activity(workspace_root: &Path, detected_model: Option<&str>) {
+    let key = canonical_workspace_key(workspace_root);
+    let now_s = crate::neural::now();
+    let clean_model = detected_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let snapshot_to_persist = {
+        let Ok(mut guard) = map.lock() else {
+            return;
+        };
+        let rt = guard.entry(key.clone()).or_default();
+        if rt.status.last_heartbeat_unix == 0 {
+            if let Some(disk) = read_persisted_browser_bridge_status(&key) {
+                rt.status = disk;
+            }
+        }
+        let prev_hb = rt.status.last_heartbeat_unix;
+        let model_changed = clean_model
+            .as_ref()
+            .is_some_and(|m| rt.status.detected_model.as_deref() != Some(m.as_str()));
+        if let Some(m) = clean_model {
+            rt.status.detected_model = Some(m);
+        }
+        rt.status.connected = true;
+        rt.status.last_heartbeat_unix = prev_hb.max(now_s);
+        if rt.status.last_heartbeat_unix > prev_hb || model_changed {
+            Some(rt.status.clone())
+        } else {
+            None
+        }
+    };
+    bump_browser_bridge_generation();
+    if let Some(status) = snapshot_to_persist {
+        persist_browser_bridge_status(&key, &status);
+    }
+    crate::neural::live::notify_studio_wakeup(workspace_root);
+}
 
 pub fn browser_bridge_status(workspace_root: &Path) -> BrowserBridgeStatus {
     let key = canonical_workspace_key(workspace_root);
     let now_s = crate::neural::now();
-    let Some(map) = BROWSER_BRIDGE_STATES.get() else {
-        return BrowserBridgeStatus::default();
+    let in_mem = BROWSER_BRIDGE_STATES
+        .get()
+        .and_then(|map| map.lock().ok())
+        .and_then(|guard| guard.get(&key).map(|rt| rt.status.clone()));
+    let on_disk = read_persisted_browser_bridge_status(&key);
+
+    let mut out = match (in_mem, on_disk) {
+        (Some(mem), Some(disk)) => {
+            if disk.last_heartbeat_unix > mem.last_heartbeat_unix {
+                disk
+            } else {
+                mem
+            }
+        }
+        (Some(mem), None) => mem,
+        (None, Some(disk)) => disk,
+        (None, None) => BrowserBridgeStatus::default(),
     };
-    let Ok(guard) = map.lock() else {
-        return BrowserBridgeStatus::default();
-    };
-    let Some(rt) = guard.get(&key) else {
-        return BrowserBridgeStatus::default();
-    };
-    let mut out = rt.status.clone();
-    out.connected =
-        out.last_heartbeat_unix > 0 && now_s.saturating_sub(out.last_heartbeat_unix) <= BROWSER_BRIDGE_TTL_SECS;
+    out.connected = out.last_heartbeat_unix > 0
+        && now_s.saturating_sub(out.last_heartbeat_unix) <= BROWSER_BRIDGE_TTL_SECS;
     out
 }
 
 pub fn is_browser_bridge_connected(workspace_root: &Path) -> bool {
     browser_bridge_status(workspace_root).connected
+}
+
+pub fn check_browser_bridge_connected(workspace_root: &Path, mcp_url: Option<&str>) -> bool {
+    if browser_bridge_status(workspace_root).connected {
+        return true;
+    }
+    let Some(raw_url) = mcp_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if !(bare_host == "127.0.0.1"
+        || bare_host == "::1"
+        || bare_host.eq_ignore_ascii_case("localhost"))
+    {
+        return false;
+    }
+    let Some(port) = parsed.port() else {
+        return false;
+    };
+    if let Some((200, body)) = stdlib_loopback_http_get(
+        bare_host,
+        port,
+        "/workcell/api/bridge/status",
+        "",
+        Duration::from_millis(150),
+    ) {
+        if let Ok(val) = serde_json::from_str::<Value>(&body) {
+            return val
+                .pointer("/bridge/connected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        }
+    }
+    false
 }
 
 /// Returns the most recently active Browser-ACP Bridge status across any workspace gateway in this process.
@@ -266,6 +415,309 @@ fn endpoint_for_port(canonical_root: &Path, port: u16, token: &str) -> Workspace
     }
 }
 
+fn loopback_tcp_connect(host: &str, port: u16, timeout: Duration) -> Option<std::net::TcpStream> {
+    if host == "127.0.0.1" {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        return std::net::TcpStream::connect_timeout(&addr, timeout).ok();
+    }
+    if host == "::1" {
+        let addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+        return std::net::TcpStream::connect_timeout(&addr, timeout).ok();
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        let v4 = SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(stream) = std::net::TcpStream::connect_timeout(&v4, timeout) {
+            return Some(stream);
+        }
+        let v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+        return std::net::TcpStream::connect_timeout(&v6, timeout).ok();
+    }
+    None
+}
+
+fn decode_http_chunked(wire: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < wire.len() {
+        let Some(rel) = wire[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&wire[pos..pos + rel]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(len) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        pos += rel + 2;
+        if len == 0 {
+            break;
+        }
+        let end = pos.saturating_add(len).min(wire.len());
+        out.extend_from_slice(&wire[pos..end]);
+        pos = end.saturating_add(2).min(wire.len());
+    }
+    out
+}
+
+fn stdlib_loopback_http_get(
+    host: &str,
+    port: u16,
+    path: &str,
+    extra_headers: &str,
+    timeout: Duration,
+) -> Option<(u16, String)> {
+    use std::io::{Read, Write};
+    let mut stream = loopback_tcp_connect(host, port, timeout)?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let host_hdr = if host == "::1" {
+        format!("[::1]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json\r\nConnection: close\r\n{extra_headers}\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let _ = stream.flush();
+
+    let mut raw = Vec::with_capacity(4096);
+    let mut buf = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let deadline = std::time::Instant::now() + timeout;
+
+    while raw.len() < 256 * 1024 {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos);
+                        let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr_str.split("\r\n").skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                let kl = k.trim().to_ascii_lowercase();
+                                if kl == "content-length" {
+                                    content_length = v.trim().parse::<usize>().ok();
+                                } else if kl == "transfer-encoding"
+                                    && v.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(h_end), Some(cl)) = (header_end, content_length) {
+                    if raw.len() >= h_end + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let h_end = header_end?;
+    let hdr_str = String::from_utf8_lossy(&raw[..h_end]);
+    let status_line = hdr_str.split("\r\n").next()?;
+    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    let body_slice = &raw[(h_end + 4)..];
+    let body_bytes = if is_chunked {
+        decode_http_chunked(body_slice)
+    } else if let Some(cl) = content_length {
+        body_slice[..body_slice.len().min(cl)].to_vec()
+    } else {
+        body_slice.to_vec()
+    };
+    Some((status, String::from_utf8_lossy(&body_bytes).into_owned()))
+}
+
+fn read_gateway_meta_port(canonical_root: &Path) -> Option<u16> {
+    let raw = std::fs::read(canonical_root.join(".agents").join("mcp_gateway.json")).ok()?;
+    let val: Value = serde_json::from_slice(&raw).ok()?;
+    let port = val.get("port").and_then(Value::as_u64)?;
+    u16::try_from(port).ok().filter(|&p| p > 0)
+}
+
+fn read_mcp_config_port(canonical_root: &Path) -> Option<u16> {
+    let raw = std::fs::read(canonical_root.join(".agents").join("mcp_config.json")).ok()?;
+    let val: Value = serde_json::from_slice(&raw).ok()?;
+    let server = val.pointer("/mcpServers/ai-personas")?;
+    let url_str = server
+        .get("serverUrl")
+        .or_else(|| server.get("url"))
+        .and_then(Value::as_str)?;
+    let parsed = Url::parse(url_str.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if !(bare == "127.0.0.1" || bare == "::1" || bare.eq_ignore_ascii_case("localhost")) {
+        return None;
+    }
+    parsed.port().filter(|&p| p > 0)
+}
+
+fn read_existing_mcp_config_token(canonical_root: &Path, expected_port: u16) -> Option<String> {
+    let raw = std::fs::read(canonical_root.join(".agents").join("mcp_config.json")).ok()?;
+    let val: Value = serde_json::from_slice(&raw).ok()?;
+    let server = val.pointer("/mcpServers/ai-personas")?;
+    let url_str = server
+        .get("serverUrl")
+        .or_else(|| server.get("url"))
+        .and_then(Value::as_str)?;
+    let parsed = Url::parse(url_str.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if !(bare == "127.0.0.1" || bare == "::1" || bare.eq_ignore_ascii_case("localhost")) {
+        return None;
+    }
+    if parsed.port() != Some(expected_port) {
+        return None;
+    }
+    let auth = server
+        .pointer("/headers/Authorization")
+        .and_then(Value::as_str)?;
+    let (scheme, tok) = auth.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let cleaned = tok.trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_owned())
+}
+
+/// Fast Tokio-safe stdlib loopback identity probe (`GET /healthz`) verifying that the
+/// gateway listening on `127.0.0.1:{port}` owns `expected_workspace_root`.
+pub fn probe_workspace_mcp_gateway(
+    port: u16,
+    expected_workspace_root: &Path,
+) -> Option<WorkspaceMcpEndpoint> {
+    if port == 0 {
+        return None;
+    }
+    let expected_key = canonical_workspace_key(expected_workspace_root);
+    let (status, body) =
+        stdlib_loopback_http_get("127.0.0.1", port, "/healthz", "", Duration::from_millis(150))?;
+    if status != 200 {
+        return None;
+    }
+    let val: Value = serde_json::from_str(&body).ok()?;
+    if val.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let reported_root = val
+        .get("workspace_root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let reported_key = canonical_workspace_key(Path::new(reported_root));
+    if reported_key != expected_key {
+        return None;
+    }
+    let token = read_existing_mcp_config_token(&expected_key, port).unwrap_or_default();
+    Some(endpoint_for_port(&expected_key, port, &token))
+}
+
+/// Discover an already-running MCP gateway for `workspace_root` across this process or sibling
+/// processes without modifying `.agents/mcp_config.json`.
+pub fn discover_live_workspace_gateway(workspace_root: &Path) -> Option<WorkspaceMcpEndpoint> {
+    let key = canonical_workspace_key(workspace_root);
+    if let Some(registry) = WORKSPACE_MCP_GATEWAYS.get() {
+        if let Ok(guard) = registry.lock() {
+            if let Some(existing) = guard.get(&key) {
+                return Some(endpoint_for_port(
+                    &key,
+                    existing.handle.port(),
+                    &existing.bootstrap_token,
+                ));
+            }
+        }
+    }
+
+    let mut probed = Vec::with_capacity(12);
+    if let Some(meta_port) = read_gateway_meta_port(&key) {
+        probed.push(meta_port);
+        if let Some(ep) = probe_workspace_mcp_gateway(meta_port, &key) {
+            return Some(ep);
+        }
+    }
+    if let Some(cfg_port) = read_mcp_config_port(&key) {
+        if !probed.contains(&cfg_port) {
+            probed.push(cfg_port);
+            if let Some(ep) = probe_workspace_mcp_gateway(cfg_port, &key) {
+                return Some(ep);
+            }
+        }
+    }
+    for port in EMBEDDED_MCP_PORT_POOL_START..=EMBEDDED_MCP_PORT_POOL_END {
+        if probed.contains(&port) {
+            continue;
+        }
+        if let Some(ep) = probe_workspace_mcp_gateway(port, &key) {
+            return Some(ep);
+        }
+    }
+    None
+}
+
+/// Fast Tokio-safe stdlib probe of a local Chrome DevTools Protocol endpoint (`http://` or `ws://`).
+pub fn probe_chrome_cdp_version(cdp_url: &str) -> Option<String> {
+    let trimmed = cdp_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed)
+        .or_else(|_| Url::parse(&format!("http://{trimmed}")))
+        .ok()?;
+    let scheme = parsed.scheme();
+    let host = parsed.host_str()?;
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if !(bare_host == "127.0.0.1"
+        || bare_host == "::1"
+        || bare_host.eq_ignore_ascii_case("localhost"))
+    {
+        return None;
+    }
+    let port = parsed.port_or_known_default()?;
+    let timeout = Duration::from_millis(150);
+
+    if matches!(scheme, "http" | "ws") {
+        if let Some((200, body)) =
+            stdlib_loopback_http_get(bare_host, port, "/json/version", "", timeout)
+        {
+            if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                if let Some(browser) = val
+                    .get("Browser")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(browser.to_owned());
+                }
+            }
+        }
+    }
+    if matches!(scheme, "ws" | "wss") && loopback_tcp_connect(bare_host, port, timeout).is_some() {
+        return Some("Chrome DevTools (WS)".to_owned());
+    }
+    None
+}
+
 fn write_workspace_gateway_meta(
     canonical_root: &Path,
     endpoint: &WorkspaceMcpEndpoint,
@@ -275,6 +727,9 @@ fn write_workspace_gateway_meta(
         .map_err(|e| format!("failed to create `{}`: {e}", agents_dir.display()))?;
     let payload = json!({
         "port": endpoint.port,
+        "pid": std::process::id(),
+        "workspace_root": canonical_root.to_string_lossy(),
+        "started_at_unix": crate::neural::now(),
         "mcp_url": endpoint.mcp_url,
         "workcell_companion_url": endpoint.workcell_companion_url,
         "oauth_authorize_url": endpoint.oauth_authorize_url,
@@ -313,41 +768,90 @@ fn write_workspace_gateway_meta(
     Ok(())
 }
 
-/// Idempotently ensures an embedded loopback MCP gateway is running for `workspace_root`.
+/// Idempotently ensures a single shared embedded loopback MCP gateway is running for `workspace_root`.
 pub fn ensure_workspace_mcp_gateway(workspace_root: &Path) -> Result<WorkspaceMcpEndpoint, String> {
     let key = canonical_workspace_key(workspace_root);
-    let registry = WORKSPACE_MCP_GATEWAYS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Ok(guard) = registry.lock() {
-        if let Some(existing) = guard.get(&key) {
-            return Ok(endpoint_for_port(
-                &key,
-                existing.handle.port(),
-                &existing.bootstrap_token,
-            ));
+    if let Some(existing) = discover_live_workspace_gateway(&key) {
+        return Ok(existing);
+    }
+
+    let mut public_base_url = None;
+    let mut allowed_public_hosts = Vec::new();
+    if let Ok(raw_pub) = std::env::var(tunnel_manager::ENV_PUBLIC_URL) {
+        let trimmed = raw_pub.trim();
+        if !trimmed.is_empty() {
+            if let Ok(normalized) = tunnel_manager::normalize_public_https_url(trimmed) {
+                if let Some(host) = tunnel_manager::extract_host(&normalized) {
+                    allowed_public_hosts.push(host);
+                }
+                public_base_url = Some(normalized);
+            }
         }
     }
 
     let bootstrap_token = tunnel_manager::random_oauth_token("ap_boot", 24)?;
     let cfg = McpGatewayConfig {
         workspace_root: key.clone(),
-        public_base_url: None,
-        allowed_public_hosts: Vec::new(),
+        public_base_url,
+        allowed_public_hosts,
         bootstrap_bearer_token: Some(bootstrap_token.clone()),
     };
 
+    enum SpawnOrReuse {
+        Spawned(McpGatewayHandle),
+        Reused(WorkspaceMcpEndpoint),
+    }
+
     let rt_handle = gateway_runtime_handle()?;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<McpGatewayHandle, String>>(1);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<SpawnOrReuse, String>>(1);
+    let key_for_task = key.clone();
     rt_handle.spawn(async move {
-        let res = match spawn_mcp_gateway(DEFAULT_EMBEDDED_MCP_PORT, cfg.clone()).await {
-            Ok(h) => Ok(h),
-            Err(_) => spawn_mcp_gateway(0, cfg).await,
+        let mut outcome: Option<Result<SpawnOrReuse, String>> = None;
+        for port in EMBEDDED_MCP_PORT_POOL_START..=EMBEDDED_MCP_PORT_POOL_END {
+            match spawn_mcp_gateway(port, cfg.clone()).await {
+                Ok(h) => {
+                    outcome = Some(Ok(SpawnOrReuse::Spawned(h)));
+                    break;
+                }
+                Err(_) => {
+                    let probe_root = key_for_task.clone();
+                    if let Ok(Some(ep)) =
+                        tokio::task::spawn_blocking(move || probe_workspace_mcp_gateway(port, &probe_root))
+                            .await
+                    {
+                        outcome = Some(Ok(SpawnOrReuse::Reused(ep)));
+                        break;
+                    }
+                }
+            }
+        }
+        let res = match outcome {
+            Some(r) => r,
+            None => {
+                let probe_root = key_for_task.clone();
+                if let Ok(Some(ep)) =
+                    tokio::task::spawn_blocking(move || discover_live_workspace_gateway(&probe_root))
+                        .await
+                {
+                    Ok(SpawnOrReuse::Reused(ep))
+                } else {
+                    spawn_mcp_gateway(0, cfg)
+                        .await
+                        .map(SpawnOrReuse::Spawned)
+                }
+            }
         };
         let _ = tx.send(res);
     });
-    let new_handle = rx
+    let new_handle = match rx
         .recv()
-        .map_err(|_| "MCP gateway spawn task terminated unexpectedly".to_owned())??;
+        .map_err(|_| "MCP gateway spawn task terminated unexpectedly".to_owned())??
+    {
+        SpawnOrReuse::Reused(ep) => return Ok(ep),
+        SpawnOrReuse::Spawned(h) => h,
+    };
 
+    let registry = WORKSPACE_MCP_GATEWAYS.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut handle_opt = Some(new_handle);
     let (active_port, active_token) = {
         let mut guard = registry
@@ -724,19 +1228,43 @@ async fn handle_connection(
     let is_loopback_host = is_loopback_host_header(headers.get("host").map(String::as_str));
     let cors_headers = format_cors_headers(validated_origin, wants_pna, false);
     let preflight_headers = format_cors_headers(validated_origin, wants_pna, true);
+    let is_workcell_path = path == "/workcell" || path.starts_with("/workcell/");
+
+    if is_workcell_path
+        && (!is_loopback_host
+            || !workcell_origin_allowed(
+                validated_origin,
+                local_addr.port(),
+                &headers,
+                method == "OPTIONS",
+            ))
+    {
+        write_http(
+            &mut stream,
+            403,
+            "application/json",
+            r#"{"error":"workcell bridge is restricted to same-origin loopback or verified Chrome ACP bridge extension requests"}"#,
+            "",
+        )
+        .await;
+        return Ok(());
+    }
 
     if method == "OPTIONS" {
         let is_known_cors_path = matches!(
             path,
             "/mcp"
+                | "/mcp/"
                 | "/"
                 | "/healthz"
                 | "/.well-known/oauth-protected-resource"
+                | "/.well-known/oauth-protected-resource/mcp"
                 | "/.well-known/oauth-authorization-server"
+                | "/.well-known/openid-configuration"
                 | "/oauth/register"
                 | "/oauth/authorize"
                 | "/oauth/token"
-        ) || (is_loopback_host && (path == "/workcell" || path.starts_with("/workcell/")));
+        ) || (is_loopback_host && is_workcell_path);
         if is_known_cors_path {
             write_http_empty(&mut stream, 204, &preflight_headers).await;
             return Ok(());
@@ -750,6 +1278,29 @@ async fn handle_connection(
         )
         .await;
         return Ok(());
+    }
+
+    if headers
+        .get("expect")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("100-continue"))
+    {
+        let declared_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if declared_len > MAX_HTTP_BODY_BYTES {
+            write_http(
+                &mut stream,
+                413,
+                "application/json",
+                r#"{"error":"payload too large"}"#,
+                &cors_headers,
+            )
+            .await;
+            return Ok(());
+        }
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+        let _ = stream.flush().await;
     }
 
     let is_chunked = headers
@@ -870,52 +1421,70 @@ async fn handle_connection(
         SocketAddr::V6(a) => format!("http://[{}]:{}", a.ip(), a.port()),
     };
 
-    if method == "GET" && path == "/.well-known/oauth-protected-resource" {
+    if method == "GET"
+        && matches!(
+            path,
+            "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp"
+        )
+    {
         let base = cfg.public_base_url.as_deref().unwrap_or(&default_base);
         let resp = oauth_protected_resource_metadata(base).to_string();
         write_http(&mut stream, 200, "application/json", &resp, &cors_headers).await;
         return Ok(());
     }
-    if method == "GET" && path == "/.well-known/oauth-authorization-server" {
+    if method == "GET"
+        && matches!(
+            path,
+            "/.well-known/oauth-authorization-server" | "/.well-known/openid-configuration"
+        )
+    {
         let base = cfg.public_base_url.as_deref().unwrap_or(&default_base);
         let resp = oauth_authorization_server_metadata(base).to_string();
         write_http(&mut stream, 200, "application/json", &resp, &cors_headers).await;
         return Ok(());
     }
-    if method == "GET" && path == "/healthz" {
-        write_http(&mut stream, 200, "application/json", r#"{"ok":true}"#, &cors_headers).await;
+    if matches!(method, "GET" | "HEAD") && path == "/healthz" {
+        let port = local_addr.port();
+        let body_str = if is_loopback_host {
+            let canon_root = canonical_workspace_key(&cfg.workspace_root);
+            json!({
+                "ok": true,
+                "port": port,
+                "pid": std::process::id(),
+                "workspace_root": canon_root.to_string_lossy(),
+                "mcp_url": format!("http://127.0.0.1:{port}/mcp"),
+            })
+            .to_string()
+        } else {
+            r#"{"ok":true}"#.to_owned()
+        };
+        if method == "HEAD" {
+            write_http_head(
+                &mut stream,
+                200,
+                "application/json",
+                body_str.len(),
+                &cors_headers,
+            )
+            .await;
+        } else {
+            write_http(&mut stream, 200, "application/json", &body_str, &cors_headers).await;
+        }
         return Ok(());
     }
 
-    if path == "/workcell" || path.starts_with("/workcell/") {
+    if is_workcell_path {
         let port = local_addr.port();
-        let allowed_origins = [
-            format!("http://127.0.0.1:{port}"),
-            format!("http://[::1]:{port}"),
-            format!("http://localhost:{port}"),
-        ];
-        let origin_hdr = headers.get("origin").map(String::as_str);
-        let is_extension_origin =
-            origin_hdr.is_some_and(is_valid_chrome_extension_origin);
-        let has_bridge_hdr = headers
-            .get(BROWSER_BRIDGE_HEADER)
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case(BROWSER_BRIDGE_HEADER_VALUE));
-        let origin_allowed = match origin_hdr {
-            None => true,
-            Some(o) if allowed_origins.iter().any(|a| o.eq_ignore_ascii_case(a)) => true,
-            Some(_) if is_extension_origin && has_bridge_hdr => true,
-            Some(_) => false,
-        };
         let bad_post_ct = method == "POST"
             && headers.get("content-type").is_some_and(|ct| {
                 !ct.to_ascii_lowercase().starts_with("application/json")
             });
-        if !is_loopback_host || !origin_allowed || bad_post_ct {
+        if bad_post_ct {
             write_http(
                 &mut stream,
                 403,
                 "application/json",
-                r#"{"error":"workcell bridge is restricted to same-origin loopback or verified Chrome ACP bridge extension requests"}"#,
+                r#"{"error":"workcell bridge POST requests require application/json Content-Type"}"#,
                 "",
             )
             .await;
@@ -924,11 +1493,13 @@ async fn handle_connection(
         if method == "GET" && path == "/workcell/api/bridge/status" {
             let status = browser_bridge_status(&cfg.workspace_root);
             let pending = collect_pending_browser_tasks(&cfg.workspace_root).unwrap_or_default();
+            let canon_root = canonical_workspace_key(&cfg.workspace_root);
             let resp = json!({
                 "ok": true,
                 "port": port,
+                "pid": std::process::id(),
                 "mcp_url": format!("http://127.0.0.1:{port}/mcp"),
-                "workspace_root": cfg.workspace_root.display().to_string(),
+                "workspace_root": canon_root.to_string_lossy(),
                 "bridge": status,
                 "active_browser_tasks": pending.len(),
             });
@@ -946,12 +1517,18 @@ async fn handle_connection(
             let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
             let status = update_browser_bridge_heartbeat(&cfg.workspace_root, &parsed);
             let pending = collect_pending_browser_tasks(&cfg.workspace_root).unwrap_or_default();
+            let cancelled_tasks =
+                collect_terminal_session_tasks(&cfg.workspace_root, &status.active_sessions);
+            let canon_root = canonical_workspace_key(&cfg.workspace_root);
             let resp = json!({
                 "ok": true,
                 "port": port,
+                "pid": std::process::id(),
+                "workspace_root": canon_root.to_string_lossy(),
                 "server_time_unix": crate::neural::now(),
                 "bridge": status,
                 "pending_tasks": pending,
+                "cancelled_tasks": cancelled_tasks,
             });
             write_http_no_store(
                 &mut stream,
@@ -1198,6 +1775,32 @@ async fn handle_connection(
             }
             return Ok(());
         }
+        if method == "POST" && path == "/workcell/api/fail" {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            match handle_browser_fail(&cfg.workspace_root, &parsed) {
+                Ok(val) => {
+                    write_http_no_store(
+                        &mut stream,
+                        200,
+                        "application/json",
+                        &val.to_string(),
+                        &cors_headers,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    write_http_no_store(
+                        &mut stream,
+                        400,
+                        "application/json",
+                        &json!({"ok": false, "error": err}).to_string(),
+                        &cors_headers,
+                    )
+                    .await;
+                }
+            }
+            return Ok(());
+        }
         if method == "POST" && path == "/workcell/api/envelope" {
             match handle_workcell_envelope_submit(&cfg.workspace_root, &body) {
                 Ok(val) => {
@@ -1220,6 +1823,45 @@ async fn handle_connection(
                     )
                     .await;
                 }
+            }
+            return Ok(());
+        }
+        if path == "/workcell/api" || path.starts_with("/workcell/api/") {
+            let is_known_api = matches!(
+                path,
+                "/workcell/api/bridge/status"
+                    | "/workcell/api/bridge/heartbeat"
+                    | "/workcell/api/bridge/poll"
+                    | "/workcell/api/bridge/events"
+                    | "/workcell/api/claim"
+                    | "/workcell/api/stream"
+                    | "/workcell/api/acp-tool"
+                    | "/workcell/api/fail"
+                    | "/workcell/api/poll"
+                    | "/workcell/api/state"
+                    | "/workcell/api/consult"
+                    | "/workcell/api/progress"
+                    | "/workcell/api/complete"
+                    | "/workcell/api/envelope"
+            );
+            if is_known_api {
+                write_http_no_store(
+                    &mut stream,
+                    405,
+                    "application/json",
+                    r#"{"ok":false,"error":"method not allowed"}"#,
+                    &format!("Allow: GET, POST, OPTIONS\r\n{cors_headers}"),
+                )
+                .await;
+            } else {
+                write_http_no_store(
+                    &mut stream,
+                    404,
+                    "application/json",
+                    r#"{"ok":false,"error":"unknown workcell api endpoint"}"#,
+                    &cors_headers,
+                )
+                .await;
             }
             return Ok(());
         }
@@ -1274,7 +1916,7 @@ async fn handle_connection(
                         );
                     }
                 }
-                write_http(&mut stream, 200, "application/json", &val.to_string(), &cors_headers)
+                write_http_no_store(&mut stream, 201, "application/json", &val.to_string(), &cors_headers)
                     .await;
             }
             Err(err) => {
@@ -1312,7 +1954,8 @@ async fn handle_connection(
             .get("content-type")
             .map(String::as_str)
             .unwrap_or("application/x-www-form-urlencoded");
-        match handle_oauth_token(&oauth_state, ct, &body) {
+        let auth_hdr = headers.get("authorization").map(String::as_str);
+        match handle_oauth_token(&oauth_state, ct, auth_hdr, &body) {
             Ok(val) => {
                 write_http_no_store(
                     &mut stream,
@@ -1337,12 +1980,30 @@ async fn handle_connection(
         return Ok(());
     }
 
-    if method == "DELETE" && matches!(path, "/mcp" | "/") {
+    let base_for_auth = cfg.public_base_url.as_deref().unwrap_or(&default_base);
+    let resource_metadata_url = format!(
+        "{}/.well-known/oauth-protected-resource",
+        base_for_auth.trim_end_matches('/')
+    );
+
+    if method == "DELETE" && matches!(path, "/mcp" | "/mcp/" | "/") {
         write_http_empty(&mut stream, 204, &cors_headers).await;
         return Ok(());
     }
 
-    if method == "GET" && matches!(path, "/mcp" | "/") {
+    if method == "GET" && matches!(path, "/mcp" | "/mcp/" | "/") {
+        if !is_loopback_host {
+            if let Err(msg) = verify_non_loopback_mcp_bearer(&headers, &cfg, &oauth_state) {
+                write_http_unauthorized(
+                    &mut stream,
+                    &resource_metadata_url,
+                    msg,
+                    &cors_headers,
+                )
+                .await;
+                return Ok(());
+            }
+        }
         let extra = format!("Allow: POST, DELETE, OPTIONS\r\n{cors_headers}");
         write_http(
             &mut stream,
@@ -1355,7 +2016,7 @@ async fn handle_connection(
         return Ok(());
     }
 
-    if method != "POST" || !matches!(path, "/mcp" | "/") {
+    if method != "POST" || !matches!(path, "/mcp" | "/mcp/" | "/") {
         write_http(
             &mut stream,
             404,
@@ -1406,6 +2067,18 @@ async fn handle_connection(
     let params = rpc.get("params").cloned().unwrap_or_else(|| json!({}));
 
     if let Some(static_resp) = handle_static_mcp_method(&id, rpc_method, &params) {
+        if !is_loopback_host && matches!(rpc_method, "initialize" | "tools/list") {
+            if let Err(msg) = verify_non_loopback_mcp_bearer(&headers, &cfg, &oauth_state) {
+                write_http_unauthorized(
+                    &mut stream,
+                    &resource_metadata_url,
+                    msg,
+                    &cors_headers,
+                )
+                .await;
+                return Ok(());
+            }
+        }
         let mut extra = cors_headers.clone();
         if matches!(rpc_method, "initialize" | "server/discover") {
             let negotiated = static_resp
@@ -1437,11 +2110,6 @@ async fn handle_connection(
     }
 
     if rpc_method == "tools/call" {
-        let base = cfg.public_base_url.as_deref().unwrap_or(&default_base);
-        let resource_metadata_url = format!(
-            "{}/.well-known/oauth-protected-resource",
-            base.trim_end_matches('/')
-        );
         let bearer = headers
             .get("authorization")
             .and_then(|v| {
@@ -1524,6 +2192,109 @@ async fn handle_connection(
                 Err(format!("unknown MCP tool '{tool_name}'"))
             }
         };
+
+        if let Ok(ref payload) = resp_val {
+            match tool_name {
+                "personas_claim_delegated_task" | "personas_claim_task" => {
+                    if let Some(tid) = payload
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| args.get("task_id").and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                    {
+                        record_browser_acp_event(
+                            &cfg.workspace_root,
+                            tid,
+                            "session_claimed",
+                            Some(format!("MCP tool {tool_name} claimed task")),
+                            None,
+                            None,
+                            Some(tool_name.to_owned()),
+                            Some("running".to_owned()),
+                            Some(payload.clone()),
+                        );
+                    }
+                }
+                "personas_report_progress" => {
+                    if let Some(tid) = payload
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| args.get("task_id").and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                    {
+                        let milestone = payload
+                            .get("milestone")
+                            .and_then(Value::as_str)
+                            .or_else(|| args.get("milestone").and_then(Value::as_str))
+                            .map(ToOwned::to_owned);
+                        record_browser_acp_event(
+                            &cfg.workspace_root,
+                            tid,
+                            "tool_call_update",
+                            milestone,
+                            None,
+                            None,
+                            Some(tool_name.to_owned()),
+                            Some("in_progress".to_owned()),
+                            Some(payload.clone()),
+                        );
+                    }
+                }
+                "personas_consult_persona" => {
+                    if let Some(tid) = args
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let q = args
+                            .get("question")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        let st = payload
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending")
+                            .to_owned();
+                        record_browser_acp_event(
+                            &cfg.workspace_root,
+                            tid,
+                            "tool_call_update",
+                            q,
+                            None,
+                            None,
+                            Some(tool_name.to_owned()),
+                            Some(st),
+                            Some(payload.clone()),
+                        );
+                    }
+                }
+                "personas_complete_task" => {
+                    if let Some(tid) = payload
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| args.get("task_id").and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                    {
+                        let summary = args
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        record_browser_acp_event(
+                            &cfg.workspace_root,
+                            tid,
+                            "task_completed",
+                            summary,
+                            None,
+                            None,
+                            Some(tool_name.to_owned()),
+                            Some("completed".to_owned()),
+                            Some(payload.clone()),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
 
         let envelope = match resp_val {
             Ok(payload) => json!({
@@ -1687,13 +2458,184 @@ fn handle_oauth_authorize(
     Ok(redirect_url.to_string())
 }
 
+fn parse_basic_auth_header(
+    auth_header: Option<&str>,
+) -> Result<Option<(String, String)>, (&'static str, String)> {
+    let Some(raw) = auth_header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Some((scheme, rest)) = raw.split_once(' ') else {
+        return Ok(None);
+    };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return Ok(None);
+    }
+    let b64 = rest.trim();
+    if b64.is_empty() {
+        return Err(("invalid_client", "empty Basic Authorization header".to_owned()));
+    }
+    use base64::Engine as _;
+    let decoded_bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|_| {
+            (
+                "invalid_client",
+                "invalid base64 in Basic Authorization header".to_owned(),
+            )
+        })?;
+    let decoded = String::from_utf8(decoded_bytes).map_err(|_| {
+        (
+            "invalid_client",
+            "non-UTF-8 Basic Authorization header".to_owned(),
+        )
+    })?;
+    let Some((raw_id, raw_secret)) = decoded.split_once(':') else {
+        return Err((
+            "invalid_client",
+            "Basic Authorization missing ':' separator".to_owned(),
+        ));
+    };
+    let decode_component = |s: &str| -> String {
+        form_urlencoded::parse(format!("v={s}").as_bytes())
+            .next()
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_else(|| s.to_owned())
+    };
+    let client_id = decode_component(raw_id);
+    let client_secret = decode_component(raw_secret);
+    if client_id.is_empty() {
+        return Err((
+            "invalid_client",
+            "Basic Authorization missing client_id".to_owned(),
+        ));
+    }
+    Ok(Some((client_id, client_secret)))
+}
+
+fn verify_non_loopback_mcp_bearer(
+    headers: &BTreeMap<String, String>,
+    cfg: &McpGatewayConfig,
+    oauth_state: &Arc<Mutex<OAuthState>>,
+) -> Result<(), &'static str> {
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| {
+            let (scheme, tok) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| tok.trim())
+        })
+        .unwrap_or("");
+    if bearer.is_empty() {
+        return Err("missing bearer token");
+    }
+    let is_bootstrap = cfg
+        .bootstrap_bearer_token
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .is_some_and(|expected| ct_eq_str(expected, bearer));
+    if is_bootstrap {
+        return Ok(());
+    }
+    let now_ms = now_epoch_ms();
+    let is_oauth = oauth_state
+        .lock()
+        .ok()
+        .and_then(|mut g| g.validate_access_token(bearer, now_ms))
+        .is_some();
+    if is_oauth {
+        return Ok(());
+    }
+    if bearer.starts_with("ap_lease_") {
+        let token_hash = workcell::hash_lease_token(bearer);
+        let now_s = crate::neural::now();
+        if let Ok(store) = Store::open(&cfg.workspace_root) {
+            let valid: Option<i64> = rusqlite::OptionalExtension::optional(store.db.query_row(
+                "SELECT 1 FROM delegated_tasks
+                 WHERE lease_token_hash = ?1
+                   AND status IN ('queued', 'running', 'waiting_consultation')
+                   AND lease_expires_at >= ?2
+                 LIMIT 1",
+                rusqlite::params![token_hash, now_s],
+                |r| r.get(0),
+            ))
+            .ok()
+            .flatten();
+            if valid.is_some() {
+                return Ok(());
+            }
+        }
+    }
+    Err("invalid or expired bearer token")
+}
+
+fn workcell_origin_allowed(
+    validated_origin: Option<&str>,
+    port: u16,
+    headers: &BTreeMap<String, String>,
+    is_preflight: bool,
+) -> bool {
+    let Some(orig) = validated_origin else {
+        return true;
+    };
+    let allowed_origins = [
+        format!("http://127.0.0.1:{port}"),
+        format!("http://[::1]:{port}"),
+        format!("http://localhost:{port}"),
+    ];
+    if allowed_origins.iter().any(|a| orig.eq_ignore_ascii_case(a)) {
+        return true;
+    }
+    if is_valid_chrome_extension_origin(orig) {
+        let has_bridge_hdr = headers
+            .get(BROWSER_BRIDGE_HEADER)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(BROWSER_BRIDGE_HEADER_VALUE));
+        if has_bridge_hdr {
+            return true;
+        }
+        if is_preflight {
+            let requests_bridge_hdr = headers
+                .get("access-control-request-headers")
+                .is_some_and(|v| {
+                    v.split(',')
+                        .any(|tok| tok.trim().eq_ignore_ascii_case(BROWSER_BRIDGE_HEADER))
+                });
+            if requests_bridge_hdr {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn handle_oauth_token(
     oauth_state: &Arc<Mutex<OAuthState>>,
     content_type: &str,
+    auth_header: Option<&str>,
     body: &[u8],
 ) -> Result<Value, (&'static str, String)> {
-    let params = parse_token_request_body(content_type, body)
+    let mut params = parse_token_request_body(content_type, body)
         .map_err(|e| ("invalid_request", e))?;
+    if let Some((basic_id, basic_secret)) = parse_basic_auth_header(auth_header)? {
+        if let Some(body_id) = params.get("client_id").filter(|s| !s.is_empty()) {
+            if !ct_eq_str(body_id, &basic_id) {
+                return Err((
+                    "invalid_request",
+                    "conflicting client_id in Authorization header and body".to_owned(),
+                ));
+            }
+        }
+        params.insert("client_id".to_owned(), basic_id);
+        if !basic_secret.is_empty() {
+            if let Some(body_sec) = params.get("client_secret").filter(|s| !s.is_empty()) {
+                if !ct_eq_str(body_sec, &basic_secret) {
+                    return Err((
+                        "invalid_request",
+                        "conflicting client_secret in Authorization header and body".to_owned(),
+                    ));
+                }
+            }
+            params.insert("client_secret".to_owned(), basic_secret);
+        }
+    }
     match params.get("grant_type").map(String::as_str).unwrap_or("") {
         "authorization_code" => {
             let code = params.get("code").filter(|s| !s.is_empty()).ok_or(("invalid_request", "missing code".to_owned()))?;
@@ -1755,6 +2697,19 @@ fn handle_oauth_token(
             let prev = guard.refresh_tokens.remove(rt).ok_or(("invalid_grant", "unknown refresh_token".to_owned()))?;
             if prev.expires_at_ms <= now_ms {
                 return Err(("invalid_grant", "refresh_token expired".to_owned()));
+            }
+            if let Some(req_cid) = params.get("client_id").filter(|s| !s.is_empty()) {
+                if !ct_eq_str(&prev.client_id, req_cid) {
+                    return Err(("invalid_grant", "refresh_token client_id mismatch".to_owned()));
+                }
+            }
+            if let Some(client) = guard.clients.get(&prev.client_id) {
+                if let Some(sec) = client.client_secret.as_deref() {
+                    let pres = params.get("client_secret").map(String::as_str).unwrap_or("");
+                    if !ct_eq_str(sec, pres) {
+                        return Err(("invalid_client", "invalid client_secret".to_owned()));
+                    }
+                }
             }
             let access = tunnel_manager::random_oauth_token("ap_oauth", 32).map_err(|e| ("server_error", e))?;
             let new_rt = tunnel_manager::random_oauth_token("ap_refresh", 32).map_err(|e| ("server_error", e))?;
@@ -2027,20 +2982,25 @@ fn format_cors_headers(origin: Option<&str>, allow_pna: bool, is_preflight: bool
     let Some(orig) = origin else {
         return String::new();
     };
+    let vary = if is_preflight {
+        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network"
+    } else {
+        "Origin"
+    };
     let mut out = format!(
         "Access-Control-Allow-Origin: {orig}\r\n\
-         Vary: Origin\r\n\
+         Vary: {vary}\r\n\
          Access-Control-Expose-Headers: WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version\r\n"
     );
     if is_preflight {
         out.push_str(
             "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
-             Access-Control-Allow-Headers: Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name, X-AI-Personas-Bridge\r\n\
+             Access-Control-Allow-Headers: Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name, X-AI-Personas-Bridge, X-Session, Last-Event-ID, Cache-Control, Pragma\r\n\
              Access-Control-Max-Age: 600\r\n",
         );
-    }
-    if allow_pna {
-        out.push_str("Access-Control-Allow-Private-Network: true\r\n");
+        if allow_pna {
+            out.push_str("Access-Control-Allow-Private-Network: true\r\n");
+        }
     }
     out
 }
@@ -2058,35 +3018,82 @@ fn update_browser_bridge_heartbeat(workspace_root: &Path, payload: &Value) -> Br
     let key = canonical_workspace_key(workspace_root);
     let now_s = crate::neural::now();
     let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let Ok(mut guard) = map.lock() else {
-        return BrowserBridgeStatus::default();
+    let snapshot = {
+        let Ok(mut guard) = map.lock() else {
+            return BrowserBridgeStatus::default();
+        };
+        let rt = guard.entry(key.clone()).or_default();
+        if rt.status.last_heartbeat_unix == 0 {
+            if let Some(disk) = read_persisted_browser_bridge_status(&key) {
+                rt.status = disk;
+            }
+        }
+        rt.status.connected = true;
+        rt.status.last_heartbeat_unix = now_s;
+        if let Some(v) = payload.get("bridge_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            rt.status.bridge_id = Some(v.to_owned());
+        }
+        if let Some(v) = payload.get("browser").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            rt.status.browser = Some(v.to_owned());
+        }
+        if let Some(v) = payload.get("extension_version").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            rt.status.extension_version = Some(v.to_owned());
+        }
+        if let Some(n) = payload.get("active_gemini_tabs").and_then(Value::as_u64) {
+            rt.status.active_gemini_tabs = n as usize;
+        }
+        if let Some(v) = payload.get("detected_model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            rt.status.detected_model = Some(v.to_owned());
+        }
+        if let Some(arr) = payload.get("active_sessions").and_then(Value::as_array) {
+            let sessions: Vec<BrowserAcpSessionInfo> = arr
+                .iter()
+                .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                .collect();
+            rt.status.active_sessions = sessions;
+        }
+        rt.status.clone()
     };
-    let rt = guard.entry(key).or_default();
-    rt.status.connected = true;
-    rt.status.last_heartbeat_unix = now_s;
-    if let Some(v) = payload.get("bridge_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        rt.status.bridge_id = Some(v.to_owned());
+    bump_browser_bridge_generation();
+    persist_browser_bridge_status(&key, &snapshot);
+    crate::neural::live::notify_studio_wakeup(workspace_root);
+    snapshot
+}
+
+fn collect_terminal_session_tasks(
+    workspace_root: &Path,
+    active_sessions: &[BrowserAcpSessionInfo],
+) -> Vec<Value> {
+    if active_sessions.is_empty() {
+        return Vec::new();
     }
-    if let Some(v) = payload.get("browser").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        rt.status.browser = Some(v.to_owned());
+    let Ok(store) = Store::open(workspace_root) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for sess in active_sessions {
+        let tid = sess.task_id.trim();
+        if tid.is_empty() || !seen.insert(tid.to_owned()) {
+            continue;
+        }
+        if let Ok(Some(status)) = rusqlite::OptionalExtension::optional(store.db.query_row(
+            "SELECT status FROM delegated_tasks WHERE task_id = ?1",
+            rusqlite::params![tid],
+            |r| r.get::<_, String>(0),
+        )) {
+            if matches!(
+                status.as_str(),
+                "cancelled" | "failed" | "completed" | "uncertain"
+            ) {
+                out.push(json!({
+                    "task_id": tid,
+                    "status": status,
+                }));
+            }
+        }
     }
-    if let Some(v) = payload.get("extension_version").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        rt.status.extension_version = Some(v.to_owned());
-    }
-    if let Some(n) = payload.get("active_gemini_tabs").and_then(Value::as_u64) {
-        rt.status.active_gemini_tabs = n as usize;
-    }
-    if let Some(v) = payload.get("detected_model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        rt.status.detected_model = Some(v.to_owned());
-    }
-    if let Some(arr) = payload.get("active_sessions").and_then(Value::as_array) {
-        let sessions: Vec<BrowserAcpSessionInfo> = arr
-            .iter()
-            .filter_map(|v| serde_json::from_value(v.clone()).ok())
-            .collect();
-        rt.status.active_sessions = sessions;
-    }
-    rt.status.clone()
+    out
 }
 
 fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, String> {
@@ -2101,6 +3108,17 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
     for task in tasks {
         let status = task.get("status").and_then(Value::as_str).unwrap_or("");
         if !matches!(status, "queued" | "running" | "waiting_consultation") {
+            continue;
+        }
+        let exec_transport = task
+            .get("execution_transport")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if matches!(exec_transport, "chrome_cdp" | "cli_acp_failover") {
+            continue;
+        }
+        if status != "queued" && exec_transport != "chrome_extension" {
             continue;
         }
         let lease_exp = task.get("lease_expires_at").and_then(Value::as_i64).unwrap_or(0);
@@ -2160,7 +3178,34 @@ fn handle_browser_claim(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing task_id".to_owned())?;
     let lease = resolve_companion_lease_token(workspace_root, task_id, payload)?;
-    let claimed = handle_claim_tool(workspace_root, &lease, false, &json!({ "task_id": task_id }))?;
+
+    let model_id = payload
+        .get("model_id")
+        .or_else(|| payload.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let model_name = payload
+        .get("model_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    touch_browser_bridge_activity(workspace_root, model_name.as_deref());
+
+    let prev = crate::neural::live::read_workcell(workspace_root, task_id);
+    let prev_bytes = prev.as_ref().map_or(0, |p| p.stream_bytes);
+    let prev_reasoning = prev.as_ref().and_then(|p| p.live_reasoning.clone());
+    let prev_model = prev.as_ref().and_then(|p| p.workcell_model.clone());
+    let prev_model_name = prev.as_ref().and_then(|p| p.workcell_model_name.clone());
+
+    let mut st = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let view = st
+        .transaction(|tx| workcell::claim_task_with_auth(tx, Some(task_id), &lease, false))
+        .map_err(|e| e.to_string())?;
+    let claimed = serde_json::to_value(view).map_err(|e| e.to_string())?;
 
     let surface = claimed
         .get("surface")
@@ -2209,48 +3254,66 @@ fn handle_browser_claim(
             .and_then(Value::as_str)
             .or(manifest_mode.as_deref()),
     );
-    let model_id = payload
-        .get("model_id")
-        .or_else(|| payload.get("model"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let model_name = payload
-        .get("model_name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
 
-    if let Some(ref m_id) = model_id.as_ref().or(model_name.as_ref()) {
-        if let Ok(st) = Store::open(workspace_root) {
-            workcell::update_task_effective_model(&st.db, task_id, m_id, model_name.as_deref());
-        }
+    workcell::update_task_execution_provenance(
+        &st.db,
+        task_id,
+        Some(&surface),
+        Some("chrome_extension"),
+        None,
+    );
+    if let Some(m_id) = model_id.as_deref().or(model_name.as_deref()) {
+        workcell::update_task_effective_model(&st.db, task_id, m_id, model_name.as_deref());
     }
 
-    let init_preview = format!(
+    let claim_banner = format!(
         "ACP · Gemini Browser ({mode}) claimed · launching session…"
     );
+    let merged_reasoning = match prev_reasoning.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prev_r) if prev_r.contains(&claim_banner) => prev_r.to_owned(),
+        Some(prev_r) => {
+            let mut combined = format!("{prev_r}\n{claim_banner}");
+            let len = combined.chars().count();
+            if len > 1800 {
+                combined = combined.chars().skip(len - 1800).collect();
+            }
+            combined
+        }
+        None => claim_banner.clone(),
+    };
+    let eff_model = model_id.clone().or_else(|| model_name.clone()).or(prev_model);
+    let eff_model_name = model_name.clone().or(prev_model_name);
+
+    // Put the claim banner in `live_reasoning` (NOT `live_preview`) so it never blocks
+    // Studio's ThinkingSelf animation or gets concatenated onto the first streamed text delta.
     crate::neural::live::write_workcell_progress_with_model(
         workspace_root,
         task_id,
         &surface,
-        init_preview.len() as u64,
-        Some(init_preview.clone()),
+        prev_bytes.max(claim_banner.len() as u64),
         None,
+        Some(merged_reasoning),
         Some(crate::neural::live::LivePreviewKind::Thinking),
-        model_id.clone().or_else(|| model_name.clone()),
-        model_name.clone(),
+        eff_model.clone(),
+        eff_model_name.clone(),
     );
+    crate::neural::live::write_workcell_execution_meta(
+        workspace_root,
+        task_id,
+        &surface,
+        Some(surface.clone()),
+        Some("chrome_extension".to_owned()),
+        None,
+    );
+    crate::neural::live::notify_studio_wakeup(workspace_root);
 
     record_browser_acp_event(
         workspace_root,
         task_id,
         "session_claimed",
-        Some(init_preview),
-        model_id.clone(),
-        model_name.clone(),
+        Some(claim_banner),
+        eff_model,
+        eff_model_name,
         Some("personas_claim_delegated_task".to_owned()),
         Some("running".to_owned()),
         None,
@@ -2286,22 +3349,7 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing task_id".to_owned())?;
-    // Verify the task has a valid local lease manifest before accepting live stream updates.
-    let _lease = resolve_companion_lease_token(workspace_root, task_id, payload)?;
-
-    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
-    let row: Option<(String, String)> = rusqlite::OptionalExtension::optional(store.db.query_row(
-        "SELECT surface, status FROM delegated_tasks WHERE task_id = ?1",
-        rusqlite::params![task_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    ))
-    .map_err(|e| e.to_string())?;
-    let Some((surface, status)) = row else {
-        return Err(format!("unknown delegated task '{task_id}'"));
-    };
-    if matches!(status.as_str(), "completed" | "cancelled" | "failed" | "uncertain") {
-        return Ok(json!({ "ok": true, "ignored": true, "status": status }));
-    }
+    let lease = resolve_companion_lease_token(workspace_root, task_id, payload)?;
 
     let model_id = payload
         .get("model_id")
@@ -2316,16 +3364,37 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    if let Some(ref m_id) = model_id.as_ref().or(model_name.as_ref()) {
-        workcell::update_task_effective_model(&store.db, task_id, m_id, model_name.as_deref());
+
+    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let row: Option<(String, String, String)> =
+        rusqlite::OptionalExtension::optional(store.db.query_row(
+            "SELECT surface, status, lease_token_hash FROM delegated_tasks WHERE task_id = ?1",
+            rusqlite::params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ))
+        .map_err(|e| e.to_string())?;
+    let Some((surface, status, stored_hash)) = row else {
+        return Err(format!("unknown delegated task '{task_id}'"));
+    };
+    if matches!(
+        status.as_str(),
+        "completed" | "cancelled" | "failed" | "uncertain"
+    ) {
+        if !ct_eq_str(&workcell::hash_lease_token(&lease), &stored_hash) {
+            return Err("invalid lease token".to_owned());
+        }
+        touch_browser_bridge_activity(workspace_root, model_name.as_deref());
+        return Ok(json!({
+            "ok": true,
+            "ignored": true,
+            "abort": true,
+            "cancelled": status == "cancelled",
+            "task_status": status,
+        }));
     }
 
-    let prev = crate::neural::live::read_workcell(workspace_root, task_id);
-    let prev_bytes = prev.as_ref().map_or(0, |p| p.stream_bytes);
-    let prev_preview = prev.as_ref().and_then(|p| p.live_preview.clone());
-    let prev_reasoning = prev.as_ref().and_then(|p| p.live_reasoning.clone());
-    let prev_model = prev.as_ref().and_then(|p| p.workcell_model.clone());
-    let prev_model_name = prev.as_ref().and_then(|p| p.workcell_model_name.clone());
+    workcell::verify_active_task_lease(&store.db, task_id, &lease).map_err(|e| e.to_string())?;
+    touch_browser_bridge_activity(workspace_root, model_name.as_deref());
 
     let delta = payload
         .get("delta")
@@ -2335,79 +3404,104 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
         .get("is_thought")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-
-    let preview = payload
-        .get("preview")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().rev().take(1800).collect::<String>().chars().rev().collect::<String>())
-        .or_else(|| {
-            if !is_thought && !delta.is_empty() {
-                let mut combined = prev_preview.unwrap_or_default();
-                combined.push_str(delta);
-                let len = combined.chars().count();
-                if len > 1800 {
-                    combined = combined.chars().skip(len - 1800).collect();
-                }
-                Some(combined)
-            } else {
-                prev_preview
-            }
-        });
-    let reasoning = payload
-        .get("reasoning")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().rev().take(1800).collect::<String>().chars().rev().collect::<String>())
-        .or_else(|| {
-            if is_thought && !delta.is_empty() {
-                let mut combined = prev_reasoning.unwrap_or_default();
-                combined.push_str(delta);
-                let len = combined.chars().count();
-                if len > 1800 {
-                    combined = combined.chars().skip(len - 1800).collect();
-                }
-                Some(combined)
-            } else {
-                prev_reasoning
-            }
-        });
-
-    let stream_bytes = payload
-        .get("stream_bytes")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| prev_bytes.saturating_add(delta.len() as u64))
-        .max(prev_bytes)
-        .max(1);
-
     let phase = payload
         .get("phase")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let kind = if is_thought || phase.eq_ignore_ascii_case("thinking") {
-        Some(crate::neural::live::LivePreviewKind::Thinking)
-    } else if preview.is_some() {
-        Some(crate::neural::live::LivePreviewKind::Decision)
-    } else {
-        Some(crate::neural::live::LivePreviewKind::Thinking)
+
+    let (stream_bytes, preview, reasoning, eff_model, eff_model_name) = {
+        let _stream_guard = BROWSER_STREAM_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = crate::neural::live::read_workcell(workspace_root, task_id);
+        let prev_bytes = prev.as_ref().map_or(0, |p| p.stream_bytes);
+        let prev_preview = prev.as_ref().and_then(|p| p.live_preview.clone());
+        let prev_reasoning = prev.as_ref().and_then(|p| p.live_reasoning.clone());
+        let prev_model = prev.as_ref().and_then(|p| p.workcell_model.clone());
+        let prev_model_name = prev.as_ref().and_then(|p| p.workcell_model_name.clone());
+
+        let preview = payload
+            .get("preview")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().rev().take(1800).collect::<String>().chars().rev().collect::<String>())
+            .or_else(|| {
+                if !is_thought && !delta.is_empty() {
+                    let mut combined = prev_preview.unwrap_or_default();
+                    combined.push_str(delta);
+                    let len = combined.chars().count();
+                    if len > 1800 {
+                        combined = combined.chars().skip(len - 1800).collect();
+                    }
+                    Some(combined)
+                } else {
+                    prev_preview
+                }
+            });
+        let reasoning = payload
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().rev().take(1800).collect::<String>().chars().rev().collect::<String>())
+            .or_else(|| {
+                if is_thought && !delta.is_empty() {
+                    let mut combined = prev_reasoning.unwrap_or_default();
+                    combined.push_str(delta);
+                    let len = combined.chars().count();
+                    if len > 1800 {
+                        combined = combined.chars().skip(len - 1800).collect();
+                    }
+                    Some(combined)
+                } else {
+                    prev_reasoning
+                }
+            });
+
+        let stream_bytes = payload
+            .get("stream_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| prev_bytes.saturating_add(delta.len() as u64))
+            .max(prev_bytes)
+            .max(1);
+
+        let kind = if is_thought || phase.eq_ignore_ascii_case("thinking") {
+            Some(crate::neural::live::LivePreviewKind::Thinking)
+        } else if preview.is_some() {
+            Some(crate::neural::live::LivePreviewKind::Decision)
+        } else {
+            Some(crate::neural::live::LivePreviewKind::Thinking)
+        };
+
+        let eff_model = model_id.clone().or_else(|| prev_model.clone());
+        let eff_model_name = model_name.clone().or_else(|| prev_model_name.clone());
+        let model_changed = (eff_model != prev_model) || (eff_model_name != prev_model_name);
+        if model_changed {
+            if let Some(m_id) = eff_model.as_deref().or(eff_model_name.as_deref()) {
+                workcell::update_task_effective_model(
+                    &store.db,
+                    task_id,
+                    m_id,
+                    eff_model_name.as_deref(),
+                );
+            }
+        }
+
+        crate::neural::live::write_workcell_progress_with_model(
+            workspace_root,
+            task_id,
+            &surface,
+            stream_bytes,
+            preview.clone(),
+            reasoning.clone(),
+            kind,
+            eff_model.clone(),
+            eff_model_name.clone(),
+        );
+        (stream_bytes, preview, reasoning, eff_model, eff_model_name)
     };
-
-    let eff_model = model_id.clone().or(prev_model);
-    let eff_model_name = model_name.clone().or(prev_model_name);
-
-    crate::neural::live::write_workcell_progress_with_model(
-        workspace_root,
-        task_id,
-        &surface,
-        stream_bytes,
-        preview.clone(),
-        reasoning.clone(),
-        kind,
-        eff_model.clone(),
-        eff_model_name.clone(),
-    );
 
     let session_update = payload
         .get("session_update")
@@ -2444,6 +3538,57 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
     }))
 }
 
+fn handle_browser_fail(workspace_root: &Path, payload: &Value) -> Result<Value, String> {
+    let task_id = payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing task_id".to_owned())?;
+    let error_summary = payload
+        .get("error")
+        .or_else(|| payload.get("reason"))
+        .or_else(|| payload.get("summary"))
+        .or_else(|| payload.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Browser workcell execution failed");
+    let lease = resolve_companion_lease_token(workspace_root, task_id, payload)?;
+
+    let mut store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    workcell::verify_active_task_lease(&store.db, task_id, &lease).map_err(|e| e.to_string())?;
+    let receipt = store
+        .transaction(|tx| {
+            workcell::fail_task_via_mcp_with_auth(tx, task_id, &lease, false, error_summary)
+        })
+        .map_err(|e| e.to_string())?;
+
+    crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
+    let receipt_val = serde_json::to_value(&receipt).map_err(|e| e.to_string())?;
+    record_browser_acp_event(
+        workspace_root,
+        &receipt.task_id,
+        "task_failed",
+        Some(error_summary.to_owned()),
+        None,
+        None,
+        None,
+        Some("failed".to_owned()),
+        Some(receipt_val.clone()),
+    );
+    touch_browser_bridge_activity(workspace_root, None);
+    crate::neural::runner::notify_workspace_wakeup(workspace_root);
+    crate::neural::live::notify_studio_wakeup(workspace_root);
+
+    Ok(json!({
+        "ok": true,
+        "task_id": receipt.task_id,
+        "status": receipt.status,
+        "receipt": receipt_val,
+    }))
+}
+
 async fn handle_browser_acp_tool(
     workspace_root: &PathBuf,
     payload: &Value,
@@ -2473,6 +3618,37 @@ async fn handle_browser_acp_tool(
 
     let lease = resolve_companion_lease_token(workspace_root, task_id, payload)?;
 
+    if let Ok(store) = Store::open(workspace_root) {
+        if let Ok(Some((status, stored_hash))) = rusqlite::OptionalExtension::optional(
+            store.db.query_row(
+                "SELECT status, lease_token_hash FROM delegated_tasks WHERE task_id = ?1",
+                rusqlite::params![task_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            ),
+        ) {
+            if matches!(
+                status.as_str(),
+                "cancelled" | "failed" | "completed" | "uncertain"
+            ) {
+                if !ct_eq_str(&workcell::hash_lease_token(&lease), &stored_hash) {
+                    return Err("invalid lease token".to_owned());
+                }
+                touch_browser_bridge_activity(workspace_root, None);
+                return Ok(json!({
+                    "ok": false,
+                    "abort": true,
+                    "cancelled": status == "cancelled",
+                    "task_id": task_id,
+                    "task_status": status,
+                    "tool": tool,
+                    "error": format!("task '{task_id}' is already in terminal state '{status}'"),
+                }));
+            }
+        }
+    }
+
+    touch_browser_bridge_activity(workspace_root, None);
+
     record_browser_acp_event(
         workspace_root,
         task_id,
@@ -2486,7 +3662,7 @@ async fn handle_browser_acp_tool(
     );
 
     let tool_res = match tool {
-        "personas_claim_delegated_task" => {
+        "personas_claim_delegated_task" | "personas_claim_task" => {
             handle_claim_tool(workspace_root, &lease, false, &args)
         }
         "personas_consult_persona" => {
@@ -2864,6 +4040,21 @@ async fn write_http_empty(stream: &mut TcpStream, status: u16, extra_headers: &s
     let _ = stream.flush().await;
 }
 
+async fn write_http_head(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    content_length: usize,
+    extra_headers: &str,
+) {
+    let reason = http_reason(status);
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {content_length}\r\nConnection: close\r\n\r\n"
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
 async fn write_http_no_store(
     stream: &mut TcpStream,
     status: u16,
@@ -2900,7 +4091,7 @@ async fn write_http_unauthorized(
     })
     .to_string();
     let resp = format!(
-        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nWWW-Authenticate: Bearer resource_metadata=\"{resource_metadata_url}\"\r\nCache-Control: no-store\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nWWW-Authenticate: Bearer resource_metadata=\"{resource_metadata_url}\", scope=\"{DEFAULT_OAUTH_SCOPE}\"\r\nCache-Control: no-store\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes()).await;
@@ -3143,6 +4334,7 @@ fn handle_workspace_read_tool(
 fn http_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         202 => "Accepted",
         204 => "No Content",
         302 => "Found",
@@ -3506,6 +4698,22 @@ mod workspace_tools_tests {
             .unwrap_or("")
             .contains("<acp_call>"));
 
+        let after_claim = crate::neural::live::read_workcell(&state_dir, &task_id)
+            .expect("live progress after claim");
+        assert!(
+            after_claim.live_preview.is_none(),
+            "claim banner must live in live_reasoning, not live_preview"
+        );
+        assert!(after_claim
+            .live_reasoning
+            .as_deref()
+            .unwrap_or("")
+            .contains("claimed"));
+        assert_eq!(
+            after_claim.workcell_execution_transport.as_deref(),
+            Some("chrome_extension")
+        );
+
         let stream = handle_browser_stream(
             &state_dir,
             &json!({
@@ -3525,11 +4733,16 @@ mod workspace_tools_tests {
             live.workcell_model_name.as_deref(),
             Some("Gemini Ultra · 3.1 Pro")
         );
-        assert!(live
-            .live_preview
-            .as_deref()
-            .unwrap_or("")
-            .contains("Analyzing workspace architecture"));
+        assert_eq!(
+            live.workcell_execution_transport.as_deref(),
+            Some("chrome_extension")
+        );
+        let preview_text = live.live_preview.as_deref().unwrap_or("");
+        assert!(preview_text.contains("Analyzing workspace architecture"));
+        assert!(
+            !preview_text.contains("claimed"),
+            "claim banner must not be concatenated onto streamed text delta: {preview_text}"
+        );
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3583,5 +4796,479 @@ mod workspace_tools_tests {
         assert!(events.iter().any(|e| e.session_update == "agent_message_chunk"));
         assert!(events.iter().any(|e| e.session_update == "tool_call"));
         assert!(events.iter().any(|e| e.session_update == "task_completed"));
+    }
+
+    fn raw_http_request(port: u16, raw_req: &str) -> (u16, String, String) {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set timeout");
+        stream.write_all(raw_req.as_bytes()).expect("write req");
+        let _ = stream.flush();
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let (hdrs, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = hdrs
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, hdrs.to_owned(), body.to_owned())
+    }
+
+    #[test]
+    fn discover_live_workspace_gateway_reuses_cross_process_without_clobbering_config() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws_a = tmp.path().join("ws_a");
+        let ws_b = tmp.path().join("ws_b");
+        std::fs::create_dir_all(&ws_a).expect("ws_a");
+        std::fs::create_dir_all(&ws_b).expect("ws_b");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt
+            .block_on(spawn_mcp_gateway(
+                0,
+                McpGatewayConfig {
+                    workspace_root: ws_a.clone(),
+                    public_base_url: None,
+                    allowed_public_hosts: Vec::new(),
+                    bootstrap_bearer_token: Some("ap_boot_external_secret_123".to_owned()),
+                },
+            ))
+            .expect("spawn external gateway");
+        let port = handle.port();
+
+        let ep_a = endpoint_for_port(&canonical_workspace_key(&ws_a), port, "ap_boot_external_secret_123");
+        write_workspace_gateway_meta(&canonical_workspace_key(&ws_a), &ep_a)
+            .expect("write gateway meta");
+        crate::protocol::acp::write_workspace_agents_mcp_config(
+            &ws_a,
+            &ep_a.mcp_url,
+            "ap_boot_external_secret_123",
+        )
+        .expect("write mcp_config.json");
+
+        assert!(
+            probe_workspace_mcp_gateway(port, &ws_b).is_none(),
+            "probe must reject gateway owned by a different workspace"
+        );
+        let probed = probe_workspace_mcp_gateway(port, &ws_a).expect("probe should match ws_a");
+        assert_eq!(probed.port, port);
+        assert_eq!(probed.lease_token, "ap_boot_external_secret_123");
+
+        let discovered = discover_live_workspace_gateway(&ws_a)
+            .expect("discover_live_workspace_gateway should find cross-process gateway");
+        assert_eq!(discovered.port, port);
+        assert_eq!(discovered.lease_token, "ap_boot_external_secret_123");
+
+        let ensured = ensure_workspace_mcp_gateway(&ws_a).expect("ensure should reuse live gateway");
+        assert_eq!(ensured.port, port);
+        assert_eq!(ensured.lease_token, "ap_boot_external_secret_123");
+        let cfg_on_disk =
+            std::fs::read_to_string(ws_a.join(".agents").join("mcp_config.json")).expect("read cfg");
+        assert!(
+            cfg_on_disk.contains("ap_boot_external_secret_123"),
+            "ensure_workspace_mcp_gateway must not clobber existing mcp_config.json"
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn browser_bridge_status_persists_to_disk_with_60s_ttl() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws_live = tmp.path().join("ws_live");
+        let ws_disk = tmp.path().join("ws_disk");
+        let ws_stale = tmp.path().join("ws_stale");
+        std::fs::create_dir_all(&ws_live).expect("ws_live");
+        std::fs::create_dir_all(&ws_disk).expect("ws_disk");
+        std::fs::create_dir_all(&ws_stale).expect("ws_stale");
+
+        let gen_before = browser_bridge_generation();
+        let hb = update_browser_bridge_heartbeat(
+            &ws_live,
+            &json!({
+                "bridge_id": "ext-disk-1",
+                "browser": "Chrome 160",
+                "extension_version": "0.2.0",
+                "active_gemini_tabs": 1,
+                "detected_model": "Gemini 3.1 Pro"
+            }),
+        );
+        assert!(hb.connected);
+        assert!(browser_bridge_generation() > gen_before);
+        assert!(ws_live
+            .join(".agents")
+            .join("browser_bridge_status.json")
+            .is_file());
+
+        let now_s = crate::neural::now();
+        let disk_only = BrowserBridgeStatus {
+            connected: true,
+            bridge_id: Some("ext-other-proc".to_owned()),
+            browser: Some("Chrome 160".to_owned()),
+            extension_version: Some("0.2.0".to_owned()),
+            active_gemini_tabs: 2,
+            detected_model: Some("Gemini Ultra · Thinking".to_owned()),
+            last_heartbeat_unix: now_s - 35,
+            active_sessions: Vec::new(),
+        };
+        persist_browser_bridge_status(&canonical_workspace_key(&ws_disk), &disk_only);
+        let merged = browser_bridge_status(&ws_disk);
+        assert!(
+            merged.connected,
+            "35s-old disk heartbeat must still be connected under 60s MV3 TTL"
+        );
+        assert_eq!(merged.bridge_id.as_deref(), Some("ext-other-proc"));
+        assert!(check_browser_bridge_connected(&ws_disk, None));
+
+        let stale = BrowserBridgeStatus {
+            last_heartbeat_unix: now_s - 120,
+            ..disk_only
+        };
+        persist_browser_bridge_status(&canonical_workspace_key(&ws_stale), &stale);
+        assert!(!browser_bridge_status(&ws_stale).connected);
+        assert!(!check_browser_bridge_connected(&ws_stale, None));
+    }
+
+    #[test]
+    fn browser_stream_verifies_lease_and_returns_terminal_abort() {
+        let (_tmp, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+
+        let bad = handle_browser_stream(
+            &state_dir,
+            &json!({
+                "task_id": task_id,
+                "lease_token": "ap_lease_definitely_wrong",
+                "delta": "unauthorized chunk",
+                "is_thought": false
+            }),
+        );
+        assert!(bad.is_err(), "stream with invalid lease token must fail");
+
+        let ok = handle_browser_stream(
+            &state_dir,
+            &json!({
+                "task_id": task_id,
+                "lease_token": lease_token,
+                "delta": "authorized chunk",
+                "is_thought": false,
+                "model_id": "gemini-3.1-pro",
+                "model_name": "Gemini 3.1 Pro"
+            }),
+        )
+        .expect("stream with valid lease succeeds");
+        assert_eq!(ok["ok"], true);
+
+        let st = Store::open(&state_dir).expect("open store");
+        st.db
+            .execute(
+                "UPDATE delegated_tasks SET status = 'cancelled' WHERE task_id = ?1",
+                rusqlite::params![&task_id],
+            )
+            .expect("mark cancelled");
+
+        let bad_term = handle_browser_stream(
+            &state_dir,
+            &json!({
+                "task_id": task_id,
+                "lease_token": "ap_lease_wrong_on_cancelled",
+                "delta": "late chunk"
+            }),
+        );
+        assert!(
+            bad_term.is_err(),
+            "terminal stream with wrong lease must still be rejected"
+        );
+
+        let term = handle_browser_stream(
+            &state_dir,
+            &json!({
+                "task_id": task_id,
+                "lease_token": lease_token,
+                "delta": "late chunk"
+            }),
+        )
+        .expect("terminal stream with valid lease returns structured abort");
+        assert_eq!(term["ok"], true);
+        assert_eq!(term["ignored"], true);
+        assert_eq!(term["abort"], true);
+        assert_eq!(term["cancelled"], true);
+        assert_eq!(term["task_status"], "cancelled");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let (_tx, mut rx) = watch::channel(0u64);
+        let tool_abort = rt
+            .block_on(handle_browser_acp_tool(
+                &state_dir,
+                &json!({
+                    "task_id": task_id,
+                    "lease_token": lease_token,
+                    "tool": "personas_workspace_list",
+                    "arguments": {}
+                }),
+                &mut rx,
+            ))
+            .expect("acp-tool on cancelled task returns structured abort");
+        assert_eq!(tool_abort["ok"], false);
+        assert_eq!(tool_abort["abort"], true);
+        assert_eq!(tool_abort["task_status"], "cancelled");
+    }
+
+    #[test]
+    fn http_fail_cors_pna_oauth_basic_non_loopback_auth_and_heartbeat_work() {
+        let (_tmp, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+        crate::neural::live::write_workcell_progress(
+            &state_dir,
+            &task_id,
+            "gemini_web_tasks",
+            10,
+            None,
+            Some("Thinking...".to_owned()),
+            Some(crate::neural::live::LivePreviewKind::Thinking),
+        );
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt
+            .block_on(spawn_mcp_gateway(
+                0,
+                McpGatewayConfig {
+                    workspace_root: state_dir.clone(),
+                    public_base_url: Some("https://demo.trycloudflare.com".to_owned()),
+                    allowed_public_hosts: vec!["demo.trycloudflare.com".to_owned()],
+                    bootstrap_bearer_token: Some("ap_boot_test_secret".to_owned()),
+                },
+            ))
+            .expect("spawn gateway");
+        let port = handle.port();
+
+        // 1. OPTIONS /workcell/* rejects https://gemini.google.com and mismatched loopback port with 403 and no CORS/PNA
+        let (st, hdrs, _) = raw_http_request(
+            port,
+            &format!(
+                "OPTIONS /workcell/api/bridge/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://gemini.google.com\r\nAccess-Control-Request-Private-Network: true\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 403);
+        assert!(!hdrs.contains("Access-Control-Allow-Origin"));
+        assert!(!hdrs.contains("Access-Control-Allow-Private-Network"));
+
+        let (st, hdrs, _) = raw_http_request(
+            port,
+            &format!(
+                "OPTIONS /workcell/api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:19999\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 403);
+        assert!(!hdrs.contains("Access-Control-Allow-Origin"));
+
+        // 2. Valid Chrome extension preflight gets 204 + PNA + full Vary
+        let ext_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let (st, hdrs, _) = raw_http_request(
+            port,
+            &format!(
+                "OPTIONS /workcell/api/bridge/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {ext_origin}\r\nAccess-Control-Request-Headers: content-type, x-ai-personas-bridge\r\nAccess-Control-Request-Private-Network: true\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 204);
+        assert!(hdrs.contains("Access-Control-Allow-Private-Network: true"));
+        assert!(hdrs.contains("Access-Control-Request-Private-Network"));
+        assert!(hdrs.contains("X-Session"));
+
+        // 3. Unknown /workcell/api/* returns 404 JSON
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("GET /workcell/api/unknown-route HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 404);
+        let v: Value = serde_json::from_str(&body).expect("404 json");
+        assert_eq!(v["ok"], false);
+
+        // 4. HEAD /healthz & GET /healthz identity
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("HEAD /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 200);
+        assert!(body.is_empty());
+
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 200);
+        let hz: Value = serde_json::from_str(&body).expect("healthz json");
+        assert_eq!(hz["ok"], true);
+        assert_eq!(hz["port"], port);
+        assert!(hz["workspace_root"].as_str().is_some());
+
+        let (st, _, body) = raw_http_request(
+            port,
+            "GET /healthz HTTP/1.1\r\nHost: demo.trycloudflare.com\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body, r#"{"ok":true}"#);
+
+        // 5. POST /workcell/api/fail rejects bad lease, succeeds with valid lease, cleans .stream-wc-*
+        let bad_fail_body = json!({
+            "task_id": task_id,
+            "lease_token": "ap_lease_wrong",
+            "error": "nope"
+        })
+        .to_string();
+        let (st, _, _) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/fail HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_fail_body}",
+                bad_fail_body.len()
+            ),
+        );
+        assert_eq!(st, 400);
+
+        let fail_body = json!({
+            "task_id": task_id,
+            "lease_token": lease_token,
+            "error": "Gemini tab crashed mid-turn"
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/fail HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{fail_body}",
+                fail_body.len()
+            ),
+        );
+        assert_eq!(st, 200, "POST /workcell/api/fail body: {body}");
+        let fail_val: Value = serde_json::from_str(&body).expect("fail json");
+        assert_eq!(fail_val["ok"], true);
+        assert_eq!(fail_val["status"], "failed");
+        assert!(crate::neural::live::read_workcell(&state_dir, &task_id).is_none());
+        let events = list_browser_acp_events(&state_dir, Some(&task_id), 0);
+        assert!(events.iter().any(|e| e.session_update == "task_failed"));
+
+        // 6. POST /workcell/api/bridge/heartbeat reports terminal active_sessions in cancelled_tasks
+        let hb_body = json!({
+            "bridge_id": "ext-hb",
+            "active_sessions": [{ "task_id": task_id, "mode": "task", "phase": "streaming" }]
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{hb_body}",
+                hb_body.len()
+            ),
+        );
+        assert_eq!(st, 200);
+        let hb_val: Value = serde_json::from_str(&body).expect("hb json");
+        assert!(hb_val["workspace_root"].as_str().is_some());
+        assert!(hb_val["pid"].as_u64().is_some());
+        let cancelled = hb_val["cancelled_tasks"].as_array().expect("cancelled_tasks array");
+        assert!(cancelled
+            .iter()
+            .any(|c| c["task_id"] == task_id && c["status"] == "failed"));
+
+        // 7. OAuth 2.1 DCR (201 Created) + PKCE + Authorization: Basic + non-loopback Bearer enforcement
+        let dcr_body = json!({
+            "redirect_uris": ["https://client.example/cb"],
+            "token_endpoint_auth_method": "client_secret_basic",
+            "scope": "workcell:consult workcell:status"
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /oauth/register HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{dcr_body}",
+                dcr_body.len()
+            ),
+        );
+        assert_eq!(st, 201);
+        let dcr: Value = serde_json::from_str(&body).expect("dcr json");
+        let cid = dcr["client_id"].as_str().expect("client_id");
+        let csec = dcr["client_secret"].as_str().expect("client_secret");
+
+        let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(verifier.as_bytes()));
+        let (st, hdrs, _) = raw_http_request(
+            port,
+            &format!(
+                "GET /oauth/authorize?response_type=code&client_id={cid}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&code_challenge={challenge}&code_challenge_method=S256 HTTP/1.1\r\nHost: demo.trycloudflare.com\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 302);
+        let loc = hdrs
+            .lines()
+            .find_map(|l| l.strip_prefix("Location: "))
+            .expect("Location header");
+        let parsed_loc = Url::parse(loc.trim()).expect("parse redirect");
+        let code = parsed_loc
+            .query_pairs()
+            .find_map(|(k, v)| (k == "code").then(|| v.into_owned()))
+            .expect("auth code");
+
+        let basic_cred =
+            base64::engine::general_purpose::STANDARD.encode(format!("{cid}:{csec}"));
+        let token_form = format!(
+            "grant_type=authorization_code&code={code}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&code_verifier={verifier}"
+        );
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /oauth/token HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nAuthorization: Basic {basic_cred}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{token_form}",
+                token_form.len()
+            ),
+        );
+        assert_eq!(st, 200, "token response: {body}");
+        let tok: Value = serde_json::from_str(&body).expect("token json");
+        let access_token = tok["access_token"].as_str().expect("access_token");
+
+        // Non-loopback initialize without Bearer returns 401 + WWW-Authenticate with scope
+        let init_rpc = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}).to_string();
+        let (st, hdrs, _) = raw_http_request(
+            port,
+            &format!(
+                "POST /mcp/ HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{init_rpc}",
+                init_rpc.len()
+            ),
+        );
+        assert_eq!(st, 401);
+        assert!(hdrs.contains("scope=\"workcell:consult workcell:status\""));
+
+        // Non-loopback GET /mcp without Bearer also returns 401
+        let (st, hdrs, _) = raw_http_request(
+            port,
+            "GET /mcp HTTP/1.1\r\nHost: demo.trycloudflare.com\r\n\r\n",
+        );
+        assert_eq!(st, 401);
+        assert!(hdrs.contains("resource_metadata="));
+
+        // Non-loopback initialize WITH OAuth Bearer succeeds
+        let (st, _, _) = raw_http_request(
+            port,
+            &format!(
+                "POST /mcp/ HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nAuthorization: Bearer {access_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{init_rpc}",
+                init_rpc.len()
+            ),
+        );
+        assert_eq!(st, 200);
+
+        handle.shutdown();
     }
 }

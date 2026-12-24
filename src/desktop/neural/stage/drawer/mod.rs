@@ -1974,6 +1974,18 @@ pub(super) fn workcell_hover_tooltip(wc: &WorkcellSummary, owner_label: Option<&
     if let Some(tid) = non_empty(&wc.task_id) {
         lines.push(format!("Task: {tid}"));
     }
+    if wc.did_failover() {
+        lines.push(format!(
+            "Requested: {} -> Actual: {}",
+            wc.surface,
+            wc.effective_execution_surface()
+        ));
+        if let Some(reason) = wc.failover_reason.as_deref().and_then(non_empty) {
+            lines.push(format!("Failover: {reason}"));
+        }
+    } else if let Some(transport) = wc.execution_transport.as_deref().and_then(non_empty) {
+        lines.push(format!("Transport: {transport}"));
+    }
     if let Some(title) = wc.brief_title.as_deref().and_then(non_empty) {
         lines.push(format!("Brief: {}", document::excerpt(title, 140)));
     }
@@ -2050,7 +2062,13 @@ pub(super) fn paint_workcell_badge_chip(
     p: theme::Palette,
 ) -> egui::Response {
     let dark = palette_is_dark(p);
-    let tone = if wc.is_active { TEAL } else { p.muted };
+    let tone = if wc.did_failover() {
+        p.amber
+    } else if wc.is_active {
+        TEAL
+    } else {
+        p.muted
+    };
     let fill = dual_wash(p, dark, tone);
     let border = dual_border(p, dark, tone);
     let ink = p.ink_on(tone, fill);

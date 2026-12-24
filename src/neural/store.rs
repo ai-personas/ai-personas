@@ -104,6 +104,63 @@ fn ensure_delegated_tasks_model_columns(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub fn ensure_delegated_tasks_execution_columns(db: &Connection) -> Result<()> {
+    let mut has_surface = false;
+    let mut has_transport = false;
+    let mut has_reason = false;
+    let mut stmt = db.prepare("PRAGMA table_info(delegated_tasks)")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for col in rows.flatten() {
+        if col == "execution_surface" {
+            has_surface = true;
+        } else if col == "execution_transport" {
+            has_transport = true;
+        } else if col == "failover_reason" {
+            has_reason = true;
+        }
+    }
+    drop(stmt);
+    if !has_surface {
+        let _ = db.execute(
+            "ALTER TABLE delegated_tasks ADD COLUMN execution_surface TEXT",
+            [],
+        );
+    }
+    if !has_transport {
+        let _ = db.execute(
+            "ALTER TABLE delegated_tasks ADD COLUMN execution_transport TEXT",
+            [],
+        );
+    }
+    if !has_reason {
+        let _ = db.execute(
+            "ALTER TABLE delegated_tasks ADD COLUMN failover_reason TEXT",
+            [],
+        );
+    }
+    Ok(())
+}
+
+pub fn delegated_tasks_has_execution_columns(db: &Connection) -> bool {
+    let mut has_surface = false;
+    let mut has_transport = false;
+    let mut has_reason = false;
+    if let Ok(mut stmt) = db.prepare("PRAGMA table_info(delegated_tasks)") {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+            for col in rows.flatten() {
+                if col == "execution_surface" {
+                    has_surface = true;
+                } else if col == "execution_transport" {
+                    has_transport = true;
+                } else if col == "failover_reason" {
+                    has_reason = true;
+                }
+            }
+        }
+    }
+    has_surface && has_transport && has_reason
+}
+
 impl Store {
     pub fn create(root: &Path, initialize: impl FnOnce(&Transaction<'_>)->Result<()>) -> Result<Self> {
         let mut folders=std::fs::DirBuilder::new();
@@ -176,13 +233,14 @@ impl Store {
             CREATE TABLE enrolled_pools(pool_id TEXT PRIMARY KEY,vendor TEXT NOT NULL,surface TEXT NOT NULL,role TEXT NOT NULL,label TEXT NOT NULL,account_hint TEXT NOT NULL,endpoint TEXT,default_model TEXT,plan_slug TEXT,monthly_list_usd REAL,included_units REAL,enabled INTEGER NOT NULL DEFAULT 1,updated_unix INTEGER NOT NULL);
             CREATE TABLE quota_windows(pool_id TEXT NOT NULL REFERENCES enrolled_pools(pool_id) ON DELETE CASCADE,window_name TEXT NOT NULL,headroom REAL NOT NULL,remaining_units REAL,total_units REAL,reset_at_unix INTEGER,server_clock_skew_secs INTEGER NOT NULL DEFAULT 0,health_json TEXT NOT NULL,queue_depth INTEGER NOT NULL DEFAULT 0,ewma_latency_ms REAL NOT NULL DEFAULT 1500.0,marginal_usd REAL NOT NULL DEFAULT 0.0,updated_unix INTEGER NOT NULL,PRIMARY KEY(pool_id,window_name));
             CREATE TABLE probed_capabilities(wire_profile_id TEXT NOT NULL,endpoint_sha256 TEXT NOT NULL,model_id TEXT NOT NULL,structured_output_mode TEXT NOT NULL,context_window INTEGER,max_output_tokens INTEGER,supports_thinking INTEGER NOT NULL DEFAULT 0,supports_vision INTEGER NOT NULL DEFAULT 0,is_llama_cpp INTEGER NOT NULL DEFAULT 0,probed_unix INTEGER NOT NULL,PRIMARY KEY(wire_profile_id,endpoint_sha256,model_id));
-            CREATE TABLE delegated_tasks(task_id TEXT PRIMARY KEY,work TEXT NOT NULL,actor TEXT NOT NULL,invocation TEXT NOT NULL REFERENCES invocations(id),outbox_id TEXT UNIQUE REFERENCES outbox(id),surface TEXT NOT NULL,status TEXT NOT NULL,brief_digest TEXT NOT NULL REFERENCES objects(digest),result_digest TEXT REFERENCES objects(digest),lease_token_hash TEXT NOT NULL,lease_expires_at INTEGER NOT NULL,pid INTEGER,proc_start_ticks INTEGER,revision INTEGER NOT NULL DEFAULT 1,created INTEGER NOT NULL,updated INTEGER NOT NULL,effective_model TEXT,effective_model_name TEXT);
+            CREATE TABLE delegated_tasks(task_id TEXT PRIMARY KEY,work TEXT NOT NULL,actor TEXT NOT NULL,invocation TEXT NOT NULL REFERENCES invocations(id),outbox_id TEXT UNIQUE REFERENCES outbox(id),surface TEXT NOT NULL,status TEXT NOT NULL,brief_digest TEXT NOT NULL REFERENCES objects(digest),result_digest TEXT REFERENCES objects(digest),lease_token_hash TEXT NOT NULL,lease_expires_at INTEGER NOT NULL,pid INTEGER,proc_start_ticks INTEGER,revision INTEGER NOT NULL DEFAULT 1,created INTEGER NOT NULL,updated INTEGER NOT NULL,effective_model TEXT,effective_model_name TEXT,execution_surface TEXT,execution_transport TEXT,failover_reason TEXT);
             CREATE INDEX idx_delegated_tasks_work_status ON delegated_tasks(work,status,updated DESC);
             CREATE INDEX idx_delegated_tasks_actor_status ON delegated_tasks(actor,status);
             CREATE TABLE delegated_consultations(consultation_id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES delegated_tasks(task_id) ON DELETE CASCADE,work TEXT NOT NULL,target_actor TEXT NOT NULL,question_digest TEXT NOT NULL REFERENCES objects(digest),question_event_seq INTEGER REFERENCES events(seq),answer_digest TEXT REFERENCES objects(digest),answer_invocation TEXT REFERENCES invocations(id),status TEXT NOT NULL,created INTEGER NOT NULL,answered_at INTEGER,expires_at INTEGER NOT NULL);
             CREATE INDEX idx_delegated_consultations_task_status ON delegated_consultations(task_id,status,created DESC);
             CREATE INDEX idx_delegated_consultations_target_status ON delegated_consultations(target_actor,status);
             COMMIT;")?;
+        let _ = ensure_delegated_tasks_execution_columns(&db);
         let transaction=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         initialize(&transaction)?;
         transaction.commit()?;
@@ -238,6 +296,7 @@ impl Store {
                 )));
             }
             let _ = ensure_delegated_tasks_model_columns(&db);
+            let _ = ensure_delegated_tasks_execution_columns(&db);
             let _ = db.execute_batch("PRAGMA optimize;");
             if let Some(final_key) = verified_schema_key(&db_path) {
                 let cache = VERIFIED_STORE_SCHEMAS
@@ -267,6 +326,14 @@ impl Store {
             }
         }
         has_model && has_name
+    }
+
+    pub fn ensure_delegated_tasks_execution_columns(db: &Connection) -> Result<()> {
+        ensure_delegated_tasks_execution_columns(db)
+    }
+
+    pub fn delegated_tasks_has_execution_columns(db: &Connection) -> bool {
+        delegated_tasks_has_execution_columns(db)
     }
 
     pub fn transaction<T>(&mut self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {

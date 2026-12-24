@@ -41,7 +41,7 @@ pub struct WorkcellDispatchInput {
     /// When `true`, strictly rejects `PrivacyTier::ConsumerPlan` and unrecognized/browser surfaces.
     #[serde(default)]
     pub confidential_workspace: bool,
-    /// Optional interaction mode: `"task"` (default), `"planning"`, or `"chat"`.
+    /// Optional interaction mode: `"task"` (default), `"planning"`, `"chat"`, `"notebook"`, or `"agent"`.
     #[serde(default)]
     pub mode: Option<String>,
     /// Optional model selection across enrolled subscription models (e.g. `"gemini-2.5-pro"`, `"claude-sonnet-4-5"`, `"gpt-5.4"`).
@@ -295,7 +295,10 @@ pub fn open_consultation_with_auth(
     if ts > expires_at {
         return Err(failure("workcell lease token has expired"));
     }
-    if matches!(status.as_str(), "completed" | "cancelled" | "uncertain") {
+    if matches!(
+        status.as_str(),
+        "completed" | "failed" | "cancelled" | "uncertain"
+    ) {
         return Err(failure(format!(
             "cannot consult on task '{task_id}' in terminal state '{status}'"
         )));
@@ -683,6 +686,29 @@ fn verify_task_lease_row(
     })
 }
 
+/// Verify that `lease_token` matches `task_id`, has not expired, and the task is non-terminal.
+pub fn verify_active_task_lease(
+    db: &Connection,
+    task_id: &str,
+    lease_token: &str,
+) -> Result<()> {
+    let tid = task_id.trim();
+    if tid.is_empty() {
+        return Err(failure("missing delegated task_id"));
+    }
+    let row = verify_task_lease_row(db, Some(tid), lease_token, false, now())?;
+    if matches!(
+        row.status.as_str(),
+        "completed" | "failed" | "cancelled" | "uncertain"
+    ) {
+        return Err(failure(format!(
+            "delegated task '{}' is in terminal state '{}'",
+            row.task_id, row.status
+        )));
+    }
+    Ok(())
+}
+
 pub fn claim_task(
     tx: &Transaction<'_>,
     task_id: Option<&str>,
@@ -699,7 +725,10 @@ pub fn claim_task_with_auth(
 ) -> Result<ClaimedTaskView> {
     let ts = now();
     let row = verify_task_lease_row(tx, task_id, lease_token, gateway_verified, ts)?;
-    if matches!(row.status.as_str(), "completed" | "cancelled" | "uncertain") {
+    if matches!(
+        row.status.as_str(),
+        "completed" | "failed" | "cancelled" | "uncertain"
+    ) {
         return Err(failure(format!(
             "cannot claim task '{}' in terminal state '{}'",
             row.task_id, row.status
@@ -897,6 +926,35 @@ pub fn update_task_effective_model(
     );
 }
 
+/// Persist honest runtime execution provenance (`execution_surface`, `execution_transport`,
+/// and optional `failover_reason`) when the `delegated_tasks` execution columns exist.
+pub fn update_task_execution_provenance(
+    db: &Connection,
+    task_id: &str,
+    execution_surface: Option<&str>,
+    execution_transport: Option<&str>,
+    failover_reason: Option<&str>,
+) {
+    if !store::Store::delegated_tasks_has_execution_columns(db) {
+        return;
+    }
+    let clean_surface = execution_surface.map(str::trim).filter(|s| !s.is_empty());
+    let clean_transport = execution_transport.map(str::trim).filter(|s| !s.is_empty());
+    let clean_reason = failover_reason.map(str::trim).filter(|s| !s.is_empty());
+    if clean_surface.is_none() && clean_transport.is_none() && clean_reason.is_none() {
+        return;
+    }
+    let _ = db.execute(
+        "UPDATE delegated_tasks
+         SET execution_surface = COALESCE(?2, execution_surface),
+             execution_transport = COALESCE(?3, execution_transport),
+             failover_reason = COALESCE(?4, failover_reason),
+             updated = ?5
+         WHERE task_id = ?1",
+        params![task_id, clean_surface, clean_transport, clean_reason, now()],
+    );
+}
+
 pub fn report_task_progress(
     tx: &Transaction<'_>,
     task_id: &str,
@@ -919,7 +977,10 @@ pub fn report_task_progress_with_auth(
     }
     let ts = now();
     let row = verify_task_lease_row(tx, Some(task_id), lease_token, gateway_verified, ts)?;
-    if matches!(row.status.as_str(), "completed" | "cancelled" | "uncertain") {
+    if matches!(
+        row.status.as_str(),
+        "completed" | "failed" | "cancelled" | "uncertain"
+    ) {
         return Err(failure(format!(
             "cannot report progress on task '{}' in terminal state '{}'",
             row.task_id, row.status
@@ -1113,6 +1174,25 @@ pub fn complete_task_via_mcp_with_auth(
     )
 }
 
+pub fn fail_task_via_mcp_with_auth(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    lease_token: &str,
+    gateway_verified: bool,
+    error_summary: &str,
+) -> Result<TaskCompletionReceipt> {
+    complete_task_inner(
+        tx,
+        task_id,
+        lease_token,
+        gateway_verified,
+        false,
+        "failed",
+        error_summary,
+        &[],
+    )
+}
+
 fn complete_task_internal(
     tx: &Transaction<'_>,
     task_id: &str,
@@ -1225,6 +1305,23 @@ fn complete_task_inner(
         } else {
             (None, None)
         };
+    let (exec_surface, exec_transport, failover_reason): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = if store::Store::delegated_tasks_has_execution_columns(tx) {
+        tx.query_row(
+            "SELECT execution_surface, execution_transport, failover_reason FROM delegated_tasks WHERE task_id=?1",
+            params![row.task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or((None, None, None))
+    } else {
+        (None, None, None)
+    };
     // Reserve event_seq via temporary placeholder insert or ingest artifacts with next seq cleanly:
     // insert event after putting enriched payload, then record object_provenance for result_digest + artifacts.
     let provisional_seq: i64 = tx
@@ -1235,6 +1332,9 @@ fn complete_task_inner(
     let result_payload = json!({
         "task_id": row.task_id,
         "surface": row.surface,
+        "execution_surface": exec_surface,
+        "execution_transport": exec_transport,
+        "failover_reason": failover_reason,
         "status": terminal_status,
         "effective_model": eff_model,
         "effective_model_name": eff_model_name,
@@ -1294,7 +1394,7 @@ pub fn cancel_task_conn(
     }
     let owner: Option<String> = db
         .query_row(
-            "SELECT actor FROM delegated_tasks WHERE task_id=?1 AND work=?2 AND status NOT IN ('completed','cancelled')",
+            "SELECT actor FROM delegated_tasks WHERE task_id=?1 AND work=?2 AND status NOT IN ('completed','failed','cancelled','uncertain')",
             params![input.task_id, work],
             |r| r.get(0),
         )
@@ -1314,7 +1414,7 @@ pub fn cancel_task_conn(
     let updated = db.execute(
         "UPDATE delegated_tasks
          SET status='cancelled', revision=revision+1, updated=?2
-         WHERE task_id=?1 AND work=?3 AND status NOT IN ('completed','cancelled')",
+         WHERE task_id=?1 AND work=?3 AND status NOT IN ('completed','failed','cancelled','uncertain')",
         params![input.task_id, ts, work],
     )?;
     if updated == 0 {
@@ -1342,6 +1442,19 @@ pub fn cancel_task_conn(
     )?;
     if let Some(root) = workspace_root_from_conn(db) {
         super::live::remove_workcell(&root, &input.task_id);
+        super::mcp_gateway::record_browser_acp_event(
+            &root,
+            &input.task_id,
+            "task_cancelled",
+            Some(input.reason.clone()),
+            None,
+            None,
+            Some("workcell.cancel".to_owned()),
+            Some("cancelled".to_owned()),
+            None,
+        );
+        super::mcp_gateway::notify_workspace_consultation(&root);
+        super::runner::notify_workspace_wakeup(&root);
     }
     Ok(json!({
         "task_id": input.task_id,
@@ -1364,9 +1477,12 @@ pub fn workspace_root_from_conn(db: &Connection) -> Option<std::path::PathBuf> {
 }
 
 fn is_loopback_mcp_url_alive(mcp_url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(mcp_url) else {
+    let Ok(parsed) = reqwest::Url::parse(mcp_url.trim()) else {
         return false;
     };
+    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
@@ -1374,17 +1490,151 @@ fn is_loopback_mcp_url_alive(mcp_url: &str) -> bool {
         return false;
     };
     let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+    let timeout = std::time::Duration::from_millis(120);
+    if clean_host.eq_ignore_ascii_case("localhost") {
+        return std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            timeout,
+        )
+        .is_ok()
+            || std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
+                timeout,
+            )
+            .is_ok();
+    }
     let Ok(ip) = clean_host.parse::<std::net::IpAddr>() else {
         return false;
     };
     if !ip.is_loopback() {
         return true;
     }
-    std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::new(ip, port),
-        std::time::Duration::from_millis(120),
-    )
-    .is_ok()
+    std::net::TcpStream::connect_timeout(&std::net::SocketAddr::new(ip, port), timeout).is_ok()
+}
+
+fn is_http_cdp_json_version_alive(cdp_http_url: &str) -> bool {
+    use std::io::{Read, Write};
+    let Ok(parsed) = reqwest::Url::parse(cdp_http_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let Some(port) = parsed.port_or_known_default() else {
+        return false;
+    };
+    let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+    let addrs: Vec<std::net::SocketAddr> = if clean_host.eq_ignore_ascii_case("localhost") {
+        vec![
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
+        ]
+    } else if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        vec![std::net::SocketAddr::new(ip, port)]
+    } else {
+        return false;
+    };
+    let timeout = std::time::Duration::from_millis(200);
+    for addr in addrs {
+        let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+        let host_hdr = if addr.is_ipv6() {
+            format!("[::1]:{port}")
+        } else {
+            format!("127.0.0.1:{port}")
+        };
+        let req = format!(
+            "GET /json/version HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"
+        );
+        if stream.write_all(req.as_bytes()).is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 512];
+        if let Ok(n) = stream.read(&mut buf) {
+            if n > 0 {
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let status_line = head.lines().next().unwrap_or("");
+                if status_line.starts_with("HTTP/1.1 200")
+                    || status_line.starts_with("HTTP/1.0 200")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn discover_chrome_devtools_active_port() -> Option<String> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(raw) = std::env::var("AI_PERSONAS_CHROME_USER_DATA_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            candidates.push(std::path::PathBuf::from(trimmed).join("DevToolsActivePort"));
+        }
+    }
+    if let Some(home) = crate::platform::home_dir() {
+        candidates.push(
+            home.join(".config")
+                .join("google-chrome")
+                .join("DevToolsActivePort"),
+        );
+        candidates.push(
+            home.join(".config")
+                .join("chromium")
+                .join("DevToolsActivePort"),
+        );
+        candidates.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("Google")
+                .join("Chrome")
+                .join("DevToolsActivePort"),
+        );
+    }
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        candidates.push(
+            std::path::PathBuf::from(local_app_data)
+                .join("Google")
+                .join("Chrome")
+                .join("User Data")
+                .join("DevToolsActivePort"),
+        );
+    }
+    for path in candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+        let Some(port_str) = lines.next() else {
+            continue;
+        };
+        let Some(ws_path) = lines.next() else {
+            continue;
+        };
+        let Ok(port) = port_str.parse::<u16>() else {
+            continue;
+        };
+        if port == 0 || !ws_path.starts_with('/') {
+            continue;
+        }
+        if std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_millis(120),
+        )
+        .is_ok()
+        {
+            return Some(format!("ws://127.0.0.1:{port}{ws_path}"));
+        }
+    }
+    None
 }
 
 fn resolve_active_mcp_url(workspace_root: &std::path::Path) -> Option<String> {
@@ -1394,25 +1644,8 @@ fn resolve_active_mcp_url(workspace_root: &std::path::Path) -> Option<String> {
             return Some(trimmed.to_owned());
         }
     }
-    if let Some(in_proc) = crate::neural::mcp_gateway::active_workspace_mcp_url(workspace_root) {
-        return Some(in_proc);
-    }
-    let cfg_path = workspace_root.join(".agents").join("mcp_config.json");
-    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(url) = val
-                .get("mcpServers")
-                .and_then(|m| m.get("ai-personas"))
-                .and_then(|s| s.get("url").or_else(|| s.get("serverUrl")))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if is_loopback_mcp_url_alive(url) {
-                    return Some(url.to_owned());
-                }
-            }
-        }
+    if let Some(ep) = crate::neural::mcp_gateway::discover_live_workspace_gateway(workspace_root) {
+        return Some(ep.mcp_url);
     }
     crate::neural::mcp_gateway::ensure_workspace_mcp_gateway(workspace_root)
         .ok()
@@ -1459,20 +1692,39 @@ fn write_private_manifest(
     Ok(manifest_path)
 }
 
-/// Detect whether a Chrome DevTools Protocol (CDP) debugging endpoint is live locally
-/// (`AI_PERSONAS_CHROME_CDP_URL` or loopback `127.0.0.1:9222`).
+/// Detect whether a Chrome DevTools Protocol (CDP) debugging endpoint is live locally:
+/// 1. `AI_PERSONAS_CHROME_CDP_URL` (HTTP `/json/version` 200 or WS TCP),
+/// 2. `http://127.0.0.1:9222` (HTTP `/json/version` 200),
+/// 3. Chrome 144+ `DevToolsActivePort` auto-discovery (`ws://127.0.0.1:<port><ws_path>`).
 pub fn detect_live_chrome_cdp_url() -> Option<String> {
     if let Ok(raw) = std::env::var("AI_PERSONAS_CHROME_CDP_URL") {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() && is_loopback_mcp_url_alive(trimmed) {
-            return Some(trimmed.to_owned());
+        if !trimmed.is_empty() {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("http://") {
+                if is_http_cdp_json_version_alive(trimmed) {
+                    return Some(trimmed.to_owned());
+                }
+            } else if (lower.starts_with("ws://")
+                || lower.starts_with("wss://")
+                || lower.starts_with("https://"))
+                && is_loopback_mcp_url_alive(trimmed)
+            {
+                return Some(trimmed.to_owned());
+            }
         }
     }
     let default_cdp = "http://127.0.0.1:9222";
-    if is_loopback_mcp_url_alive(default_cdp) {
+    if is_http_cdp_json_version_alive(default_cdp) {
         return Some(default_cdp.to_owned());
     }
-    None
+    discover_chrome_devtools_active_port()
+}
+
+pub fn resolve_browser_acp_bridge_script_public(
+    workspace_root: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    resolve_browser_acp_bridge_script(workspace_root)
 }
 
 fn resolve_browser_acp_bridge_script(workspace_root: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -1707,11 +1959,354 @@ pub fn flush_staged_consultation_notifications(invocation: &str) {
     }
 }
 
+fn pick_honest_cli_acp_fallback() -> Option<crate::protocol::acp::AcpAgentDescriptor> {
+    let reg_opt = crate::fabric::FabricRegistry::open_default().ok();
+    let installed = crate::protocol::acp::scan_installed_acp_agents();
+    ["antigravity", "gemini_cli", "opencode"]
+        .into_iter()
+        .find_map(|id| {
+            let disabled = reg_opt
+                .as_ref()
+                .is_some_and(|r| r.is_surface_explicitly_disabled(id));
+            if disabled {
+                return None;
+            }
+            installed
+                .iter()
+                .find(|d| {
+                    d.id == id
+                        && d.installed
+                        && d.transport == crate::protocol::acp::AcpTransport::StdioAcp
+                })
+                .cloned()
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_honest_cli_acp_failover(
+    root_fb: &std::path::Path,
+    workdir_fb: &std::path::Path,
+    task_id_fb: &str,
+    work_fb: &str,
+    actor_fb: &str,
+    surface_fb: &str,
+    mode_fb: &str,
+    brief_fb: &str,
+    expected_fb: Option<&str>,
+    lease_fb: &str,
+    mcp_url_fb: &str,
+    desc: &crate::protocol::acp::AcpAgentDescriptor,
+    reason: &str,
+    require_queued: bool,
+    cancel_fb: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let claimed = super::store::Store::open(root_fb)
+        .ok()
+        .and_then(|mut st| {
+            st.transaction(|tx| {
+                let ts_fb = now();
+                let sql = if require_queued {
+                    "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
+                     WHERE task_id=?1 AND status='queued'"
+                } else {
+                    "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
+                     WHERE task_id=?1 AND status IN ('queued','running')"
+                };
+                let changed = tx.execute(sql, params![task_id_fb, ts_fb])?;
+                if changed > 0 {
+                    update_task_execution_provenance(
+                        tx,
+                        task_id_fb,
+                        Some(&desc.id),
+                        Some("cli_acp_failover"),
+                        Some(reason),
+                    );
+                    let failover_payload = json!({
+                        "task_id": task_id_fb,
+                        "milestone": reason,
+                        "requested_surface": surface_fb,
+                        "execution_surface": desc.id,
+                        "execution_transport": "cli_acp_failover",
+                        "failover_reason": reason,
+                        "reported_at": ts_fb,
+                    });
+                    let digest = store::put_bytes(
+                        tx,
+                        "application/json",
+                        &serde_json::to_vec(&failover_payload)?,
+                    )?;
+                    tx.execute(
+                        "INSERT INTO events(work, actor, target, kind, digest, invocation, created) VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                        params![
+                            work_fb,
+                            format!("workcell:{task_id_fb}"),
+                            actor_fb,
+                            TASK_PROGRESS_EVENT_KIND,
+                            digest,
+                            ts_fb,
+                        ],
+                    )?;
+                }
+                Ok(changed > 0)
+            })
+            .ok()
+        })
+        .unwrap_or(false);
+    if !claimed {
+        unregister_workcell_cancel(task_id_fb);
+        return;
+    }
+    super::live::write_workcell_progress_with_model(
+        root_fb,
+        task_id_fb,
+        &desc.id,
+        reason.len() as u64,
+        Some(reason.to_owned()),
+        None,
+        Some(super::live::LivePreviewKind::Thinking),
+        None,
+        None,
+    );
+    super::live::write_workcell_execution_meta(
+        root_fb,
+        task_id_fb,
+        &desc.id,
+        Some(desc.id.clone()),
+        Some("cli_acp_failover".to_owned()),
+        Some(reason.to_owned()),
+    );
+    let workspace_files = std::fs::canonicalize(workdir_fb)
+        .ok()
+        .map(|canon| list_workspace_files_bounded(&canon, &canon, 3, 40))
+        .unwrap_or_default();
+    let agent_prompt = format_acp_execution_prompt(
+        task_id_fb,
+        actor_fb,
+        mode_fb,
+        None,
+        workdir_fb,
+        &workspace_files,
+        brief_fb,
+        expected_fb,
+    );
+    const MAX_CLEAN_OUTPUT_BYTES: usize = 64 * 1024;
+    let mut reasoning_buf = String::new();
+    let mut clean_reasoning_buf = String::new();
+    let mut message_buf = String::new();
+    let mut clean_output_buf = String::new();
+    let mut acp_err: Option<String> = None;
+    let total_bytes = std::sync::atomic::AtomicU64::new(0);
+    let active_model = std::sync::Arc::new(std::sync::Mutex::new((
+        None::<String>,
+        None::<String>,
+    )));
+    let mut last_flush = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+
+    let am_chunk = std::sync::Arc::clone(&active_model);
+    let mut emit_fb_chunk = |chunk: &crate::protocol::acp::AcpPreviewChunk, force: bool| {
+        if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if !chunk.text.is_empty() {
+            total_bytes.fetch_add(
+                chunk.text.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            if chunk.is_thought {
+                append_preview_tail(&mut reasoning_buf, &chunk.text, 1800);
+                push_bounded_utf8(&mut clean_reasoning_buf, &chunk.text, MAX_CLEAN_OUTPUT_BYTES);
+            } else {
+                append_preview_tail(&mut message_buf, &chunk.text, 1800);
+                if !chunk.is_tool_status {
+                    push_bounded_utf8(&mut clean_output_buf, &chunk.text, MAX_CLEAN_OUTPUT_BYTES);
+                }
+            }
+        }
+        if force || last_flush.elapsed() >= std::time::Duration::from_millis(150) {
+            last_flush = std::time::Instant::now();
+            let (m_id, m_name) = am_chunk
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or((None, None));
+            let preview = (!message_buf.trim().is_empty()).then(|| message_buf.clone());
+            let reasoning = (!reasoning_buf.trim().is_empty()).then(|| reasoning_buf.clone());
+            let kind = if preview.is_some() {
+                Some(super::live::LivePreviewKind::Decision)
+            } else {
+                Some(super::live::LivePreviewKind::Thinking)
+            };
+            super::live::write_workcell_progress_with_model(
+                root_fb,
+                task_id_fb,
+                &desc.id,
+                total_bytes
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .max(1),
+                preview,
+                reasoning,
+                kind,
+                m_id,
+                m_name,
+            );
+            super::live::write_workcell_execution_meta(
+                root_fb,
+                task_id_fb,
+                &desc.id,
+                Some(desc.id.clone()),
+                Some("cli_acp_failover".to_owned()),
+                Some(reason.to_owned()),
+            );
+        }
+    };
+
+    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        let mut cfg = crate::protocol::acp::StdioAcpSessionConfig::default();
+        cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_fb));
+        let am_cb = std::sync::Arc::clone(&active_model);
+        let run_res = rt.block_on(
+            crate::protocol::acp::StdioAcpSession::run_single_turn_with_callbacks(
+                desc,
+                workdir_fb,
+                mcp_url_fb,
+                Some(lease_fb),
+                None,
+                None,
+                &agent_prompt,
+                cfg,
+                |notif| {
+                    if let Some(chunk) = crate::protocol::acp::extract_acp_update_chunk(notif) {
+                        emit_fb_chunk(&chunk, false);
+                    }
+                },
+                |m_id, m_name, all_models| {
+                    crate::protocol::acp::cache_acp_models(desc, all_models.clone());
+                    if let Ok(mut g) = am_cb.lock() {
+                        g.0 = Some(m_id.to_owned());
+                        g.1 = m_name.map(ToOwned::to_owned);
+                    }
+                    if let Ok(st) = super::store::Store::open(root_fb) {
+                        update_task_effective_model(&st.db, task_id_fb, m_id, m_name);
+                    }
+                },
+            ),
+        );
+        if let Err(e) = run_res {
+            acp_err = Some(e);
+        }
+    }
+    emit_fb_chunk(
+        &crate::protocol::acp::AcpPreviewChunk {
+            is_thought: false,
+            is_tool_status: false,
+            text: String::new(),
+        },
+        true,
+    );
+    unregister_workcell_cancel(task_id_fb);
+    if !cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+        let final_model = active_model
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or((None, None));
+        for attempt in 0..3u64 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(120 * attempt));
+            }
+            let Ok(mut st) = super::store::Store::open(root_fb) else {
+                continue;
+            };
+            if let Some(ref m_id) = final_model.0 {
+                update_task_effective_model(&st.db, task_id_fb, m_id, final_model.1.as_deref());
+            }
+            let still_open = st
+                .db
+                .query_row(
+                    "SELECT status FROM delegated_tasks WHERE task_id=?1",
+                    params![task_id_fb],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .is_some_and(|s| matches!(s.as_str(), "queued" | "running" | "waiting_consultation"));
+            if !still_open {
+                break;
+            }
+            let clean_out = clean_output_buf.trim();
+            let clean_reason = clean_reasoning_buf.trim();
+            let tx_res = if let Some(ref err) = acp_err {
+                if clean_out.is_empty() {
+                    let msg = if clean_reason.is_empty() {
+                        format!("ACP failover ({}) error: {err}", desc.id)
+                    } else {
+                        format!(
+                            "ACP failover ({}) error: {err}\n\nPartial reasoning:\n{clean_reason}",
+                            desc.id
+                        )
+                    };
+                    st.transaction(|tx| fail_task_internal(tx, task_id_fb, &msg))
+                } else {
+                    let summary_text = format!(
+                        "{clean_out}\n\n[ACP failover ({}) interrupted with error: {err}]",
+                        desc.id
+                    );
+                    st.transaction(|tx| complete_task_internal(tx, task_id_fb, &summary_text, &[]))
+                }
+            } else if !clean_out.is_empty() {
+                st.transaction(|tx| complete_task_internal(tx, task_id_fb, clean_out, &[]))
+            } else if !clean_reason.is_empty() {
+                st.transaction(|tx| complete_task_internal(tx, task_id_fb, clean_reason, &[]))
+            } else {
+                let msg = "Self-sufficient ACP failover exited without output";
+                st.transaction(|tx| fail_task_internal(tx, task_id_fb, msg))
+            };
+            if tx_res.is_ok() {
+                super::runner::notify_workspace_wakeup(root_fb);
+                break;
+            }
+        }
+    }
+    super::live::remove_workcell(root_fb, task_id_fb);
+}
+
 fn execute_workcell_actuation(
     db: &Connection,
     item: &StagedWorkcellActuation,
 ) -> (Option<String>, &'static str, Value) {
     execute_workcell_actuation_with_store(None, Some(db), item)
+}
+
+fn append_preview_tail(buf: &mut String, delta: &str, max_chars: usize) {
+    buf.push_str(delta);
+    if buf.chars().count() > max_chars {
+        let keep_from = buf
+            .char_indices()
+            .rev()
+            .nth(max_chars.saturating_sub(1))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        buf.drain(..keep_from);
+    }
+}
+
+fn push_bounded_utf8(buf: &mut String, delta: &str, max_bytes: usize) {
+    if buf.len() >= max_bytes {
+        return;
+    }
+    let remaining = max_bytes.saturating_sub(buf.len());
+    let take: String = delta
+        .chars()
+        .scan(0usize, |acc, c| {
+            *acc += c.len_utf8();
+            (*acc <= remaining).then_some(c)
+        })
+        .collect();
+    buf.push_str(&take);
 }
 
 fn execute_workcell_actuation_with_store(
@@ -1730,13 +2325,8 @@ fn execute_workcell_actuation_with_store(
 
     let shared_mcp_config_path = root.join(".agents").join("mcp_config.json");
     let mcp_config_path = if let Some(ref url) = item.mcp_url {
-        let needs_refresh = !shared_mcp_config_path.exists()
-            || std::fs::read_to_string(&shared_mcp_config_path)
-                .ok()
-                .is_none_or(|raw| !raw.contains(url.as_str()));
-        if needs_refresh {
-            crate::protocol::acp::write_workspace_agents_mcp_config(root, url, "")
-                .ok()
+        if !shared_mcp_config_path.exists() {
+            crate::protocol::acp::write_workspace_agents_mcp_config(root, url, "").ok()
         } else {
             Some(shared_mcp_config_path)
         }
@@ -1799,16 +2389,23 @@ fn execute_workcell_actuation_with_store(
         if let (Some(cdp_url), Some(script_path), Some(mcp_url)) =
             (cdp_url_opt, bridge_script_opt, item.mcp_url.clone())
         {
+            let normalized_cdp_mode = match item.effective_mode.trim().to_ascii_lowercase().as_str()
+            {
+                "planning" | "chat" => "chat",
+                "notebook" | "notebooklm" => "notebook",
+                "agent" => "agent",
+                _ => "task",
+            };
             let desc = crate::protocol::acp::AcpAgentDescriptor {
                 id: "browser_acp".to_owned(),
-                display_name: format!("Gemini Browser ACP ({})", item.effective_mode),
+                display_name: format!("Gemini Browser ACP ({normalized_cdp_mode})"),
                 bin: "python3".to_owned(),
                 args: vec![
                     script_path.display().to_string(),
                     "--cdp-url".to_owned(),
                     cdp_url.clone(),
                     "--mode".to_owned(),
-                    item.effective_mode.clone(),
+                    normalized_cdp_mode.to_owned(),
                 ],
                 transport: crate::protocol::acp::AcpTransport::StdioAcp,
                 installed: true,
@@ -1820,7 +2417,7 @@ fn execute_workcell_actuation_with_store(
                     &item.task_id,
                     &item.actor,
                     &item.surface,
-                    &item.effective_mode,
+                    normalized_cdp_mode,
                     item.effective_model.as_deref(),
                     &workspace_files_for_web,
                     &item.brief,
@@ -1831,12 +2428,16 @@ fn execute_workcell_actuation_with_store(
             let workdir_owned = effective_workdir.to_path_buf();
             let lease_owned = item.lease_token.clone();
             let task_id_owned = item.task_id.clone();
+            let work_owned = item.work.clone();
+            let actor_owned = item.actor.clone();
             let surface_owned = item.surface.clone();
-            let mode_owned = item.effective_mode.clone();
+            let mode_owned = normalized_cdp_mode.to_owned();
+            let brief_owned = item.brief.clone();
+            let expected_owned = item.expected_output.clone();
+            let mcp_url_owned = mcp_url.clone();
             let cancel_flag = register_workcell_cancel(&item.task_id);
             let init_msg = format!(
-                "ACP · Gemini Browser ({}) connecting via CDP ({cdp_url})…",
-                item.effective_mode
+                "ACP · Gemini Browser ({normalized_cdp_mode}) connecting via CDP ({cdp_url})…"
             );
             super::live::write_workcell_progress_with_model(
                 root,
@@ -1846,8 +2447,16 @@ fn execute_workcell_actuation_with_store(
                 Some(init_msg),
                 None,
                 Some(super::live::LivePreviewKind::Thinking),
-                Some(format!("gemini-web-{}", item.effective_mode)),
-                Some(format!("Gemini Ultra · {}", item.effective_mode)),
+                Some(format!("gemini-web-{normalized_cdp_mode}")),
+                None,
+            );
+            super::live::write_workcell_execution_meta(
+                root,
+                &item.task_id,
+                &item.surface,
+                Some(item.surface.clone()),
+                Some("chrome_cdp".to_owned()),
+                None,
             );
             if let Some(st) = store_opt.as_deref_mut() {
                 let _ = st.transaction(|tx| {
@@ -1856,6 +2465,13 @@ fn execute_workcell_actuation_with_store(
                          WHERE task_id=?1 AND status='queued'",
                         params![item.task_id, now()],
                     )?;
+                    update_task_execution_provenance(
+                        tx,
+                        &item.task_id,
+                        Some(&item.surface),
+                        Some("chrome_cdp"),
+                        None,
+                    );
                     Ok(())
                 });
             } else if let Some(db) = db_opt {
@@ -1864,17 +2480,104 @@ fn execute_workcell_actuation_with_store(
                      WHERE task_id=?1 AND status='queued'",
                     params![item.task_id, now()],
                 );
+                update_task_execution_provenance(
+                    db,
+                    &item.task_id,
+                    Some(&item.surface),
+                    Some("chrome_cdp"),
+                    None,
+                );
             }
             let thread_name = format!("browser-acp-{}", item.task_id);
             let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
-                let mut clean_output = String::new();
+                const MAX_CLEAN_OUTPUT_BYTES: usize = 64 * 1024;
+                let mut reasoning_buf = String::new();
+                let mut clean_reasoning_buf = String::new();
+                let mut message_buf = String::new();
+                let mut clean_output_buf = String::new();
                 let mut acp_err: Option<String> = None;
                 let total_bytes = std::sync::atomic::AtomicU64::new(0);
+                let mut last_flush = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now);
+
+                let mut emit_cdp_chunk =
+                    |chunk: &crate::protocol::acp::AcpPreviewChunk, force: bool| {
+                        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        if !chunk.text.is_empty() {
+                            total_bytes.fetch_add(
+                                chunk.text.len() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            if chunk.is_thought {
+                                append_preview_tail(&mut reasoning_buf, &chunk.text, 1800);
+                                push_bounded_utf8(
+                                    &mut clean_reasoning_buf,
+                                    &chunk.text,
+                                    MAX_CLEAN_OUTPUT_BYTES,
+                                );
+                            } else {
+                                append_preview_tail(&mut message_buf, &chunk.text, 1800);
+                                if !chunk.is_tool_status {
+                                    push_bounded_utf8(
+                                        &mut clean_output_buf,
+                                        &chunk.text,
+                                        MAX_CLEAN_OUTPUT_BYTES,
+                                    );
+                                }
+                            }
+                        }
+                        if force || last_flush.elapsed() >= std::time::Duration::from_millis(150) {
+                            last_flush = std::time::Instant::now();
+                            let prev_live = super::live::read_workcell(&root_owned, &task_id_owned);
+                            let preserved_model = prev_live
+                                .as_ref()
+                                .and_then(|p| p.workcell_model.clone())
+                                .or_else(|| Some(format!("gemini-web-{mode_owned}")));
+                            let preserved_model_name = prev_live
+                                .as_ref()
+                                .and_then(|p| p.workcell_model_name.clone());
+                            let preview =
+                                (!message_buf.trim().is_empty()).then(|| message_buf.clone());
+                            let reasoning =
+                                (!reasoning_buf.trim().is_empty()).then(|| reasoning_buf.clone());
+                            let kind = if preview.is_some() {
+                                Some(super::live::LivePreviewKind::Decision)
+                            } else {
+                                Some(super::live::LivePreviewKind::Thinking)
+                            };
+                            super::live::write_workcell_progress_with_model(
+                                &root_owned,
+                                &task_id_owned,
+                                &surface_owned,
+                                total_bytes
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                    .max(1),
+                                preview,
+                                reasoning,
+                                kind,
+                                preserved_model,
+                                preserved_model_name,
+                            );
+                            super::live::write_workcell_execution_meta(
+                                &root_owned,
+                                &task_id_owned,
+                                &surface_owned,
+                                Some(surface_owned.clone()),
+                                Some("chrome_cdp".to_owned()),
+                                None,
+                            );
+                        }
+                    };
+
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
                     let mut cfg = crate::protocol::acp::StdioAcpSessionConfig::default();
+                    cfg.first_progress_timeout = std::time::Duration::from_secs(90);
                     cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_flag));
                     let run_res = rt.block_on(
                         crate::protocol::acp::StdioAcpSession::run_single_turn_with_callbacks(
@@ -1890,37 +2593,17 @@ fn execute_workcell_actuation_with_store(
                                 if let Some(chunk) =
                                     crate::protocol::acp::extract_acp_update_chunk(notif)
                                 {
-                                    if !chunk.text.is_empty() {
-                                        let bytes = total_bytes.fetch_add(
-                                            chunk.text.len() as u64,
-                                            std::sync::atomic::Ordering::Relaxed,
-                                        ) + chunk.text.len() as u64;
-                                        if !chunk.is_thought && !chunk.is_tool_status && clean_output.len() < 64 * 1024 {
-                                            clean_output.push_str(&chunk.text);
-                                        }
-                                        let preview = (!clean_output.trim().is_empty())
-                                            .then(|| clean_output.chars().rev().take(1800).collect::<String>().chars().rev().collect());
-                                        super::live::write_workcell_progress_with_model(
-                                            &root_owned,
-                                            &task_id_owned,
-                                            &surface_owned,
-                                            bytes.max(1),
-                                            preview,
-                                            chunk.is_thought.then(|| chunk.text.clone()),
-                                            Some(if chunk.is_thought {
-                                                super::live::LivePreviewKind::Thinking
-                                            } else {
-                                                super::live::LivePreviewKind::Decision
-                                            }),
-                                            Some(format!("gemini-web-{mode_owned}")),
-                                            Some(format!("Gemini Ultra · {mode_owned}")),
-                                        );
-                                    }
+                                    emit_cdp_chunk(&chunk, false);
                                 }
                             },
                             |m_id, m_name, _| {
                                 if let Ok(st) = super::store::Store::open(&root_owned) {
-                                    update_task_effective_model(&st.db, &task_id_owned, m_id, m_name);
+                                    update_task_effective_model(
+                                        &st.db,
+                                        &task_id_owned,
+                                        m_id,
+                                        m_name,
+                                    );
                                 }
                             },
                         ),
@@ -1929,9 +2612,64 @@ fn execute_workcell_actuation_with_store(
                         acp_err = Some(e);
                     }
                 }
+                emit_cdp_chunk(
+                    &crate::protocol::acp::AcpPreviewChunk {
+                        is_thought: false,
+                        is_tool_status: false,
+                        text: String::new(),
+                    },
+                    true,
+                );
+                let cdp_needs_signin = acp_err.as_deref().is_some_and(|e| {
+                    let low = e.to_ascii_lowercase();
+                    low.contains("sign-in required")
+                        || low.contains("signin")
+                        || low.contains("accounts.google.com")
+                });
+                let allow_cdp_failover = std::env::var("AI_PERSONAS_BROWSER_CLAIM_GRACE_SECS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(60)
+                    > 0;
+                if cdp_needs_signin
+                    && allow_cdp_failover
+                    && clean_output_buf.trim().is_empty()
+                    && !cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    if let Some(desc) = pick_honest_cli_acp_fallback() {
+                        let reason = format!(
+                            "ACP Chrome ({surface_owned}) redirected to Google sign-in — sign in once in the ACP Chrome window or install the extension in your signed-in Chrome; failed over to {} ({})",
+                            desc.display_name, desc.id
+                        );
+                        run_honest_cli_acp_failover(
+                            &root_owned,
+                            &workdir_owned,
+                            &task_id_owned,
+                            &work_owned,
+                            &actor_owned,
+                            &surface_owned,
+                            &mode_owned,
+                            &brief_owned,
+                            expected_owned.as_deref(),
+                            &lease_owned,
+                            &mcp_url_owned,
+                            &desc,
+                            &reason,
+                            false,
+                            cancel_flag,
+                        );
+                        return;
+                    }
+                }
                 unregister_workcell_cancel(&task_id_owned);
                 if !cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    if let Ok(mut st) = super::store::Store::open(&root_owned) {
+                    for attempt in 0..3u64 {
+                        if attempt > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(120 * attempt));
+                        }
+                        let Ok(mut st) = super::store::Store::open(&root_owned) else {
+                            continue;
+                        };
                         let still_open = st
                             .db
                             .query_row(
@@ -1940,17 +2678,48 @@ fn execute_workcell_actuation_with_store(
                                 |r| r.get::<_, String>(0),
                             )
                             .ok()
-                            .is_some_and(|s| matches!(s.as_str(), "queued" | "running" | "waiting_consultation"));
-                        if still_open {
-                            let res = if !clean_output.trim().is_empty() {
-                                st.transaction(|tx| complete_task_internal(tx, &task_id_owned, clean_output.trim(), &[]))
-                            } else {
-                                let msg = acp_err.unwrap_or_else(|| "Browser ACP bridge exited without output".to_owned());
+                            .is_some_and(|s| {
+                                matches!(
+                                    s.as_str(),
+                                    "queued" | "running" | "waiting_consultation"
+                                )
+                            });
+                        if !still_open {
+                            break;
+                        }
+                        let clean_out = clean_output_buf.trim();
+                        let clean_reason = clean_reasoning_buf.trim();
+                        let tx_res = if let Some(ref err) = acp_err {
+                            if clean_out.is_empty() {
+                                let msg = if clean_reason.is_empty() {
+                                    format!("Browser ACP (CDP) error: {err}")
+                                } else {
+                                    format!("Browser ACP (CDP) error: {err}\n\nPartial reasoning:\n{clean_reason}")
+                                };
                                 st.transaction(|tx| fail_task_internal(tx, &task_id_owned, &msg))
-                            };
-                            if res.is_ok() {
-                                super::runner::notify_workspace_wakeup(&root_owned);
+                            } else {
+                                let summary_text = format!(
+                                    "{clean_out}\n\n[Browser ACP (CDP) interrupted with error: {err}]"
+                                );
+                                st.transaction(|tx| {
+                                    complete_task_internal(tx, &task_id_owned, &summary_text, &[])
+                                })
                             }
+                        } else if !clean_out.is_empty() {
+                            st.transaction(|tx| {
+                                complete_task_internal(tx, &task_id_owned, clean_out, &[])
+                            })
+                        } else if !clean_reason.is_empty() {
+                            st.transaction(|tx| {
+                                complete_task_internal(tx, &task_id_owned, clean_reason, &[])
+                            })
+                        } else {
+                            let msg = "Browser ACP bridge exited without output";
+                            st.transaction(|tx| fail_task_internal(tx, &task_id_owned, msg))
+                        };
+                        if tx_res.is_ok() {
+                            super::runner::notify_workspace_wakeup(&root_owned);
+                            break;
                         }
                     }
                 }
@@ -1962,8 +2731,10 @@ fn execute_workcell_actuation_with_store(
                     json!({
                         "state": "browser_acp_cdp_spawned",
                         "target": target.surface_key(),
-                        "mode": item.effective_mode,
+                        "mode": normalized_cdp_mode,
                         "cdp_url": cdp_url,
+                        "execution_surface": item.surface,
+                        "execution_transport": "chrome_cdp",
                     })
                 }
                 Err(e) => {
@@ -1982,7 +2753,8 @@ fn execute_workcell_actuation_with_store(
                 .as_deref()
                 .and_then(|u| reqwest::Url::parse(u).ok())
                 .and_then(|u| u.port());
-            let bridge_live = super::mcp_gateway::is_browser_bridge_connected(root);
+            let bridge_live =
+                super::mcp_gateway::check_browser_bridge_connected(root, item.mcp_url.as_deref());
             let companion_for_launch = if bridge_live {
                 None
             } else {
@@ -2030,17 +2802,18 @@ fn execute_workcell_actuation_with_store(
                         None,
                     );
                     // Self-sufficient Browser-ACP watchdog: if neither Chrome CDP nor the Chrome MV3
-                    // Extension claims the opened browser tab within the grace window, seamlessly fail
-                    // over to the best healthy installed Stdio ACP agent so personas never hang waiting.
+                    // Extension claims the opened browser tab within the grace window, honestly fail
+                    // over to the best healthy installed Stdio ACP agent and record real provenance.
                     let grace_secs: u64 = std::env::var("AI_PERSONAS_BROWSER_CLAIM_GRACE_SECS")
                         .ok()
                         .and_then(|v| v.trim().parse::<u64>().ok())
-                        .unwrap_or(20);
+                        .unwrap_or(60);
                     if !bridge_live && grace_secs > 0 {
                         if let Some(mcp_url_fb) = item.mcp_url.clone() {
                             let root_fb = root.to_path_buf();
                             let workdir_fb = effective_workdir.to_path_buf();
                             let task_id_fb = item.task_id.clone();
+                            let work_fb = item.work.clone();
                             let actor_fb = item.actor.clone();
                             let surface_fb = item.surface.clone();
                             let mode_fb = item.effective_mode.clone();
@@ -2051,8 +2824,15 @@ fn execute_workcell_actuation_with_store(
                             let _ = std::thread::Builder::new()
                                 .name(format!("browser-watchdog-{}", item.task_id))
                                 .spawn(move || {
-                                    let deadline = std::time::Instant::now()
-                                        + std::time::Duration::from_secs(grace_secs.clamp(3, 300));
+                                    let clamped_grace = grace_secs.clamp(3, 300);
+                                    let started = std::time::Instant::now();
+                                    let mut deadline =
+                                        started + std::time::Duration::from_secs(clamped_grace);
+                                    let max_extended_deadline = started
+                                        + std::time::Duration::from_secs(
+                                            (clamped_grace * 3).max(180).min(600),
+                                        );
+                                    let mut bridge_seen_live = false;
                                     while std::time::Instant::now() < deadline {
                                         if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
                                             unregister_workcell_cancel(&task_id_fb);
@@ -2074,220 +2854,65 @@ fn execute_workcell_actuation_with_store(
                                             unregister_workcell_cancel(&task_id_fb);
                                             return;
                                         }
+                                        if super::mcp_gateway::check_browser_bridge_connected(
+                                            &root_fb,
+                                            Some(mcp_url_fb.as_str()),
+                                        ) {
+                                            if !bridge_seen_live {
+                                                bridge_seen_live = true;
+                                                let live_msg = format!(
+                                                    "ACP · Chrome extension connected for {surface_fb} ({mode_fb}) — waiting for browser claim…"
+                                                );
+                                                super::live::write_workcell_progress_with_model(
+                                                    &root_fb,
+                                                    &task_id_fb,
+                                                    &surface_fb,
+                                                    live_msg.len() as u64,
+                                                    Some(live_msg),
+                                                    None,
+                                                    Some(super::live::LivePreviewKind::Thinking),
+                                                    None,
+                                                    None,
+                                                );
+                                            }
+                                            let extended = (std::time::Instant::now()
+                                                + std::time::Duration::from_secs(30))
+                                            .min(max_extended_deadline);
+                                            if extended > deadline {
+                                                deadline = extended;
+                                            }
+                                        }
                                         std::thread::sleep(std::time::Duration::from_millis(500));
                                     }
                                     if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
                                         unregister_workcell_cancel(&task_id_fb);
                                         return;
                                     }
-                                    // Pick best healthy installed StdioAcp fallback harness.
-                                    let reg_opt = crate::fabric::FabricRegistry::open_default().ok();
-                                    let installed = crate::protocol::acp::scan_installed_acp_agents();
-                                    let fallback_desc = ["antigravity", "gemini_cli", "opencode"]
-                                        .into_iter()
-                                        .find_map(|id| {
-                                            let disabled = reg_opt.as_ref().is_some_and(|r| {
-                                                r.is_surface_explicitly_disabled(id)
-                                            });
-                                            if disabled {
-                                                return None;
-                                            }
-                                            installed.iter().find(|d| {
-                                                d.id == id
-                                                    && d.installed
-                                                    && d.transport
-                                                        == crate::protocol::acp::AcpTransport::StdioAcp
-                                            }).cloned()
-                                        });
-                                    let Some(desc) = fallback_desc else {
+                                    let Some(desc) = pick_honest_cli_acp_fallback() else {
                                         unregister_workcell_cancel(&task_id_fb);
                                         return;
                                     };
-                                    // Atomically claim the queued row so we never race with Chrome Extension.
-                                    let claimed_by_watchdog = super::store::Store::open(&root_fb)
-                                        .ok()
-                                        .and_then(|mut st| {
-                                            st.transaction(|tx| {
-                                                let changed = tx.execute(
-                                                    "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
-                                                     WHERE task_id=?1 AND status='queued'",
-                                                    params![task_id_fb, now()],
-                                                )?;
-                                                Ok(changed > 0)
-                                            })
-                                            .ok()
-                                        })
-                                        .unwrap_or(false);
-                                    if !claimed_by_watchdog {
-                                        unregister_workcell_cancel(&task_id_fb);
-                                        return;
-                                    }
-                                    let fb_banner = format!(
-                                        "Browser ({mode_fb}) unclaimed after {grace_secs}s — self-sufficient ACP failover via {}…",
-                                        desc.display_name
+                                    let reason = format!(
+                                        "Chrome browser ({surface_fb}) unclaimed after {grace_secs}s — failed over to {} ({})",
+                                        desc.display_name, desc.id
                                     );
-                                    super::live::write_workcell_progress_with_model(
+                                    run_honest_cli_acp_failover(
                                         &root_fb,
-                                        &task_id_fb,
-                                        &surface_fb,
-                                        fb_banner.len() as u64,
-                                        Some(fb_banner),
-                                        None,
-                                        Some(super::live::LivePreviewKind::Thinking),
-                                        None,
-                                        None,
-                                    );
-                                    let workspace_files = std::fs::canonicalize(&workdir_fb)
-                                        .ok()
-                                        .map(|canon| list_workspace_files_bounded(&canon, &canon, 3, 40))
-                                        .unwrap_or_default();
-                                    let agent_prompt = format_acp_execution_prompt(
-                                        &task_id_fb,
-                                        &actor_fb,
-                                        &mode_fb,
-                                        None,
                                         &workdir_fb,
-                                        &workspace_files,
+                                        &task_id_fb,
+                                        &work_fb,
+                                        &actor_fb,
+                                        &surface_fb,
+                                        &mode_fb,
                                         &brief_fb,
                                         expected_fb.as_deref(),
+                                        &lease_fb,
+                                        &mcp_url_fb,
+                                        &desc,
+                                        &reason,
+                                        true,
+                                        cancel_fb,
                                     );
-                                    let mut clean_output = String::new();
-                                    let mut acp_err: Option<String> = None;
-                                    let total_bytes = std::sync::atomic::AtomicU64::new(0);
-                                    let active_model = std::sync::Arc::new(std::sync::Mutex::new((
-                                        None::<String>,
-                                        None::<String>,
-                                    )));
-                                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                                        .enable_all()
-                                        .build()
-                                    {
-                                        let mut cfg =
-                                            crate::protocol::acp::StdioAcpSessionConfig::default();
-                                        cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_fb));
-                                        let am_chunk = std::sync::Arc::clone(&active_model);
-                                        let am_cb = std::sync::Arc::clone(&active_model);
-                                        let run_res = rt.block_on(
-                                            crate::protocol::acp::StdioAcpSession::run_single_turn_with_callbacks(
-                                                &desc,
-                                                &workdir_fb,
-                                                &mcp_url_fb,
-                                                Some(&lease_fb),
-                                                None,
-                                                None,
-                                                &agent_prompt,
-                                                cfg,
-                                                |notif| {
-                                                    if let Some(chunk) =
-                                                        crate::protocol::acp::extract_acp_update_chunk(notif)
-                                                    {
-                                                        if !chunk.text.is_empty() {
-                                                            let bytes = total_bytes.fetch_add(
-                                                                chunk.text.len() as u64,
-                                                                std::sync::atomic::Ordering::Relaxed,
-                                                            ) + chunk.text.len() as u64;
-                                                            if !chunk.is_thought
-                                                                && !chunk.is_tool_status
-                                                                && clean_output.len() < 64 * 1024
-                                                            {
-                                                                clean_output.push_str(&chunk.text);
-                                                            }
-                                                            let (m_id, m_name) = am_chunk
-                                                                .lock()
-                                                                .ok()
-                                                                .map(|g| g.clone())
-                                                                .unwrap_or((None, None));
-                                                            let preview = (!clean_output.trim().is_empty()).then(|| {
-                                                                clean_output
-                                                                    .chars()
-                                                                    .rev()
-                                                                    .take(1800)
-                                                                    .collect::<String>()
-                                                                    .chars()
-                                                                    .rev()
-                                                                    .collect()
-                                                            });
-                                                            super::live::write_workcell_progress_with_model(
-                                                                &root_fb,
-                                                                &task_id_fb,
-                                                                &surface_fb,
-                                                                bytes.max(1),
-                                                                preview,
-                                                                chunk.is_thought.then(|| chunk.text.clone()),
-                                                                Some(if chunk.is_thought {
-                                                                    super::live::LivePreviewKind::Thinking
-                                                                } else {
-                                                                    super::live::LivePreviewKind::Decision
-                                                                }),
-                                                                m_id,
-                                                                m_name,
-                                                            );
-                                                        }
-                                                    }
-                                                },
-                                                |m_id, m_name, all_models| {
-                                                    crate::protocol::acp::cache_acp_models(&desc, all_models.clone());
-                                                    if let Ok(mut g) = am_cb.lock() {
-                                                        g.0 = Some(m_id.to_owned());
-                                                        g.1 = m_name.map(ToOwned::to_owned);
-                                                    }
-                                                    if let Ok(st) = super::store::Store::open(&root_fb) {
-                                                        update_task_effective_model(
-                                                            &st.db,
-                                                            &task_id_fb,
-                                                            m_id,
-                                                            m_name,
-                                                        );
-                                                    }
-                                                },
-                                            ),
-                                        );
-                                        if let Err(e) = run_res {
-                                            acp_err = Some(e);
-                                        }
-                                    }
-                                    unregister_workcell_cancel(&task_id_fb);
-                                    if !cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
-                                        if let Ok(mut st) = super::store::Store::open(&root_fb) {
-                                            let still_open = st
-                                                .db
-                                                .query_row(
-                                                    "SELECT status FROM delegated_tasks WHERE task_id=?1",
-                                                    params![task_id_fb],
-                                                    |r| r.get::<_, String>(0),
-                                                )
-                                                .ok()
-                                                .is_some_and(|s| {
-                                                    matches!(
-                                                        s.as_str(),
-                                                        "queued" | "running" | "waiting_consultation"
-                                                    )
-                                                });
-                                            if still_open {
-                                                let tx_res = if !clean_output.trim().is_empty() {
-                                                    st.transaction(|tx| {
-                                                        complete_task_internal(
-                                                            tx,
-                                                            &task_id_fb,
-                                                            clean_output.trim(),
-                                                            &[],
-                                                        )
-                                                    })
-                                                } else {
-                                                    let msg = acp_err.unwrap_or_else(|| {
-                                                        "Self-sufficient ACP failover exited without output".to_owned()
-                                                    });
-                                                    st.transaction(|tx| {
-                                                        fail_task_internal(tx, &task_id_fb, &msg)
-                                                    })
-                                                };
-                                                if tx_res.is_ok() {
-                                                    super::runner::notify_workspace_wakeup(&root_fb);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    super::live::remove_workcell(&root_fb, &task_id_fb);
                                 });
                         }
                     }
@@ -2337,6 +2962,13 @@ fn execute_workcell_actuation_with_store(
                 let task_id_owned = item.task_id.clone();
                 let surface_owned = item.surface.clone();
                 let cancel_flag = register_workcell_cancel(&item.task_id);
+                let direct_transport = if desc.transport
+                    == crate::protocol::acp::AcpTransport::ClaudeHeadless
+                {
+                    "claude_headless"
+                } else {
+                    "stdio_acp"
+                };
                 let init_msg = format!("ACP ({agent_id}) starting delegated session…");
                 super::live::write_workcell_progress_with_model(
                     root,
@@ -2349,6 +2981,14 @@ fn execute_workcell_actuation_with_store(
                     item.effective_model.clone(),
                     None,
                 );
+                super::live::write_workcell_execution_meta(
+                    root,
+                    &item.task_id,
+                    &item.surface,
+                    Some(agent_id.to_owned()),
+                    Some(direct_transport.to_owned()),
+                    None,
+                );
                 // Mark running BEFORE spawning the thread so fast MCP completions cannot be overwritten.
                 if let Some(st) = store_opt.as_deref_mut() {
                     let _ = st.transaction(|tx| {
@@ -2357,6 +2997,13 @@ fn execute_workcell_actuation_with_store(
                              WHERE task_id=?1 AND status='queued'",
                             params![item.task_id, now()],
                         )?;
+                        update_task_execution_provenance(
+                            tx,
+                            &item.task_id,
+                            Some(agent_id),
+                            Some(direct_transport),
+                            None,
+                        );
                         Ok(())
                     });
                 } else if let Some(db) = db_opt {
@@ -2364,6 +3011,13 @@ fn execute_workcell_actuation_with_store(
                         "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
                          WHERE task_id=?1 AND status='queued'",
                         params![item.task_id, now()],
+                    );
+                    update_task_execution_provenance(
+                        db,
+                        &item.task_id,
+                        Some(agent_id),
+                        Some(direct_transport),
+                        None,
                     );
                 }
                 let thread_name = format!("workcell-{}", item.task_id);
@@ -2922,6 +3576,36 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
             )));
         }
     }
+    // Commit-time duplicate/occupancy guard for canonical Gemini browser surfaces so parallel
+    // peers in the same activity never duplicate or collide on the same live browser slice.
+    if matches!(
+        canonical_surface,
+        "gemini_web_tasks" | "gemini_web_chat" | "gemini_web_agent" | "gemini_web_notebook"
+    ) {
+        let mut occ_stmt = db.prepare(
+            "SELECT task_id, actor, surface FROM delegated_tasks
+             WHERE work=?1
+               AND status IN ('queued','running','waiting_consultation')
+               AND lease_expires_at >= ?2
+             ORDER BY created ASC",
+        )?;
+        let active_rows: Vec<(String, String, String)> = occ_stmt
+            .query_map(params![work, ts], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (active_tid, active_actor, active_raw_surface) in active_rows {
+            let active_canon = resolve_web_surface(&active_raw_surface.trim().to_ascii_lowercase())
+                .map(|t| t.surface_key())
+                .unwrap_or(active_raw_surface.as_str());
+            if active_canon == canonical_surface {
+                return Err(failure(format!(
+                    "browser workcell surface '{}' is already occupied in this activity by active task '{}' (actor: '{}', surface: '{}'); wait for it to finish, check workcell.status, or dispatch a different browser surface or CLI workcell",
+                    canonical_surface, active_tid, active_actor, active_raw_surface
+                )));
+            }
+        }
+    }
     let effective_mode = input
         .mode
         .as_deref()
@@ -3187,14 +3871,28 @@ pub fn list_tasks_and_consultations(db: &Connection, work: Option<&str>) -> Resu
     let work_filter = work.map(str::trim).filter(|s| !s.is_empty());
 
     let has_model_cols = store::Store::delegated_tasks_has_model_columns(db);
+    let has_exec_cols = store::Store::delegated_tasks_has_execution_columns(db);
     let mut tasks = Vec::new();
-    let sql_tasks = match (work_filter.is_some(), has_model_cols) {
-        (true, true) => "SELECT task_id, work, actor, invocation, surface, status, brief_digest, result_digest, lease_expires_at, revision, created, updated, effective_model, effective_model_name FROM delegated_tasks WHERE work=?1 ORDER BY updated DESC, task_id ASC",
-        (false, true) => "SELECT task_id, work, actor, invocation, surface, status, brief_digest, result_digest, lease_expires_at, revision, created, updated, effective_model, effective_model_name FROM delegated_tasks ORDER BY updated DESC, task_id ASC",
-        (true, false) => "SELECT task_id, work, actor, invocation, surface, status, brief_digest, result_digest, lease_expires_at, revision, created, updated, NULL, NULL FROM delegated_tasks WHERE work=?1 ORDER BY updated DESC, task_id ASC",
-        (false, false) => "SELECT task_id, work, actor, invocation, surface, status, brief_digest, result_digest, lease_expires_at, revision, created, updated, NULL, NULL FROM delegated_tasks ORDER BY updated DESC, task_id ASC",
+    let model_cols = if has_model_cols {
+        "effective_model, effective_model_name"
+    } else {
+        "NULL, NULL"
     };
-    let mut stmt = db.prepare(sql_tasks)?;
+    let exec_cols = if has_exec_cols {
+        "execution_surface, execution_transport, failover_reason"
+    } else {
+        "NULL, NULL, NULL"
+    };
+    let sql_tasks = if work_filter.is_some() {
+        format!(
+            "SELECT task_id, work, actor, invocation, surface, status, brief_digest, result_digest, lease_expires_at, revision, created, updated, {model_cols}, {exec_cols} FROM delegated_tasks WHERE work=?1 ORDER BY updated DESC, task_id ASC"
+        )
+    } else {
+        format!(
+            "SELECT task_id, work, actor, invocation, surface, status, brief_digest, result_digest, lease_expires_at, revision, created, updated, {model_cols}, {exec_cols} FROM delegated_tasks ORDER BY updated DESC, task_id ASC"
+        )
+    };
+    let mut stmt = db.prepare(&sql_tasks)?;
     type TaskRow = (
         String,
         String,
@@ -3208,6 +3906,9 @@ pub fn list_tasks_and_consultations(db: &Connection, work: Option<&str>) -> Resu
         i64,
         i64,
         i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
         Option<String>,
         Option<String>,
     );
@@ -3227,6 +3928,9 @@ pub fn list_tasks_and_consultations(db: &Connection, work: Option<&str>) -> Resu
             r.get(11)?,
             r.get(12)?,
             r.get(13)?,
+            r.get(14)?,
+            r.get(15)?,
+            r.get(16)?,
         ))
     };
     let rows: Vec<_> = if let Some(w) = work_filter {
@@ -3234,7 +3938,26 @@ pub fn list_tasks_and_consultations(db: &Connection, work: Option<&str>) -> Resu
     } else {
         stmt.query_map([], map_task)?.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (tid, w, actor, inv, surf, st, bd, rd, exp, rev, cr, up, eff_model, eff_model_name) in rows {
+    for (
+        tid,
+        w,
+        actor,
+        inv,
+        surf,
+        st,
+        bd,
+        rd,
+        exp,
+        rev,
+        cr,
+        up,
+        eff_model,
+        eff_model_name,
+        exec_surface,
+        exec_transport,
+        failover_reason,
+    ) in rows
+    {
         let brief_obj = load_json_object(db, &bd);
         let res_obj = rd.as_deref().and_then(|d| load_json_object(db, d));
         let requested_model = brief_obj
@@ -3254,6 +3977,24 @@ pub fn list_tasks_and_consultations(db: &Connection, work: Option<&str>) -> Resu
             res_obj
                 .as_ref()
                 .and_then(|v| v.get("effective_model_name").and_then(Value::as_str))
+                .map(str::to_owned)
+        });
+        let resolved_exec_surface = exec_surface.clone().or_else(|| {
+            res_obj
+                .as_ref()
+                .and_then(|v| v.get("execution_surface").and_then(Value::as_str))
+                .map(str::to_owned)
+        });
+        let resolved_exec_transport = exec_transport.clone().or_else(|| {
+            res_obj
+                .as_ref()
+                .and_then(|v| v.get("execution_transport").and_then(Value::as_str))
+                .map(str::to_owned)
+        });
+        let resolved_failover_reason = failover_reason.clone().or_else(|| {
+            res_obj
+                .as_ref()
+                .and_then(|v| v.get("failover_reason").and_then(Value::as_str))
                 .map(str::to_owned)
         });
         let mut progress_milestones = Vec::new();
@@ -3282,6 +4023,9 @@ pub fn list_tasks_and_consultations(db: &Connection, work: Option<&str>) -> Resu
             "actor": actor,
             "invocation": inv,
             "surface": surf,
+            "execution_surface": resolved_exec_surface,
+            "execution_transport": resolved_exec_transport,
+            "failover_reason": resolved_failover_reason,
             "mode": brief_obj.as_ref().and_then(|v| v.get("mode")).cloned(),
             "requested_model": requested_model,
             "effective_model": resolved_model,

@@ -1013,7 +1013,7 @@ fn static_wait_continuation_schema(include_peer_waits: bool) -> Value {
             "maxItems": 6,
             "items": {
                 "type": "string",
-                "pattern": "^(user_message|peer_message|message|reply|room_update|coordination|delivery|result_delivery|package_review|result_review|outcome_changed|agreement_proposed|agreement_response|agreement|handoff_offered|handoff_resolved|responsibility_accepted|participation_left|tool_result|user_acceptance|requirements_amended|human_request_progress|asset_feedback|request_return|request_status|delegated_consultation|delegated_task_completed|delegated_task_progress|delegated_task_claimed|human_request:[A-Za-z0-9._-]+@[0-9]+|\\$[A-Za-z0-9._-]+)$"
+                "pattern": "^(user_message|peer_message|message|reply|room_update|coordination|delivery|result_delivery|package_review|result_review|outcome_changed|agreement_proposed|agreement_response|agreement|handoff_offered|handoff_resolved|responsibility_accepted|participation_left|tool_result|user_acceptance|requirements_amended|human_request_progress|asset_feedback|request_return|request_status|delegated_consultation|delegated_task_completed|human_request:[A-Za-z0-9._-]+@[0-9]+|\\$[A-Za-z0-9._-]+)$"
             }
         }
     });

@@ -2260,7 +2260,12 @@ fn default_models_for_surface(surface: PoolSurfaceKind) -> Vec<String> {
         PoolSurfaceKind::PlatformApi => {
             vec!["gpt-5.4".to_owned(), "gpt-5.4-mini".to_owned()]
         }
-        PoolSurfaceKind::ColabCu => vec!["Qwen/Qwen2.5-7B-Instruct".to_owned()],
+        PoolSurfaceKind::ColabCu => {
+            let model_id = crate::colab_cli::accelerators::default_t4_gguf_spec()
+                .map(|s| s.model_id)
+                .unwrap_or_else(|| "hf/unsloth/Qwen3.5-9B-GGUF:Q4_K_M".to_owned());
+            vec![model_id]
+        }
         PoolSurfaceKind::LocalLlm
         | PoolSurfaceKind::RemoteEndpoint
         | PoolSurfaceKind::Antigravity
@@ -2493,7 +2498,7 @@ pub fn discover_and_enroll_logged_in_subscriptions(
                 format!("Gemini Browser ACP ({account_key})"),
                 "colab-cli:oauth2".to_owned(),
                 Some("https://gemini.google.com/app".to_owned()),
-                Some("Gemini Ultra Web".to_owned()),
+                Some("gemini-ultra-pro".to_owned()),
                 vec![
                     "gemini-ultra-pro".to_owned(),
                     "gemini-3.1-pro".to_owned(),
@@ -2536,41 +2541,55 @@ pub fn discover_and_enroll_logged_in_subscriptions(
     }
 
     if !gemini_web_enrolled {
-        if let Some(ref home_dir) = home {
-            let gemini_oauth = home_dir.join(".gemini/oauth_creds.json");
-            let chromium_default = home_dir.join(".config/chromium/Default");
-            let web_source = if is_non_empty_regular_file(&gemini_oauth) {
-                Some("file:~/.gemini/oauth_creds.json".to_owned())
-            } else if chromium_default.is_dir() {
-                Some("dir:~/.config/chromium/Default".to_owned())
-            } else {
-                None
-            };
-            if let Some(source) = web_source {
-                let web_sub = enroll_discovered_pool(
-                    registry,
-                    PoolSurfaceKind::GeminiWebTasks,
-                    "browser_profile",
-                    "local-google-session",
-                    "Gemini Browser ACP".to_owned(),
-                    source,
-                    Some("https://gemini.google.com/app".to_owned()),
-                    Some("Gemini Ultra Web".to_owned()),
-                    vec![
-                        "gemini-ultra-pro".to_owned(),
-                        "gemini-3.1-pro".to_owned(),
-                        "gemini-3-flash".to_owned(),
-                    ],
-                    None,
-                    Some(1.0),
-                    None,
-                    false,
-                    PoolHealthState::Healthy,
-                    now_unix,
-                    &mut report.warnings,
-                );
-                report.subscriptions.push(web_sub);
-            }
+        let web_source = home
+            .as_ref()
+            .and_then(|home_dir| {
+                let gemini_oauth = home_dir.join(".gemini/oauth_creds.json");
+                let chrome_default = home_dir.join(".config/google-chrome/Default");
+                let chromium_default = home_dir.join(".config/chromium/Default");
+                if is_non_empty_regular_file(&gemini_oauth) {
+                    Some("file:~/.gemini/oauth_creds.json".to_owned())
+                } else if chrome_default.is_dir() {
+                    Some("dir:~/.config/google-chrome/Default".to_owned())
+                } else if chromium_default.is_dir() {
+                    Some("dir:~/.config/chromium/Default".to_owned())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                crate::neural::mcp_gateway::any_browser_bridge_status()
+                    .connected
+                    .then(|| "bridge:browser_acp".to_owned())
+            })
+            .or_else(|| {
+                crate::neural::workcell::detect_live_chrome_cdp_url()
+                    .map(|cdp| format!("cdp:{cdp}"))
+            });
+        if let Some(source) = web_source {
+            let web_sub = enroll_discovered_pool(
+                registry,
+                PoolSurfaceKind::GeminiWebTasks,
+                "browser_profile",
+                "local-google-session",
+                "Gemini Browser ACP".to_owned(),
+                source,
+                Some("https://gemini.google.com/app".to_owned()),
+                Some("gemini-ultra-pro".to_owned()),
+                vec![
+                    "gemini-ultra-pro".to_owned(),
+                    "gemini-3.1-pro".to_owned(),
+                    "gemini-3-flash".to_owned(),
+                ],
+                None,
+                Some(1.0),
+                None,
+                false,
+                PoolHealthState::Healthy,
+                now_unix,
+                &mut report.warnings,
+            );
+            report.subscriptions.push(web_sub);
         }
     }
 

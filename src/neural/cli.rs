@@ -4388,7 +4388,13 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                         allow_low_tier_fallback,
                         ..
                     } => {
-                        let m = chosen_model.as_deref().unwrap_or("Qwen/Qwen2.5-7B-Instruct");
+                        let default_colab_model =
+                            crate::colab_cli::accelerators::default_t4_gguf_spec()
+                                .map(|s| s.model_id)
+                                .unwrap_or_else(|| "hf/unsloth/Qwen3.5-9B-GGUF:Q4_K_M".to_owned());
+                        let m = chosen_model
+                            .as_deref()
+                            .unwrap_or(default_colab_model.as_str());
                         let p = crate::provider::DirectSettings::colab_cli(&endpoint_base, m, &chosen_effort)?;
                         let cfg = validate_and_normalize_colab_cfg(crate::colab_cli::WorkspaceColabConfig {
                             endpoint_base,

@@ -365,6 +365,9 @@ pub struct WorkcellSummary {
     pub work: String,
     pub actor: String,
     pub surface: String,
+    pub execution_surface: Option<String>,
+    pub execution_transport: Option<String>,
+    pub failover_reason: Option<String>,
     pub surface_label: String,
     pub status: String,
     pub model_id: Option<String>,
@@ -374,7 +377,67 @@ pub struct WorkcellSummary {
     pub updated: i64,
 }
 
+fn workcell_did_failover(
+    requested_surface: &str,
+    execution_surface: Option<&str>,
+    execution_transport: Option<&str>,
+) -> bool {
+    if execution_transport
+        .map(str::trim)
+        .is_some_and(|t| t.eq_ignore_ascii_case("cli_acp_failover"))
+    {
+        return true;
+    }
+    execution_surface
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|exec| !exec.eq_ignore_ascii_case(requested_surface.trim()))
+}
+
+fn compute_workcell_surface_label(
+    requested_surface: &str,
+    execution_surface: Option<&str>,
+    execution_transport: Option<&str>,
+) -> String {
+    let exec_surf = execution_surface
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(requested_surface);
+    if workcell_did_failover(requested_surface, execution_surface, execution_transport) {
+        return format!(
+            "Fallback → {}",
+            ai_personas::protocol::acp::workcell_surface_label(exec_surf, false)
+        );
+    }
+    let base = ai_personas::protocol::acp::workcell_surface_label(exec_surf, true);
+    match execution_transport
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("chrome_extension") => format!("{base} (Chrome Ext)"),
+        Some("chrome_cdp") => format!("{base} (Chrome CDP)"),
+        _ => base,
+    }
+}
+
 impl WorkcellSummary {
+    pub fn effective_execution_surface(&self) -> &str {
+        self.execution_surface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.surface.as_str())
+    }
+
+    pub fn did_failover(&self) -> bool {
+        workcell_did_failover(
+            &self.surface,
+            self.execution_surface.as_deref(),
+            self.execution_transport.as_deref(),
+        )
+    }
+
     pub fn display_model(&self) -> Option<&str> {
         self.model_name
             .as_deref()
@@ -2441,11 +2504,25 @@ fn derive_workspace_route_label(personas: &[PersonaNow]) -> Option<String> {
 }
 
 fn workcell_event_badge(body: &Value) -> Option<String> {
-    let surface = body["surface"]
+    let requested = body["surface"]
         .as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|raw| ai_personas::protocol::acp::workcell_surface_label(raw, true));
+        .filter(|s| !s.is_empty());
+    let exec_surface = body["execution_surface"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let exec_transport = body["execution_transport"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let surface = requested.or(exec_surface).map(|raw| {
+        compute_workcell_surface_label(
+            requested.unwrap_or(raw),
+            exec_surface,
+            exec_transport,
+        )
+    });
     let model = body["effective_model_name"]
         .as_str()
         .or_else(|| body["effective_model"].as_str())
@@ -3335,6 +3412,9 @@ struct StreamKeyEntry {
     live_kind: Option<LivePreviewKind>,
     workcell_model: Option<String>,
     workcell_model_name: Option<String>,
+    workcell_execution_surface: Option<String>,
+    workcell_execution_transport: Option<String>,
+    workcell_failover_reason: Option<String>,
 }
 
 fn streams_match(cached: &[StreamKeyEntry], live: &BTreeMap<String, Progress>) -> bool {
@@ -3355,6 +3435,9 @@ fn streams_match(cached: &[StreamKeyEntry], live: &BTreeMap<String, Progress>) -
                 && c.live_kind == lv.live_kind
                 && c.workcell_model == lv.workcell_model
                 && c.workcell_model_name == lv.workcell_model_name
+                && c.workcell_execution_surface == lv.workcell_execution_surface
+                && c.workcell_execution_transport == lv.workcell_execution_transport
+                && c.workcell_failover_reason == lv.workcell_failover_reason
         })
 }
 
@@ -3376,6 +3459,9 @@ fn capture_streams(streams: &BTreeMap<String, Progress>) -> Vec<StreamKeyEntry> 
             live_kind: p.live_kind,
             workcell_model: p.workcell_model.clone(),
             workcell_model_name: p.workcell_model_name.clone(),
+            workcell_execution_surface: p.workcell_execution_surface.clone(),
+            workcell_execution_transport: p.workcell_execution_transport.clone(),
+            workcell_failover_reason: p.workcell_failover_reason.clone(),
         })
         .collect()
 }
@@ -3406,12 +3492,38 @@ fn workcell_summary_from_task(task: &data::DelegatedTaskSummary) -> WorkcellSumm
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let execution_surface = task
+        .execution_surface
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let execution_transport = task
+        .execution_transport
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let failover_reason = task
+        .failover_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let surface_label = compute_workcell_surface_label(
+        &task.surface,
+        execution_surface.as_deref(),
+        execution_transport.as_deref(),
+    );
     WorkcellSummary {
         task_id: task.task_id.clone(),
         work: task.work.clone(),
         actor: task.actor.clone(),
         surface: task.surface.clone(),
-        surface_label: ai_personas::protocol::acp::workcell_surface_label(&task.surface, true),
+        execution_surface,
+        execution_transport,
+        failover_reason,
+        surface_label,
         status: task.status.clone(),
         model_id,
         model_name,
@@ -3443,6 +3555,41 @@ fn overlay_workcell_stream(wc: &mut WorkcellSummary, progress: &Progress) {
             wc.model_name = Some(name.to_owned());
         }
     }
+    if let Some(es) = progress
+        .workcell_execution_surface
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if wc.execution_surface.is_none() || live_newer {
+            wc.execution_surface = Some(es.to_owned());
+        }
+    }
+    if let Some(et) = progress
+        .workcell_execution_transport
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if wc.execution_transport.is_none() || live_newer {
+            wc.execution_transport = Some(et.to_owned());
+        }
+    }
+    if let Some(fr) = progress
+        .workcell_failover_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if wc.failover_reason.is_none() || live_newer {
+            wc.failover_reason = Some(fr.to_owned());
+        }
+    }
+    wc.surface_label = compute_workcell_surface_label(
+        &wc.surface,
+        wc.execution_surface.as_deref(),
+        wc.execution_transport.as_deref(),
+    );
     if progress.observed_at > wc.updated {
         wc.updated = progress.observed_at;
     }
@@ -3519,12 +3666,38 @@ fn collect_active_workcells(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let execution_surface = progress
+            .workcell_execution_surface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let execution_transport = progress
+            .workcell_execution_transport
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let failover_reason = progress
+            .workcell_failover_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let surface_label = compute_workcell_surface_label(
+            &surface,
+            execution_surface.as_deref(),
+            execution_transport.as_deref(),
+        );
         out.push(WorkcellSummary {
             task_id,
             work: work.to_owned(),
             actor: actor.to_owned(),
-            surface_label: ai_personas::protocol::acp::workcell_surface_label(&surface, true),
+            surface_label,
             surface,
+            execution_surface,
+            execution_transport,
+            failover_reason,
             status: "running".to_owned(),
             model_id,
             model_name,
@@ -3757,7 +3930,12 @@ impl Builder {
                         .find(|dt| dt.task_id == live_wc.task_id)
                     {
                         Some(dt) => {
-                            dt.model_id != live_wc.model_id || dt.model_name != live_wc.model_name
+                            dt.model_id != live_wc.model_id
+                                || dt.model_name != live_wc.model_name
+                                || dt.surface_label != live_wc.surface_label
+                                || dt.execution_surface != live_wc.execution_surface
+                                || dt.execution_transport != live_wc.execution_transport
+                                || dt.failover_reason != live_wc.failover_reason
                         }
                         None => true,
                     }
@@ -3773,6 +3951,10 @@ impl Builder {
                     {
                         dt.model_id = live_wc.model_id.clone();
                         dt.model_name = live_wc.model_name.clone();
+                        dt.surface_label = live_wc.surface_label.clone();
+                        dt.execution_surface = live_wc.execution_surface.clone();
+                        dt.execution_transport = live_wc.execution_transport.clone();
+                        dt.failover_reason = live_wc.failover_reason.clone();
                         dt.updated = dt.updated.max(live_wc.updated);
                     } else {
                         w.delegated_tasks.push(live_wc.clone());
@@ -7241,8 +7423,16 @@ impl Builder {
                     .as_ref()
                     .map(|(_, s, _)| s.as_str())
                     .unwrap_or("workcell");
+                let exec_surf = workcell_progress
+                    .and_then(|wp| wp.workcell_execution_surface.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let exec_transport = workcell_progress
+                    .and_then(|wp| wp.workcell_execution_transport.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let surface_label =
-                    ai_personas::protocol::acp::workcell_surface_label(surface_raw, true);
+                    compute_workcell_surface_label(surface_raw, exec_surf, exec_transport);
                 let model_raw = workcell_progress.and_then(|wp| {
                     wp.workcell_model_name
                         .as_deref()

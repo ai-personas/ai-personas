@@ -10,13 +10,21 @@ use ai_personas::fabric::{
 };
 use ai_personas::local_llm::runtime::load_live_server_state;
 use ai_personas::neural::homeostasis::EvolutionProposal;
+use ai_personas::neural::mcp_gateway::{
+    any_browser_bridge_status, browser_bridge_generation, browser_bridge_status,
+    ensure_workspace_mcp_gateway, probe_chrome_cdp_version, BrowserBridgeStatus,
+};
 use ai_personas::neural::store::Store;
 use ai_personas::neural::tunnel_manager::{detect_tunnel_backends, TunnelAvailability};
 use ai_personas::neural::web_handoff::{
-    format_atomic_prompt_with_mode, warm_or_launch_system_browser, AtomicTicketSeed,
+    format_atomic_prompt_with_mode, launch_acp_ready_chrome, open_chrome_extensions_page,
+    resolve_browser_acp_extension_dir, warm_or_launch_system_browser, AtomicTicketSeed,
     BrowserLaunchOutcome, SurfaceTarget,
 };
-use ai_personas::neural::workcell::list_tasks_and_consultations;
+use ai_personas::neural::workcell::{
+    detect_live_chrome_cdp_url, list_tasks_and_consultations,
+    resolve_browser_acp_bridge_script_public,
+};
 use ai_personas::protocol::acp::{
     build_loopback_mcp_config, get_or_probe_acp_models, probe_antigravity_usage_zero_token,
     scan_installed_acp_agents, workcell_surface_label, AcpAgentDescriptor, AcpSessionModels,
@@ -28,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_MCP_GATEWAY_PORT: u16 = 18090;
 
@@ -102,6 +110,12 @@ pub struct DelegatedTaskRow {
     pub work: String,
     pub actor: String,
     pub surface: String,
+    #[serde(default)]
+    pub execution_surface: Option<String>,
+    #[serde(default)]
+    pub execution_transport: Option<String>,
+    #[serde(default)]
+    pub failover_reason: Option<String>,
     pub status: String,
     pub brief: Option<String>,
     pub updated: i64,
@@ -109,6 +123,41 @@ pub struct DelegatedTaskRow {
     pub effective_model: Option<String>,
     #[serde(default)]
     pub effective_model_name: Option<String>,
+}
+
+impl DelegatedTaskRow {
+    pub fn effective_execution_surface(&self) -> &str {
+        self.execution_surface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.surface.as_str())
+    }
+
+    pub fn did_failover(&self) -> bool {
+        if self
+            .execution_transport
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| t.eq_ignore_ascii_case("cli_acp_failover"))
+        {
+            return true;
+        }
+        self.execution_surface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|exec| !exec.eq_ignore_ascii_case(self.surface.trim()))
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BrowserBridgeSnapshot {
+    pub extension: BrowserBridgeStatus,
+    pub cdp_url: Option<String>,
+    pub cdp_browser: Option<String>,
+    pub cdp_script_ready: bool,
+    pub extension_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -150,6 +199,7 @@ pub enum FabricProbeEvent {
         surface_models: BTreeMap<String, String>,
         delegated_tasks: Vec<DelegatedTaskRow>,
         delegated_consultations: Vec<DelegatedConsultationRow>,
+        mcp_gateway: Option<(u16, String)>,
         pref_gen: u64,
     },
     AcpModelsProbed {
@@ -164,6 +214,7 @@ pub enum FabricProbeEvent {
         delegated_tasks: Vec<DelegatedTaskRow>,
         delegated_consultations: Vec<DelegatedConsultationRow>,
     },
+    BridgeStatusUpdated(BrowserBridgeSnapshot),
     WarmBrowserOutcome(BrowserLaunchOutcome),
     ProbeError(String),
 }
@@ -178,6 +229,7 @@ pub struct StudioFabricState {
     pub acp_probes: BTreeMap<String, AcpSessionModels>,
     pub delegated_tasks: Vec<DelegatedTaskRow>,
     pub delegated_consultations: Vec<DelegatedConsultationRow>,
+    pub bridge: BrowserBridgeSnapshot,
     pub mcp_gateway_port: u16,
     pub mcp_gateway_live: bool,
     pub mcp_lease_token: String,
@@ -190,6 +242,9 @@ pub struct StudioFabricState {
     pub probing: bool,
     pub probing_acp: bool,
     pub workcell_probing: bool,
+    bridge_probing: bool,
+    bridge_last_polled: Option<Instant>,
+    bridge_last_generation: u64,
     workcell_refresh_queued: bool,
     local_pref_generation: u64,
     acp_enabled_overrides: BTreeMap<String, bool>,
@@ -215,6 +270,7 @@ impl Default for StudioFabricState {
             acp_probes: BTreeMap::new(),
             delegated_tasks: Vec::new(),
             delegated_consultations: Vec::new(),
+            bridge: BrowserBridgeSnapshot::default(),
             mcp_gateway_port: DEFAULT_MCP_GATEWAY_PORT,
             mcp_gateway_live: false,
             mcp_lease_token: "<lease-token>".to_owned(),
@@ -227,6 +283,9 @@ impl Default for StudioFabricState {
             probing: false,
             probing_acp: false,
             workcell_probing: false,
+            bridge_probing: false,
+            bridge_last_polled: None,
+            bridge_last_generation: 0,
             workcell_refresh_queued: false,
             local_pref_generation: 0,
             acp_enabled_overrides: BTreeMap::new(),
@@ -293,6 +352,59 @@ impl StudioFabricState {
         });
     }
 
+    pub fn launch_acp_chrome_async(&mut self) {
+        let tx = self.tx.clone();
+        let workspace_root = self.workspace_root.clone();
+        let port = self.mcp_gateway_port;
+        std::thread::spawn(move || {
+            match launch_acp_ready_chrome(workspace_root.as_deref(), port) {
+                Ok(outcome) => {
+                    let _ = tx.send(FabricProbeEvent::WarmBrowserOutcome(outcome));
+                }
+                Err(err) => {
+                    let _ = tx.send(FabricProbeEvent::ProbeError(err));
+                }
+            }
+        });
+    }
+
+    pub fn open_chrome_extensions_async(&mut self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match open_chrome_extensions_page() {
+            Ok(outcome) => {
+                let _ = tx.send(FabricProbeEvent::WarmBrowserOutcome(outcome));
+            }
+            Err(err) => {
+                let _ = tx.send(FabricProbeEvent::ProbeError(err));
+            }
+        });
+    }
+
+    pub fn poll_bridge_reactive(&mut self, ctx: &egui::Context) {
+        if self.poll() {
+            ctx.request_repaint();
+        }
+        let current_gen = browser_bridge_generation();
+        let gen_bumped = current_gen != self.bridge_last_generation;
+        let timer_due = self
+            .bridge_last_polled
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(2));
+        if (gen_bumped || timer_due) && !self.bridge_probing {
+            self.bridge_probing = true;
+            self.bridge_last_polled = Some(Instant::now());
+            self.bridge_last_generation = current_gen;
+            let tx = self.tx.clone();
+            let workspace_root = self.workspace_root.clone();
+            let ctx_wake = ctx.clone();
+            std::thread::spawn(move || {
+                let snapshot = probe_browser_bridge_sync(workspace_root.as_deref());
+                let _ = tx.send(FabricProbeEvent::BridgeStatusUpdated(snapshot));
+                ctx_wake.request_repaint();
+            });
+        }
+        ctx.request_repaint_after(Duration::from_secs(2));
+    }
+
     pub fn refresh_async(&mut self) {
         if self.probing {
             return;
@@ -304,6 +416,16 @@ impl StudioFabricState {
         let workspace_root = self.workspace_root.clone();
         let pref_gen = self.local_pref_generation;
         std::thread::spawn(move || {
+            let mut active_port = port;
+            let mut active_token = token;
+            let mut mcp_gateway = None;
+            if let Some(ref root) = workspace_root {
+                if let Ok(ep) = ensure_workspace_mcp_gateway(root) {
+                    active_port = ep.port;
+                    active_token = ep.lease_token.clone();
+                    mcp_gateway = Some((ep.port, ep.lease_token));
+                }
+            }
             let (delegated_tasks, delegated_consultations) = workspace_root
                 .as_deref()
                 .map(read_workspace_workcell_snapshot)
@@ -316,7 +438,8 @@ impl StudioFabricState {
                 Ok((pools, quota_windows, surface_enabled, surface_models, report))
             }) {
                 Ok((pools, quota_windows, surface_enabled, surface_models, report)) => {
-                    let entitlements = probe_entitlements_sync(port, &token, report);
+                    let entitlements =
+                        probe_entitlements_sync(active_port, &active_token, report);
                     let mut acp_probes = BTreeMap::new();
                     for agent in &entitlements.acp_agents {
                         if agent.installed && agent.transport == AcpTransport::StdioAcp {
@@ -336,6 +459,7 @@ impl StudioFabricState {
                         surface_models,
                         delegated_tasks,
                         delegated_consultations,
+                        mcp_gateway,
                         pref_gen,
                     });
                 }
@@ -524,9 +648,15 @@ impl StudioFabricState {
                     surface_models,
                     delegated_tasks,
                     delegated_consultations,
+                    mcp_gateway,
                     pref_gen,
                 } => {
                     self.probing = false;
+                    if let Some((gw_port, gw_token)) = mcp_gateway {
+                        self.mcp_gateway_port = gw_port;
+                        self.mcp_lease_token = gw_token;
+                        self.mcp_gateway_live = true;
+                    }
                     for (agent_id, models) in acp_probes {
                         self.acp_probes.insert(agent_id, models);
                     }
@@ -589,12 +719,19 @@ impl StudioFabricState {
                         rerun_workcell = true;
                     }
                 }
+                FabricProbeEvent::BridgeStatusUpdated(snapshot) => {
+                    self.bridge_probing = false;
+                    self.bridge = snapshot;
+                }
                 FabricProbeEvent::WarmBrowserOutcome(outcome) => {
                     self.last_browser_outcome = Some(outcome);
+                    self.last_error = None;
+                    self.bridge_last_polled = None;
                 }
                 FabricProbeEvent::ProbeError(err) => {
                     self.probing = false;
                     self.probing_acp = false;
+                    self.bridge_probing = false;
                     self.last_error = Some(err);
                 }
             }
@@ -714,6 +851,79 @@ fn resolve_task_model_from_sqlite(
     (model, model_name)
 }
 
+fn resolve_task_execution_from_sqlite(
+    db: &Connection,
+    has_exec_cols: bool,
+    task_id: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    type RawExecRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let sql = if has_exec_cols {
+        "SELECT execution_surface, execution_transport, failover_reason, result_digest FROM delegated_tasks WHERE task_id=?1"
+    } else {
+        "SELECT NULL, NULL, NULL, result_digest FROM delegated_tasks WHERE task_id=?1"
+    };
+    let row: Option<RawExecRow> = db
+        .query_row(sql, params![task_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()
+        .ok()
+        .flatten();
+    let Some((col_surface, col_transport, col_reason, result_digest)) = row else {
+        return (None, None, None);
+    };
+    let mut exec_surface = non_empty_str(col_surface.as_deref());
+    let mut exec_transport = non_empty_str(col_transport.as_deref());
+    let mut failover_reason = non_empty_str(col_reason.as_deref());
+    if exec_surface.is_none() || exec_transport.is_none() || failover_reason.is_none() {
+        if let Some(res_obj) = result_digest
+            .as_deref()
+            .and_then(|d| load_object_json(db, d))
+        {
+            if exec_surface.is_none() {
+                exec_surface =
+                    non_empty_str(res_obj.get("execution_surface").and_then(|v| v.as_str()));
+            }
+            if exec_transport.is_none() {
+                exec_transport =
+                    non_empty_str(res_obj.get("execution_transport").and_then(|v| v.as_str()));
+            }
+            if failover_reason.is_none() {
+                failover_reason =
+                    non_empty_str(res_obj.get("failover_reason").and_then(|v| v.as_str()));
+            }
+        }
+    }
+    (exec_surface, exec_transport, failover_reason)
+}
+
+fn probe_browser_bridge_sync(workspace_root: Option<&Path>) -> BrowserBridgeSnapshot {
+    let extension = workspace_root
+        .map(browser_bridge_status)
+        .filter(|s| s.connected)
+        .unwrap_or_else(any_browser_bridge_status);
+    let cdp_url = detect_live_chrome_cdp_url();
+    let cdp_browser = cdp_url.as_deref().and_then(probe_chrome_cdp_version);
+    let script_root = workspace_root
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let cdp_script_ready = resolve_browser_acp_bridge_script_public(&script_root).is_some();
+    let extension_dir = resolve_browser_acp_extension_dir(workspace_root);
+    BrowserBridgeSnapshot {
+        extension,
+        cdp_url,
+        cdp_browser,
+        cdp_script_ready,
+        extension_dir,
+    }
+}
+
 pub fn read_workspace_workcell_snapshot(
     workspace_root: &Path,
 ) -> (Vec<DelegatedTaskRow>, Vec<DelegatedConsultationRow>) {
@@ -724,12 +934,15 @@ pub fn read_workspace_workcell_snapshot(
         return (Vec::new(), Vec::new());
     };
     let has_model_cols = Store::delegated_tasks_has_model_columns(&db);
+    let has_exec_cols = Store::delegated_tasks_has_execution_columns(&db);
     let tasks = payload["tasks"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|v| {
             let task_id = v["task_id"].as_str()?.to_owned();
+            let status = v["status"].as_str().unwrap_or_default().to_owned();
+            let updated = v["updated"].as_i64().unwrap_or(0);
             let mut effective_model = non_empty_str(v["effective_model"].as_str())
                 .or_else(|| non_empty_str(v["model"].as_str()))
                 .or_else(|| non_empty_str(v["requested_model"].as_str()));
@@ -744,14 +957,75 @@ pub fn read_workspace_workcell_snapshot(
                     effective_model_name = sql_name;
                 }
             }
+            let mut execution_surface = non_empty_str(v["execution_surface"].as_str());
+            let mut execution_transport = non_empty_str(v["execution_transport"].as_str());
+            let mut failover_reason = non_empty_str(v["failover_reason"].as_str());
+            if execution_surface.is_none()
+                || execution_transport.is_none()
+                || failover_reason.is_none()
+            {
+                let (sql_es, sql_et, sql_fr) =
+                    resolve_task_execution_from_sqlite(&db, has_exec_cols, &task_id);
+                if execution_surface.is_none() {
+                    execution_surface = sql_es;
+                }
+                if execution_transport.is_none() {
+                    execution_transport = sql_et;
+                }
+                if failover_reason.is_none() {
+                    failover_reason = sql_fr;
+                }
+            }
+            if matches!(
+                status.as_str(),
+                "queued" | "running" | "waiting_consultation"
+            ) || execution_surface.is_none()
+                || execution_transport.is_none()
+            {
+                if let Some(live_wc) =
+                    ai_personas::neural::live::read_workcell(workspace_root, &task_id)
+                {
+                    let live_newer = live_wc.observed_at >= updated;
+                    if let Some(m) = non_empty_str(live_wc.workcell_model.as_deref()) {
+                        if effective_model.is_none() || live_newer {
+                            effective_model = Some(m);
+                        }
+                    }
+                    if let Some(name) = non_empty_str(live_wc.workcell_model_name.as_deref()) {
+                        if effective_model_name.is_none() || live_newer {
+                            effective_model_name = Some(name);
+                        }
+                    }
+                    if let Some(es) = non_empty_str(live_wc.workcell_execution_surface.as_deref()) {
+                        if execution_surface.is_none() || live_newer {
+                            execution_surface = Some(es);
+                        }
+                    }
+                    if let Some(et) =
+                        non_empty_str(live_wc.workcell_execution_transport.as_deref())
+                    {
+                        if execution_transport.is_none() || live_newer {
+                            execution_transport = Some(et);
+                        }
+                    }
+                    if let Some(fr) = non_empty_str(live_wc.workcell_failover_reason.as_deref()) {
+                        if failover_reason.is_none() || live_newer {
+                            failover_reason = Some(fr);
+                        }
+                    }
+                }
+            }
             Some(DelegatedTaskRow {
                 task_id,
                 work: v["work"].as_str().unwrap_or_default().to_owned(),
                 actor: v["actor"].as_str().unwrap_or_default().to_owned(),
                 surface: v["surface"].as_str().unwrap_or_default().to_owned(),
-                status: v["status"].as_str().unwrap_or_default().to_owned(),
+                execution_surface,
+                execution_transport,
+                failover_reason,
+                status,
                 brief: v["brief"].as_str().map(str::to_owned),
-                updated: v["updated"].as_i64().unwrap_or(0),
+                updated,
                 effective_model,
                 effective_model_name,
             })
@@ -1164,7 +1438,7 @@ fn task_model_badge(
     let raw_id = non_empty_str(task.effective_model.as_deref());
     let raw_name = non_empty_str(task.effective_model_name.as_deref()).or_else(|| {
         let id = raw_id.as_deref()?;
-        let agent_id = canonical_acp_agent_id(&task.surface)?;
+        let agent_id = canonical_acp_agent_id(task.effective_execution_surface())?;
         acp_probes.get(agent_id)?.display_name_for(id)
     });
     match (raw_name, raw_id) {
@@ -1602,6 +1876,288 @@ pub fn render_acp_agents_section(
     }
 }
 
+fn clip_inline_url(url: &str, max_chars: usize) -> String {
+    let trimmed = url.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
+/// Reusable Chrome ACP Bridge telemetry & 1-click launch strip shared by the Fabric panel,
+/// workspace onboarding card, and Settings -> Connection dialog.
+pub fn render_chrome_acp_bridge_strip(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    state: &mut StudioFabricState,
+) {
+    state.poll_bridge_reactive(ui.ctx());
+
+    let ext_live = state.bridge.extension.connected;
+    let cdp_live = state.bridge.cdp_url.is_some();
+    let cdp_ready = cdp_live && state.bridge.cdp_script_ready;
+
+    let ext_model = state
+        .bridge
+        .extension
+        .detected_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ext_tabs = state.bridge.extension.active_gemini_tabs;
+    let ext_ver = state
+        .bridge
+        .extension
+        .extension_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ext_browser = state
+        .bridge
+        .extension
+        .browser
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Chrome");
+    let cdp_ver = state
+        .bridge
+        .cdp_browser
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cdp_url = state
+        .bridge
+        .cdp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (br_badge, br_tone, br_dot, br_tip) = match (ext_live, cdp_ready) {
+        (true, true) => {
+            let mut details = vec![format!("{ext_browser} · {ext_tabs} Gemini tabs")];
+            if let Some(m) = ext_model {
+                details.push(format!("model {m}"));
+            }
+            if let Some(v) = ext_ver {
+                details.push(format!("ext v{v}"));
+            }
+            if let Some(cv) = cdp_ver {
+                details.push(format!("CDP {cv}"));
+            } else if let Some(cu) = cdp_url {
+                details.push(format!("CDP {cu}"));
+            }
+            (
+                "CHROME ACP · EXT + CDP LIVE",
+                p.teal,
+                true,
+                format!(
+                    "Chrome MV3 Extension and CDP bridge are both live ({}). Gemini Browser tasks stream and call MCP live.",
+                    details.join(" · ")
+                ),
+            )
+        }
+        (true, false) => {
+            let mut details = vec![format!("{ext_browser} · {ext_tabs} Gemini tabs")];
+            if let Some(m) = ext_model {
+                details.push(format!("model {m}"));
+            }
+            if let Some(v) = ext_ver {
+                details.push(format!("ext v{v}"));
+            }
+            (
+                "CHROME ACP · EXT LIVE",
+                p.teal,
+                true,
+                format!(
+                    "Chrome MV3 Extension bridge connected ({}). Agents inside Gemini Browser stream and call MCP live.",
+                    details.join(" · ")
+                ),
+            )
+        }
+        (false, true) => {
+            let cdp_desc = match (cdp_ver, cdp_url) {
+                (Some(v), Some(u)) => format!("{v} at {u}"),
+                (Some(v), None) => v.to_owned(),
+                (None, Some(u)) => u.to_owned(),
+                (None, None) => "127.0.0.1:9222".to_owned(),
+            };
+            (
+                "CHROME ACP · CDP READY",
+                p.teal,
+                true,
+                format!(
+                    "Chrome DevTools Protocol bridge ready ({cdp_desc}). Gemini Browser tasks can drive Chrome directly over CDP."
+                ),
+            )
+        }
+        (false, false) => {
+            let extra = if let Some(cu) = cdp_url {
+                format!(
+                    " Chrome CDP detected at {cu}, but scripts/browser_acp_bridge.py was not found."
+                )
+            } else {
+                String::new()
+            };
+            (
+                "CHROME ACP IDLE",
+                p.amber,
+                false,
+                format!(
+                    "No live Chrome ACP Extension or CDP bridge detected.{extra} Click \"Launch ACP Chrome\" or load unpacked `extensions/gemini-acp-bridge` in chrome://extensions. If no browser bridge answers within 60s, Gemini Browser tasks automatically fail over to an installed local ACP CLI."
+                ),
+            )
+        }
+    };
+
+    let mut telemetry_parts: Vec<String> = Vec::new();
+    if ext_live {
+        if let Some(m) = ext_model {
+            telemetry_parts.push(design::short_model_badge(m));
+        }
+        let tab_word = if ext_tabs == 1 { "tab" } else { "tabs" };
+        telemetry_parts.push(format!("{ext_tabs} {tab_word}"));
+        if let Some(v) = ext_ver {
+            telemetry_parts.push(format!("v{v}"));
+        }
+    }
+    if cdp_ready {
+        if let Some(cv) = cdp_ver {
+            telemetry_parts.push(cv.to_owned());
+        } else if let Some(cu) = cdp_url {
+            telemetry_parts.push(cu.to_owned());
+        }
+    }
+    let telemetry_summary = telemetry_parts.join(" · ");
+
+    let ext_path_str = state
+        .bridge
+        .extension_dir
+        .as_ref()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| "extensions/gemini-acp-bridge".to_owned());
+
+    let frame_stroke = if ext_live || cdp_ready {
+        egui::Stroke::new(0.85_f32, p.border_for(p.teal))
+    } else {
+        egui::Stroke::new(0.85_f32, p.hairline)
+    };
+
+    egui::Frame::new()
+        .fill(p.field)
+        .stroke(frame_stroke)
+        .corner_radius(theme::RADIUS_SM)
+        .inner_margin(egui::Margin::symmetric(9, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                ui.spacing_mut().item_spacing.y = 4.0_f32;
+
+                design::pill_tag(ui, br_badge, br_tone, true, br_dot).on_hover_text(&br_tip);
+
+                if !telemetry_summary.is_empty() {
+                    ui.label(
+                        RichText::new(&telemetry_summary)
+                            .monospace()
+                            .size(theme::CAPTION_TEXT)
+                            .color(p.muted),
+                    )
+                    .on_hover_text(&br_tip);
+                }
+
+                let launch_tone = if ext_live || cdp_ready {
+                    None
+                } else {
+                    Some(p.accent)
+                };
+                if compact_studio_btn(ui, p, "Launch ACP Chrome", launch_tone)
+                    .on_hover_text(
+                        "Launch an isolated ACP-ready Chrome profile with CDP (:9222) and auto-load the Gemini ACP Bridge extension.",
+                    )
+                    .clicked()
+                {
+                    state.launch_acp_chrome_async();
+                    ui.ctx().request_repaint();
+                }
+
+                if compact_studio_btn(ui, p, "chrome://extensions", None)
+                    .on_hover_text(
+                        "Open chrome://extensions in Chrome/Chromium to enable Developer Mode or inspect the Gemini ACP Bridge extension.",
+                    )
+                    .clicked()
+                {
+                    state.open_chrome_extensions_async();
+                    ui.ctx().request_repaint();
+                }
+
+                if compact_studio_btn(ui, p, "Copy Ext Path", None)
+                    .on_hover_text(format!("Copy unpacked extension directory:\n{ext_path_str}"))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(ext_path_str.clone());
+                }
+            });
+
+            ui.add_space(4.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                ui.spacing_mut().item_spacing.y = 4.0_f32;
+
+                if compact_studio_btn(ui, p, "Gemini Task", Some(p.accent)).clicked() {
+                    state.launch_warm_browser_async(SurfaceTarget::GeminiTasks);
+                }
+                if compact_studio_btn(ui, p, "Gemini Chat", None).clicked() {
+                    state.launch_warm_browser_async(SurfaceTarget::GeminiChat);
+                }
+                if compact_studio_btn(ui, p, "Gemini Agent", None).clicked() {
+                    state.launch_warm_browser_async(SurfaceTarget::GeminiAgent);
+                }
+                if compact_studio_btn(ui, p, "Gemini Notebook", None).clicked() {
+                    state.launch_warm_browser_async(SurfaceTarget::GeminiNotebook);
+                }
+            });
+
+            if let Some(outcome) = state.last_browser_outcome.clone() {
+                ui.add_space(4.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    match &outcome {
+                        BrowserLaunchOutcome::SystemBrowserLaunched { url, launcher }
+                        | BrowserLaunchOutcome::ContainerBrowserLaunched { url, launcher } => {
+                            let note = format!(
+                                "Browser launched ({launcher}) → {}",
+                                clip_inline_url(url, 64)
+                            );
+                            ui.label(
+                                RichText::new(note)
+                                    .size(theme::CAPTION_TEXT)
+                                    .color(p.ink(p.teal)),
+                            )
+                            .on_hover_text(url);
+                        }
+                        BrowserLaunchOutcome::HeadlessManualUrl { url, reason } => {
+                            let note = format!(
+                                "Open manually ({reason}) → {}",
+                                clip_inline_url(url, 56)
+                            );
+                            ui.label(
+                                RichText::new(note)
+                                    .size(theme::CAPTION_TEXT)
+                                    .color(p.ink(p.amber)),
+                            )
+                            .on_hover_text(format!("{reason}\n{url}"));
+                            if compact_studio_btn(ui, p, "Copy URL", None).clicked() {
+                                ui.ctx().copy_text(url.clone());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+}
+
 pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut StudioFabricState) {
     let p = theme::palette(ui);
     if state.poll() {
@@ -1766,7 +2322,7 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
 
         ui.add_space(6.0_f32);
 
-        // ── Loopback MCP Gateway & Warm Browser Strip ──
+        // ── Loopback MCP Gateway & Chrome ACP Bridge Strip ──
         let mcp_url = state
             .entitlements
             .as_ref()
@@ -1776,7 +2332,7 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
             .fill(p.field)
             .stroke(egui::Stroke::new(0.85_f32, p.hairline))
             .corner_radius(theme::RADIUS_SM)
-            .inner_margin(egui::Margin::symmetric(9, 6))
+            .inner_margin(egui::Margin::symmetric(9, 5))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -1788,36 +2344,6 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                         ("MCP STARTING", p.amber)
                     };
                     design::pill_tag(ui, badge, tone, true, true);
-                    let bridge_status = state
-                        .workspace_root
-                        .as_deref()
-                        .map(ai_personas::neural::mcp_gateway::browser_bridge_status)
-                        .filter(|s| s.connected)
-                        .unwrap_or_else(ai_personas::neural::mcp_gateway::any_browser_bridge_status);
-                    let (br_badge, br_tone, br_tip) = if bridge_status.connected {
-                        let model_note = bridge_status
-                            .detected_model
-                            .as_deref()
-                            .map(|m| format!(" · {m}"))
-                            .unwrap_or_default();
-                        (
-                            format!("CHROME ACP LIVE{model_note}"),
-                            p.teal,
-                            format!(
-                                "Browser ACP Bridge connected ({} · {} Gemini tabs). Agents inside Gemini Browser stream and call MCP live.",
-                                bridge_status.browser.as_deref().unwrap_or("Chrome"),
-                                bridge_status.active_gemini_tabs
-                            ),
-                        )
-                    } else {
-                        (
-                            "CHROME ACP IDLE".to_owned(),
-                            p.amber,
-                            "Load unpacked extension `extensions/gemini-acp-bridge` in chrome://extensions so Gemini Browser Task/Chat/Agent/Notebook tabs communicate as ACP live.".to_owned(),
-                        )
-                    };
-                    design::pill_tag(ui, &br_badge, br_tone, true, bridge_status.connected)
-                        .on_hover_text(br_tip);
                     ui.label(
                         RichText::new(&mcp_url)
                             .monospace()
@@ -1827,20 +2353,10 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                     if compact_studio_btn(ui, &p, "Copy MCP URL", None).clicked() {
                         ui.ctx().copy_text(mcp_url.clone());
                     }
-                    if compact_studio_btn(ui, &p, "Gemini Task", Some(p.accent)).clicked() {
-                        state.launch_warm_browser_async(SurfaceTarget::GeminiTasks);
-                    }
-                    if compact_studio_btn(ui, &p, "Gemini Chat", None).clicked() {
-                        state.launch_warm_browser_async(SurfaceTarget::GeminiChat);
-                    }
-                    if compact_studio_btn(ui, &p, "Gemini Agent", None).clicked() {
-                        state.launch_warm_browser_async(SurfaceTarget::GeminiAgent);
-                    }
-                    if compact_studio_btn(ui, &p, "Gemini Notebook", None).clicked() {
-                        state.launch_warm_browser_async(SurfaceTarget::GeminiNotebook);
-                    }
                 });
             });
+        ui.add_space(5.0_f32);
+        render_chrome_acp_bridge_strip(ui, &p, state);
 
         // ── Embedded ACP Specialist Agents Section ──
         ui.add_space(10.0_f32);
@@ -1941,9 +2457,11 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                 if idx > 0 {
                     ui.add_space(4.0_f32);
                 }
-                let is_gemini_web = is_gemini_web_surface(&task.surface);
-                let is_browser_handoff =
-                    is_gemini_web || task.surface.eq_ignore_ascii_case("browser_envelope");
+                let did_failover = task.did_failover();
+                let exec_surface = task.effective_execution_surface();
+                let is_gemini_web = !did_failover && is_gemini_web_surface(&task.surface);
+                let is_browser_handoff = !did_failover
+                    && (is_gemini_web || task.surface.eq_ignore_ascii_case("browser_envelope"));
                 let mode = SurfaceTarget::from_surface_str(&task.surface)
                     .map(|t| t.default_mode())
                     .unwrap_or("task");
@@ -1954,7 +2472,7 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                     "failed" | "cancelled" | "uncertain" => (p.coral, false),
                     _ => (p.muted, false),
                 };
-                let surface_label = workcell_surface_label(&task.surface, false);
+                let surface_label = workcell_surface_label(exec_surface, false);
                 let resolved_model = task_model_badge(task, &state.acp_probes);
 
                 egui::Frame::new()
@@ -1975,8 +2493,37 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                                     .color(p.muted),
                             );
                             design::pill_tag(ui, &task.status, status_tone, true, status_dot);
-                            design::pill_tag(ui, &surface_label, p.accent, false, false)
-                                .on_hover_text(format!("Surface: {}", task.surface));
+                            if did_failover {
+                                let failover_pill = format!("CLI Failover → {surface_label}");
+                                let hover = match non_empty_str(task.failover_reason.as_deref()) {
+                                    Some(reason) => {
+                                        format!("Requested {} — {reason}", task.surface)
+                                    }
+                                    None => format!(
+                                        "Requested {} — executed via {exec_surface}",
+                                        task.surface
+                                    ),
+                                };
+                                design::pill_tag(ui, &failover_pill, p.amber, true, false)
+                                    .on_hover_text(hover);
+                            } else {
+                                let transport_note = match task
+                                    .execution_transport
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .map(str::to_ascii_lowercase)
+                                    .as_deref()
+                                {
+                                    Some("chrome_extension") => " · Chrome Ext",
+                                    Some("chrome_cdp") => " · Chrome CDP",
+                                    _ => "",
+                                };
+                                design::pill_tag(ui, &surface_label, p.accent, false, false)
+                                    .on_hover_text(format!(
+                                        "Surface: {}{transport_note}",
+                                        task.surface
+                                    ));
+                            }
                             if let Some((model_badge, model_hover)) = &resolved_model {
                                 design::pill_tag(ui, model_badge, p.teal, true, false)
                                     .on_hover_text(model_hover);
@@ -2005,7 +2552,7 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                             } else if compact_studio_btn(ui, &p, "Copy ID", None).clicked() {
                                 ui.ctx().copy_text(task.task_id.clone());
                             }
-                            // Only show "Open Gemini" for Gemini browser surfaces, never ACP rows.
+                            // Only show "Open Gemini" for active/non-failed-over Gemini browser surfaces.
                             if is_gemini_web
                                 && compact_studio_btn(ui, &p, "Open Gemini", Some(p.accent))
                                     .clicked()

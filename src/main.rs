@@ -3012,12 +3012,29 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
                     let _ = ai_personas::neural::store::Store::create(&workspace, |_| Ok(()))
                         .map_err(|e| e.to_string())?;
                 }
+                let env_public_url =
+                    std::env::var(ai_personas::neural::tunnel_manager::ENV_PUBLIC_URL)
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                let effective_public_url = public_base_url.or(env_public_url);
+                let mut effective_allowed_hosts = allowed_host;
+                if let Some(ref pub_url) = effective_public_url {
+                    if let Some(h) = ai_personas::neural::tunnel_manager::extract_host(pub_url) {
+                        if !effective_allowed_hosts
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&h))
+                        {
+                            effective_allowed_hosts.push(h);
+                        }
+                    }
+                }
                 let handle = ai_personas::neural::mcp_gateway::spawn_mcp_gateway(
                     port,
                     ai_personas::neural::mcp_gateway::McpGatewayConfig {
                         workspace_root: workspace,
-                        public_base_url,
-                        allowed_public_hosts: allowed_host,
+                        public_base_url: effective_public_url,
+                        allowed_public_hosts: effective_allowed_hosts,
                         bootstrap_bearer_token: std::env::var("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
                             .ok()
                             .filter(|s| !s.trim().is_empty()),

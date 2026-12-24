@@ -11,7 +11,11 @@ pub const MCP_VERSION_2025: &str = "2025-11-25";
 pub const ALLOWED_WEB_ORIGINS: &[&str] = &[
     "gemini.google.com",
     "notebooklm.google.com",
+    "notebook.google.com",
     "aistudio.google.com",
+    "accounts.google.com",
+    "workspace.google.com",
+    "assistant.google.com",
     "claude.ai",
     "chatgpt.com",
 ];
@@ -143,9 +147,11 @@ pub fn oauth_authorization_server_metadata(public_base_url: &str) -> Value {
         "token_endpoint": format!("{base}/oauth/token"),
         "registration_endpoint": format!("{base}/oauth/register"),
         "response_types_supported": ["code"],
+        "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"]
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+        "scopes_supported": ["workcell:consult", "workcell:status"]
     })
 }
 
@@ -219,9 +225,7 @@ pub fn mcp_tool_catalog() -> Value {
                     "summary": { "type": "string" },
                     "artifacts": {
                         "type": "array",
-                        "items": {
-                            "anyOf": [{ "type": "string" }, { "type": "object" }]
-                        }
+                        "items": { "type": "string" }
                     }
                 }
             }
@@ -510,12 +514,41 @@ mod static_mcp_method_tests {
             !required_fields.contains(&"artifacts"),
             "personas_complete_task must NOT require artifacts: {required_fields:?}"
         );
-        assert!(
-            complete_tool
-                .pointer("/inputSchema/properties/artifacts")
-                .is_some(),
-            "personas_complete_task should expose optional artifacts property"
+        assert_eq!(
+            complete_tool.pointer("/inputSchema/properties/artifacts/items"),
+            Some(&json!({ "type": "string" })),
+            "personas_complete_task artifacts.items should be simple string schema for Gemini compatibility"
         );
+    }
+
+    #[test]
+    fn oauth_metadata_and_web_origins_cover_google_and_basic_auth() {
+        for origin in [
+            "https://notebook.google.com",
+            "https://accounts.google.com",
+            "https://workspace.google.com",
+            "https://assistant.google.com",
+        ] {
+            assert!(
+                validate_host_and_origin(Some("127.0.0.1:18090"), Some(origin), &[]).is_ok(),
+                "expected origin {origin} to be allowed"
+            );
+        }
+        let meta = oauth_authorization_server_metadata("https://example.trycloudflare.com/");
+        let auth_methods: Vec<&str> = meta["token_endpoint_auth_methods_supported"]
+            .as_array()
+            .expect("auth methods array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(auth_methods.contains(&"client_secret_basic"));
+        assert!(auth_methods.contains(&"client_secret_post"));
+        assert!(auth_methods.contains(&"none"));
+        assert_eq!(
+            meta["scopes_supported"],
+            json!(["workcell:consult", "workcell:status"])
+        );
+        assert_eq!(meta["response_modes_supported"], json!(["query"]));
     }
 
     #[test]

@@ -2922,7 +2922,8 @@ fn paint_pinned_live_rows(
                                         .selectable(false),
                                     );
                                     if let Some(wc) = person.active_workcell.as_ref() {
-                                        mini_pill(ui, &wc.badge_label(), TEAL, p, dark);
+                                        let wc_tone = if wc.did_failover() { p.amber } else { TEAL };
+                                        mini_pill(ui, &wc.badge_label(), wc_tone, p, dark);
                                     }
 
                                     ui.add(

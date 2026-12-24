@@ -1073,7 +1073,36 @@ pub fn save_asset(
         }
     }
     let work:String=db.query_row("SELECT work FROM invocations WHERE id=?1",[invocation],|r|r.get(0))?;
-    let (asset_id, revision, creator, prior_resource, prior_pegboard, prior_lineage) = if let Some(base) = base {
+    let auto_chained_base: Option<String> = if base.is_none() {
+        let mut stmt = db.prepare_cached(
+            "SELECT h.id, h.revision,
+                    json_extract(CAST(o.bytes AS TEXT), '$.owner')
+             FROM heads h
+             JOIN objects o ON o.digest = h.digest
+             WHERE h.kind = 'asset'
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
+               AND json_extract(CAST(o.bytes AS TEXT), '$.path') = ?2
+               AND COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.retired'), 0) != 1
+             LIMIT 1",
+        )?;
+        stmt.query_row(params![&work, path], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .optional()?
+        .and_then(|(existing_id, existing_rev, existing_owner)| {
+            (existing_owner.as_deref() == Some(actor))
+                .then(|| format!("asset:{existing_id}@{existing_rev}"))
+        })
+    } else {
+        None
+    };
+    let effective_base = base.or(auto_chained_base.as_deref());
+    let (asset_id, revision, creator, prior_resource, prior_pegboard, prior_lineage) = if let Some(base) = effective_base {
         let record = store::exact(db, base).map_err(|error| {
             if let Some(hint) = object_as_asset_handle_hint(db, base, true) {
                 failure(format!("{error} {hint}"))
@@ -1120,7 +1149,7 @@ pub fn save_asset(
     } else {
         (id("asset")?, 0, actor.to_owned(), Value::Null, None, None)
     };
-    check_active_asset_path_unique(db, &work, path, base.is_some().then_some(asset_id.as_str()))?;
+    check_active_asset_path_unique(db, &work, path, effective_base.is_some().then_some(asset_id.as_str()))?;
     let description=match resource {Some(resource)=>serde_json::to_value(resource)?,None=>prior_resource};
     let pegboard_value = match pegboard {
         Some(meta) => Some(serde_json::to_value(meta)?),
@@ -1134,7 +1163,7 @@ pub fn save_asset(
         None => prior_lineage,
     };
     let mut body = json!({"path":path,"owner":actor,"created_by":creator,"last_content_author":actor,"work":work,"origin_decision":invocation,"origin_operation":operation,
-        "previous_revision":base,"resource":description,"blob":blob,"cues":cues,"qualifications":qualifications,"retired":false});
+        "previous_revision":effective_base,"resource":description,"blob":blob,"cues":cues,"qualifications":qualifications,"retired":false});
     if let Some(meta) = pegboard_value {
         body["pegboard"] = meta;
     }
@@ -2351,8 +2380,10 @@ fn scan_snapshot_observations(
                     fully_observed.insert(r.to_owned());
                 }
             }
-            if event["kind"] == "delegated_task_completed"
-                && event["omitted"] != true
+            if matches!(
+                event["kind"].as_str(),
+                Some("delegated_task_completed" | "delegated_consultation")
+            ) && event["omitted"] != true
                 && event["body"].is_object()
             {
                 if let Some(digest) = event["digest"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -5704,6 +5735,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                 "Closed-curtain birth requires continuation {\"kind\":\"ready\",\"purpose\":\"...\"} until your initial character model is activated (cannot wait or stop while identity.active_model is null).",
             ));
         }
+        let mut auto_ready_purpose: Option<String> = None;
         if let Continuation::Wait{wake_at_unix,on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
             let has_async_op = decision.operations.iter().any(|op| {
                 tools::is_external(&op.tool)
@@ -5716,73 +5748,10 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                     )
             });
             let has_async_or_workcell_or_reply = decision.reply.is_some() || has_async_op;
-            if !is_social && accepting_this_turn && !has_async_or_workcell_or_reply {
-                return Err(failure(
-                    "After accepting a task with peer.respond(accept: true), choose continuation {\"kind\":\"ready\",\"purpose\":\"...\"} to start your active work immediately (or pair with workcell.dispatch, external tools, or a clarifying reply). Do not wait on peer.respond itself.",
-                ));
-            }
-            let answering_consultation_this_turn = decision
-                .operations
-                .iter()
-                .any(|op| op.tool == "workcell.answer_consultation");
-            if !answering_consultation_this_turn {
-                let pending_consultation_id: Option<String> = rusqlite::OptionalExtension::optional(
-                    db.query_row(
-                        "SELECT c.consultation_id FROM delegated_consultations c
-                         JOIN delegated_tasks t ON t.task_id = c.task_id
-                         WHERE c.work=?1 AND c.target_actor=?2 AND c.status='pending'
-                           AND c.expires_at >= ?3
-                           AND t.status IN ('queued','running','waiting_consultation')
-                         ORDER BY c.created ASC LIMIT 1",
-                        params![snapshot.work, snapshot.actor, now()],
-                        |r| r.get::<_, String>(0),
-                    ),
-                )?;
-                if let Some(cid) = pending_consultation_id {
-                    return Err(failure(format!(
-                        "Pending workcell consultation '{cid}' is waiting for YOUR reply right now. Do not wait without answering it — call workcell.answer_consultation({{\"consultation_id\":\"{cid}\",\"reply\":\"<your grounded reply>\"}}) in your own voice this turn with continuation {{\"kind\":\"wait\",\"on_events\":[\"delegated_task_completed\",\"delegated_consultation\",\"peer_message\",\"user_message\"]}}."
-                    )));
-                }
-            }
-            let has_non_workcell_event = on_events.iter().any(|e| {
-                !matches!(
-                    e.as_str(),
-                    "delegated_task_completed" | "delegated_consultation"
-                )
-            });
             let delivering_this_turn = decision
                 .operations
                 .iter()
                 .any(|op| op.tool == "result.deliver");
-            if on_events
-                .iter()
-                .any(|e| matches!(e.as_str(), "delegated_task_completed" | "delegated_consultation"))
-                && !decision.operations.iter().any(|op| op.tool == "workcell.dispatch")
-                && !has_non_workcell_event
-                && !delivering_this_turn
-            {
-                let owns_live_workcell: bool = db
-                    .query_row(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM delegated_tasks
-                            WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation')
-                        ) OR EXISTS(
-                            SELECT 1 FROM delegated_consultations c
-                            JOIN delegated_tasks t ON t.task_id = c.task_id
-                            WHERE c.work=?1 AND c.target_actor=?2 AND c.status='pending'
-                              AND t.status IN ('queued','running','waiting_consultation')
-                        )",
-                        params![snapshot.work, snapshot.actor],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .unwrap_or(0)
-                    != 0;
-                if !owns_live_workcell {
-                    return Err(failure(
-                        "delegated_task_completed / delegated_consultation only wakes the persona who owns an active delegated workcell — you currently own none. Fan out your own distinct slice onto an idle surface (e.g. workcell.dispatch on gemini_web_tasks or antigravity), do direct work with continuation:\"ready\", or wait on peer_message/delivery/room_update instead.",
-                    ));
-                }
-            }
             let has_internal_read_query = decision.operations.iter().any(|op| {
                 matches!(
                     op.tool.as_str(),
@@ -5809,9 +5778,16 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                         | "workcell.status"
                 )
             });
-            if has_internal_read_query
+            if !leaving_or_declining
+                && !is_social
+                && accepting_this_turn
+                && !has_async_or_workcell_or_reply
+            {
+                auto_ready_purpose = Some("Start accepted task work immediately".to_owned());
+            } else if !leaving_or_declining
+                && has_internal_read_query
                 && !has_async_op
-                && !decision.operations.iter().any(|op| op.tool == "result.deliver")
+                && !delivering_this_turn
             {
                 let has_live_pending_outbox: bool = db
                     .prepare_cached(
@@ -5833,116 +5809,196 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                     .unwrap_or(0)
                     != 0;
                 if !has_live_pending_outbox && !has_live_owned_workcell {
-                    return Err(failure(
-                        "Internal read/query tools return immediately on your next turn and do NOT wake a wait — choose continuation {\"kind\":\"ready\",\"purpose\":\"...\"} to inspect and act on the returned result.",
-                    ));
+                    auto_ready_purpose = Some(
+                        "Inspect returned internal read/query result and continue".to_owned(),
+                    );
                 }
             }
-            if !is_social
-                && snapshot.model.is_some()
-                && part.accepted
-                && decision.operations.is_empty()
-                && decision.reply.is_none()
-                && wake_at_unix.is_none()
-                && on_peer_settled.is_empty()
-                && on_peer_publication.is_empty()
-                && !on_events.is_empty()
-                && on_events.iter().all(|e| e == "user_message")
-            {
-                let has_any_progress_or_pending: bool = db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM outbox WHERE work=?1 AND actor=?2 AND state IN ('pending','dispatched'))
-                             OR EXISTS(SELECT 1 FROM delegated_tasks WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation'))
-                             OR EXISTS(
-                                 SELECT 1 FROM heads h JOIN objects o ON o.digest = h.digest
-                                 WHERE h.kind IN ('asset', 'delivery', 'human_request')
-                                   AND json_valid(CAST(o.bytes AS TEXT))
-                                   AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
-                                   AND (
-                                     json_extract(CAST(o.bytes AS TEXT), '$.owner') = ?2
-                                     OR json_extract(CAST(o.bytes AS TEXT), '$.requester') = ?2
-                                   )
-                             )",
-                        params![snapshot.work, snapshot.actor],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .unwrap_or(0)
-                    != 0;
-                if !has_any_progress_or_pending {
-                    return Err(failure(
-                        "Do not silently wait on user_message with reply: null and zero provisional work. Advance provisional work now (continuation: ready, workcell.dispatch, or external tools), or send a concise clarifying reply while continuing.",
-                    ));
-                }
-            }
-            if let Some(t) = *wake_at_unix {
-                let snapshot_now = snapshot.data["now_unix"].as_i64().unwrap_or(adopt_now);
-                if t <= snapshot_now.saturating_add(super::peer_wait::MIN_FUTURE_WAKE_SECS) {
-                    return Err(failure(format!(
-                        "continuation.wake_at_unix must be omitted or null (to wait for peer/user events), or a future Unix timestamp at least 10 seconds after now_unix; do not copy now_unix into wake_at_unix. (got wake_at_unix={t}, now_unix={snapshot_now})"
-                    )));
-                }
-                if t > adopt_now.saturating_add(86400 * 365 * 5) {
-                    return Err(failure(format!(
-                        "wait.wake_at_unix ({t}) is more than 5 years in the future (current Unix time is {adopt_now}); supply a Unix timestamp in seconds, not milliseconds"
-                    )));
-                }
-            }
-            super::peer_wait::validate_with_ops_at(
-                db,
-                snapshot,
-                on_peer_settled,
-                on_peer_publication,
-                *wake_at_unix,
-                on_events,
-                &decision.operations,
-                adopt_now,
-            )?;
-            if on_events.iter().any(|kind|kind.trim().is_empty()) {return Err(failure("Use nonblank event kinds for wait.on_events"));}
-            for trigger in on_events {
-                if let Some(alias) = trigger.strip_prefix('$') {
-                    if !decision.operations.iter().any(|op| {
-                        matches!(op.tool.as_str(), "human.request" | "human.issue_packet")
-                            && op.id == alias
-                    }) {
+            if auto_ready_purpose.is_none() {
+                let answering_consultation_this_turn = decision
+                    .operations
+                    .iter()
+                    .any(|op| op.tool == "workcell.answer_consultation");
+                if !answering_consultation_this_turn {
+                    let pending_consultation_id: Option<String> = rusqlite::OptionalExtension::optional(
+                        db.query_row(
+                            "SELECT c.consultation_id FROM delegated_consultations c
+                             JOIN delegated_tasks t ON t.task_id = c.task_id
+                             WHERE c.work=?1 AND c.target_actor=?2 AND c.status='pending'
+                               AND c.expires_at >= ?3
+                               AND t.status IN ('queued','running','waiting_consultation')
+                             ORDER BY c.created ASC LIMIT 1",
+                            params![snapshot.work, snapshot.actor, now()],
+                            |r| r.get::<_, String>(0),
+                        ),
+                    )?;
+                    if let Some(cid) = pending_consultation_id {
                         return Err(failure(format!(
-                            "wait.on_events entry {trigger:?} must name the id of a human.request or human.issue_packet operation in this decision"
+                            "Pending workcell consultation '{cid}' is waiting for YOUR reply right now. Do not wait without answering it — call workcell.answer_consultation({{\"consultation_id\":\"{cid}\",\"reply\":\"<your grounded reply>\"}}) in your own voice this turn with continuation {{\"kind\":\"wait\",\"on_events\":[\"delegated_task_completed\",\"delegated_consultation\",\"peer_message\",\"user_message\"]}}."
                         )));
                     }
-                } else if trigger.starts_with("human_request:") {
-                    let record = store::exact(db, trigger).map_err(|e| {
-                        failure(format!(
-                            "wait.on_events entry {trigger:?} is not a valid human_request handle: {e}"
-                        ))
-                    })?;
-                    if record.reference.kind != "human_request"
-                        || record.body["work"] != snapshot.work
-                        || !matches!(record.body["state"].as_str(), Some("open" | "in_progress"))
-                    {
-                        return Err(failure(format!(
-                            "wait.on_events entry {trigger:?} must refer to an open or in-progress human_request in this activity"
-                        )));
-                    }
-                    if record.body["requester"].as_str() == Some(snapshot.actor.as_str()) {
-                        let current = store::required(db, "human_request", &record.reference.id)?;
-                        if !matches!(current.body["state"].as_str(), Some("open" | "in_progress"))
-                            && !store::has_arrival(
-                                db,
-                                &snapshot.work,
-                                &snapshot.actor,
-                                snapshot.cursor,
-                                std::slice::from_ref(trigger),
-                            )?
+                }
+                if on_events
+                    .iter()
+                    .any(|e| matches!(e.as_str(), "delegated_task_completed" | "delegated_consultation"))
+                    && !decision.operations.iter().any(|op| op.tool == "workcell.dispatch")
+                    && !delivering_this_turn
+                {
+                    let owns_live_workcell: bool = db
+                        .query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM delegated_tasks
+                                WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation')
+                            ) OR EXISTS(
+                                SELECT 1 FROM delegated_consultations c
+                                JOIN delegated_tasks t ON t.task_id = c.task_id
+                                WHERE c.work=?1 AND c.target_actor=?2 AND c.status='pending'
+                                  AND t.status IN ('queued','running','waiting_consultation')
+                            )",
+                            params![snapshot.work, snapshot.actor],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        != 0;
+                    if !owns_live_workcell {
+                        let completed_task_info: Option<(String, Option<String>)> =
+                            rusqlite::OptionalExtension::optional(db.query_row(
+                                "SELECT task_id, result_digest FROM delegated_tasks
+                                 WHERE work=?1 AND actor=?2 AND status='completed'
+                                 ORDER BY updated DESC LIMIT 1",
+                                params![snapshot.work, snapshot.actor],
+                                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                            ))?;
+                        let actor_delivery_count: i64 = db
+                            .query_row(
+                                "SELECT COUNT(*) FROM events
+                                 WHERE work=?1 AND actor=?2 AND kind='delivery'",
+                                params![snapshot.work, snapshot.actor],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        if let Some((completed_tid, result_digest)) =
+                            completed_task_info.filter(|_| actor_delivery_count == 0)
                         {
+                            let ref_hint = result_digest
+                                .as_deref()
+                                .map(|d| format!(" (result_reference: `object:{d}`)"))
+                                .unwrap_or_default();
                             return Err(failure(format!(
-                                "wait.on_events entry {trigger:?} refers to a closed human_request ({})",
-                                current.reference.handle()
+                                "Your delegated workcell `{completed_tid}` ALREADY completed{ref_hint}, and `delegated_task_completed` never wakes peers for other personas' tasks! You have 0 deliveries in this work — publish and deliver your result NOW in 1 turn via `asset.save` + `result.deliver` (citing `object:<result_digest>` in evidence) with continuation:\"wait\" (on_events:[\"user_message\",\"peer_message\"]) or \"stop\"."
                             )));
                         }
+                        return Err(failure(
+                            "You currently own zero active delegated workcells (`delegated_task_completed` / `delegated_consultation` only wakes the task owner, and any rejected prior turn rolled back ALL its operations including `workcell.dispatch`). Call `workcell.dispatch` on an idle surface now, continue with continuation:\"ready\", or wait on `peer_message`/`delivery`/`room_update` instead.",
+                        ));
                     }
-                } else if !store::is_known_wait_event_filter(trigger) {
-                    return Err(failure(format!(
-                        "Unknown wait.on_events filter {trigger:?}; use a known event kind/alias such as \"user_message\", \"peer_message\", \"room_update\", \"delivery\", \"result_review\", \"agreement\", \"request_return\", \"request_status\", or an open human_request handle"
-                    )));
+                }
+                if !is_social
+                    && snapshot.model.is_some()
+                    && part.accepted
+                    && decision.operations.is_empty()
+                    && decision.reply.is_none()
+                    && wake_at_unix.is_none()
+                    && on_peer_settled.is_empty()
+                    && on_peer_publication.is_empty()
+                    && !on_events.is_empty()
+                    && on_events.iter().all(|e| e == "user_message")
+                {
+                    let has_any_progress_or_pending: bool = db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM outbox WHERE work=?1 AND actor=?2 AND state IN ('pending','dispatched'))
+                                 OR EXISTS(SELECT 1 FROM delegated_tasks WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation'))
+                                 OR EXISTS(
+                                     SELECT 1 FROM heads h JOIN objects o ON o.digest = h.digest
+                                     WHERE h.kind IN ('asset', 'delivery', 'human_request')
+                                       AND json_valid(CAST(o.bytes AS TEXT))
+                                       AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
+                                       AND (
+                                         json_extract(CAST(o.bytes AS TEXT), '$.owner') = ?2
+                                         OR json_extract(CAST(o.bytes AS TEXT), '$.requester') = ?2
+                                       )
+                                 )",
+                            params![snapshot.work, snapshot.actor],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        != 0;
+                    if !has_any_progress_or_pending {
+                        return Err(failure(
+                            "Do not silently wait on user_message with reply: null and zero provisional work. Advance provisional work now (continuation: ready, workcell.dispatch, or external tools), or send a concise clarifying reply while continuing.",
+                        ));
+                    }
+                }
+                if let Some(t) = *wake_at_unix {
+                    let snapshot_now = snapshot.data["now_unix"].as_i64().unwrap_or(adopt_now);
+                    if t <= snapshot_now.saturating_add(super::peer_wait::MIN_FUTURE_WAKE_SECS) {
+                        return Err(failure(format!(
+                            "continuation.wake_at_unix must be omitted or null (to wait for peer/user events), or a future Unix timestamp at least 10 seconds after now_unix; do not copy now_unix into wake_at_unix. (got wake_at_unix={t}, now_unix={snapshot_now})"
+                        )));
+                    }
+                    if t > adopt_now.saturating_add(86400 * 365 * 5) {
+                        return Err(failure(format!(
+                            "wait.wake_at_unix ({t}) is more than 5 years in the future (current Unix time is {adopt_now}); supply a Unix timestamp in seconds, not milliseconds"
+                        )));
+                    }
+                }
+                super::peer_wait::validate_with_ops_at(
+                    db,
+                    snapshot,
+                    on_peer_settled,
+                    on_peer_publication,
+                    *wake_at_unix,
+                    on_events,
+                    &decision.operations,
+                    adopt_now,
+                )?;
+                if on_events.iter().any(|kind|kind.trim().is_empty()) {return Err(failure("Use nonblank event kinds for wait.on_events"));}
+                for trigger in on_events {
+                    if let Some(alias) = trigger.strip_prefix('$') {
+                        if !decision.operations.iter().any(|op| {
+                            matches!(op.tool.as_str(), "human.request" | "human.issue_packet")
+                                && op.id == alias
+                        }) {
+                            return Err(failure(format!(
+                                "wait.on_events entry {trigger:?} must name the id of a human.request or human.issue_packet operation in this decision"
+                            )));
+                        }
+                    } else if trigger.starts_with("human_request:") {
+                        let record = store::exact(db, trigger).map_err(|e| {
+                            failure(format!(
+                                "wait.on_events entry {trigger:?} is not a valid human_request handle: {e}"
+                            ))
+                        })?;
+                        if record.reference.kind != "human_request"
+                            || record.body["work"] != snapshot.work
+                            || !matches!(record.body["state"].as_str(), Some("open" | "in_progress"))
+                        {
+                            return Err(failure(format!(
+                                "wait.on_events entry {trigger:?} must refer to an open or in-progress human_request in this activity"
+                            )));
+                        }
+                        if record.body["requester"].as_str() == Some(snapshot.actor.as_str()) {
+                            let current = store::required(db, "human_request", &record.reference.id)?;
+                            if !matches!(current.body["state"].as_str(), Some("open" | "in_progress"))
+                                && !store::has_arrival(
+                                    db,
+                                    &snapshot.work,
+                                    &snapshot.actor,
+                                    snapshot.cursor,
+                                    std::slice::from_ref(trigger),
+                                )?
+                            {
+                                return Err(failure(format!(
+                                    "wait.on_events entry {trigger:?} refers to a closed human_request ({})",
+                                    current.reference.handle()
+                                )));
+                            }
+                        }
+                    } else if !store::is_known_wait_event_filter(trigger) {
+                        return Err(failure(format!(
+                            "Unknown wait.on_events filter {trigger:?}; use a known event kind/alias such as \"user_message\", \"peer_message\", \"room_update\", \"delivery\", \"result_review\", \"agreement\", \"request_return\", \"request_status\", or an open human_request handle"
+                        )));
+                    }
                 }
             }
         }
@@ -6221,6 +6277,8 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                 on_peer_settled: Vec::new(),
                 on_peer_publication: Vec::new(),
             }
+        } else if let Some(purpose) = auto_ready_purpose {
+            Continuation::Ready { purpose }
         } else {
             decision.continuation.clone()
         };

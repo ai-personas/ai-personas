@@ -131,6 +131,25 @@ pub fn extract_cloudflared_url(output: &str) -> Option<String> {
     None
 }
 
+fn line_mentions_loopback_port(line: &str, port: u16) -> bool {
+    let needles = [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ];
+    for needle in &needles {
+        let mut rest = line;
+        while let Some(idx) = rest.find(needle.as_str()) {
+            let after = &rest[idx + needle.len()..];
+            if !after.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
 pub fn extract_tailscale_funnel_url(output: &str, target_port: Option<u16>) -> Option<String> {
     let mut first_match: Option<String> = None;
     let mut current_url: Option<String> = None;
@@ -160,16 +179,16 @@ pub fn extract_tailscale_funnel_url(output: &str, target_port: Option<u16>) -> O
             cursor = &rest["https://".len()..];
         }
         if let (Some(port), Some(url)) = (target_port, current_url.as_ref()) {
-            let port_str = format!(":{port}");
-            if line.contains(&format!("127.0.0.1{port_str}"))
-                || line.contains(&format!("localhost{port_str}"))
-                || line.contains(&format!("[::1]{port_str}"))
-            {
+            if line_mentions_loopback_port(line, port) {
                 return Some(url.clone());
             }
         }
     }
-    first_match
+    if target_port.is_some() {
+        None
+    } else {
+        first_match
+    }
 }
 
 pub struct TunnelHandle {
@@ -389,6 +408,11 @@ pub struct OAuthClientRegistrationRequest {
 
 pub fn validate_redirect_uri(raw: &str) -> Result<(), String> {
     let parsed = Url::parse(raw.trim()).map_err(|e| format!("invalid redirect_uri '{raw}': {e}"))?;
+    if parsed.fragment().is_some() {
+        return Err(format!(
+            "redirect_uri '{raw}' must not contain a URI fragment"
+        ));
+    }
     match parsed.scheme() {
         "https" if parsed.host_str().is_some_and(|h| !h.is_empty()) => Ok(()),
         "http" => {
@@ -417,7 +441,10 @@ pub fn build_dcr_response(req: &OAuthClientRegistrationRequest) -> Result<Value,
         validate_redirect_uri(uri)?;
     }
     let auth_method = req.token_endpoint_auth_method.as_deref().unwrap_or("none");
-    if !matches!(auth_method, "none" | "client_secret_post") {
+    if !matches!(
+        auth_method,
+        "none" | "client_secret_post" | "client_secret_basic"
+    ) {
         return Err(format!("unsupported token_endpoint_auth_method '{auth_method}'"));
     }
     let client_id = random_oauth_token("ap-client", 16)?;
@@ -442,12 +469,15 @@ pub fn build_dcr_response(req: &OAuthClientRegistrationRequest) -> Result<Value,
         "token_endpoint_auth_method": auth_method,
     });
     if let Some(obj) = payload.as_object_mut() {
-        if auth_method == "client_secret_post" {
+        if matches!(auth_method, "client_secret_post" | "client_secret_basic") {
             obj.insert("client_secret".to_owned(), Value::String(random_oauth_token("ap-sec", 24)?));
             obj.insert("client_secret_expires_at".to_owned(), json!(0));
         }
         if let Some(name) = req.client_name.as_deref().filter(|s| !s.is_empty()) {
             obj.insert("client_name".to_owned(), Value::String(name.to_owned()));
+        }
+        if let Some(scope) = req.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("scope".to_owned(), Value::String(scope.to_owned()));
         }
     }
     Ok(payload)
@@ -469,4 +499,57 @@ pub fn build_token_response(
         obj.insert("refresh_token".to_owned(), Value::String(rt.to_owned()));
     }
     payload
+}
+
+#[cfg(test)]
+mod tunnel_manager_tests {
+    use super::*;
+
+    #[test]
+    fn tailscale_funnel_url_requires_port_match_when_target_port_specified() {
+        let output = "\
+https://box.tailnet.ts.net (Funnel on)
+|-- / proxy http://127.0.0.1:8080
+";
+        assert_eq!(
+            extract_tailscale_funnel_url(output, Some(8080)).as_deref(),
+            Some("https://box.tailnet.ts.net")
+        );
+        assert_eq!(
+            extract_tailscale_funnel_url(output, Some(18090)),
+            None,
+            "must return None when target_port is specified and no line matches"
+        );
+        assert_eq!(
+            extract_tailscale_funnel_url(output, Some(808)),
+            None,
+            "prefix port 808 must not match 8080"
+        );
+        assert_eq!(
+            extract_tailscale_funnel_url(output, None).as_deref(),
+            Some("https://box.tailnet.ts.net")
+        );
+    }
+
+    #[test]
+    fn redirect_uri_rejects_fragments_and_dcr_supports_basic_and_scope() {
+        assert!(validate_redirect_uri("https://example.com/cb#frag").is_err());
+        assert!(validate_redirect_uri("http://127.0.0.1:8080/cb#").is_err());
+        assert!(validate_redirect_uri("https://example.com/cb").is_ok());
+
+        let resp = build_dcr_response(&OAuthClientRegistrationRequest {
+            redirect_uris: vec!["https://example.com/callback".to_owned()],
+            client_name: Some("Gemini Connector".to_owned()),
+            grant_types: vec![],
+            response_types: vec![],
+            token_endpoint_auth_method: Some("client_secret_basic".to_owned()),
+            scope: Some("workcell:consult workcell:status".to_owned()),
+        })
+        .expect("DCR with client_secret_basic should succeed");
+        assert_eq!(resp["token_endpoint_auth_method"], "client_secret_basic");
+        assert!(resp["client_secret"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("ap-sec_")));
+        assert_eq!(resp["scope"], "workcell:consult workcell:status");
+    }
 }

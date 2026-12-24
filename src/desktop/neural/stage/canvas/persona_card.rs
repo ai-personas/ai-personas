@@ -4895,18 +4895,19 @@ fn paint_workcell_badge(
     } else {
         badge
     };
-    let fill = if is_active {
-        widgets::dual_wash(p, dark, TEAL)
+    let accent = if wc.did_failover() { p.amber } else { TEAL };
+    let fill = if is_active || wc.did_failover() {
+        widgets::dual_wash(p, dark, accent)
     } else {
         p.field
     };
-    let ink = if is_active {
-        p.ink_on(TEAL, fill)
+    let ink = if is_active || wc.did_failover() {
+        p.ink_on(accent, fill)
     } else {
         p.muted
     };
-    let stroke = if is_active {
-        Stroke::new(0.9_f32, p.border_for(TEAL))
+    let stroke = if is_active || wc.did_failover() {
+        Stroke::new(0.9_f32, p.border_for(accent))
     } else {
         Stroke::new(0.75_f32, p.hairline)
     };
@@ -4977,10 +4978,25 @@ fn paint_workcell_badge(
     } else {
         "Recent ACP Workcell"
     };
-    let tip = format!(
+    let mut tip = format!(
         "{heading}\nSurface: {surface}\nModel: {resolved}\nStatus: {}",
         wc.status
     );
+    if wc.did_failover() {
+        tip.push_str(&format!(
+            "\nRequested: {} -> Actual: {}",
+            wc.surface,
+            wc.effective_execution_surface()
+        ));
+        if let Some(reason) = wc
+            .failover_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tip.push_str(&format!("\nFailover: {reason}"));
+        }
+    }
     (rect, tip)
 }
 

@@ -3815,6 +3815,8 @@ impl Form {
             .wrap(),
         );
         ui.add_space(6.0_f32);
+        crate::desktop::fabric::render_chrome_acp_bridge_strip(ui, &palette, &mut app.fabric);
+        ui.add_space(8.0_f32);
         crate::desktop::fabric::render_acp_agents_section(ui, &palette, &mut app.fabric, false);
 
         SettingsBodyOutcome {

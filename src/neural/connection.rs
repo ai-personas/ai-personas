@@ -14,7 +14,8 @@ const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
 const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-5";
 const DEFAULT_LOCAL_LLM_ENDPOINT: &str = "http://127.0.0.1:18080/v1";
 const DEFAULT_COLAB_ENDPOINT: &str = "http://127.0.0.1:18081/v1";
-const DEFAULT_COLAB_FALLBACK_MODEL: &str = "Qwen/Qwen2.5-7B-Instruct";
+const DEFAULT_COLAB_FALLBACK_MODEL: &str =
+    crate::colab_cli::accelerators::DEFAULT_T4_AUTO_GGUF_MODEL_ID;
 
 pub(super) enum Route {
     Codex(AuthRoute),
@@ -834,6 +835,18 @@ fn build_env_direct_settings(
     Ok(settings)
 }
 
+fn build_keyfile_direct_settings(
+    mode: AccessMode,
+    path: &Path,
+    env_name: &str,
+    model: &str,
+    effort: &str,
+) -> Result<crate::provider::DirectSettings> {
+    let value = platform_key::read_key_for_mode(mode, path)?;
+    std::env::set_var(env_name, &value);
+    build_env_direct_settings(mode, env_name, model, effort)
+}
+
 pub(super) struct DiscoveredSubscription {
     pub(super) source: &'static str,
     pub(super) route: Route,
@@ -873,29 +886,57 @@ pub(super) fn discover_logged_in_subscription() -> Option<DiscoveredSubscription
         });
     }
 
-    if matches!(
-        crate::colab_cli::cli_bridge::probe_auth(
+    let colab_auth_mode = {
+        let oauth_status = crate::colab_cli::cli_bridge::probe_auth(
             None,
             crate::colab_cli::accelerators::ColabAuthMode::OAuth2,
-        ),
-        crate::colab_cli::cli_bridge::ColabAuthStatus::SignedIn { .. }
-    ) {
+        );
+        if oauth_status.is_signed_in() {
+            Some(crate::colab_cli::accelerators::ColabAuthMode::OAuth2)
+        } else if !matches!(
+            oauth_status,
+            crate::colab_cli::cli_bridge::ColabAuthStatus::CliMissing { .. }
+        ) && crate::colab_cli::cli_bridge::probe_auth(
+            None,
+            crate::colab_cli::accelerators::ColabAuthMode::Adc,
+        )
+        .is_signed_in()
+        {
+            Some(crate::colab_cli::accelerators::ColabAuthMode::Adc)
+        } else {
+            None
+        }
+    };
+    if let Some(auth_mode) = colab_auth_mode {
+        let t4_spec = crate::colab_cli::accelerators::default_t4_gguf_spec();
+        let default_model = t4_spec
+            .as_ref()
+            .map(|s| s.model_id.clone())
+            .unwrap_or_else(|| DEFAULT_COLAB_FALLBACK_MODEL.to_owned());
+        let (hf_repo, hf_file) = match t4_spec {
+            Some(spec) => (Some(spec.hf_repo), Some(spec.hf_file)),
+            None => (None, None),
+        };
+        let source = match auth_mode {
+            crate::colab_cli::accelerators::ColabAuthMode::OAuth2 => "colab_oauth2",
+            crate::colab_cli::accelerators::ColabAuthMode::Adc => "colab_adc",
+        };
         return Some(DiscoveredSubscription {
-            source: "colab_oauth2",
-            model_override: Some(DEFAULT_COLAB_FALLBACK_MODEL.to_owned()),
+            source,
+            model_override: Some(default_model.clone()),
             route: Route::ColabCli {
                 endpoint_base: DEFAULT_COLAB_ENDPOINT.to_owned(),
                 accelerator: Default::default(),
                 high_mem: false,
                 engine: Default::default(),
-                auth_mode: crate::colab_cli::accelerators::ColabAuthMode::OAuth2,
+                auth_mode,
                 session_name: Some(crate::colab_cli::DEFAULT_COLAB_SESSION_NAME.to_owned()),
                 colab_binary: None,
-                hf_repo: None,
-                hf_file: None,
+                hf_repo,
+                hf_file,
                 auto_stop_on_exit: false,
                 allow_low_tier_fallback: false,
-                model: Some(DEFAULT_COLAB_FALLBACK_MODEL.to_owned()),
+                model: Some(default_model),
             },
         });
     }
@@ -995,6 +1036,21 @@ pub(super) fn discover_logged_in_subscription() -> Option<DiscoveredSubscription
             }
         }
     }
+    if let Some(path) = find_valid_key_file(AccessMode::GeminiApiKey, "gemini.key") {
+        if let Ok(settings) = build_keyfile_direct_settings(
+            AccessMode::GeminiApiKey,
+            &path,
+            "PERSONAS_GEMINI_API_KEY",
+            DEFAULT_GEMINI_MODEL,
+            "default",
+        ) {
+            return Some(DiscoveredSubscription {
+                source: "gemini_key_file",
+                model_override: Some(settings.model.clone()),
+                route: Route::ProviderConfig(settings),
+            });
+        }
+    }
 
     if env_var_nonempty("ANTHROPIC_API_KEY").is_some() {
         if let Ok(settings) = build_env_direct_settings(
@@ -1005,6 +1061,21 @@ pub(super) fn discover_logged_in_subscription() -> Option<DiscoveredSubscription
         ) {
             return Some(DiscoveredSubscription {
                 source: "anthropic_api_key_env",
+                model_override: Some(settings.model.clone()),
+                route: Route::ProviderConfig(settings),
+            });
+        }
+    }
+    if let Some(path) = find_valid_key_file(AccessMode::AnthropicApiKey, "anthropic.key") {
+        if let Ok(settings) = build_keyfile_direct_settings(
+            AccessMode::AnthropicApiKey,
+            &path,
+            "PERSONAS_ANTHROPIC_API_KEY",
+            DEFAULT_ANTHROPIC_MODEL,
+            "default",
+        ) {
+            return Some(DiscoveredSubscription {
+                source: "anthropic_key_file",
                 model_override: Some(settings.model.clone()),
                 route: Route::ProviderConfig(settings),
             });

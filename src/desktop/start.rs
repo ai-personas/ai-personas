@@ -1907,6 +1907,21 @@ fn saved_workspaces(cache: &std::sync::Mutex<LibrarySummaryCache>) -> Vec<SavedW
     out
 }
 
+fn initial_gemini_workcell_enabled() -> bool {
+    ai_personas::fabric::FabricRegistry::open_default()
+        .map(|reg| {
+            [
+                "gemini_web_tasks",
+                "gemini_web_chat",
+                "gemini_web_notebook",
+                "gemini_web_agent",
+            ]
+            .iter()
+            .any(|slug| !reg.is_surface_explicitly_disabled(slug))
+        })
+        .unwrap_or(true)
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, requested: Option<PathBuf>, operator: String) -> Self {
         design::init_gl_renderer(cc.gl.as_deref());
@@ -2072,7 +2087,7 @@ impl App {
                 }
                 f
             },
-            enable_gemini_workcell: true,
+            enable_gemini_workcell: initial_gemini_workcell_enabled(),
             personas: initial_personas,
             initial_invitees,
             invitees_unassigned: false,
@@ -2119,7 +2134,7 @@ impl App {
         self.provider_route = detect_initial_provider_route(&self.colab, &self.local_llm);
         self.local_llm_needs_probe = true;
         self.colab_needs_probe = true;
-        self.enable_gemini_workcell = true;
+        self.enable_gemini_workcell = initial_gemini_workcell_enabled();
         self.fabric.refresh_async();
         self.opening_kind = OpeningKind::Task;
         self.invitees_customized = false;
@@ -4875,7 +4890,7 @@ impl App {
                         pool.surface.as_str(),
                         "antigravity"
                             | "gemini_cli"
-                            | "codex"
+                            | "codex_acp"
                             | "claude"
                             | "claude_subscription"
                             | "opencode"
@@ -4958,7 +4973,13 @@ impl App {
                             .color(p.ink(theme::GREEN)),
                     );
                     design::pill_tag(ui, badge_text, badge_color, true, false);
-                    design::pill_tag(ui, "MCP :18090 live stream", p.accent, false, false);
+                    design::pill_tag(
+                        ui,
+                        &format!("MCP :{} live stream", self.fabric.mcp_gateway_port),
+                        p.accent,
+                        false,
+                        false,
+                    );
                 });
                 ui.add_space(4.0_f32);
                 ui.add(
@@ -4988,7 +5009,13 @@ impl App {
                 if gemini_changed {
                     self.sync_gemini_workcell_to_fabric();
                 }
-                ui.add_space(4.0_f32);
+                ui.add_space(5.0_f32);
+                crate::desktop::fabric::render_chrome_acp_bridge_strip(
+                    ui,
+                    &p,
+                    &mut self.fabric,
+                );
+                ui.add_space(6.0_f32);
                 crate::desktop::fabric::render_acp_agents_section(
                     ui,
                     &p,

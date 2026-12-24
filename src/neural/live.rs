@@ -50,6 +50,12 @@ pub struct Progress {
     pub workcell_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workcell_model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workcell_execution_surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workcell_execution_transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workcell_failover_reason: Option<String>,
 }
 
 impl Progress {
@@ -114,6 +120,9 @@ impl Progress {
             live_kind: Some(LivePreviewKind::Decision),
             workcell_model: None,
             workcell_model_name: None,
+            workcell_execution_surface: None,
+            workcell_execution_transport: None,
+            workcell_failover_reason: None,
         }
     }
 }
@@ -163,9 +172,65 @@ fn workcell_address(root: &Path, task_id: &str) -> PathBuf {
     ))
 }
 
+static WORKCELL_PROGRESS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+fn workcell_progress_lock() -> &'static std::sync::Mutex<()> {
+    WORKCELL_PROGRESS_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+type StudioWakeupCallback = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+static STUDIO_WAKEUPS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::BTreeMap<PathBuf, StudioWakeupCallback>>,
+> = std::sync::OnceLock::new();
+
+fn canonical_wakeup_key(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+pub fn register_studio_wakeup(root: &Path, cb: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    let key = canonical_wakeup_key(root);
+    let map = STUDIO_WAKEUPS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(key, cb);
+    }
+}
+
+pub fn notify_studio_wakeup(root: &Path) {
+    let key = canonical_wakeup_key(root);
+    let cb = STUDIO_WAKEUPS
+        .get()
+        .and_then(|map| map.lock().ok())
+        .and_then(|guard| guard.get(&key).cloned());
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+fn read_workcell_at(path: &Path) -> Option<Progress> {
+    let file = File::open(path).ok()?;
+    serde_json::from_reader(&file).ok()
+}
+
+fn write_workcell_atomic(path: &Path, progress: &Progress) {
+    let Ok(encoded) = serde_json::to_vec(progress) else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) {
+        if tmp.write_all(&encoded).is_ok() {
+            let _ = tmp.persist(path);
+        }
+    }
+}
+
 /// Best-effort ephemeral live progress file for an active delegated workcell
 /// (ACP session chunks or MCP / Gemini browser milestones). Preserves any previously
-/// recorded `workcell_model` / `workcell_model_name` when callers do not pass explicit model info.
+/// recorded `workcell_model` / `workcell_model_name`, execution provenance metadata,
+/// and monotonic `stream_bytes` when callers do not pass explicit values.
 pub fn write_workcell_progress(
     root: &Path,
     task_id: &str,
@@ -175,9 +240,6 @@ pub fn write_workcell_progress(
     live_reasoning: Option<String>,
     live_kind: Option<LivePreviewKind>,
 ) {
-    let prev = read_workcell(root, task_id);
-    let prev_model = prev.as_ref().and_then(|p| p.workcell_model.clone());
-    let prev_model_name = prev.as_ref().and_then(|p| p.workcell_model_name.clone());
     write_workcell_progress_with_model(
         root,
         task_id,
@@ -186,8 +248,8 @@ pub fn write_workcell_progress(
         live_preview,
         live_reasoning,
         live_kind,
-        prev_model,
-        prev_model_name,
+        None,
+        None,
     );
 }
 
@@ -203,41 +265,99 @@ pub fn write_workcell_progress_with_model(
     workcell_model: Option<String>,
     workcell_model_name: Option<String>,
 ) {
-    let path = workcell_address(root, task_id);
-    let progress = Progress {
-        stream_bytes,
-        observed_at: super::now(),
-        invocation: Some(format!("workcell:{task_id}:{surface}")),
-        reply_draft: None,
-        live_preview,
-        live_reasoning,
-        live_peer_target: None,
-        live_peer_text: None,
-        live_kind,
-        workcell_model: workcell_model.filter(|s| !s.trim().is_empty()),
-        workcell_model_name: workcell_model_name.filter(|s| !s.trim().is_empty()),
-    };
-    let Ok(encoded) = serde_json::to_vec(&progress) else {
-        return;
-    };
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) {
-        if tmp.write_all(&encoded).is_ok() {
-            let _ = tmp.persist(&path);
-        }
+    {
+        let _guard = workcell_progress_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let path = workcell_address(root, task_id);
+        let prev = read_workcell_at(&path);
+        let merged_bytes = prev
+            .as_ref()
+            .map_or(stream_bytes, |p| p.stream_bytes.max(stream_bytes));
+        let merged_model = workcell_model
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| prev.as_ref().and_then(|p| p.workcell_model.clone()));
+        let merged_model_name = workcell_model_name
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| prev.as_ref().and_then(|p| p.workcell_model_name.clone()));
+        let merged_exec_surface = prev
+            .as_ref()
+            .and_then(|p| p.workcell_execution_surface.clone());
+        let merged_exec_transport = prev
+            .as_ref()
+            .and_then(|p| p.workcell_execution_transport.clone());
+        let merged_failover_reason = prev
+            .as_ref()
+            .and_then(|p| p.workcell_failover_reason.clone());
+        let progress = Progress {
+            stream_bytes: merged_bytes,
+            observed_at: super::now(),
+            invocation: Some(format!("workcell:{task_id}:{surface}")),
+            reply_draft: None,
+            live_preview,
+            live_reasoning,
+            live_peer_target: None,
+            live_peer_text: None,
+            live_kind,
+            workcell_model: merged_model,
+            workcell_model_name: merged_model_name,
+            workcell_execution_surface: merged_exec_surface,
+            workcell_execution_transport: merged_exec_transport,
+            workcell_failover_reason: merged_failover_reason,
+        };
+        write_workcell_atomic(&path, &progress);
     }
+    notify_studio_wakeup(root);
+}
+
+pub fn write_workcell_execution_meta(
+    root: &Path,
+    task_id: &str,
+    surface: &str,
+    execution_surface: Option<String>,
+    execution_transport: Option<String>,
+    failover_reason: Option<String>,
+) {
+    {
+        let _guard = workcell_progress_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let path = workcell_address(root, task_id);
+        let prev = read_workcell_at(&path);
+        let merged_exec_surface = execution_surface
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| prev.as_ref().and_then(|p| p.workcell_execution_surface.clone()));
+        let merged_exec_transport = execution_transport
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| prev.as_ref().and_then(|p| p.workcell_execution_transport.clone()));
+        let merged_failover_reason = failover_reason
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| prev.as_ref().and_then(|p| p.workcell_failover_reason.clone()));
+        let mut progress = prev.unwrap_or_default();
+        progress.observed_at = super::now();
+        if progress.invocation.is_none() {
+            progress.invocation = Some(format!("workcell:{task_id}:{surface}"));
+        }
+        progress.workcell_execution_surface = merged_exec_surface;
+        progress.workcell_execution_transport = merged_exec_transport;
+        progress.workcell_failover_reason = merged_failover_reason;
+        write_workcell_atomic(&path, &progress);
+    }
+    notify_studio_wakeup(root);
 }
 
 pub fn read_workcell(root: &Path, task_id: &str) -> Option<Progress> {
-    let path = workcell_address(root, task_id);
-    let file = File::open(&path).ok()?;
-    serde_json::from_reader(&file).ok()
+    read_workcell_at(&workcell_address(root, task_id))
 }
 
 pub fn remove_workcell(root: &Path, task_id: &str) {
-    let _ = std::fs::remove_file(workcell_address(root, task_id));
+    {
+        let _guard = workcell_progress_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_file(workcell_address(root, task_id));
+    }
+    notify_studio_wakeup(root);
 }
 
 mod message_receipt;
@@ -495,6 +615,9 @@ impl Publisher {
             live_kind,
             workcell_model: None,
             workcell_model_name: None,
+            workcell_execution_surface: None,
+            workcell_execution_transport: None,
+            workcell_failover_reason: None,
         };
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -603,5 +726,76 @@ impl Drop for Publisher {
                 remove_progress_files(&path);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod workcell_live_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn workcell_progress_preserves_metadata_monotonic_bytes_and_triggers_wakeup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        register_studio_wakeup(
+            root,
+            Arc::new(move || {
+                hits_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        write_workcell_progress_with_model(
+            root,
+            "wc_test1",
+            "gemini_web_tasks",
+            120,
+            None,
+            Some("Thinking...".to_owned()),
+            Some(LivePreviewKind::Thinking),
+            Some("gemini-3.1-pro".to_owned()),
+            Some("Gemini 3.1 Pro".to_owned()),
+        );
+        write_workcell_execution_meta(
+            root,
+            "wc_test1",
+            "gemini_web_tasks",
+            Some("antigravity".to_owned()),
+            Some("stdio_acp_failover".to_owned()),
+            Some("browser unclaimed after 20s".to_owned()),
+        );
+        write_workcell_progress_with_model(
+            root,
+            "wc_test1",
+            "gemini_web_tasks",
+            42,
+            Some("Answer text".to_owned()),
+            Some("Thinking...".to_owned()),
+            Some(LivePreviewKind::Decision),
+            None,
+            None,
+        );
+
+        let cur = read_workcell(root, "wc_test1").expect("progress exists");
+        assert_eq!(cur.stream_bytes, 120, "stream_bytes must be monotonic");
+        assert_eq!(cur.workcell_model.as_deref(), Some("gemini-3.1-pro"));
+        assert_eq!(cur.workcell_model_name.as_deref(), Some("Gemini 3.1 Pro"));
+        assert_eq!(cur.workcell_execution_surface.as_deref(), Some("antigravity"));
+        assert_eq!(
+            cur.workcell_execution_transport.as_deref(),
+            Some("stdio_acp_failover")
+        );
+        assert_eq!(
+            cur.workcell_failover_reason.as_deref(),
+            Some("browser unclaimed after 20s")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        remove_workcell(root, "wc_test1");
+        assert!(read_workcell(root, "wc_test1").is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
     }
 }

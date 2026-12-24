@@ -795,6 +795,9 @@ pub struct StdioAcpSessionConfig {
     pub client_version: String,
     pub request_timeout: std::time::Duration,
     pub prompt_timeout: std::time::Duration,
+    /// Maximum duration to wait for the first progress update from `session/prompt`
+    /// before cancelling the turn as stalled (default: 40s).
+    pub first_progress_timeout: std::time::Duration,
     pub max_line_bytes: usize,
     /// When `false` (default, matching `clientCapabilities.fs.readTextFile: false`),
     /// `fs/read_text_file` server->client calls return JSON-RPC `-32601`.
@@ -810,6 +813,7 @@ impl Default for StdioAcpSessionConfig {
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             request_timeout: std::time::Duration::from_secs(45),
             prompt_timeout: std::time::Duration::from_secs(900),
+            first_progress_timeout: std::time::Duration::from_secs(40),
             max_line_bytes: DEFAULT_MAX_ACP_LINE_BYTES,
             allow_fs_read: false,
             cancel_flag: None,
@@ -1788,11 +1792,13 @@ impl StdioAcpSession {
         let id = self.alloc_id();
         let req = build_session_prompt_request(id, &sid, prompt);
         self.write_frame(&req).await?;
+        let first_timeout = (!self.config.first_progress_timeout.is_zero())
+            .then_some(self.config.first_progress_timeout);
         let (result, notifications) = self
             .read_response_with_updates(
                 id,
                 self.config.prompt_timeout,
-                Some(std::time::Duration::from_secs(40)),
+                first_timeout,
                 on_update,
             )
             .await?;
@@ -1932,7 +1938,10 @@ impl StdioAcpSession {
                     }
                     Ok(ok)
                 }
-                Err(first_err) if is_acp_retryable_model_or_auth_error(&first_err) => {
+                Err(first_err)
+                    if descriptor.id != "browser_acp"
+                        && is_acp_retryable_model_or_auth_error(&first_err) =>
+                {
                     let skip_same_provider = is_acp_provider_auth_error(&first_err);
                     let candidates = pick_fallback_models(
                         &session.models.available,

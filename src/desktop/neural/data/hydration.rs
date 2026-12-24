@@ -48,33 +48,68 @@ fn load_delegated_tasks_db(db: &Connection) -> Vec<DelegatedTaskSummary> {
         return Vec::new();
     }
     let has_model_cols = store::Store::delegated_tasks_has_model_columns(db);
-    let active_sql = if has_model_cols {
-        "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
-                lease_expires_at, created, updated, effective_model, effective_model_name
-         FROM delegated_tasks
-         WHERE status IN ('queued', 'running', 'waiting_consultation')
-         ORDER BY updated DESC, task_id ASC"
-    } else {
-        "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
-                lease_expires_at, created, updated, NULL, NULL
-         FROM delegated_tasks
-         WHERE status IN ('queued', 'running', 'waiting_consultation')
-         ORDER BY updated DESC, task_id ASC"
-    };
-    let recent_sql = if has_model_cols {
-        "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
-                lease_expires_at, created, updated, effective_model, effective_model_name
-         FROM delegated_tasks
-         WHERE status NOT IN ('queued', 'running', 'waiting_consultation')
-         ORDER BY updated DESC, task_id ASC
-         LIMIT ?1"
-    } else {
-        "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
-                lease_expires_at, created, updated, NULL, NULL
-         FROM delegated_tasks
-         WHERE status NOT IN ('queued', 'running', 'waiting_consultation')
-         ORDER BY updated DESC, task_id ASC
-         LIMIT ?1"
+    let has_exec_cols = store::Store::delegated_tasks_has_execution_columns(db);
+    let (active_sql, recent_sql) = match (has_model_cols, has_exec_cols) {
+        (true, true) => (
+            "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
+                    lease_expires_at, created, updated, effective_model, effective_model_name,
+                    execution_surface, execution_transport, failover_reason
+             FROM delegated_tasks
+             WHERE status IN ('queued', 'running', 'waiting_consultation')
+             ORDER BY updated DESC, task_id ASC",
+            "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
+                    lease_expires_at, created, updated, effective_model, effective_model_name,
+                    execution_surface, execution_transport, failover_reason
+             FROM delegated_tasks
+             WHERE status NOT IN ('queued', 'running', 'waiting_consultation')
+             ORDER BY updated DESC, task_id ASC
+             LIMIT ?1",
+        ),
+        (true, false) => (
+            "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
+                    lease_expires_at, created, updated, effective_model, effective_model_name,
+                    NULL, NULL, NULL
+             FROM delegated_tasks
+             WHERE status IN ('queued', 'running', 'waiting_consultation')
+             ORDER BY updated DESC, task_id ASC",
+            "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
+                    lease_expires_at, created, updated, effective_model, effective_model_name,
+                    NULL, NULL, NULL
+             FROM delegated_tasks
+             WHERE status NOT IN ('queued', 'running', 'waiting_consultation')
+             ORDER BY updated DESC, task_id ASC
+             LIMIT ?1",
+        ),
+        (false, true) => (
+            "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
+                    lease_expires_at, created, updated, NULL, NULL,
+                    execution_surface, execution_transport, failover_reason
+             FROM delegated_tasks
+             WHERE status IN ('queued', 'running', 'waiting_consultation')
+             ORDER BY updated DESC, task_id ASC",
+            "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
+                    lease_expires_at, created, updated, NULL, NULL,
+                    execution_surface, execution_transport, failover_reason
+             FROM delegated_tasks
+             WHERE status NOT IN ('queued', 'running', 'waiting_consultation')
+             ORDER BY updated DESC, task_id ASC
+             LIMIT ?1",
+        ),
+        (false, false) => (
+            "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
+                    lease_expires_at, created, updated, NULL, NULL,
+                    NULL, NULL, NULL
+             FROM delegated_tasks
+             WHERE status IN ('queued', 'running', 'waiting_consultation')
+             ORDER BY updated DESC, task_id ASC",
+            "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
+                    lease_expires_at, created, updated, NULL, NULL,
+                    NULL, NULL, NULL
+             FROM delegated_tasks
+             WHERE status NOT IN ('queued', 'running', 'waiting_consultation')
+             ORDER BY updated DESC, task_id ASC
+             LIMIT ?1",
+        ),
     };
 
     type RawRow = (
@@ -88,6 +123,9 @@ fn load_delegated_tasks_db(db: &Connection) -> Vec<DelegatedTaskSummary> {
         i64,
         i64,
         i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
         Option<String>,
         Option<String>,
     );
@@ -106,6 +144,9 @@ fn load_delegated_tasks_db(db: &Connection) -> Vec<DelegatedTaskSummary> {
             r.get(9)?,
             r.get(10)?,
             r.get(11)?,
+            r.get(12)?,
+            r.get(13)?,
+            r.get(14)?,
         ))
     };
 
@@ -135,6 +176,9 @@ fn load_delegated_tasks_db(db: &Connection) -> Vec<DelegatedTaskSummary> {
         updated,
         col_model,
         col_model_name,
+        col_exec_surface,
+        col_exec_transport,
+        col_failover_reason,
     ) in raw_rows
     {
         let brief_obj = read_fast_json(db, &brief_digest).ok();
@@ -170,12 +214,39 @@ fn load_delegated_tasks_db(db: &Connection) -> Vec<DelegatedTaskSummary> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         });
+        let execution_surface = clean_opt_str(col_exec_surface).or_else(|| {
+            res_obj
+                .as_ref()
+                .and_then(|v| v.get("execution_surface").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let execution_transport = clean_opt_str(col_exec_transport).or_else(|| {
+            res_obj
+                .as_ref()
+                .and_then(|v| v.get("execution_transport").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let failover_reason = clean_opt_str(col_failover_reason).or_else(|| {
+            res_obj
+                .as_ref()
+                .and_then(|v| v.get("failover_reason").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
 
         tasks.push(DelegatedTaskSummary {
             task_id,
             work,
             actor,
             surface,
+            execution_surface,
+            execution_transport,
+            failover_reason,
             status,
             requested_model,
             effective_model,
@@ -194,6 +265,8 @@ fn merge_live_workcells(root: &Path, tasks: &mut [DelegatedTaskSummary]) {
         if !task.is_active()
             && task.effective_model.is_some()
             && task.effective_model_name.is_some()
+            && task.execution_surface.is_some()
+            && task.execution_transport.is_some()
         {
             continue;
         }
@@ -219,6 +292,36 @@ fn merge_live_workcells(root: &Path, tasks: &mut [DelegatedTaskSummary]) {
         {
             if task.effective_model_name.is_none() || live_newer {
                 task.effective_model_name = Some(name.to_owned());
+            }
+        }
+        if let Some(es) = live_wc
+            .workcell_execution_surface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if task.execution_surface.is_none() || live_newer {
+                task.execution_surface = Some(es.to_owned());
+            }
+        }
+        if let Some(et) = live_wc
+            .workcell_execution_transport
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if task.execution_transport.is_none() || live_newer {
+                task.execution_transport = Some(et.to_owned());
+            }
+        }
+        if let Some(fr) = live_wc
+            .workcell_failover_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if task.failover_reason.is_none() || live_newer {
+                task.failover_reason = Some(fr.to_owned());
             }
         }
     }
@@ -748,10 +851,18 @@ impl Monitor {
             .take(32)
         {
             let key = format!("workcell:{}:{}", task.work, task.actor);
-            let mut progress = neural::live::read_workcell(root, &task.task_id)
+            let live_progress = neural::live::read_workcell(root, &task.task_id);
+            let exec_surface: String = live_progress
+                .as_ref()
+                .and_then(|p| p.workcell_execution_surface.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| task.effective_execution_surface())
+                .to_owned();
+            let mut progress = live_progress
                 .unwrap_or_else(|| {
                     let label =
-                        ai_personas::protocol::acp::workcell_surface_label(&task.surface, true);
+                        ai_personas::protocol::acp::workcell_surface_label(&exec_surface, true);
                     let preview = match task.display_model() {
                         Some(m) => format!(
                             "{label} · {} · {}",
@@ -762,12 +873,12 @@ impl Monitor {
                     };
                     neural::live::Progress::workcell_placeholder(
                         &task.task_id,
-                        &task.surface,
+                        &exec_surface,
                         task.updated,
                         preview,
                     )
                 })
-                .with_workcell_created(&task.task_id, &task.surface, task.created);
+                .with_workcell_created(&task.task_id, &exec_surface, task.created);
             if progress
                 .workcell_model
                 .as_deref()
@@ -784,6 +895,27 @@ impl Monitor {
                 .is_none_or(|s| s.trim().is_empty())
             {
                 progress.workcell_model_name = task.effective_model_name.clone();
+            }
+            if progress
+                .workcell_execution_surface
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                progress.workcell_execution_surface = task.execution_surface.clone();
+            }
+            if progress
+                .workcell_execution_transport
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                progress.workcell_execution_transport = task.execution_transport.clone();
+            }
+            if progress
+                .workcell_failover_reason
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                progress.workcell_failover_reason = task.failover_reason.clone();
             }
             let should_insert = match streams.get(&key) {
                 None => true,

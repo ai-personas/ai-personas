@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI-Personas Gemini ACP Bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Connects Google Gemini Browser Chat, Task, Agent, and Notebook tabs to AI-Personas Studio via real-time loopback ACP and MCP.",
   "permissions": [
     "tabs",
@@ -11,6 +11,7 @@
   "host_permissions": [
     "https://gemini.google.com/*",
     "https://notebooklm.google.com/*",
+    "https://notebook.google.com/*",
     "http://127.0.0.1/*",
     "http://[::1]/*",
     "http://localhost/*"
@@ -22,7 +23,19 @@
     {
       "matches": [
         "https://gemini.google.com/*",
-        "https://notebooklm.google.com/*"
+        "https://notebooklm.google.com/*",
+        "https://notebook.google.com/*"
+      ],
+      "js": [
+        "bootstrap_capture.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://notebooklm.google.com/*",
+        "https://notebook.google.com/*"
       ],
       "js": [
         "content_gemini.js"

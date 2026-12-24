@@ -328,6 +328,9 @@ struct StreamSigEntry {
     live_kind: Option<ai_personas::neural::live::LivePreviewKind>,
     workcell_model: Option<String>,
     workcell_model_name: Option<String>,
+    workcell_execution_surface: Option<String>,
+    workcell_execution_transport: Option<String>,
+    workcell_failover_reason: Option<String>,
 }
 type StreamSig = Vec<StreamSigEntry>;
 fn stream_sigs(streams: &BTreeMap<String, ai_personas::neural::live::Progress>) -> StreamSig {
@@ -348,6 +351,9 @@ fn stream_sigs(streams: &BTreeMap<String, ai_personas::neural::live::Progress>) 
             live_kind: p.live_kind,
             workcell_model: p.workcell_model.clone(),
             workcell_model_name: p.workcell_model_name.clone(),
+            workcell_execution_surface: p.workcell_execution_surface.clone(),
+            workcell_execution_transport: p.workcell_execution_transport.clone(),
+            workcell_failover_reason: p.workcell_failover_reason.clone(),
         })
         .collect()
 }
@@ -699,6 +705,7 @@ impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         if self.poll_tx.is_none() {
             let (poll_tx, signal_rx) = mpsc::channel::<PollSignal>();
+            let wake_tx = poll_tx.clone();
             let (root, tx, ctx) = (self.root.clone(), self.tx.clone(), ctx.clone());
             self.polling = true;
             let now = Instant::now();
@@ -709,6 +716,15 @@ impl App {
             // workspace state (`data_version`/cursor/controls, runner observation, live streams,
             // toolchain, or error state) changes — achieving true 0.0 Hz UI idle on static workspaces.
             std::thread::spawn(move || {
+                let wake_ctx = ctx.clone();
+                ai_personas::neural::live::register_studio_wakeup(
+                    &root,
+                    std::sync::Arc::new(move || {
+                        if wake_tx.send(PollSignal::WakeNow).is_ok() {
+                            wake_ctx.request_repaint();
+                        }
+                    }),
+                );
                 let mut monitor = data::Monitor::default();
                 let mut stage_builder = stage::Builder::default();
                 let mut home_index_builder = home_index::Builder::default();
@@ -2125,7 +2141,7 @@ impl App {
                             }
                         }
                     }
-                    // Preserve live `"workcell:*"` stream model resolution onto cached
+                    // Preserve live `"workcell:*"` stream model & execution provenance onto cached
                     // `delegated_tasks` even on stream-only ticks without a DB snapshot.
                     for (key, progress) in &streams {
                         if !key.starts_with("workcell:") {
@@ -2141,7 +2157,27 @@ impl App {
                             .as_deref()
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
-                        if wc_model.is_none() && wc_model_name.is_none() {
+                        let wc_exec_surface = progress
+                            .workcell_execution_surface
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let wc_exec_transport = progress
+                            .workcell_execution_transport
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let wc_failover_reason = progress
+                            .workcell_failover_reason
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if wc_model.is_none()
+                            && wc_model_name.is_none()
+                            && wc_exec_surface.is_none()
+                            && wc_exec_transport.is_none()
+                            && wc_failover_reason.is_none()
+                        {
                             continue;
                         }
                         let tag_task_id = progress
@@ -2171,6 +2207,21 @@ impl App {
                             if let Some(name) = wc_model_name {
                                 if task.effective_model_name.is_none() || live_newer {
                                     task.effective_model_name = Some(name.to_owned());
+                                }
+                            }
+                            if let Some(es) = wc_exec_surface {
+                                if task.execution_surface.is_none() || live_newer {
+                                    task.execution_surface = Some(es.to_owned());
+                                }
+                            }
+                            if let Some(et) = wc_exec_transport {
+                                if task.execution_transport.is_none() || live_newer {
+                                    task.execution_transport = Some(et.to_owned());
+                                }
+                            }
+                            if let Some(fr) = wc_failover_reason {
+                                if task.failover_reason.is_none() || live_newer {
+                                    task.failover_reason = Some(fr.to_owned());
                                 }
                             }
                         }

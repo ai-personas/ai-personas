@@ -95,6 +95,9 @@ pub struct DelegatedTaskSummary {
     pub work: String,
     pub actor: String,
     pub surface: String,
+    pub execution_surface: Option<String>,
+    pub execution_transport: Option<String>,
+    pub failover_reason: Option<String>,
     pub status: String,
     pub requested_model: Option<String>,
     pub effective_model: Option<String>,
@@ -117,6 +120,31 @@ impl DelegatedTaskSummary {
             return false;
         }
         true
+    }
+
+    pub fn effective_execution_surface(&self) -> &str {
+        self.execution_surface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.surface.as_str())
+    }
+
+    #[allow(dead_code)]
+    pub fn did_failover(&self) -> bool {
+        if self
+            .execution_transport
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| t.eq_ignore_ascii_case("cli_acp_failover"))
+        {
+            return true;
+        }
+        self.execution_surface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|exec| !exec.eq_ignore_ascii_case(self.surface.trim()))
     }
 
     pub fn display_model(&self) -> Option<&str> {
