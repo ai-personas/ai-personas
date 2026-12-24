@@ -1,10 +1,52 @@
 //! Machine boundary for a later dialogue. No interactive shell or credential input.
 mod cli {
-    use ai_personas::{auth::onboarding as backend, provider::Cancellation};
-    use clap::{error::ErrorKind, Parser, Subcommand};
+    use ai_personas::{
+        auth::onboarding as backend,
+        provider::{
+            AccessMode, AccountBindingReference, Cancellation, CapabilityEvidence,
+            CredentialReference, DirectSettings, Failure, ProviderError, SecretReference,
+        },
+    };
+    use clap::{error::ErrorKind, Parser, Subcommand, ValueEnum};
     use serde::Serialize;
     use serde_json::{json, Value};
-    use std::path::PathBuf;
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+    enum ApiKeyProvider {
+        #[value(name = "openai")]
+        Openai,
+        #[value(name = "openrouter")]
+        Openrouter,
+        #[value(name = "anthropic")]
+        Anthropic,
+        #[value(name = "gemini")]
+        Gemini,
+        #[value(name = "remote")]
+        Remote,
+    }
+
+    impl ApiKeyProvider {
+        fn access_mode(self) -> AccessMode {
+            match self {
+                Self::Openai => AccessMode::PlatformApiKey,
+                Self::Openrouter => AccessMode::OpenRouterApiKey,
+                Self::Anthropic => AccessMode::AnthropicApiKey,
+                Self::Gemini => AccessMode::GeminiApiKey,
+                Self::Remote => AccessMode::RemoteEndpoint,
+            }
+        }
+
+        fn default_key_env(self) -> &'static str {
+            match self {
+                Self::Openai => "OPENAI_API_KEY",
+                Self::Openrouter => "OPENROUTER_API_KEY",
+                Self::Anthropic => "ANTHROPIC_API_KEY",
+                Self::Gemini => "GEMINI_API_KEY",
+                Self::Remote => "REMOTE_API_KEY",
+            }
+        }
+    }
 
     #[derive(Parser)]
     #[command(name = "personas-provider", version, about = "Provider setup and optional capability checks", after_help = backend::COST_NOTICE)]
@@ -60,6 +102,31 @@ mod cli {
             model: String,
             #[arg(long)]
             effort: String,
+        },
+        /// Generate DirectSettings JSON with automatic SHA-256 account binding for BYOK API keys or remote endpoints. No model call.
+        ConfigureApiKey {
+            /// Target provider surface: openai, openrouter, anthropic, gemini, or remote.
+            #[arg(long, value_enum)]
+            provider: ApiKeyProvider,
+            #[arg(long)]
+            model: String,
+            #[arg(long, default_value = "default")]
+            effort: String,
+            /// Environment variable holding the API key (read locally to compute SHA-256 account binding; never written to output).
+            #[arg(long, conflicts_with = "key_file")]
+            key_env: Option<String>,
+            /// Private API key file (read locally to compute SHA-256 account binding; never written to output).
+            #[arg(long, conflicts_with = "key_env")]
+            key_file: Option<PathBuf>,
+            /// Remote endpoint base URL (required for `--provider remote`; rejected for cloud presets).
+            #[arg(long)]
+            endpoint: Option<String>,
+            /// Optional custom HTTP header (`Name=Value` or `Name: Value`) for `--provider remote` (repeatable).
+            #[arg(long = "header")]
+            headers: Vec<String>,
+            /// Optional path to write the DirectSettings JSON file (no secrets).
+            #[arg(long)]
+            out: Option<PathBuf>,
         },
         /// Read the selected account's LIVE catalogue. No inference.
         Catalogue,
@@ -145,11 +212,214 @@ mod cli {
             }
         }
     }
+    fn parse_custom_headers(raw_headers: &[String]) -> backend::Result<BTreeMap<String, String>> {
+        let mut headers = BTreeMap::new();
+        for item in raw_headers {
+            let (name, value) = item
+                .split_once('=')
+                .or_else(|| item.split_once(':'))
+                .ok_or(backend::Code::InvalidRequest)?;
+            let name = name.trim();
+            let value = value.trim();
+            if name.is_empty()
+                || name.chars().any(|c| c.is_control() || c.is_whitespace())
+                || value.chars().any(char::is_control)
+            {
+                return Err(backend::Code::InvalidRequest);
+            }
+            headers.insert(name.to_owned(), value.to_owned());
+        }
+        Ok(headers)
+    }
+
+    fn valid_env_name(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| b == b'_' || b.is_ascii_uppercase() || (i > 0 && b.is_ascii_digit()))
+    }
+
+    fn map_provider_error(err: ProviderError) -> backend::Code {
+        match err {
+            ProviderError::Rejected(Failure::CredentialMissing | Failure::InvalidCredential) => {
+                backend::Code::CredentialUnavailable
+            }
+            ProviderError::Rejected(Failure::CredentialExpired) => backend::Code::CredentialExpired,
+            ProviderError::Rejected(Failure::Cancelled) => backend::Code::Cancelled,
+            _ => backend::Code::InvalidRequest,
+        }
+    }
+
+    fn configure_api_key(
+        provider: ApiKeyProvider,
+        model: &str,
+        effort: &str,
+        key_env: Option<&str>,
+        key_file: Option<&std::path::Path>,
+        endpoint: Option<&str>,
+        raw_headers: &[String],
+        out: Option<&std::path::Path>,
+    ) -> backend::Result<DirectSettings> {
+        let model = model.trim();
+        let effort = effort.trim();
+        if model.is_empty() || effort.is_empty() {
+            return Err(backend::Code::InvalidRequest);
+        }
+        if provider == ApiKeyProvider::Remote {
+            if endpoint.is_none_or(|e| e.trim().is_empty()) {
+                return Err(backend::Code::InvalidRequest);
+            }
+        } else if endpoint.is_some() || !raw_headers.is_empty() {
+            return Err(backend::Code::InvalidRequest);
+        }
+        let custom_headers = parse_custom_headers(raw_headers)?;
+        let mode = provider.access_mode();
+
+        let key_binding: Option<(String, String)> = if let Some(path) = key_file {
+            let key = ai_personas::neural::platform_key::read_key_for_mode(mode, path)
+                .map_err(|_| backend::Code::CredentialUnavailable)?;
+            let sha = ai_personas::store::sha256_bytes(key.as_bytes());
+            Some((provider.default_key_env().to_owned(), sha))
+        } else if let Some(env_raw) = key_env {
+            let env_name = env_raw.trim();
+            if !valid_env_name(env_name) {
+                return Err(backend::Code::InvalidRequest);
+            }
+            let raw = std::env::var(env_name).map_err(|_| backend::Code::CredentialUnavailable)?;
+            let key = raw.trim();
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(backend::Code::CredentialUnavailable);
+            }
+            let sha = ai_personas::store::sha256_bytes(key.as_bytes());
+            Some((env_name.to_owned(), sha))
+        } else if provider == ApiKeyProvider::Remote {
+            None
+        } else {
+            let env_name = provider.default_key_env();
+            let raw = std::env::var(env_name).map_err(|_| backend::Code::CredentialUnavailable)?;
+            let key = raw.trim();
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(backend::Code::CredentialUnavailable);
+            }
+            let sha = ai_personas::store::sha256_bytes(key.as_bytes());
+            Some((env_name.to_owned(), sha))
+        };
+
+        let settings = match provider {
+            ApiKeyProvider::Anthropic => {
+                let (env_name, sha) = key_binding.ok_or(backend::Code::CredentialUnavailable)?;
+                DirectSettings::anthropic_api_key(model, effort, &env_name, &sha)
+                    .map_err(map_provider_error)?
+            }
+            ApiKeyProvider::Gemini => {
+                let (env_name, sha) = key_binding.ok_or(backend::Code::CredentialUnavailable)?;
+                DirectSettings::gemini_api_key(model, effort, &env_name, &sha)
+                    .map_err(map_provider_error)?
+            }
+            ApiKeyProvider::Remote => {
+                let ep = endpoint
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(backend::Code::InvalidRequest)?;
+                match key_binding {
+                    Some((env_name, sha)) => DirectSettings::remote_endpoint(
+                        ep,
+                        model,
+                        effort,
+                        Some(&env_name),
+                        Some(&sha),
+                        custom_headers,
+                    )
+                    .map_err(map_provider_error)?,
+                    None => DirectSettings::remote_endpoint(
+                        ep,
+                        model,
+                        effort,
+                        None,
+                        None,
+                        custom_headers,
+                    )
+                    .map_err(map_provider_error)?,
+                }
+            }
+            ApiKeyProvider::Openai | ApiKeyProvider::Openrouter => {
+                let (env_name, sha) = key_binding.ok_or(backend::Code::CredentialUnavailable)?;
+                let key_ref = SecretReference { env: env_name };
+                let s = DirectSettings {
+                    mode,
+                    model: model.to_owned(),
+                    effort: effort.to_owned(),
+                    max_output_tokens: None,
+                    endpoint_url: None,
+                    custom_headers: Default::default(),
+                    credentials: CredentialReference::ApiKey {
+                        key_env: key_ref.clone(),
+                        account_env: key_ref.clone(),
+                    },
+                    evidence: CapabilityEvidence {
+                        mode,
+                        model: model.to_owned(),
+                        efforts: Default::default(),
+                        account_env: AccountBindingReference::Environment(key_ref),
+                        account_sha256: sha,
+                        transport_profile: mode.profile().to_owned(),
+                        catalog_evidence_sha256: None,
+                        structured_output_evidence_sha256: None,
+                    },
+                };
+                s.validate().map_err(map_provider_error)?;
+                s
+            }
+        };
+
+        if let Some(out_path) = out {
+            if out_path.as_os_str().is_empty() {
+                return Err(backend::Code::InvalidRequest);
+            }
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|_| backend::Code::InvalidRequest)?;
+            }
+            let mut bytes =
+                serde_json::to_vec_pretty(&settings).map_err(|_| backend::Code::InvalidState)?;
+            bytes.push(b'\n');
+            std::fs::write(out_path, bytes).map_err(|_| backend::Code::InvalidRequest)?;
+        }
+
+        Ok(settings)
+    }
+
     async fn run(
         cli: Cli,
         cancellation: Cancellation,
         mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     ) -> backend::Result<Value> {
+        if let Command::ConfigureApiKey {
+            provider,
+            model,
+            effort,
+            key_env,
+            key_file,
+            endpoint,
+            headers,
+            out,
+        } = &cli.command
+        {
+            if cli.vault.is_some() {
+                return Err(backend::Code::InvalidRequest);
+            }
+            let settings = configure_api_key(
+                *provider,
+                model,
+                effort,
+                key_env.as_deref(),
+                key_file.as_deref(),
+                endpoint.as_deref(),
+                headers,
+                out.as_deref(),
+            )?;
+            return value(settings);
+        }
         if let Command::AccountCodex { codex_executable, host_home, codex_home, sign_in, device_code } = &cli.command {
             if cli.vault.is_some() { return Err(backend::Code::InvalidRequest); }
             let (executable, home, state, login) = (codex_executable.clone(), host_home.clone(), codex_home.clone(), sign_in.then_some(*device_code));
@@ -204,7 +474,10 @@ mod cli {
         // Explicit commands retain their actual evidence without another approval flag.
         let mut host = backend::Backend::open(vault)?;
         match cli.command {
-            Command::ConfigureCodex { .. } | Command::CatalogueCodex { .. } | Command::AccountCodex { .. } => unreachable!("handled before vault access"),
+            Command::ConfigureCodex { .. }
+            | Command::CatalogueCodex { .. }
+            | Command::AccountCodex { .. }
+            | Command::ConfigureApiKey { .. } => unreachable!("handled before vault access"),
             Command::Configure { model, effort } => value(host.configure(&model, &effort)?),
             Command::Catalogue => {
                 let view = tokio::select! {

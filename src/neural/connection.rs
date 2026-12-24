@@ -21,6 +21,12 @@ pub(super) enum Route {
     Codex(AuthRoute),
     PlatformKeyFile(PathBuf),
     OpenRouterKeyFile(PathBuf),
+    AnthropicKeyFile(PathBuf),
+    GeminiKeyFile(PathBuf),
+    RemoteEndpoint {
+        config: crate::neural::runner::WorkspaceRemoteEndpointConfig,
+        model: Option<String>,
+    },
     ProviderConfig(crate::provider::DirectSettings),
     LocalLlm {
         config: crate::local_llm::WorkspaceLocalLlmConfig,
@@ -151,7 +157,10 @@ fn resolve_target_model<'a>(
         }
         return trimmed;
     }
-    if matches!(previous_mode, AccessMode::LocalLlm | AccessMode::ColabCli) {
+    if matches!(
+        previous_mode,
+        AccessMode::LocalLlm | AccessMode::ColabCli | AccessMode::RemoteEndpoint
+    ) {
         if let Some(default_model) = default_cloud_model(target_mode) {
             return default_model;
         }
@@ -280,7 +289,19 @@ fn bind_locked(
     let mut route_override_model: Option<String> = None;
     let mut route_override_effort: Option<String> = None;
     let mut live_local_model: Option<String> = None;
-    let (name, auth_route, key_file, openrouter_file, local_llm, colab_cli, bound) = match route {
+    struct SelectedConfigRoute {
+        name: &'static str,
+        auth_route: Option<AuthRoute>,
+        platform_key_file: Option<PathBuf>,
+        openrouter_key_file: Option<PathBuf>,
+        anthropic_key_file: Option<PathBuf>,
+        gemini_key_file: Option<PathBuf>,
+        remote_endpoint: Option<crate::neural::runner::WorkspaceRemoteEndpointConfig>,
+        local_llm: Option<crate::local_llm::WorkspaceLocalLlmConfig>,
+        colab_cli: Option<crate::colab_cli::WorkspaceColabConfig>,
+        bound: crate::provider::DirectSettings,
+    }
+    let selected = match route {
         Route::Codex(route) => {
             let route = route.canonical()?;
             let selected_model = resolve_target_model(
@@ -293,7 +314,18 @@ fn bind_locked(
             let selected_effort =
                 resolve_target_effort(AccessMode::ChatgptOAuth, effort, first_ov_effort);
             let bound = route.settings(selected_model, selected_effort)?;
-            ("codex_oauth", Some(route), None, None, None, None, bound)
+            SelectedConfigRoute {
+                name: "codex_oauth",
+                auth_route: Some(route),
+                platform_key_file: None,
+                openrouter_key_file: None,
+                anthropic_key_file: None,
+                gemini_key_file: None,
+                remote_endpoint: None,
+                local_llm: None,
+                colab_cli: None,
+                bound,
+            }
         }
         Route::PlatformKeyFile(path) => {
             let path = platform_key::canonical(&path, &cfg.working_directory)?;
@@ -307,15 +339,18 @@ fn bind_locked(
             let selected_effort =
                 resolve_target_effort(AccessMode::PlatformApiKey, effort, first_ov_effort);
             let bound = platform_key::settings(&path, selected_model, selected_effort)?;
-            (
-                "platform_key_file",
-                None,
-                Some(path),
-                None,
-                None,
-                None,
+            SelectedConfigRoute {
+                name: "platform_key_file",
+                auth_route: None,
+                platform_key_file: Some(path),
+                openrouter_key_file: None,
+                anthropic_key_file: None,
+                gemini_key_file: None,
+                remote_endpoint: None,
+                local_llm: None,
+                colab_cli: None,
                 bound,
-            )
+            }
         }
         Route::OpenRouterKeyFile(path) => {
             let path = platform_key::canonical(&path, &cfg.working_directory)?;
@@ -334,21 +369,171 @@ fn bind_locked(
                 selected_model,
                 selected_effort,
             )?;
-            (
-                "openrouter_key_file",
-                None,
-                None,
-                Some(path),
-                None,
-                None,
+            SelectedConfigRoute {
+                name: "openrouter_key_file",
+                auth_route: None,
+                platform_key_file: None,
+                openrouter_key_file: Some(path),
+                anthropic_key_file: None,
+                gemini_key_file: None,
+                remote_endpoint: None,
+                local_llm: None,
+                colab_cli: None,
                 bound,
-            )
+            }
+        }
+        Route::AnthropicKeyFile(path) => {
+            let path = platform_key::canonical(&path, &cfg.working_directory)?;
+            let selected_model = resolve_target_model(
+                AccessMode::AnthropicApiKey,
+                first_mode,
+                model,
+                first_ov_model,
+                None,
+            );
+            let selected_effort =
+                resolve_target_effort(AccessMode::AnthropicApiKey, effort, first_ov_effort);
+            let bound = platform_key::settings_for_mode(
+                AccessMode::AnthropicApiKey,
+                &path,
+                selected_model,
+                selected_effort,
+            )?;
+            SelectedConfigRoute {
+                name: "anthropic_key_file",
+                auth_route: None,
+                platform_key_file: None,
+                openrouter_key_file: None,
+                anthropic_key_file: Some(path),
+                gemini_key_file: None,
+                remote_endpoint: None,
+                local_llm: None,
+                colab_cli: None,
+                bound,
+            }
+        }
+        Route::GeminiKeyFile(path) => {
+            let path = platform_key::canonical(&path, &cfg.working_directory)?;
+            let selected_model = resolve_target_model(
+                AccessMode::GeminiApiKey,
+                first_mode,
+                model,
+                first_ov_model,
+                None,
+            );
+            let selected_effort =
+                resolve_target_effort(AccessMode::GeminiApiKey, effort, first_ov_effort);
+            let bound = platform_key::settings_for_mode(
+                AccessMode::GeminiApiKey,
+                &path,
+                selected_model,
+                selected_effort,
+            )?;
+            SelectedConfigRoute {
+                name: "gemini_key_file",
+                auth_route: None,
+                platform_key_file: None,
+                openrouter_key_file: None,
+                anthropic_key_file: None,
+                gemini_key_file: Some(path),
+                remote_endpoint: None,
+                local_llm: None,
+                colab_cli: None,
+                bound,
+            }
+        }
+        Route::RemoteEndpoint {
+            mut config,
+            model: chosen_model,
+        } => {
+            config.endpoint_base =
+                crate::provider::capability_probe::normalize_remote_endpoint_base(
+                    &config.endpoint_base,
+                )
+                .map_err(failure)?;
+            config.api_key_env = config
+                .api_key_env
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            if config.key_file.is_some() && config.api_key_env.is_some() {
+                return Err(failure(
+                    "Remote endpoint configuration cannot specify both key_file and api_key_env",
+                ));
+            }
+            if let Some(path) = config.key_file {
+                config.key_file = Some(platform_key::canonical(&path, &cfg.working_directory)?);
+            }
+            route_override_model = chosen_model
+                .map(|m| m.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let selected_model = resolve_target_model(
+                AccessMode::RemoteEndpoint,
+                first_mode,
+                model,
+                first_ov_model.or(route_override_model.as_deref()),
+                None,
+            );
+            let selected_effort =
+                resolve_target_effort(AccessMode::RemoteEndpoint, effort, first_ov_effort);
+            let bound = if let Some(path) = config.key_file.as_deref() {
+                platform_key::settings_for_remote_endpoint(
+                    &config.endpoint_base,
+                    path,
+                    selected_model,
+                    selected_effort,
+                    config.custom_headers.clone(),
+                )?
+            } else if let Some(env_name) = config.api_key_env.as_deref() {
+                let value = env_var_nonempty(env_name)
+                    .ok_or_else(|| failure(format!("Environment variable {env_name} is not set")))?;
+                let account_sha256 = crate::store::sha256_bytes(value.as_bytes());
+                crate::provider::DirectSettings::remote_endpoint(
+                    &config.endpoint_base,
+                    selected_model,
+                    selected_effort,
+                    Some(env_name),
+                    Some(&account_sha256),
+                    config.custom_headers.clone(),
+                )?
+            } else {
+                crate::provider::DirectSettings::remote_endpoint(
+                    &config.endpoint_base,
+                    selected_model,
+                    selected_effort,
+                    None,
+                    None,
+                    config.custom_headers.clone(),
+                )?
+            };
+            SelectedConfigRoute {
+                name: "remote_endpoint",
+                auth_route: None,
+                platform_key_file: None,
+                openrouter_key_file: None,
+                anthropic_key_file: None,
+                gemini_key_file: None,
+                remote_endpoint: Some(config),
+                local_llm: None,
+                colab_cli: None,
+                bound,
+            }
         }
         Route::ProviderConfig(settings) => {
             settings.validate()?;
             route_override_model = Some(settings.model.clone());
             route_override_effort = Some(settings.effort.clone());
-            ("provider_config", None, None, None, None, None, settings)
+            SelectedConfigRoute {
+                name: "provider_config",
+                auth_route: None,
+                platform_key_file: None,
+                openrouter_key_file: None,
+                anthropic_key_file: None,
+                gemini_key_file: None,
+                remote_endpoint: None,
+                local_llm: None,
+                colab_cli: None,
+                bound: settings,
+            }
         }
         Route::LocalLlm { mut config, model: chosen_model } => {
             config.normalize();
@@ -381,7 +566,18 @@ fn bind_locked(
                 selected_model,
                 selected_effort,
             )?;
-            ("local_llm", None, None, None, Some(config), None, bound)
+            SelectedConfigRoute {
+                name: "local_llm",
+                auth_route: None,
+                platform_key_file: None,
+                openrouter_key_file: None,
+                anthropic_key_file: None,
+                gemini_key_file: None,
+                remote_endpoint: None,
+                local_llm: Some(config),
+                colab_cli: None,
+                bound,
+            }
         }
         Route::ColabCli {
             endpoint_base,
@@ -480,14 +676,57 @@ fn bind_locked(
                 selected_model,
                 selected_effort,
             )?;
-            ("colab_cli", None, None, None, None, Some(config), bound)
+            SelectedConfigRoute {
+                name: "colab_cli",
+                auth_route: None,
+                platform_key_file: None,
+                openrouter_key_file: None,
+                anthropic_key_file: None,
+                gemini_key_file: None,
+                remote_endpoint: None,
+                local_llm: None,
+                colab_cli: Some(config),
+                bound,
+            }
         }
     };
+    let SelectedConfigRoute {
+        name,
+        auth_route,
+        platform_key_file: key_file,
+        openrouter_key_file: openrouter_file,
+        anthropic_key_file: anthropic_file,
+        gemini_key_file: gemini_file,
+        remote_endpoint,
+        local_llm,
+        colab_cli,
+        bound,
+    } = selected;
     let same_config = cfg.auth_route == auth_route
         && cfg.platform_key_file == key_file
         && cfg.openrouter_key_file == openrouter_file
+        && cfg.anthropic_key_file == anthropic_file
+        && cfg.gemini_key_file == gemini_file
+        && cfg.remote_endpoint == remote_endpoint
         && cfg.local_llm == local_llm
         && cfg.colab_cli == colab_cli;
+    let same_remote_endpoint = match (&cfg.remote_endpoint, &remote_endpoint) {
+        (Some(prev), Some(next)) => {
+            let same_base = crate::provider::capability_probe::normalize_remote_endpoint_base(
+                &prev.endpoint_base,
+            )
+            .ok()
+            .as_deref()
+                == Some(next.endpoint_base.as_str())
+                || prev.endpoint_base == next.endpoint_base;
+            same_base
+                && prev.key_file == next.key_file
+                && prev.api_key_env == next.api_key_env
+                && prev.custom_headers == next.custom_headers
+        }
+        (None, None) => true,
+        _ => false,
+    };
     let same_local_endpoint = match (&cfg.local_llm, &local_llm) {
         (Some(prev), Some(next)) => {
             crate::local_llm::normalize_loopback_endpoint_base(&prev.endpoint_base)
@@ -513,13 +752,20 @@ fn bind_locked(
     let same_provider_route = cfg.auth_route == auth_route
         && cfg.platform_key_file == key_file
         && cfg.openrouter_key_file == openrouter_file
+        && cfg.anthropic_key_file == anthropic_file
+        && cfg.gemini_key_file == gemini_file
+        && same_remote_endpoint
         && same_local_endpoint
         && same_colab_endpoint;
     cfg.auth_route = auth_route;
     cfg.platform_key_file = key_file;
     cfg.openrouter_key_file = openrouter_file;
+    cfg.anthropic_key_file = anthropic_file;
+    cfg.gemini_key_file = gemini_file;
+    cfg.remote_endpoint = remote_endpoint;
     cfg.local_llm = local_llm;
     cfg.colab_cli = colab_cli;
+    cfg.validate_route_exclusivity()?;
     store.transaction(|db| {
         let personas = store::list(db, "persona")?;
         let participations = store::list(db, "participation")?;
@@ -595,6 +841,7 @@ fn bind_locked(
                 && p.provider.effort == next.effort
                 && p.provider.max_output_tokens == next.max_output_tokens
                 && p.provider.endpoint_url == next.endpoint_url
+                && p.provider.custom_headers == next.custom_headers
                 && same_source && p.provider.evidence.account_env == next.evidence.account_env
                 && p.provider.evidence.account_sha256 == next.evidence.account_sha256 {
                 continue;
@@ -806,6 +1053,26 @@ fn build_env_direct_settings(
 ) -> Result<crate::provider::DirectSettings> {
     let value = env_var_nonempty(env_name)
         .ok_or_else(|| failure(format!("Environment variable {env_name} is not set")))?;
+    let account_sha256 = crate::store::sha256_bytes(value.as_bytes());
+    match mode {
+        AccessMode::AnthropicApiKey => {
+            return Ok(crate::provider::DirectSettings::anthropic_api_key(
+                model,
+                effort,
+                env_name,
+                &account_sha256,
+            )?);
+        }
+        AccessMode::GeminiApiKey => {
+            return Ok(crate::provider::DirectSettings::gemini_api_key(
+                model,
+                effort,
+                env_name,
+                &account_sha256,
+            )?);
+        }
+        _ => {}
+    }
     let key_ref = crate::provider::SecretReference {
         env: env_name.to_owned(),
     };
@@ -813,9 +1080,9 @@ fn build_env_direct_settings(
         mode,
         model: model.to_owned(),
         effort: effort.to_owned(),
-        max_output_tokens: (mode == AccessMode::AnthropicApiKey)
-            .then_some(platform_key::DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
+        max_output_tokens: None,
         endpoint_url: None,
+        custom_headers: Default::default(),
         credentials: CredentialReference::ApiKey {
             key_env: key_ref.clone(),
             account_env: key_ref.clone(),
@@ -825,7 +1092,7 @@ fn build_env_direct_settings(
             model: model.to_owned(),
             efforts: Default::default(),
             account_env: crate::provider::AccountBindingReference::Environment(key_ref),
-            account_sha256: crate::store::sha256_bytes(value.as_bytes()),
+            account_sha256,
             transport_profile: mode.profile().to_owned(),
             catalog_evidence_sha256: None,
             structured_output_evidence_sha256: None,
@@ -833,18 +1100,6 @@ fn build_env_direct_settings(
     };
     settings.validate()?;
     Ok(settings)
-}
-
-fn build_keyfile_direct_settings(
-    mode: AccessMode,
-    path: &Path,
-    env_name: &str,
-    model: &str,
-    effort: &str,
-) -> Result<crate::provider::DirectSettings> {
-    let value = platform_key::read_key_for_mode(mode, path)?;
-    std::env::set_var(env_name, &value);
-    build_env_direct_settings(mode, env_name, model, effort)
 }
 
 pub(super) struct DiscoveredSubscription {
@@ -1037,19 +1292,11 @@ pub(super) fn discover_logged_in_subscription() -> Option<DiscoveredSubscription
         }
     }
     if let Some(path) = find_valid_key_file(AccessMode::GeminiApiKey, "gemini.key") {
-        if let Ok(settings) = build_keyfile_direct_settings(
-            AccessMode::GeminiApiKey,
-            &path,
-            "PERSONAS_GEMINI_API_KEY",
-            DEFAULT_GEMINI_MODEL,
-            "default",
-        ) {
-            return Some(DiscoveredSubscription {
-                source: "gemini_key_file",
-                model_override: Some(settings.model.clone()),
-                route: Route::ProviderConfig(settings),
-            });
-        }
+        return Some(DiscoveredSubscription {
+            source: "gemini_key_file",
+            model_override: Some(DEFAULT_GEMINI_MODEL.to_owned()),
+            route: Route::GeminiKeyFile(path),
+        });
     }
 
     if env_var_nonempty("ANTHROPIC_API_KEY").is_some() {
@@ -1067,19 +1314,11 @@ pub(super) fn discover_logged_in_subscription() -> Option<DiscoveredSubscription
         }
     }
     if let Some(path) = find_valid_key_file(AccessMode::AnthropicApiKey, "anthropic.key") {
-        if let Ok(settings) = build_keyfile_direct_settings(
-            AccessMode::AnthropicApiKey,
-            &path,
-            "PERSONAS_ANTHROPIC_API_KEY",
-            DEFAULT_ANTHROPIC_MODEL,
-            "default",
-        ) {
-            return Some(DiscoveredSubscription {
-                source: "anthropic_key_file",
-                model_override: Some(settings.model.clone()),
-                route: Route::ProviderConfig(settings),
-            });
-        }
+        return Some(DiscoveredSubscription {
+            source: "anthropic_key_file",
+            model_override: Some(DEFAULT_ANTHROPIC_MODEL.to_owned()),
+            route: Route::AnthropicKeyFile(path),
+        });
     }
 
     None

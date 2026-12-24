@@ -1,4 +1,4 @@
-//! An operator-selected private API key file (OpenAI or OpenRouter).
+//! An operator-selected private API key file (OpenAI, OpenRouter, Anthropic, Gemini, or Remote Endpoint).
 //! Secrets never enter the SQLite store, the workspace environment, or persona requests.
 use super::{failure, Result};
 
@@ -40,6 +40,13 @@ fn mode_constants(mode: AccessMode) -> Result<(&'static str, &'static str, &'sta
             "gemini",
             "studio-gemini-key",
             "Gemini",
+        )),
+        AccessMode::RemoteEndpoint => Ok((
+            "PERSONAS_REMOTE_ENDPOINT_API_KEY",
+            "PERSONAS_REMOTE_ENDPOINT_BINDING",
+            "remote_endpoint",
+            "studio-remote-endpoint-key",
+            "Remote endpoint",
         )),
         _ => Err(failure("Unsupported API key provider mode")),
     }
@@ -202,6 +209,10 @@ pub fn read_key_for_mode(mode: AccessMode, path: &Path) -> Result<String> {
     FileSource::for_mode(path.into(), mode).key()
 }
 
+pub fn read_key_file_for_mode(mode: AccessMode, path: &Path) -> Result<String> {
+    read_key_for_mode(mode, path)
+}
+
 fn binding(prefix: &str, key: &str) -> String {
     format!("{prefix}:{}", crate::store::sha256_bytes(key.as_bytes()))
 }
@@ -244,14 +255,21 @@ pub(super) fn settings_for_mode(
     model: &str,
     effort: &str,
 ) -> Result<provider::DirectSettings> {
+    if mode == AccessMode::RemoteEndpoint {
+        return Err(failure(
+            "Remote endpoint key file settings require an explicit endpoint URL",
+        ));
+    }
     let (key_name, binding_name, _, prefix, _) = mode_constants(mode)?;
     let key = FileSource::for_mode(path.into(), mode).key()?;
     let account = SecretReference {
         env: binding_name.into(),
     };
     let settings = provider::DirectSettings {
-        max_output_tokens: (mode == AccessMode::AnthropicApiKey).then_some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
+        max_output_tokens: (mode == AccessMode::AnthropicApiKey)
+            .then_some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
         endpoint_url: None,
+        custom_headers: Default::default(),
         mode,
         model: model.into(),
         effort: effort.into(),
@@ -268,6 +286,56 @@ pub(super) fn settings_for_mode(
             account_env: provider::AccountBindingReference::Environment(account),
             account_sha256: crate::store::sha256_bytes(binding(prefix, &key).as_bytes()),
             transport_profile: mode.profile().into(),
+            catalog_evidence_sha256: None,
+            structured_output_evidence_sha256: None,
+        },
+    };
+    settings.validate()?;
+    Ok(settings)
+}
+
+pub(super) fn settings_for_remote_endpoint(
+    endpoint_base: &str,
+    path: &Path,
+    model: &str,
+    effort: &str,
+    custom_headers: std::collections::BTreeMap<String, String>,
+) -> Result<provider::DirectSettings> {
+    let normalized_base =
+        crate::provider::capability_probe::normalize_remote_endpoint_base(endpoint_base)
+            .map_err(failure)?;
+    let (key_name, binding_name, _, prefix, _) = mode_constants(AccessMode::RemoteEndpoint)?;
+    let key = FileSource::for_mode(path.into(), AccessMode::RemoteEndpoint).key()?;
+    let account = SecretReference {
+        env: binding_name.into(),
+    };
+    let trimmed_model = model.trim();
+    let trimmed_effort = effort.trim();
+    let effective_effort = if trimmed_effort.is_empty() {
+        "default"
+    } else {
+        trimmed_effort
+    };
+    let settings = provider::DirectSettings {
+        max_output_tokens: None,
+        endpoint_url: Some(normalized_base),
+        custom_headers,
+        mode: AccessMode::RemoteEndpoint,
+        model: trimmed_model.into(),
+        effort: effective_effort.into(),
+        credentials: CredentialReference::ApiKey {
+            key_env: SecretReference {
+                env: key_name.into(),
+            },
+            account_env: account.clone(),
+        },
+        evidence: provider::CapabilityEvidence {
+            mode: AccessMode::RemoteEndpoint,
+            model: trimmed_model.into(),
+            efforts: Default::default(),
+            account_env: provider::AccountBindingReference::Environment(account),
+            account_sha256: crate::store::sha256_bytes(binding(prefix, &key).as_bytes()),
+            transport_profile: AccessMode::RemoteEndpoint.profile().into(),
             catalog_evidence_sha256: None,
             structured_output_evidence_sha256: None,
         },

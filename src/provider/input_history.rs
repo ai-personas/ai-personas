@@ -28,6 +28,8 @@ impl InputHistory {
     pub(crate) fn validate(&self, model: &str) -> Result<(), Failure> {
         let expected = if self.transport_profile == AccessMode::AnthropicApiKey.profile() {
             "selected-messages-input-history-v1"
+        } else if self.transport_profile == AccessMode::GeminiApiKey.profile() {
+            "selected-gemini-input-history-v1"
         } else if is_chat_completions_profile(&self.transport_profile) {
             "selected-chat-input-history-v1"
         } else {
@@ -50,8 +52,26 @@ impl InputHistory {
 
     pub(crate) fn metadata(&self) -> Result<Value, Failure> {
         let bytes = encoded(self)?;
-        let parts: Vec<_> = self.items.iter().flat_map(|item| item["content"].as_array().into_iter().flatten()).collect();
-        let images = parts.iter().filter(|part| matches!(part["type"].as_str(), Some("input_image" | "image" | "image_url"))).count();
+        let parts: Vec<_> = self
+            .items
+            .iter()
+            .flat_map(|item| {
+                item["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(item["parts"].as_array().into_iter().flatten())
+            })
+            .collect();
+        let images = parts
+            .iter()
+            .filter(|part| {
+                matches!(
+                    part["type"].as_str(),
+                    Some("input_image" | "image" | "image_url")
+                ) || part.get("inlineData").is_some()
+            })
+            .count();
         let retained_items: Vec<_> = self.items.iter().chain(parts.iter().copied()).collect();
         let mut metadata = json!({
             "format":self.format,"sha256":digest(&bytes),"source_model":self.model,
@@ -59,7 +79,10 @@ impl InputHistory {
             "last_invocation":self.turns.last(),"turns":self.turns.len(),
             "input_items":self.items.len(),"serialized_input_utf8_bytes":self.input_bytes()?,
             "retained_utf8_bytes":bytes.len(),"image_parts":images,
-            "reasoning_items":retained_items.iter().filter(|item| matches!(item["type"].as_str(), Some("reasoning" | "thinking" | "redacted_thinking"))).count(),
+            "reasoning_items":retained_items.iter().filter(|item| {
+                matches!(item["type"].as_str(), Some("reasoning" | "thinking" | "redacted_thinking"))
+                    || item["thought"].as_bool() == Some(true)
+            }).count(),
             "web_search_items":retained_items.iter().filter(|item| item["type"] == "web_search_call").count(),
             "items_with_encrypted_content":retained_items.iter().filter(|item|
                 (item["type"] == "reasoning" && item["encrypted_content"].as_str().is_some_and(|text| !text.is_empty()))

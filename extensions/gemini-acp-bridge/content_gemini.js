@@ -1939,12 +1939,12 @@
         break;
       }
 
-      // Guard: if stuck on transient status text with no generation for >25s, settle anyway
+      // Guard: if stuck on transient status text (e.g., Gemini provisioning a new Notebook) with no generation for >60s, settle anyway
       if (
         sawResponse &&
         !generating &&
         isTransientTaskStatusText(lastText) &&
-        Date.now() - lastChangedAt >= 25000
+        Date.now() - lastChangedAt >= 60000
       ) {
         break;
       }

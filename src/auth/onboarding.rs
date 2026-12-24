@@ -858,6 +858,7 @@ fn native_settings(model: &str, effort: &str, access: Access) -> Result<p::Direc
     let settings = p::DirectSettings {
         max_output_tokens: None,
         endpoint_url: None,
+        custom_headers: Default::default(),
         mode: p::AccessMode::SiwcOAuth,
         model: model.into(),
         effort: effort.into(),

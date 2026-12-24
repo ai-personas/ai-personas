@@ -1058,6 +1058,7 @@ impl FabricRegistry {
                 ],
             )
             .map_err(|e| format!("upsert_pool failed: {e}"))?;
+        self.seed_default_quota_window_if_none(pool)?;
         Ok(())
     }
 
@@ -1437,14 +1438,52 @@ impl FabricRegistry {
         Ok(())
     }
 
+    /// Seed a default healthy quota window for `pool` only when no quota window exists
+    /// for that `pool_id` yet, preserving any existing telemetry or cooldown state.
+    pub fn seed_default_quota_window_if_none(&self, pool: &EnrolledPool) -> Result<(), String> {
+        let existing: i64 = self
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM quota_windows WHERE pool_id=?1",
+                params![pool.pool_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check quota_windows failed: {e}"))?;
+        if existing > 0 {
+            return Ok(());
+        }
+        let window_name = if pool.surface.trim().is_empty() {
+            "primary".to_owned()
+        } else {
+            pool.surface.clone()
+        };
+        let window = QuotaWindow {
+            pool_id: pool.pool_id.clone(),
+            window_name,
+            headroom: 1.0,
+            remaining_units: pool.included_units,
+            total_units: pool.included_units,
+            reset_at_unix: None,
+            server_clock_skew_secs: 0,
+            health: PoolHealthState::Healthy,
+            queue_depth: 0,
+            ewma_latency_ms: default_ewma_ms(),
+            marginal_usd: 0.0,
+            updated_unix: pool.updated_unix,
+        };
+        self.seed_quota_window_if_absent(&window)
+    }
+
     /// Load declarative provider manifests from `dir` (or `default_declarative_manifests_dir()`)
-    /// and upsert them into `enrolled_pools` in `fabric.sqlite`.
+    /// and upsert them into `enrolled_pools` in `fabric.sqlite`, seeding a default healthy
+    /// `QuotaWindow` when none exists yet for that pool.
     pub fn sync_declarative_manifests(&self, dir: Option<&Path>) -> Result<usize, String> {
         let manifests = load_declarative_manifests(dir)?;
         let now = now_unix_secs();
         for manifest in &manifests {
             let pool = manifest.to_enrolled_pool(now);
             self.upsert_discovered_pool(&pool)?;
+            self.seed_default_quota_window_if_none(&pool)?;
         }
         Ok(manifests.len())
     }
@@ -1803,6 +1842,14 @@ pub struct ProviderManifest {
     pub supported_needs: Vec<String>,
     #[serde(default = "default_manifest_enabled")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
 }
 
 impl ProviderManifest {
@@ -1820,6 +1867,43 @@ impl ProviderManifest {
                 "manifest '{}': max_concurrency must be >= 1",
                 self.manifest_id
             ));
+        }
+        if let Some(env_name) = &self.api_key_env {
+            let trimmed = env_name.trim();
+            if trimmed.is_empty()
+                || trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(format!(
+                    "manifest '{}': invalid api_key_env '{env_name}'",
+                    self.manifest_id
+                ));
+            }
+        }
+        if let Some(proto) = &self.wire_protocol {
+            let trimmed = proto.trim();
+            if trimmed.is_empty()
+                || trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(format!(
+                    "manifest '{}': invalid wire_protocol '{proto}'",
+                    self.manifest_id
+                ));
+            }
+        }
+        for (name, value) in &self.headers {
+            if name.trim().is_empty()
+                || name.chars().any(|c| c.is_control() || c.is_whitespace())
+                || value.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "manifest '{}': invalid header '{name}'",
+                    self.manifest_id
+                ));
+            }
         }
         Ok(())
     }
@@ -1935,6 +2019,8 @@ pub fn load_declarative_manifests(dir: Option<&Path>) -> Result<Vec<ProviderMani
 
 fn parse_manifest_toml(raw: &str, source_label: &str) -> Result<ProviderManifest, String> {
     let mut kv: BTreeMap<String, String> = BTreeMap::new();
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut current_section: Option<String> = None;
     let lines: Vec<&str> = raw.lines().collect();
     let mut i = 0;
     while i < lines.len() {
@@ -1945,9 +2031,11 @@ fn parse_manifest_toml(raw: &str, source_label: &str) -> Result<ProviderManifest
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            current_section = Some(section.to_owned());
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else {
+        let Some((k, v)) = split_toml_key_value(line) else {
             return Err(format!("{source_label}:{line_no}: expected 'key = value'"));
         };
         let key = k.trim().to_owned();
@@ -1961,6 +2049,39 @@ fn parse_manifest_toml(raw: &str, source_label: &str) -> Result<ProviderManifest
                     val.push_str(cont);
                 }
             }
+        } else if val.starts_with('{') && !val.ends_with('}') {
+            while i < lines.len() && !val.ends_with('}') {
+                let cont = strip_toml_comment(lines[i]).trim();
+                i += 1;
+                if !cont.is_empty() {
+                    val.push(' ');
+                    val.push_str(cont);
+                }
+            }
+        }
+        if current_section.as_deref() == Some("headers") {
+            let header_name = parse_toml_key(&key)
+                .map_err(|e| format!("{source_label}:{line_no}: header key: {e}"))?;
+            let header_val = parse_toml_string(&val)
+                .map_err(|e| format!("{source_label}:{line_no}: header '{header_name}': {e}"))?;
+            headers.insert(header_name, header_val);
+            continue;
+        }
+        if let Some(rest) = key.strip_prefix("headers.") {
+            let header_name = parse_toml_key(rest.trim())
+                .map_err(|e| format!("{source_label}:{line_no}: header key: {e}"))?;
+            let header_val = parse_toml_string(&val)
+                .map_err(|e| format!("{source_label}:{line_no}: header '{header_name}': {e}"))?;
+            headers.insert(header_name, header_val);
+            continue;
+        }
+        if key == "headers" {
+            let parsed_headers = parse_toml_inline_table(&val)
+                .map_err(|e| format!("{source_label}:{line_no}: key 'headers': {e}"))?;
+            for (hk, hv) in parsed_headers {
+                headers.insert(hk, hv);
+            }
+            continue;
         }
         kv.insert(key, val);
     }
@@ -1969,6 +2090,21 @@ fn parse_manifest_toml(raw: &str, source_label: &str) -> Result<ProviderManifest
             .get(key)
             .ok_or_else(|| format!("{source_label}: missing required key '{key}'"))?;
         parse_toml_string(v).map_err(|e| format!("{source_label}: key '{key}': {e}"))
+    };
+    let opt_str = |key: &str| -> Result<Option<String>, String> {
+        match kv.get(key) {
+            Some(v) => {
+                let parsed = parse_toml_string(v)
+                    .map_err(|e| format!("{source_label}: key '{key}': {e}"))?;
+                let trimmed = parsed.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed.to_owned()))
+                }
+            }
+            None => Ok(None),
+        }
     };
     let models = match kv.get("models") {
         Some(v) => parse_toml_string_array(v)?,
@@ -1991,6 +2127,9 @@ fn parse_manifest_toml(raw: &str, source_label: &str) -> Result<ProviderManifest
         Some(v) => v.trim() != "false",
         None => true,
     };
+    let api_key_env = opt_str("api_key_env")?;
+    let key_file = opt_str("key_file")?.map(PathBuf::from);
+    let wire_protocol = opt_str("wire_protocol")?;
     Ok(ProviderManifest {
         manifest_id: req_str("manifest_id")?,
         vendor: req_str("vendor")?,
@@ -2002,19 +2141,130 @@ fn parse_manifest_toml(raw: &str, source_label: &str) -> Result<ProviderManifest
         max_concurrency,
         supported_needs,
         enabled,
+        api_key_env,
+        key_file,
+        wire_protocol,
+        headers,
     })
 }
 
 fn strip_toml_comment(line: &str) -> &str {
-    let mut in_q = false;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
     for (idx, ch) in line.char_indices() {
-        if ch == '"' {
-            in_q = !in_q;
-        } else if !in_q && ch == '#' {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else if ch == '"' {
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
+        } else if ch == '#' {
             return &line[..idx];
         }
     }
     line
+}
+
+fn split_toml_key_value(line: &str) -> Option<(&str, &str)> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else if ch == '"' {
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
+        } else if ch == '=' {
+            return Some((&line[..idx], &line[idx + 1..]));
+        }
+    }
+    None
+}
+
+fn parse_toml_key(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.starts_with('"') || s.starts_with('\'') {
+        return parse_toml_string(s);
+    }
+    if s.is_empty()
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("invalid TOML key '{s}'"));
+    }
+    Ok(s.to_owned())
+}
+
+fn parse_toml_inline_table(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let s = raw.trim();
+    let Some(inner) = s.strip_prefix('{').and_then(|t| t.strip_suffix('}')) else {
+        return Err(format!("expected inline table '{{...}}', got '{s}'"));
+    };
+    let mut out = BTreeMap::new();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else if ch == '"' {
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
+        } else if ch == ',' {
+            parts.push(&inner[start..idx]);
+            start = idx + 1;
+        }
+    }
+    parts.push(&inner[start..]);
+    for part in parts {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (k, v) = split_toml_key_value(trimmed)
+            .ok_or_else(|| format!("expected 'key = value' inside inline table, got '{trimmed}'"))?;
+        let key = parse_toml_key(k)?;
+        let val = parse_toml_string(v)?;
+        out.insert(key, val);
+    }
+    Ok(out)
 }
 
 fn parse_toml_string(raw: &str) -> Result<String, String> {
@@ -2988,4 +3238,250 @@ pub fn discover_and_enroll_logged_in_subscriptions(
     }
     report.recommended_direct_wire = recommend_auto_direct_wire(&report);
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declarative_toml_manifest_sync_parses_auth_wire_headers_and_seeds_healthy_quota_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest_a = dir.path().join("01-remote-section.toml");
+        std::fs::write(
+            &manifest_a,
+            r#"
+manifest_id = "gpu-cluster-a"
+vendor = "compute"
+surface = "remote"
+label = "Private vLLM Cluster A"
+endpoint = "https://vllm-a.example.com/v1"
+models = ["qwen-3-72b", "deepseek-r1"]
+privacy_tier = "self_hosted_private"
+max_concurrency = 4
+api_key_env = "CLUSTER_A_API_KEY"
+key_file = "/run/secrets/cluster_a.key"
+wire_protocol = "openai_chat"
+
+[headers]
+X-Tenant-Id = "tenant-alpha"
+"X-Custom-Tag" = "prod#1"
+"#,
+        )
+        .expect("write toml manifest a");
+
+        let manifest_b = dir.path().join("02-remote-inline.toml");
+        std::fs::write(
+            &manifest_b,
+            r#"
+manifest_id = "gpu-cluster-b"
+vendor = "compute"
+surface = "remote"
+label = "Private vLLM Cluster B"
+endpoint = "https://vllm-b.example.com/v1"
+models = ["llama-4"]
+privacy_tier = "self_hosted_private"
+api_key_env = "CLUSTER_B_API_KEY"
+wire_protocol = "openai_responses"
+headers = { "X-Org" = "acme,inc", X-Region = "us-west" }
+"#,
+        )
+        .expect("write toml manifest b");
+
+        let loaded = load_declarative_manifests(Some(dir.path())).expect("load manifests");
+        assert_eq!(loaded.len(), 2);
+
+        let a = &loaded[0];
+        assert_eq!(a.manifest_id, "gpu-cluster-a");
+        assert_eq!(a.api_key_env.as_deref(), Some("CLUSTER_A_API_KEY"));
+        assert_eq!(
+            a.key_file.as_deref(),
+            Some(Path::new("/run/secrets/cluster_a.key"))
+        );
+        assert_eq!(a.wire_protocol.as_deref(), Some("openai_chat"));
+        assert_eq!(
+            a.headers.get("X-Tenant-Id").map(String::as_str),
+            Some("tenant-alpha")
+        );
+        assert_eq!(
+            a.headers.get("X-Custom-Tag").map(String::as_str),
+            Some("prod#1")
+        );
+
+        let b = &loaded[1];
+        assert_eq!(b.manifest_id, "gpu-cluster-b");
+        assert_eq!(b.api_key_env.as_deref(), Some("CLUSTER_B_API_KEY"));
+        assert_eq!(b.key_file, None);
+        assert_eq!(b.wire_protocol.as_deref(), Some("openai_responses"));
+        assert_eq!(b.headers.get("X-Org").map(String::as_str), Some("acme,inc"));
+        assert_eq!(
+            b.headers.get("X-Region").map(String::as_str),
+            Some("us-west")
+        );
+
+        let db_path = dir.path().join("fabric.sqlite");
+        let registry = FabricRegistry::open(&db_path).expect("open registry");
+        let synced = registry
+            .sync_declarative_manifests(Some(dir.path()))
+            .expect("sync manifests");
+        assert_eq!(synced, 2);
+
+        let pools = registry.list_pools().expect("list pools");
+        assert_eq!(pools.len(), 2);
+
+        let windows = registry.list_quota_windows().expect("list quota windows");
+        assert_eq!(windows.len(), 2);
+        for win in &windows {
+            assert_eq!(win.health, PoolHealthState::Healthy);
+            assert!((win.headroom - 1.0).abs() < f64::EPSILON);
+        }
+
+        // Mutate one pool's window to RateLimited and re-sync: must NOT clobber or duplicate.
+        let mut cooled = windows[0].clone();
+        cooled.headroom = 0.25;
+        cooled.health = PoolHealthState::RateLimited {
+            retry_after_unix: 9_999_999_999,
+        };
+        registry
+            .upsert_quota_window(&cooled)
+            .expect("upsert cooldown");
+
+        let synced_again = registry
+            .sync_declarative_manifests(Some(dir.path()))
+            .expect("re-sync manifests");
+        assert_eq!(synced_again, 2);
+
+        let windows_after = registry
+            .list_quota_windows()
+            .expect("list windows after re-sync");
+        assert_eq!(windows_after.len(), 2);
+        let kept = windows_after
+            .iter()
+            .find(|w| w.pool_id == cooled.pool_id)
+            .expect("cooled pool window");
+        assert_eq!(kept.health, cooled.health);
+        assert!((kept.headroom - 0.25).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn declarative_json_manifest_sync_parses_optional_fields_and_seeds_quota_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let json_full = dir.path().join("01-full.json");
+        std::fs::write(
+            &json_full,
+            r#"{
+  "manifest_id": "anthropic-direct-json",
+  "vendor": "anthropic",
+  "surface": "anthropic_api_key",
+  "label": "Anthropic Direct",
+  "endpoint": "https://api.anthropic.com/v1/messages",
+  "models": ["claude-sonnet-4-5"],
+  "privacy_tier": "paid_api_zero_retention",
+  "max_concurrency": 3,
+  "api_key_env": "ANTHROPIC_API_KEY",
+  "wire_protocol": "anthropic_messages",
+  "headers": {
+    "anthropic-beta": "prompt-caching-2024-07-31"
+  }
+}"#,
+        )
+        .expect("write full json manifest");
+
+        let json_minimal = dir.path().join("02-minimal.json");
+        std::fs::write(
+            &json_minimal,
+            r#"{
+  "manifest_id": "minimal-remote",
+  "vendor": "compute",
+  "surface": "remote",
+  "label": "Minimal Remote",
+  "endpoint": "https://minimal.example.com/v1",
+  "privacy_tier": "self_hosted_private"
+}"#,
+        )
+        .expect("write minimal json manifest");
+
+        let loaded = load_declarative_manifests(Some(dir.path())).expect("load json manifests");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(
+            loaded[0].wire_protocol.as_deref(),
+            Some("anthropic_messages")
+        );
+        assert_eq!(
+            loaded[0].headers.get("anthropic-beta").map(String::as_str),
+            Some("prompt-caching-2024-07-31")
+        );
+        assert_eq!(loaded[1].api_key_env, None);
+        assert_eq!(loaded[1].key_file, None);
+        assert_eq!(loaded[1].wire_protocol, None);
+        assert!(loaded[1].headers.is_empty());
+
+        let db_path = dir.path().join("fabric.sqlite");
+        let registry = FabricRegistry::open(&db_path).expect("open registry");
+        let count = registry
+            .sync_declarative_manifests(Some(dir.path()))
+            .expect("sync json manifests");
+        assert_eq!(count, 2);
+
+        let windows = registry.list_quota_windows().expect("list windows");
+        assert_eq!(windows.len(), 2);
+        assert!(windows
+            .iter()
+            .all(|w| w.health == PoolHealthState::Healthy && (w.headroom - 1.0).abs() < f64::EPSILON));
+    }
+
+    #[test]
+    fn enroll_upsert_pool_seeds_default_healthy_quota_window_without_overwriting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = FabricRegistry::open(&dir.path().join("fabric.sqlite")).expect("open");
+        let pool_id = QuotaPoolId::new("compute", "remote", "gpu-box");
+        let pool = EnrolledPool {
+            pool_id: pool_id.clone(),
+            vendor: "compute".to_owned(),
+            surface: "remote".to_owned(),
+            role: ConstitutionalRole::DirectWire,
+            label: "GPU Box".to_owned(),
+            account_hint: "gpu-box".to_owned(),
+            endpoint: Some("https://gpu.example.com/v1".to_owned()),
+            default_model: Some("qwen-3".to_owned()),
+            plan_slug: Some("self_hosted_private".to_owned()),
+            monthly_list_usd: None,
+            included_units: None,
+            enabled: true,
+            updated_unix: 1_700_000_000,
+        };
+        registry.upsert_pool(&pool).expect("enroll upsert_pool");
+        let windows = registry.list_quota_windows().expect("list windows");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].pool_id, pool_id);
+        assert_eq!(windows[0].health, PoolHealthState::Healthy);
+        assert!((windows[0].headroom - 1.0).abs() < f64::EPSILON);
+
+        let exhausted = QuotaWindow {
+            pool_id: pool_id.clone(),
+            window_name: windows[0].window_name.clone(),
+            headroom: 0.0,
+            remaining_units: Some(0.0),
+            total_units: Some(100.0),
+            reset_at_unix: Some(1_700_003_600),
+            server_clock_skew_secs: 0,
+            health: PoolHealthState::Exhausted {
+                reset_at_unix: 1_700_003_600,
+            },
+            queue_depth: 2,
+            ewma_latency_ms: 900.0,
+            marginal_usd: 0.0,
+            updated_unix: 1_700_000_100,
+        };
+        registry
+            .upsert_quota_window(&exhausted)
+            .expect("set exhausted");
+        registry.upsert_pool(&pool).expect("re-enroll upsert_pool");
+
+        let windows_after = registry.list_quota_windows().expect("list windows after");
+        assert_eq!(windows_after.len(), 1);
+        assert_eq!(windows_after[0].health, exhausted.health);
+        assert!((windows_after[0].headroom - 0.0).abs() < f64::EPSILON);
+    }
 }

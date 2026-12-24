@@ -207,6 +207,139 @@ pub fn build_agy_acp_command(worktree_dir: &Path) -> Command {
     cmd
 }
 
+const ALL_SCOPED_ACP_BYOK_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "CODEX_HOME",
+    "OPENROUTER_API_KEY",
+    "OPENCODE_API_KEY",
+];
+
+fn builtin_acp_byok_env_keys(agent_id: &str) -> &'static [&'static str] {
+    match agent_id.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude_code" | "claude_acp" | "claude_subscription" => {
+            &["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]
+        }
+        "gemini_cli" | "gemini" | "gemini-cli" | "gemini_acp" | "gemini-acp" => {
+            &["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+        }
+        "codex" | "codex_acp" | "codex-acp" => {
+            &["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"]
+        }
+        "opencode" | "opencode_acp" | "opencode-acp" => &[
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENCODE_API_KEY",
+        ],
+        _ => &[],
+    }
+}
+
+fn scoped_acp_command_env_from_base(
+    agent_id: &str,
+    mut base_env: std::collections::BTreeMap<String, String>,
+    extra_passthrough: &[String],
+    parent_lookup: impl Fn(&str) -> Option<String>,
+) -> std::collections::BTreeMap<String, String> {
+    for &key in ALL_SCOPED_ACP_BYOK_KEYS {
+        base_env.remove(key);
+    }
+    for &key in builtin_acp_byok_env_keys(agent_id) {
+        if let Some(val) = parent_lookup(key) {
+            if !val.trim().is_empty() {
+                base_env.insert(key.to_owned(), val);
+            }
+        }
+    }
+    for raw_key in extra_passthrough {
+        let key = raw_key.trim();
+        if key.is_empty()
+            || key.contains('\0')
+            || key.contains('=')
+            || key.eq_ignore_ascii_case("SSH_AUTH_SOCK")
+            || key.eq_ignore_ascii_case("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
+        {
+            continue;
+        }
+        if let Some(val) = parent_lookup(key) {
+            if !val.trim().is_empty() {
+                base_env.insert(key.to_owned(), val);
+            }
+        }
+    }
+    base_env.remove("SSH_AUTH_SOCK");
+    base_env.remove("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN");
+    base_env
+}
+
+/// Build a filtered child-process environment for an ACP harness starting from
+/// `crate::host_command::command_environment()` and selectively passing through ONLY the
+/// targeted harness's own non-empty BYOK environment variables from the parent process.
+pub fn scoped_acp_command_env(agent_id: &str) -> std::collections::BTreeMap<String, String> {
+    scoped_acp_command_env_with_passthrough(agent_id, &[])
+}
+
+/// Build a filtered child-process environment for an ACP harness with optional
+/// custom `env_passthrough` keys while keeping all unrelated host secrets stripped.
+pub fn scoped_acp_command_env_with_passthrough(
+    agent_id: &str,
+    extra_passthrough: &[String],
+) -> std::collections::BTreeMap<String, String> {
+    let base_env: std::collections::BTreeMap<String, String> =
+        crate::host_command::command_environment()
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+    scoped_acp_command_env_from_base(agent_id, base_env, extra_passthrough, |key| {
+        std::env::var(key).ok()
+    })
+}
+
+/// Build a filtered child-process environment for a concrete `AcpAgentDescriptor`,
+/// honoring declared `env_passthrough` keys when `descriptor.custom` is `true`.
+pub fn scoped_acp_command_env_for_descriptor(
+    descriptor: &AcpAgentDescriptor,
+) -> std::collections::BTreeMap<String, String> {
+    if descriptor.custom {
+        scoped_acp_command_env_with_passthrough(&descriptor.id, &descriptor.env_passthrough)
+    } else {
+        scoped_acp_command_env(&descriptor.id)
+    }
+}
+
+/// Deterministic helper mirroring `scoped_acp_command_env` over a caller-supplied parent
+/// environment map (applying the same `secret_hygiene` base filter as
+/// `crate::host_command::command_environment()` before selective BYOK pass-through).
+pub fn scoped_acp_command_env_from(
+    agent_id: &str,
+    parent_env: &std::collections::BTreeMap<String, String>,
+    extra_passthrough: &[String],
+) -> std::collections::BTreeMap<String, String> {
+    let base_env: std::collections::BTreeMap<String, String> = parent_env
+        .iter()
+        .filter(|(key, value)| {
+            !crate::secret_hygiene::is_secret_env_key(key.as_str())
+                && !crate::secret_hygiene::env_value_contains_secret(key.as_str(), value.as_str())
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    scoped_acp_command_env_from_base(agent_id, base_env, extra_passthrough, |key| {
+        parent_env.get(key).cloned()
+    })
+}
+
 /// Build an isolated `Command` for `claude -p --output-format stream-json --verbose --include-partial-messages --mcp-config <file>`.
 pub fn build_claude_workcell_command(
     worktree_dir: &Path,
@@ -230,7 +363,7 @@ pub fn build_claude_workcell_command(
     .arg(mcp_config_path)
     .current_dir(worktree_dir)
     .env_clear()
-    .envs(crate::host_command::command_environment())
+    .envs(scoped_acp_command_env("claude"))
     .env_remove("SSH_AUTH_SOCK")
     .env_remove("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
     .stdin(Stdio::null())
@@ -318,6 +451,8 @@ pub struct AcpAgentDescriptor {
     pub resolved_path: Option<std::path::PathBuf>,
     pub installed: bool,
     pub custom: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_passthrough: Vec<String>,
 }
 
 impl AcpAgentDescriptor {
@@ -337,6 +472,7 @@ impl AcpAgentDescriptor {
             resolved_path: None,
             installed: false,
             custom: true,
+            env_passthrough: Vec::new(),
         }
     }
 
@@ -348,6 +484,10 @@ impl AcpAgentDescriptor {
         let mut cmd = Command::new(program);
         cmd.args(&self.args)
             .current_dir(worktree_dir)
+            .env_clear()
+            .envs(scoped_acp_command_env_for_descriptor(self))
+            .env_remove("SSH_AUTH_SOCK")
+            .env_remove("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -529,11 +669,138 @@ impl AcpSessionModels {
     }
 }
 
-pub fn scan_installed_acp_agents() -> Vec<AcpAgentDescriptor> {
-    let dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+fn current_path_dirs() -> Vec<std::path::PathBuf> {
+    std::env::var_os("PATH")
         .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default()
+}
+
+fn default_custom_acp_agents_path() -> Option<std::path::PathBuf> {
+    if let Ok(raw) = std::env::var("AI_PERSONAS_CUSTOM_ACP_AGENTS") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Some(rest) = trimmed.strip_prefix("~/") {
+                if let Some(home) = crate::platform::home_dir() {
+                    return Some(home.join(rest));
+                }
+            }
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    crate::platform::home_dir()
+        .map(|home| home.join(".config").join("ai-personas").join("acp-agents.json"))
+}
+
+fn default_custom_acp_transport() -> AcpTransport {
+    AcpTransport::StdioAcp
+}
+
+fn deserialize_custom_acp_transport<'de, D>(deserializer: D) -> Result<AcpTransport, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    let Some(s) = raw else {
+        return Ok(AcpTransport::StdioAcp);
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "stdio_acp" | "stdio" | "stdioacp" => Ok(AcpTransport::StdioAcp),
+        "codex_app_server" | "codexappserver" => Ok(AcpTransport::CodexAppServer),
+        "claude_headless" | "claudeheadless" => Ok(AcpTransport::ClaudeHeadless),
+        other => Err(serde::de::Error::custom(format!(
+            "unsupported ACP transport `{other}`"
+        ))),
+    }
+}
+
+#[derive(Deserialize)]
+struct CustomAcpAgentEntry {
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    bin: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(
+        default = "default_custom_acp_transport",
+        deserialize_with = "deserialize_custom_acp_transport"
+    )]
+    transport: AcpTransport,
+    #[serde(default)]
+    env_passthrough: Vec<String>,
+}
+
+/// Load custom ACP agent descriptors from a JSON file containing either a JSON array
+/// (`[{id, display_name, bin, args, transport, env_passthrough?}, ...]`) or a wrapped
+/// `{"agents": [...]}` object. Silently returns `Vec::new()` when absent or malformed.
+/// Loaded descriptors are marked `custom: true` and resolved against `PATH`.
+pub fn load_custom_acp_descriptors_from_path(path: &Path) -> Vec<AcpAgentDescriptor> {
+    const MAX_CUSTOM_ACP_CONFIG_BYTES: u64 = 1024 * 1024;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_CUSTOM_ACP_CONFIG_BYTES {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let root: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let raw_items = match root {
+        Value::Array(items) => items,
+        Value::Object(mut obj) => match obj.remove("agents") {
+            Some(Value::Array(items)) => items,
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    let path_dirs = current_path_dirs();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        let Ok(entry) = serde_json::from_value::<CustomAcpAgentEntry>(item) else {
+            continue;
+        };
+        let id = entry.id.trim().to_owned();
+        let bin = entry.bin.trim().to_owned();
+        if id.is_empty() || bin.is_empty() {
+            continue;
+        }
+        if !seen_ids.insert(id.to_ascii_lowercase()) {
+            continue;
+        }
+        let display_name = entry
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| id.clone());
+        let mut env_passthrough: Vec<String> = Vec::new();
+        for raw_key in entry.env_passthrough {
+            let key = raw_key.trim();
+            if !key.is_empty() && !env_passthrough.iter().any(|existing| existing.as_str() == key) {
+                env_passthrough.push(key.to_owned());
+            }
+        }
+        let mut desc = AcpAgentDescriptor::custom(id, display_name, bin, entry.args, entry.transport);
+        desc.env_passthrough = env_passthrough;
+        desc.resolved_path = resolve_binary_in_dirs(&desc.bin, &path_dirs);
+        desc.installed = desc.resolved_path.is_some();
+        out.push(desc);
+    }
+    out
+}
+
+pub fn scan_installed_acp_agents() -> Vec<AcpAgentDescriptor> {
+    let dirs = current_path_dirs();
+    let custom = default_custom_acp_agents_path()
+        .map(|path| load_custom_acp_descriptors_from_path(&path))
         .unwrap_or_default();
-    scan_installed_acp_agents_in_dirs(&dirs, &[])
+    scan_installed_acp_agents_in_dirs(&dirs, &custom)
 }
 
 pub fn scan_installed_acp_agents_in_dirs(
@@ -553,6 +820,7 @@ pub fn scan_installed_acp_agents_in_dirs(
         installed: agy_path.is_some(),
         resolved_path: agy_path,
         custom: false,
+        env_passthrough: Vec::new(),
     });
 
     let gemini_bin = env_bin_or("GEMINI_CLI_BIN", "gemini");
@@ -571,6 +839,7 @@ pub fn scan_installed_acp_agents_in_dirs(
         installed: gemini_path.is_some(),
         resolved_path: gemini_path,
         custom: false,
+        env_passthrough: Vec::new(),
     });
 
     let opencode_bin = env_bin_or("OPENCODE_BIN", "opencode");
@@ -584,6 +853,7 @@ pub fn scan_installed_acp_agents_in_dirs(
         installed: opencode_path.is_some(),
         resolved_path: opencode_path,
         custom: false,
+        env_passthrough: Vec::new(),
     });
 
     let claude_acp_bin = env_bin_or("CLAUDE_AGENT_ACP_BIN", "claude-agent-acp");
@@ -597,6 +867,7 @@ pub fn scan_installed_acp_agents_in_dirs(
             resolved_path: Some(p),
             installed: true,
             custom: false,
+            env_passthrough: Vec::new(),
         });
     } else {
         let claude_bin = resolve_claude_bin();
@@ -615,6 +886,7 @@ pub fn scan_installed_acp_agents_in_dirs(
             installed: claude_path.is_some(),
             resolved_path: claude_path,
             custom: false,
+            env_passthrough: Vec::new(),
         });
     }
 
@@ -629,6 +901,7 @@ pub fn scan_installed_acp_agents_in_dirs(
             resolved_path: Some(p),
             installed: true,
             custom: false,
+            env_passthrough: Vec::new(),
         });
     } else {
         let codex_bin = env_bin_or("CODEX_BIN", "codex");
@@ -642,12 +915,19 @@ pub fn scan_installed_acp_agents_in_dirs(
             installed: codex_path.is_some(),
             resolved_path: codex_path,
             custom: false,
+            env_passthrough: Vec::new(),
         });
     }
 
     for desc in custom {
         let mut entry = desc.clone();
         entry.custom = true;
+        if results
+            .iter()
+            .any(|existing| existing.id.eq_ignore_ascii_case(&entry.id))
+        {
+            continue;
+        }
         entry.resolved_path = resolve_binary_in_dirs(&entry.bin, dirs);
         entry.installed = entry.resolved_path.is_some();
         results.push(entry);
@@ -1200,7 +1480,7 @@ impl StdioAcpSession {
         cmd.args(&descriptor.args)
             .current_dir(worktree_dir)
             .env_clear()
-            .envs(crate::host_command::command_environment())
+            .envs(scoped_acp_command_env_for_descriptor(descriptor))
             .env_remove("SSH_AUTH_SOCK")
             .env_remove("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
             .stdin(Stdio::piped())
@@ -2839,5 +3119,261 @@ mod acp_failover_tests {
             }
         });
         assert!(!evaluate_acp_permission(Some(&gemini_mcp_other), dir.path()));
+    }
+
+    #[test]
+    fn scoped_acp_command_env_from_isolates_byok_keys_per_harness() {
+        let mut parent = std::collections::BTreeMap::new();
+        parent.insert("PATH".to_owned(), "/usr/local/bin:/usr/bin".to_owned());
+        parent.insert("HOME".to_owned(), "/home/tester".to_owned());
+        parent.insert(
+            "ANTHROPIC_API_KEY".to_owned(),
+            "sk-ant-api03-test-key-1234567890".to_owned(),
+        );
+        parent.insert(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            "https://anthropic.proxy.internal".to_owned(),
+        );
+        parent.insert(
+            "GEMINI_API_KEY".to_owned(),
+            "AIzaSyTestGeminiKey1234567890abcdef".to_owned(),
+        );
+        parent.insert(
+            "GOOGLE_API_KEY".to_owned(),
+            "AIzaSyTestGoogleKey1234567890abcdef".to_owned(),
+        );
+        parent.insert(
+            "OPENAI_API_KEY".to_owned(),
+            "sk-proj-test-openai-key-1234567890".to_owned(),
+        );
+        parent.insert(
+            "OPENAI_BASE_URL".to_owned(),
+            "https://openai.proxy.internal/v1".to_owned(),
+        );
+        parent.insert("CODEX_HOME".to_owned(), "/tmp/custom-codex-home".to_owned());
+        parent.insert(
+            "OPENROUTER_API_KEY".to_owned(),
+            "sk-or-v1-test-openrouter-key-1234567890".to_owned(),
+        );
+        parent.insert(
+            "OPENCODE_API_KEY".to_owned(),
+            "oc-test-opencode-key-1234567890".to_owned(),
+        );
+        parent.insert(
+            "AWS_SECRET_ACCESS_KEY".to_owned(),
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
+        );
+        parent.insert(
+            "GITHUB_TOKEN".to_owned(),
+            "ghp_1234567890abcdef1234567890abcdef1234".to_owned(),
+        );
+        parent.insert(
+            "ARBITRARY_SECRET".to_owned(),
+            "top-secret-arbitrary-value-123456".to_owned(),
+        );
+        parent.insert("SSH_AUTH_SOCK".to_owned(), "/tmp/ssh-agent.sock".to_owned());
+        parent.insert(
+            "AI_PERSONAS_MCP_BOOTSTRAP_TOKEN".to_owned(),
+            "ap_boot_secret_123456".to_owned(),
+        );
+        parent.insert(
+            "CUSTOM_ACP_API_KEY".to_owned(),
+            "custom-agent-secret-9876543210".to_owned(),
+        );
+
+        for claude_id in ["claude", "claude_code", "claude_acp"] {
+            let env = scoped_acp_command_env_from(claude_id, &parent, &[]);
+            assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/local/bin:/usr/bin"));
+            assert_eq!(
+                env.get("ANTHROPIC_API_KEY").map(String::as_str),
+                Some("sk-ant-api03-test-key-1234567890")
+            );
+            assert_eq!(
+                env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+                Some("https://anthropic.proxy.internal")
+            );
+            assert!(!env.contains_key("OPENAI_API_KEY"));
+            assert!(!env.contains_key("OPENAI_BASE_URL"));
+            assert!(!env.contains_key("CODEX_HOME"));
+            assert!(!env.contains_key("GEMINI_API_KEY"));
+            assert!(!env.contains_key("GOOGLE_API_KEY"));
+            assert!(!env.contains_key("OPENROUTER_API_KEY"));
+            assert!(!env.contains_key("OPENCODE_API_KEY"));
+            assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"));
+            assert!(!env.contains_key("SSH_AUTH_SOCK"));
+            assert!(!env.contains_key("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN"));
+        }
+
+        for gemini_id in ["gemini_cli", "gemini"] {
+            let env = scoped_acp_command_env_from(gemini_id, &parent, &[]);
+            assert_eq!(
+                env.get("GEMINI_API_KEY").map(String::as_str),
+                Some("AIzaSyTestGeminiKey1234567890abcdef")
+            );
+            assert_eq!(
+                env.get("GOOGLE_API_KEY").map(String::as_str),
+                Some("AIzaSyTestGoogleKey1234567890abcdef")
+            );
+            assert!(!env.contains_key("ANTHROPIC_API_KEY"));
+            assert!(!env.contains_key("ANTHROPIC_BASE_URL"));
+            assert!(!env.contains_key("OPENAI_API_KEY"));
+            assert!(!env.contains_key("CODEX_HOME"));
+            assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"));
+        }
+
+        for codex_id in ["codex", "codex_acp"] {
+            let env = scoped_acp_command_env_from(codex_id, &parent, &[]);
+            assert_eq!(
+                env.get("OPENAI_API_KEY").map(String::as_str),
+                Some("sk-proj-test-openai-key-1234567890")
+            );
+            assert_eq!(
+                env.get("OPENAI_BASE_URL").map(String::as_str),
+                Some("https://openai.proxy.internal/v1")
+            );
+            assert_eq!(
+                env.get("CODEX_HOME").map(String::as_str),
+                Some("/tmp/custom-codex-home")
+            );
+            assert!(!env.contains_key("ANTHROPIC_API_KEY"));
+            assert!(!env.contains_key("ANTHROPIC_BASE_URL"));
+            assert!(!env.contains_key("GEMINI_API_KEY"));
+            assert!(!env.contains_key("GOOGLE_API_KEY"));
+            assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"));
+        }
+
+        let opencode_env = scoped_acp_command_env_from("opencode", &parent, &[]);
+        assert_eq!(
+            opencode_env.get("OPENAI_API_KEY").map(String::as_str),
+            Some("sk-proj-test-openai-key-1234567890")
+        );
+        assert_eq!(
+            opencode_env.get("OPENROUTER_API_KEY").map(String::as_str),
+            Some("sk-or-v1-test-openrouter-key-1234567890")
+        );
+        assert_eq!(
+            opencode_env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-ant-api03-test-key-1234567890")
+        );
+        assert_eq!(
+            opencode_env.get("GEMINI_API_KEY").map(String::as_str),
+            Some("AIzaSyTestGeminiKey1234567890abcdef")
+        );
+        assert_eq!(
+            opencode_env.get("GOOGLE_API_KEY").map(String::as_str),
+            Some("AIzaSyTestGoogleKey1234567890abcdef")
+        );
+        assert_eq!(
+            opencode_env.get("OPENCODE_API_KEY").map(String::as_str),
+            Some("oc-test-opencode-key-1234567890")
+        );
+        assert!(!opencode_env.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!opencode_env.contains_key("GITHUB_TOKEN"));
+        assert!(!opencode_env.contains_key("ARBITRARY_SECRET"));
+        assert!(!opencode_env.contains_key("CODEX_HOME"));
+        assert!(!opencode_env.contains_key("SSH_AUTH_SOCK"));
+        assert!(!opencode_env.contains_key("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN"));
+
+        let custom_passthrough = vec![
+            "CUSTOM_ACP_API_KEY".to_owned(),
+            "SSH_AUTH_SOCK".to_owned(),
+            "AI_PERSONAS_MCP_BOOTSTRAP_TOKEN".to_owned(),
+        ];
+        let custom_env =
+            scoped_acp_command_env_from("my_custom_acp", &parent, &custom_passthrough);
+        assert_eq!(
+            custom_env.get("CUSTOM_ACP_API_KEY").map(String::as_str),
+            Some("custom-agent-secret-9876543210")
+        );
+        assert!(!custom_env.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!custom_env.contains_key("OPENAI_API_KEY"));
+        assert!(!custom_env.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!custom_env.contains_key("SSH_AUTH_SOCK"));
+        assert!(!custom_env.contains_key("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN"));
+
+        let mut blank_parent = std::collections::BTreeMap::new();
+        blank_parent.insert("ANTHROPIC_API_KEY".to_owned(), "   ".to_owned());
+        let blank_env = scoped_acp_command_env_from("claude", &blank_parent, &[]);
+        assert!(!blank_env.contains_key("ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn loads_custom_acp_descriptors_from_path_array_wrapped_and_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.json");
+        assert!(load_custom_acp_descriptors_from_path(&missing).is_empty());
+
+        let malformed = dir.path().join("malformed.json");
+        std::fs::write(&malformed, "{not valid json").unwrap();
+        assert!(load_custom_acp_descriptors_from_path(&malformed).is_empty());
+
+        let fake_bin = dir.path().join("goose-acp-test");
+        std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let array_path = dir.path().join("agents-array.json");
+        let array_payload = json!([
+            {
+                "id": "goose",
+                "display_name": "Goose ACP",
+                "bin": fake_bin.to_string_lossy(),
+                "args": ["acp", "--stdio"],
+                "transport": "stdio_acp",
+                "env_passthrough": ["GOOSE_API_KEY", "GOOSE_MODEL"]
+            }
+        ]);
+        std::fs::write(&array_path, serde_json::to_vec_pretty(&array_payload).unwrap()).unwrap();
+        let loaded = load_custom_acp_descriptors_from_path(&array_path);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "goose");
+        assert_eq!(loaded[0].display_name, "Goose ACP");
+        assert_eq!(loaded[0].args, vec!["acp".to_owned(), "--stdio".to_owned()]);
+        assert_eq!(loaded[0].transport, AcpTransport::StdioAcp);
+        assert!(loaded[0].custom);
+        assert_eq!(
+            loaded[0].env_passthrough,
+            vec!["GOOSE_API_KEY".to_owned(), "GOOSE_MODEL".to_owned()]
+        );
+        #[cfg(unix)]
+        {
+            assert!(loaded[0].installed);
+            assert_eq!(loaded[0].resolved_path.as_deref(), Some(fake_bin.as_path()));
+        }
+
+        let wrapped_path = dir.path().join("agents-wrapped.json");
+        let wrapped_payload = json!({
+            "agents": [
+                {
+                    "id": "aider_custom",
+                    "bin": "goose-acp-test",
+                    "args": ["--acp", "--no-git"]
+                }
+            ]
+        });
+        std::fs::write(&wrapped_path, serde_json::to_vec_pretty(&wrapped_payload).unwrap())
+            .unwrap();
+        let wrapped = load_custom_acp_descriptors_from_path(&wrapped_path);
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!(wrapped[0].id, "aider_custom");
+        assert_eq!(wrapped[0].display_name, "aider_custom");
+        assert_eq!(wrapped[0].args, vec!["--acp".to_owned(), "--no-git".to_owned()]);
+        assert_eq!(wrapped[0].transport, AcpTransport::StdioAcp);
+        assert!(wrapped[0].custom);
+
+        let scanned = scan_installed_acp_agents_in_dirs(&[dir.path().to_path_buf()], &wrapped);
+        let found = scanned
+            .iter()
+            .find(|d| d.id == "aider_custom")
+            .expect("custom descriptor present in scan");
+        assert!(found.custom);
+        #[cfg(unix)]
+        {
+            assert!(found.installed);
+            assert_eq!(found.resolved_path.as_deref(), Some(fake_bin.as_path()));
+        }
     }
 }

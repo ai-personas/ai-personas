@@ -200,6 +200,9 @@ impl AccessMode {
 }
 
 const DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS: u64 = 8192;
+const DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS: u64 = 8192;
+pub const REMOTE_ENDPOINT_KEYLESS_ENV: &str = "PERSONAS_REMOTE_ENDPOINT_KEYLESS";
+const REMOTE_ENDPOINT_KEYLESS_SENTINEL: &str = "personas-remote-endpoint-keyless";
 pub(crate) const CHAT_COMPLETIONS_TEMPERATURE: f64 = 0.5;
 pub(crate) const CHAT_COMPLETIONS_PRESENCE_PENALTY: f64 = 0.4;
 
@@ -316,9 +319,12 @@ pub struct DirectSettings {
     /// Explicit operator/provider limit required by the Messages API; no application default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
-    /// Explicit loopback Chat Completions endpoint for `AccessMode::LocalLlm` and `AccessMode::ColabCli` only.
+    /// Explicit endpoint URL: required for `RemoteEndpoint`, loopback-only for `LocalLlm`/`ColabCli`,
+    /// and optional loopback-only override for `PlatformApiKey`/`OpenRouterApiKey`/`AnthropicApiKey`/`GeminiApiKey`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_url: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_headers: std::collections::BTreeMap<String, String>,
     pub credentials: CredentialReference,
     pub evidence: CapabilityEvidence,
 }
@@ -334,6 +340,8 @@ impl<'de> Deserialize<'de> for DirectSettings {
             max_output_tokens: Option<u64>,
             #[serde(default)]
             endpoint_url: Option<String>,
+            #[serde(default)]
+            custom_headers: std::collections::BTreeMap<String, String>,
             credentials: CredentialReference,
             evidence: CapabilityEvidence,
         }
@@ -349,6 +357,7 @@ impl<'de> Deserialize<'de> for DirectSettings {
             effort: document.effort,
             max_output_tokens: document.max_output_tokens,
             endpoint_url: document.endpoint_url,
+            custom_headers: document.custom_headers,
             credentials: document.credentials,
             evidence: document.evidence,
         })
@@ -391,18 +400,43 @@ impl DirectSettings {
             || (self.mode == AccessMode::AnthropicApiKey && self.max_output_tokens.is_none()) {
             return Err(Failure::Configuration);
         }
-        if let Some(url) = &self.endpoint_url {
-            let valid = if self.mode == AccessMode::RemoteEndpoint {
-                capability_probe::normalize_remote_endpoint_base(url).as_deref() == Ok(url.as_str())
-            } else {
-                is_chat_completions_mode(self.mode)
-                    && crate::local_llm::normalize_loopback_endpoint_base(url).as_deref()
-                        == Ok(url.as_str())
-            };
-            if url.trim().is_empty() || !valid {
-                return Err(Failure::Configuration);
+        match self.mode {
+            AccessMode::RemoteEndpoint => {
+                let Some(url) = &self.endpoint_url else {
+                    return Err(Failure::Configuration);
+                };
+                if url.trim().is_empty()
+                    || capability_probe::normalize_remote_endpoint_base(url).as_deref()
+                        != Ok(url.as_str())
+                {
+                    return Err(Failure::Configuration);
+                }
+            }
+            AccessMode::LocalLlm | AccessMode::ColabCli => {
+                if let Some(url) = &self.endpoint_url {
+                    if url.trim().is_empty()
+                        || crate::local_llm::normalize_loopback_endpoint_base(url).as_deref()
+                            != Ok(url.as_str())
+                    {
+                        return Err(Failure::Configuration);
+                    }
+                }
+            }
+            AccessMode::PlatformApiKey
+            | AccessMode::OpenRouterApiKey
+            | AccessMode::AnthropicApiKey
+            | AccessMode::GeminiApiKey => {
+                if let Some(url) = &self.endpoint_url {
+                    validate_loopback_http_override(url)?;
+                }
+            }
+            AccessMode::ChatgptOAuth | AccessMode::SiwcOAuth | AccessMode::OpenCodeApiKey => {
+                if self.endpoint_url.is_some() {
+                    return Err(Failure::Configuration);
+                }
             }
         }
+        validate_custom_headers(&self.custom_headers)?;
         if self.evidence.mode != self.mode
             || self.evidence.model != self.model
             || self.evidence.transport_profile != self.mode.profile()
@@ -472,6 +506,25 @@ impl DirectSettings {
                 {
                     return Err(Failure::Configuration);
                 }
+                let any_remote_keyless = key_env.env == REMOTE_ENDPOINT_KEYLESS_ENV
+                    || account_env.env == REMOTE_ENDPOINT_KEYLESS_ENV
+                    || self
+                        .evidence
+                        .account_env
+                        .environment()
+                        .is_some_and(|r| r.env == REMOTE_ENDPOINT_KEYLESS_ENV);
+                if any_remote_keyless
+                    && (self.mode != AccessMode::RemoteEndpoint
+                        || key_env.env != REMOTE_ENDPOINT_KEYLESS_ENV
+                        || account_env.env != REMOTE_ENDPOINT_KEYLESS_ENV
+                        || self
+                            .evidence
+                            .account_env
+                            .environment()
+                            .is_none_or(|r| r.env != REMOTE_ENDPOINT_KEYLESS_ENV))
+                {
+                    return Err(Failure::Configuration);
+                }
                 None
             }
             CredentialReference::EphemeralAuthOnly {
@@ -516,6 +569,7 @@ impl DirectSettings {
             },
             max_output_tokens: None,
             endpoint_url: Some(base),
+            custom_headers: Default::default(),
             credentials: CredentialReference::ApiKey {
                 key_env: SecretReference {
                     env: "PERSONAS_LOCAL_LLM_API_KEY".into(),
@@ -557,6 +611,7 @@ impl DirectSettings {
             },
             max_output_tokens: None,
             endpoint_url: Some(normalized),
+            custom_headers: Default::default(),
             credentials: CredentialReference::ApiKey {
                 key_env: SecretReference {
                     env: "PERSONAS_COLAB_CLI_API_KEY".into(),
@@ -576,6 +631,180 @@ impl DirectSettings {
         };
         settings.validate()?;
         Ok(settings)
+    }
+
+    /// Construct validated settings for native Anthropic Messages API (`AccessMode::AnthropicApiKey`).
+    pub fn anthropic_api_key(
+        model: &str,
+        effort: &str,
+        key_env: &str,
+        account_sha256: &str,
+    ) -> std::result::Result<Self, ProviderError> {
+        let trimmed_model = model.trim();
+        let trimmed_effort = effort.trim();
+        let key_ref = SecretReference {
+            env: key_env.trim().into(),
+        };
+        let settings = Self {
+            mode: AccessMode::AnthropicApiKey,
+            model: trimmed_model.into(),
+            effort: if trimmed_effort.is_empty() {
+                "default".into()
+            } else {
+                trimmed_effort.into()
+            },
+            max_output_tokens: Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
+            endpoint_url: None,
+            custom_headers: Default::default(),
+            credentials: CredentialReference::ApiKey {
+                key_env: key_ref.clone(),
+                account_env: key_ref.clone(),
+            },
+            evidence: CapabilityEvidence {
+                mode: AccessMode::AnthropicApiKey,
+                model: trimmed_model.into(),
+                efforts: BTreeSet::new(),
+                account_env: AccountBindingReference::Environment(key_ref),
+                account_sha256: account_sha256.trim().into(),
+                transport_profile: AccessMode::AnthropicApiKey.profile().into(),
+                catalog_evidence_sha256: None,
+                structured_output_evidence_sha256: None,
+            },
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    /// Construct validated settings for native Google Gemini / AI Studio (`AccessMode::GeminiApiKey`).
+    pub fn gemini_api_key(
+        model: &str,
+        effort: &str,
+        key_env: &str,
+        account_sha256: &str,
+    ) -> std::result::Result<Self, ProviderError> {
+        let trimmed_model = model.trim();
+        let trimmed_effort = effort.trim();
+        let key_ref = SecretReference {
+            env: key_env.trim().into(),
+        };
+        let settings = Self {
+            mode: AccessMode::GeminiApiKey,
+            model: trimmed_model.into(),
+            effort: if trimmed_effort.is_empty() {
+                "default".into()
+            } else {
+                trimmed_effort.into()
+            },
+            max_output_tokens: None,
+            endpoint_url: None,
+            custom_headers: Default::default(),
+            credentials: CredentialReference::ApiKey {
+                key_env: key_ref.clone(),
+                account_env: key_ref.clone(),
+            },
+            evidence: CapabilityEvidence {
+                mode: AccessMode::GeminiApiKey,
+                model: trimmed_model.into(),
+                efforts: BTreeSet::new(),
+                account_env: AccountBindingReference::Environment(key_ref),
+                account_sha256: account_sha256.trim().into(),
+                transport_profile: AccessMode::GeminiApiKey.profile().into(),
+                catalog_evidence_sha256: None,
+                structured_output_evidence_sha256: None,
+            },
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    /// Construct validated settings for an OpenAI-compatible remote or SSH-tunneled endpoint
+    /// (`AccessMode::RemoteEndpoint`), supporting both Bearer-keyed and keyless deployments.
+    pub fn remote_endpoint(
+        endpoint_base: &str,
+        model: &str,
+        effort: &str,
+        key_env: Option<&str>,
+        account_sha256: Option<&str>,
+        custom_headers: std::collections::BTreeMap<String, String>,
+    ) -> std::result::Result<Self, ProviderError> {
+        let base = capability_probe::normalize_remote_endpoint_base(endpoint_base)
+            .map_err(|_| ProviderError::Rejected(Failure::Configuration))?;
+        let trimmed_model = model.trim();
+        let trimmed_effort = effort.trim();
+        let (key_ref, sha256) = match key_env {
+            Some(env_name) => {
+                let provided_sha = account_sha256
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(ProviderError::Rejected(Failure::Configuration))?;
+                (
+                    SecretReference {
+                        env: env_name.trim().into(),
+                    },
+                    provided_sha.to_owned(),
+                )
+            }
+            None => {
+                let binding = remote_endpoint_keyless_binding(&base);
+                let expected_sha = digest(binding.as_bytes());
+                if let Some(provided) = account_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+                    if provided != expected_sha {
+                        return Err(ProviderError::Rejected(Failure::Configuration));
+                    }
+                }
+                (
+                    SecretReference {
+                        env: REMOTE_ENDPOINT_KEYLESS_ENV.into(),
+                    },
+                    expected_sha,
+                )
+            }
+        };
+        let settings = Self {
+            mode: AccessMode::RemoteEndpoint,
+            model: trimmed_model.into(),
+            effort: if trimmed_effort.is_empty() {
+                "default".into()
+            } else {
+                trimmed_effort.into()
+            },
+            max_output_tokens: None,
+            endpoint_url: Some(base),
+            custom_headers,
+            credentials: CredentialReference::ApiKey {
+                key_env: key_ref.clone(),
+                account_env: key_ref.clone(),
+            },
+            evidence: CapabilityEvidence {
+                mode: AccessMode::RemoteEndpoint,
+                model: trimmed_model.into(),
+                efforts: BTreeSet::new(),
+                account_env: AccountBindingReference::Environment(key_ref),
+                account_sha256: sha256,
+                transport_profile: AccessMode::RemoteEndpoint.profile().into(),
+                catalog_evidence_sha256: None,
+                structured_output_evidence_sha256: None,
+            },
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub(crate) fn is_keyless_remote_endpoint(&self) -> bool {
+        self.mode == AccessMode::RemoteEndpoint
+            && matches!(
+                &self.credentials,
+                CredentialReference::ApiKey {
+                    key_env,
+                    account_env,
+                } if key_env.env == REMOTE_ENDPOINT_KEYLESS_ENV
+                    && account_env.env == REMOTE_ENDPOINT_KEYLESS_ENV
+            )
+            && self
+                .evidence
+                .account_env
+                .environment()
+                .is_some_and(|r| r.env == REMOTE_ENDPOINT_KEYLESS_ENV)
     }
 
     /// Builds a client without reading credentials or making a request.
@@ -602,6 +831,18 @@ impl DirectSettings {
             return DirectProvider::new(
                 self.clone(),
                 Arc::new(ColabCliCredentialSource::new(base)),
+                transport,
+                Arc::new(SystemClock),
+            );
+        }
+        if self.is_keyless_remote_endpoint() {
+            let base = self
+                .endpoint_url
+                .as_deref()
+                .ok_or(ProviderError::Rejected(Failure::Configuration))?;
+            return DirectProvider::new(
+                self.clone(),
+                Arc::new(RemoteEndpointKeylessCredentialSource::new(base)),
                 transport,
                 Arc::new(SystemClock),
             );
@@ -681,9 +922,12 @@ impl CredentialSource for EnvironmentCredentialSource {
             if !reference.valid() {
                 return Err(Failure::Configuration);
             }
-            std::env::var(&reference.env)
-                .map(Secret::new)
-                .map_err(|_| Failure::CredentialMissing)
+            let raw = std::env::var(&reference.env).map_err(|_| Failure::CredentialMissing)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(Failure::CredentialMissing);
+            }
+            Ok(Secret::new(trimmed.to_owned()))
         }
         let credential = match reference {
             CredentialReference::OAuth {
@@ -835,6 +1079,52 @@ impl CredentialSource for ColabCliCredentialSource {
         }
     }
 }
+pub fn remote_endpoint_keyless_binding(endpoint_base: &str) -> String {
+    format!("remote-endpoint-keyless:{}", digest(endpoint_base.as_bytes()))
+}
+
+/// Keyless credential source for `AccessMode::RemoteEndpoint` (self-hosted or
+/// SSH-tunneled OpenAI-compatible servers that do not require an API key).
+pub struct RemoteEndpointKeylessCredentialSource {
+    endpoint_base: String,
+}
+impl RemoteEndpointKeylessCredentialSource {
+    pub fn new(endpoint_base: &str) -> Self {
+        let normalized = capability_probe::normalize_remote_endpoint_base(endpoint_base)
+            .unwrap_or_else(|_| endpoint_base.trim().to_owned());
+        Self {
+            endpoint_base: normalized,
+        }
+    }
+}
+impl CredentialSource for RemoteEndpointKeylessCredentialSource {
+    fn load(
+        &self,
+        reference: &CredentialReference,
+        evidence_account: &SecretReference,
+    ) -> Result<CredentialBundle, Failure> {
+        match reference {
+            CredentialReference::ApiKey {
+                key_env,
+                account_env,
+            } if key_env.env == REMOTE_ENDPOINT_KEYLESS_ENV
+                && account_env.env == REMOTE_ENDPOINT_KEYLESS_ENV
+                && evidence_account.env == REMOTE_ENDPOINT_KEYLESS_ENV =>
+            {
+                let binding = remote_endpoint_keyless_binding(&self.endpoint_base);
+                Ok(CredentialBundle {
+                    credential: Credential::ApiKey {
+                        key: Secret::new(REMOTE_ENDPOINT_KEYLESS_SENTINEL.to_owned()),
+                        account: Secret::new(binding.clone()),
+                    },
+                    evidence_account: Secret::new(binding),
+                })
+            }
+            _ => Err(Failure::Configuration),
+        }
+    }
+}
+
 pub trait Clock: Send + Sync {
     fn unix_seconds(&self) -> Result<u64, Failure>;
 }
@@ -2202,6 +2492,16 @@ pub struct HttpResponse {
 pub trait HttpBody: Send {
     fn read(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, Failure>>;
 }
+/// Extra per-request transport options (model routing for native Gemini,
+/// custom HTTP headers, and keyless authorization omission for `RemoteEndpoint`)
+/// kept separate from `HttpRequest` to preserve sealed callers.
+#[derive(Clone, Debug, Default)]
+pub struct HttpRequestOptions {
+    pub model: Option<String>,
+    pub custom_headers: std::collections::BTreeMap<String, String>,
+    pub omit_authorization: bool,
+}
+
 pub trait HttpTransport: Send + Sync {
     fn post(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, Failure>>;
 
@@ -2217,6 +2517,16 @@ pub trait HttpTransport: Send + Sync {
             Some(guard) => self.post_with_intake_guard(request, guard),
             None => self.post(request),
         }
+    }
+
+    fn post_observed_with_options(
+        &self,
+        request: HttpRequest,
+        _options: HttpRequestOptions,
+        guard: Option<Arc<IntakeLaunchGuard>>,
+        diagnostics: TransportDiagnostics,
+    ) -> BoxFuture<'_, Result<HttpResponse, Failure>> {
+        self.post_observed(request, guard, diagnostics)
     }
 
     /// Opt in only when begin_launch can run immediately before actual launch.
@@ -2289,64 +2599,162 @@ impl ReqwestTransport {
     }
     /// Builds the actual wire request without sending or resolving credentials.
     pub fn build_request(&self, request: HttpRequest) -> Result<reqwest::Request, Failure> {
-        use reqwest::header::HeaderValue;
+        self.build_request_with_options(request, &HttpRequestOptions::default())
+    }
+
+    /// Builds the actual wire request with optional model routing (native Gemini),
+    /// validated custom headers, and keyless authorization omission (`RemoteEndpoint`).
+    pub fn build_request_with_options(
+        &self,
+        request: HttpRequest,
+        options: &HttpRequestOptions,
+    ) -> Result<reqwest::Request, Failure> {
+        use reqwest::header::{HeaderName, HeaderValue};
         let profile = request.mode.wire_profile();
-        if !secret_valid(&request.bearer) {
-            return Err(Failure::InvalidCredential);
-        }
-        let authorization_text = if profile.authorization_scheme.is_empty() {
-            request.bearer.expose().to_owned()
-        } else { format!("{} {}", profile.authorization_scheme, request.bearer.expose()) };
-        let mut authorization = HeaderValue::from_str(&authorization_text)
-        .map_err(|_| Failure::InvalidCredential)?;
-        authorization.set_sensitive(true);
+        let omit_auth =
+            request.mode == AccessMode::RemoteEndpoint && options.omit_authorization;
+        let authorization = if omit_auth {
+            None
+        } else {
+            if !secret_valid(&request.bearer) {
+                return Err(Failure::InvalidCredential);
+            }
+            let authorization_text = if profile.authorization_scheme.is_empty() {
+                request.bearer.expose().to_owned()
+            } else {
+                format!("{} {}", profile.authorization_scheme, request.bearer.expose())
+            };
+            let mut value = HeaderValue::from_str(&authorization_text)
+                .map_err(|_| Failure::InvalidCredential)?;
+            value.set_sensitive(true);
+            Some(value)
+        };
+        validate_custom_headers(&options.custom_headers)?;
         let method = reqwest::Method::from_bytes(profile.method.as_bytes())
             .map_err(|_| Failure::Configuration)?;
-        let (active_client, target_url) = if request.mode == AccessMode::RemoteEndpoint {
-            let url = match request.endpoint_override.as_deref() {
-                Some(override_url) => {
-                    if override_url.trim().is_empty() {
-                        return Err(Failure::Configuration);
+        let (active_client, target_url) = match request.mode {
+            AccessMode::RemoteEndpoint => {
+                let url = match request.endpoint_override.as_deref() {
+                    Some(override_url) => {
+                        if override_url.trim().is_empty() {
+                            return Err(Failure::Configuration);
+                        }
+                        let base = capability_probe::normalize_remote_endpoint_base(override_url)
+                            .map_err(|_| Failure::Configuration)?;
+                        crate::local_llm::chat_completions_url_from_base(&base)
                     }
-                    let base = crate::provider::capability_probe::normalize_remote_endpoint_base(override_url)
-                        .map_err(|_| Failure::Configuration)?;
-                    crate::local_llm::chat_completions_url_from_base(&base)
-                }
-                None => return Err(Failure::Configuration),
-            };
-            let is_loopback_http = url.starts_with("http://127.0.0.1")
-                || url.starts_with("http://[::1]")
-                || url.starts_with("http://localhost");
-            let client = if is_loopback_http {
-                &self.local_client
-            } else {
-                &self.client
-            };
-            (client, url)
-        } else if is_chat_completions_mode(request.mode) {
-            let url = match request.endpoint_override.as_deref() {
-                Some(override_url) => {
-                    if override_url.trim().is_empty() {
-                        return Err(Failure::Configuration);
-                    }
-                    let base = crate::local_llm::normalize_loopback_endpoint_base(override_url)
-                        .map_err(|_| Failure::Configuration)?;
-                    crate::local_llm::chat_completions_url_from_base(&base)
-                }
-                None => profile.url.to_owned(),
-            };
-            (&self.local_client, url)
-        } else {
-            if request.endpoint_override.is_some() {
-                return Err(Failure::Configuration);
+                    None => return Err(Failure::Configuration),
+                };
+                let is_loopback_http = url.starts_with("http://127.0.0.1")
+                    || url.starts_with("http://[::1]")
+                    || url.starts_with("http://localhost");
+                let client = if is_loopback_http {
+                    &self.local_client
+                } else {
+                    &self.client
+                };
+                (client, url)
             }
-            (&self.client, profile.url.to_owned())
+            AccessMode::LocalLlm | AccessMode::ColabCli => {
+                let url = match request.endpoint_override.as_deref() {
+                    Some(override_url) => {
+                        if override_url.trim().is_empty() {
+                            return Err(Failure::Configuration);
+                        }
+                        let base = crate::local_llm::normalize_loopback_endpoint_base(override_url)
+                            .map_err(|_| Failure::Configuration)?;
+                        crate::local_llm::chat_completions_url_from_base(&base)
+                    }
+                    None => profile.url.to_owned(),
+                };
+                (&self.local_client, url)
+            }
+            AccessMode::GeminiApiKey => {
+                let model = options
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| identifier(m))
+                    .ok_or(Failure::Configuration)?;
+                match request.endpoint_override.as_deref() {
+                    Some(override_url) => {
+                        let base = validate_loopback_http_override(override_url)?;
+                        let url = gemini::stream_generate_content_url_with_base(Some(&base), model);
+                        (&self.local_client, url)
+                    }
+                    None => (&self.client, gemini::stream_generate_content_url(model)),
+                }
+            }
+            AccessMode::PlatformApiKey
+            | AccessMode::OpenRouterApiKey
+            | AccessMode::AnthropicApiKey => match request.endpoint_override.as_deref() {
+                Some(override_url) => {
+                    let base = validate_loopback_http_override(override_url)?;
+                    let url = match request.mode {
+                        AccessMode::PlatformApiKey => {
+                            if base.ends_with("/responses") {
+                                base
+                            } else if base.ends_with("/v1") {
+                                format!("{base}/responses")
+                            } else {
+                                format!("{base}/v1/responses")
+                            }
+                        }
+                        AccessMode::OpenRouterApiKey => {
+                            if base.ends_with("/responses") {
+                                base
+                            } else if base.ends_with("/api/v1") || base.ends_with("/v1") {
+                                format!("{base}/responses")
+                            } else {
+                                format!("{base}/api/v1/responses")
+                            }
+                        }
+                        AccessMode::AnthropicApiKey => {
+                            if base.ends_with("/messages") {
+                                base
+                            } else if base.ends_with("/v1") {
+                                format!("{base}/messages")
+                            } else {
+                                format!("{base}/v1/messages")
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    (&self.local_client, url)
+                }
+                None => (&self.client, profile.url.to_owned()),
+            },
+            AccessMode::ChatgptOAuth | AccessMode::SiwcOAuth | AccessMode::OpenCodeApiKey => {
+                if request.endpoint_override.is_some() {
+                    return Err(Failure::Configuration);
+                }
+                (&self.client, profile.url.to_owned())
+            }
         };
-        let mut builder = active_client
-            .request(method, target_url)
-            .header(profile.authorization_header, authorization);
+        let mut builder = active_client.request(method, target_url);
         for &(name, value) in profile.headers {
             builder = builder.header(name, value);
+        }
+        let mut built = builder
+            .body(request.body)
+            .build()
+            .map_err(|_| Failure::Configuration)?;
+        for (name, value) in &options.custom_headers {
+            let (header_name, mut header_value) = validate_custom_header(name, value)?;
+            let lower = header_name.as_str();
+            if lower.contains("auth")
+                || lower.contains("key")
+                || lower.contains("token")
+                || lower.contains("secret")
+            {
+                header_value.set_sensitive(true);
+            }
+            built.headers_mut().insert(header_name, header_value);
+        }
+        if let Some(auth_value) = authorization {
+            let auth_name = HeaderName::from_bytes(profile.authorization_header.as_bytes())
+                .map_err(|_| Failure::Configuration)?;
+            built.headers_mut().insert(auth_name, auth_value);
         }
         match (profile.account_header, request.account_header.as_ref()) {
             (Some(name), Some(account)) => {
@@ -2356,21 +2764,20 @@ impl ReqwestTransport {
                 let mut value = HeaderValue::from_str(account.expose())
                     .map_err(|_| Failure::InvalidCredential)?;
                 value.set_sensitive(true);
-                builder = builder.header(name, value);
+                let header_name = HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| Failure::Configuration)?;
+                built.headers_mut().insert(header_name, value);
             }
             (Some(_), None) => return Err(Failure::InvalidCredential),
             (None, Some(_)) => return Err(Failure::GrantMismatch),
             (None, None) => (),
         }
-        builder
-            .body(request.body)
-            .build()
-            .map_err(|_| Failure::Configuration)
+        Ok(built)
     }
 }
 impl HttpTransport for ReqwestTransport {
     fn post(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, Failure>> {
-        self.post_guarded(request, None, None)
+        self.post_guarded(request, HttpRequestOptions::default(), None, None)
     }
 
     fn post_observed(
@@ -2379,7 +2786,22 @@ impl HttpTransport for ReqwestTransport {
         guard: Option<Arc<IntakeLaunchGuard>>,
         diagnostics: TransportDiagnostics,
     ) -> BoxFuture<'_, Result<HttpResponse, Failure>> {
-        self.post_guarded(request, guard, Some(diagnostics))
+        self.post_guarded(
+            request,
+            HttpRequestOptions::default(),
+            guard,
+            Some(diagnostics),
+        )
+    }
+
+    fn post_observed_with_options(
+        &self,
+        request: HttpRequest,
+        options: HttpRequestOptions,
+        guard: Option<Arc<IntakeLaunchGuard>>,
+        diagnostics: TransportDiagnostics,
+    ) -> BoxFuture<'_, Result<HttpResponse, Failure>> {
+        self.post_guarded(request, options, guard, Some(diagnostics))
     }
 
     fn post_with_intake_guard(
@@ -2387,19 +2809,20 @@ impl HttpTransport for ReqwestTransport {
         request: HttpRequest,
         guard: Arc<IntakeLaunchGuard>,
     ) -> BoxFuture<'_, Result<HttpResponse, Failure>> {
-        self.post_guarded(request, Some(guard), None)
+        self.post_guarded(request, HttpRequestOptions::default(), Some(guard), None)
     }
 }
 impl ReqwestTransport {
     fn post_guarded(
         &self,
         request: HttpRequest,
+        options: HttpRequestOptions,
         guard: Option<Arc<IntakeLaunchGuard>>,
         diagnostics: Option<TransportDiagnostics>,
     ) -> BoxFuture<'_, Result<HttpResponse, Failure>> {
         Box::pin(async move {
             let mode = request.mode;
-            let request = self.build_request(request)?;
+            let request = self.build_request_with_options(request, &options)?;
             // All request preparation is complete. Sample the current clock in
             // this polled future immediately before handing the request to HTTP.
             if let Some(guard) = &guard {
@@ -2410,13 +2833,9 @@ impl ReqwestTransport {
                     request.url().host_str(),
                     Some("127.0.0.1" | "::1" | "[::1]" | "localhost")
                 );
-            let active_client = if mode == AccessMode::RemoteEndpoint {
-                if is_loopback_http {
-                    &self.local_client
-                } else {
-                    &self.client
-                }
-            } else if is_chat_completions_mode(mode) {
+            let active_client = if is_loopback_http
+                || matches!(mode, AccessMode::LocalLlm | AccessMode::ColabCli)
+            {
                 &self.local_client
             } else {
                 &self.client
@@ -2879,6 +3298,19 @@ fn response_only_body_with_chat_extensions(
             reusable_prefix_bytes,
             stable_user_prefix_bytes,
             user_checkpoint_boundaries,
+            images,
+            input_history,
+            schema,
+            max_output_tokens,
+        );
+    }
+    if profile.id == AccessMode::GeminiApiKey.profile() {
+        return gemini::body(
+            profile,
+            model,
+            effort,
+            prompt,
+            reusable_prefix_bytes,
             images,
             input_history,
             schema,
@@ -3560,10 +3992,12 @@ impl DirectCall {
                 .map_err(|failure| attempt_error(failure, receipt.clone()))?;
             let settings = &inner.settings;
             let is_colab = settings.mode == AccessMode::ColabCli;
+            let is_keyless_remote = settings.is_keyless_remote_endpoint();
             let is_fallback_key = (settings.mode == AccessMode::LocalLlm
                 && bearer.expose() == crate::local_llm::DEFAULT_FALLBACK_LOCAL_API_KEY)
                 || (is_colab
-                    && bearer.expose() == crate::colab_cli::DEFAULT_FALLBACK_COLAB_API_KEY);
+                    && bearer.expose() == crate::colab_cli::DEFAULT_FALLBACK_COLAB_API_KEY)
+                || is_keyless_remote;
             let error_secrets = if is_fallback_key {
                 [account.clone(), account.clone()]
             } else {
@@ -3630,6 +4064,11 @@ impl DirectCall {
                             .then_some(account),
                         endpoint_override: settings.endpoint_url.clone(),
                     };
+                    let request_options = HttpRequestOptions {
+                        model: Some(settings.model.clone()),
+                        custom_headers: settings.custom_headers.clone(),
+                        omit_authorization: is_keyless_remote,
+                    };
                     if intake_guard.is_none() {
                         receipt.dispatch_may_have_begun = true;
                     }
@@ -3637,8 +4076,9 @@ impl DirectCall {
                         (tokio::time::Instant::now() + pre_first_token_timeout).min(total_deadline);
                     let response = tokio::time::timeout_at(
                         header_deadline,
-                        inner.transport.post_observed(
+                        inner.transport.post_observed_with_options(
                             request,
+                            request_options,
                             intake_guard.clone(),
                             diagnostics.clone(),
                         ),
@@ -3849,6 +4289,65 @@ fn grant_matches(mode: AccessMode, grant: Option<OAuthGrant>) -> bool {
             )
     )
 }
+fn validate_loopback_http_override(raw: &str) -> Result<String, Failure> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err(Failure::Configuration);
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| Failure::Configuration)?;
+    if parsed.scheme() != "http" {
+        return Err(Failure::Configuration);
+    }
+    let host = parsed.host_str().ok_or(Failure::Configuration)?;
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+        return Err(Failure::Configuration);
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(Failure::Configuration);
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+fn validate_custom_header(
+    name: &str,
+    value: &str,
+) -> Result<(reqwest::header::HeaderName, reqwest::header::HeaderValue), Failure> {
+    if name.is_empty() || name != name.trim() || value.trim().is_empty() {
+        return Err(Failure::Configuration);
+    }
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(Failure::Configuration);
+    }
+    let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| Failure::Configuration)?;
+    if matches!(
+        header_name.as_str(),
+        "host" | "content-length" | "transfer-encoding" | "connection"
+    ) {
+        return Err(Failure::Configuration);
+    }
+    let header_value =
+        reqwest::header::HeaderValue::from_str(value).map_err(|_| Failure::Configuration)?;
+    Ok((header_name, header_value))
+}
+
+fn validate_custom_headers(
+    headers: &std::collections::BTreeMap<String, String>,
+) -> Result<(), Failure> {
+    let mut seen = BTreeSet::new();
+    for (name, value) in headers {
+        let (header_name, _) = validate_custom_header(name, value)?;
+        if !seen.insert(header_name.as_str().to_owned()) {
+            return Err(Failure::Configuration);
+        }
+    }
+    Ok(())
+}
+
 fn secret_valid(secret: &Secret) -> bool {
     !secret.0.is_empty() && secret.0.bytes().all(|b| b.is_ascii_graphic())
 }
@@ -3904,10 +4403,20 @@ pub(super) fn model_matches_requested(mode: AccessMode, requested: &str, reporte
             let rep_clean = reported.strip_prefix("models/").unwrap_or(reported);
             req_clean == rep_clean || is_date_pinned_snapshot(req_clean, rep_clean)
         }
-        AccessMode::LocalLlm | AccessMode::ColabCli | AccessMode::RemoteEndpoint => {
+        AccessMode::LocalLlm | AccessMode::ColabCli => {
             let norm_requested = normalize_local_or_colab_model_id(requested);
             let norm_reported = normalize_local_or_colab_model_id(reported);
             !norm_requested.is_empty() && norm_requested == norm_reported
+        }
+        AccessMode::RemoteEndpoint => {
+            if is_date_pinned_snapshot(requested, reported) {
+                return true;
+            }
+            let norm_requested = normalize_local_or_colab_model_id(requested);
+            let norm_reported = normalize_local_or_colab_model_id(reported);
+            !norm_requested.is_empty()
+                && (norm_requested == norm_reported
+                    || is_date_pinned_snapshot(&norm_requested, &norm_reported))
         }
     }
 }
@@ -3961,6 +4470,8 @@ fn digest_string(s: &str) -> bool {
 pub(crate) fn retained_decision_matches(items: &Value, expected: &[u8], profile: &str) -> Option<bool> {
     if profile == AccessMode::AnthropicApiKey.profile() {
         messages::retained_decision_matches(items, expected)
+    } else if profile == AccessMode::GeminiApiKey.profile() {
+        gemini::retained_decision_matches(items, expected)
     } else if is_chat_completions_profile(profile) {
         chat_completions::retained_decision_matches(items, expected)
     } else {
@@ -4046,4 +4557,1322 @@ fn schema_len_and_digest(value: &Value) -> Result<(u64, String), Failure> {
     let mut writer = CountingSha256Writer::new();
     serde_json::to_writer(&mut writer, value).map_err(|_| Failure::Configuration)?;
     Ok(writer.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+    impl EnvGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    struct CapturedHttpRequest {
+        method: String,
+        target: String,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    fn find_header_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|pos| pos + 4)
+    }
+
+    async fn spawn_sse_server(
+        sse_chunks: Vec<String>,
+    ) -> (
+        std::net::SocketAddr,
+        oneshot::Receiver<CapturedHttpRequest>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::with_capacity(8192);
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                if let Some(end) = find_header_end(&buf) {
+                    break end;
+                }
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "EOF before HTTP headers completed");
+                buf.extend_from_slice(&tmp[..n]);
+            };
+            let head = std::str::from_utf8(&buf[..header_end - 4]).unwrap();
+            let mut lines = head.split("\r\n");
+            let request_line = lines.next().unwrap();
+            let mut req_parts = request_line.split_whitespace();
+            let method = req_parts.next().unwrap().to_owned();
+            let target = req_parts.next().unwrap().to_owned();
+            let mut headers = BTreeMap::new();
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                }
+            }
+            let content_len: usize = headers
+                .get("content-length")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "EOF before HTTP body completed");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = buf[header_end..header_end + content_len].to_vec();
+            let _ = tx.send(CapturedHttpRequest {
+                method,
+                target,
+                headers,
+                body,
+            });
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for chunk in sse_chunks {
+                socket.write_all(chunk.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+            }
+            let _ = socket.shutdown().await;
+        });
+        (addr, rx, handle)
+    }
+
+    fn base_request(invocation_id: &str, prompt: &str, schema: Value) -> ProviderRequest {
+        ProviderRequest {
+            prompt: prompt.to_owned(),
+            reusable_prefix_bytes: None,
+            stable_user_prefix_bytes: None,
+            user_checkpoint_boundaries: Vec::new(),
+            input_history: None,
+            images: Vec::new(),
+            output_schema: schema,
+            invocation_id: invocation_id.to_owned(),
+            max_output_tokens_cap: None,
+        }
+    }
+
+    fn env_api_settings(
+        mode: AccessMode,
+        model: &str,
+        effort: &str,
+        env_name: &str,
+        raw_key: &str,
+        endpoint_url: Option<String>,
+    ) -> DirectSettings {
+        let key_ref = SecretReference {
+            env: env_name.to_owned(),
+        };
+        DirectSettings {
+            mode,
+            model: model.to_owned(),
+            effort: effort.to_owned(),
+            max_output_tokens: (mode == AccessMode::AnthropicApiKey)
+                .then_some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
+            endpoint_url,
+            custom_headers: BTreeMap::new(),
+            credentials: CredentialReference::ApiKey {
+                key_env: key_ref.clone(),
+                account_env: key_ref.clone(),
+            },
+            evidence: CapabilityEvidence {
+                mode,
+                model: model.to_owned(),
+                efforts: BTreeSet::new(),
+                account_env: AccountBindingReference::Environment(key_ref),
+                account_sha256: digest(raw_key.trim().as_bytes()),
+                transport_profile: mode.profile().to_owned(),
+                catalog_evidence_sha256: None,
+                structured_output_evidence_sha256: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn wire_loopback_platform_openai_responses_sse() {
+        let _env = EnvGuard::set(
+            "TEST_BYOK_WIRE_OPENAI_KEY",
+            "  sk-openai-wire-test-001\n",
+        );
+        let decision = r#"{"ok":true,"provider":"openai"}"#;
+        let chunks = vec![
+            format!(
+                "event: response.created\ndata: {}\n\n",
+                json!({
+                    "type": "response.created",
+                    "sequence_number": 0,
+                    "response": {
+                        "id": "resp_openai_1",
+                        "model": "gpt-5",
+                        "status": "in_progress",
+                        "output": []
+                    }
+                })
+            ),
+            format!(
+                "event: response.output_item.added\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_item.added",
+                    "sequence_number": 1,
+                    "output_index": 0,
+                    "item": {
+                        "id": "msg_openai_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "in_progress",
+                        "content": []
+                    }
+                })
+            ),
+            format!(
+                "event: response.content_part.added\ndata: {}\n\n",
+                json!({
+                    "type": "response.content_part.added",
+                    "sequence_number": 2,
+                    "item_id": "msg_openai_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "annotations": []}
+                })
+            ),
+            format!(
+                "event: response.output_text.delta\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_text.delta",
+                    "sequence_number": 3,
+                    "item_id": "msg_openai_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": r#"{"ok":true,"#
+                })
+            ),
+            format!(
+                "event: response.output_text.delta\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_text.delta",
+                    "sequence_number": 4,
+                    "item_id": "msg_openai_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": r#""provider":"openai"}"#
+                })
+            ),
+            format!(
+                "event: response.output_text.done\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_text.done",
+                    "sequence_number": 5,
+                    "item_id": "msg_openai_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "text": decision
+                })
+            ),
+            format!(
+                "event: response.content_part.done\ndata: {}\n\n",
+                json!({
+                    "type": "response.content_part.done",
+                    "sequence_number": 6,
+                    "item_id": "msg_openai_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": decision, "annotations": []}
+                })
+            ),
+            format!(
+                "event: response.output_item.done\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_item.done",
+                    "sequence_number": 7,
+                    "output_index": 0,
+                    "item": {
+                        "id": "msg_openai_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": decision, "annotations": []}]
+                    }
+                })
+            ),
+            format!(
+                "event: response.completed\ndata: {}\n\n",
+                json!({
+                    "type": "response.completed",
+                    "sequence_number": 8,
+                    "response": {
+                        "id": "resp_openai_1",
+                        "model": "gpt-5",
+                        "status": "completed",
+                        "output": [{
+                            "id": "msg_openai_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": decision, "annotations": []}]
+                        }],
+                        "usage": {
+                            "input_tokens": 42,
+                            "output_tokens": 18,
+                            "total_tokens": 60,
+                            "input_tokens_details": {"cached_tokens": 10}
+                        }
+                    }
+                })
+            ),
+        ];
+        let (addr, rx, server) = spawn_sse_server(chunks).await;
+        let settings = env_api_settings(
+            AccessMode::PlatformApiKey,
+            "gpt-5",
+            "default",
+            "TEST_BYOK_WIRE_OPENAI_KEY",
+            "sk-openai-wire-test-001",
+            Some(format!("http://{addr}")),
+        );
+        let provider = settings.connect().unwrap();
+        let intent = provider.intent();
+        let call = provider
+            .prepare(base_request("inv-openai-1", "Return JSON.", json_object_schema()))
+            .unwrap();
+        let audit = call.audit().clone();
+        let output = call
+            .dispatch(Cancellation::default())
+            .await
+            .unwrap()
+            .bound_to(&audit, &intent)
+            .unwrap();
+        server.await.unwrap();
+
+        let captured = rx.await.unwrap();
+        assert_eq!(captured.method, "POST");
+        assert_eq!(captured.target, "/v1/responses");
+        assert_eq!(
+            captured.headers.get("authorization").map(String::as_str),
+            Some("Bearer sk-openai-wire-test-001")
+        );
+        let req_json: Value = serde_json::from_slice(&captured.body).unwrap();
+        assert_eq!(req_json["model"], "gpt-5");
+        assert_eq!(req_json["stream"], true);
+        assert_eq!(req_json["store"], false);
+        assert_eq!(req_json["text"]["format"]["type"], "json_object");
+
+        assert_eq!(output.response, decision);
+        assert_eq!(output.reported_model.as_deref(), Some("gpt-5"));
+        assert_eq!(output.usage.input_tokens, Some(42));
+        assert_eq!(output.usage.cached_input_tokens, Some(10));
+        assert_eq!(output.usage.output_tokens, Some(18));
+        assert_eq!(output.usage.total_tokens, Some(60));
+        let retained = serde_json::to_value(output.attempt.private_output_items.as_ref().unwrap())
+            .unwrap();
+        assert!(retained_output_metadata(&retained).is_some());
+        assert_eq!(
+            retained_decision_matches(&retained, decision.as_bytes(), AccessMode::PlatformApiKey.profile()),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn wire_loopback_openrouter_responses_sse() {
+        let _env = EnvGuard::set("TEST_BYOK_WIRE_OPENROUTER_KEY", "sk-or-wire-test-002");
+        let decision = r#"{"ok":true,"provider":"openrouter"}"#;
+        let chunks = vec![
+            ": OPENROUTER PROCESSING\n\n".to_owned(),
+            format!(
+                "event: response.created\ndata: {}\n\n",
+                json!({
+                    "type": "response.created",
+                    "sequence_number": 0,
+                    "response": {
+                        "id": "resp_or_1",
+                        "model": "openai/gpt-5",
+                        "status": "in_progress",
+                        "output": []
+                    }
+                })
+            ),
+            format!(
+                "event: response.output_item.added\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_item.added",
+                    "sequence_number": 1,
+                    "output_index": 0,
+                    "item": {
+                        "id": "msg_or_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "in_progress",
+                        "content": []
+                    }
+                })
+            ),
+            format!(
+                "event: response.content_part.added\ndata: {}\n\n",
+                json!({
+                    "type": "response.content_part.added",
+                    "sequence_number": 2,
+                    "item_id": "msg_or_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "annotations": []}
+                })
+            ),
+            format!(
+                "event: response.output_text.delta\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_text.delta",
+                    "sequence_number": 3,
+                    "item_id": "msg_or_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": decision
+                })
+            ),
+            format!(
+                "event: response.output_text.done\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_text.done",
+                    "sequence_number": 4,
+                    "item_id": "msg_or_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "text": decision
+                })
+            ),
+            format!(
+                "event: response.content_part.done\ndata: {}\n\n",
+                json!({
+                    "type": "response.content_part.done",
+                    "sequence_number": 5,
+                    "item_id": "msg_or_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": decision, "annotations": []}
+                })
+            ),
+            format!(
+                "event: response.output_item.done\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_item.done",
+                    "sequence_number": 6,
+                    "output_index": 0,
+                    "item": {
+                        "id": "msg_or_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": decision, "annotations": []}]
+                    }
+                })
+            ),
+            format!(
+                "event: response.completed\ndata: {}\n\n",
+                json!({
+                    "type": "response.completed",
+                    "sequence_number": 7,
+                    "response": {
+                        "id": "resp_or_1",
+                        "model": "openai/gpt-5",
+                        "status": "completed",
+                        "output": [{
+                            "id": "msg_or_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": decision, "annotations": []}]
+                        }],
+                        "usage": {
+                            "input_tokens": 30,
+                            "output_tokens": 12,
+                            "total_tokens": 42,
+                            "cost": 0.00125
+                        }
+                    }
+                })
+            ),
+        ];
+        let (addr, rx, server) = spawn_sse_server(chunks).await;
+        let settings = env_api_settings(
+            AccessMode::OpenRouterApiKey,
+            "openai/gpt-5",
+            "default",
+            "TEST_BYOK_WIRE_OPENROUTER_KEY",
+            "sk-or-wire-test-002",
+            Some(format!("http://{addr}")),
+        );
+        let provider = settings.connect().unwrap();
+        let intent = provider.intent();
+        let call = provider
+            .prepare(base_request("inv-or-1", "Return JSON.", json_object_schema()))
+            .unwrap();
+        let audit = call.audit().clone();
+        let output = call
+            .dispatch(Cancellation::default())
+            .await
+            .unwrap()
+            .bound_to(&audit, &intent)
+            .unwrap();
+        server.await.unwrap();
+
+        let captured = rx.await.unwrap();
+        assert_eq!(captured.method, "POST");
+        assert_eq!(captured.target, "/api/v1/responses");
+        assert_eq!(
+            captured.headers.get("authorization").map(String::as_str),
+            Some("Bearer sk-or-wire-test-002")
+        );
+        assert_eq!(
+            captured.headers.get("http-referer").map(String::as_str),
+            Some("https://github.com/ai-personas")
+        );
+        assert_eq!(
+            captured.headers.get("x-title").map(String::as_str),
+            Some("AI Personas")
+        );
+
+        assert_eq!(output.response, decision);
+        assert_eq!(output.reported_model.as_deref(), Some("openai/gpt-5"));
+        assert_eq!(output.usage.actual_cost_microusd, Some(1250));
+        let retained = serde_json::to_value(output.attempt.private_output_items.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(
+            retained_decision_matches(
+                &retained,
+                decision.as_bytes(),
+                AccessMode::OpenRouterApiKey.profile(),
+            ),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn wire_loopback_anthropic_messages_sse() {
+        let key = "sk-ant-wire-test-003";
+        let _env = EnvGuard::set("TEST_BYOK_WIRE_ANTHROPIC_KEY", key);
+        let decision = r#"{"ok":true,"provider":"anthropic"}"#;
+        let chunks = vec![
+            format!(
+                "event: message_start\ndata: {}\n\n",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_ant_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-5-20250929",
+                        "content": [],
+                        "usage": {
+                            "input_tokens": 100,
+                            "cache_read_input_tokens": 20,
+                            "cache_creation_input_tokens": 10
+                        }
+                    }
+                })
+            ),
+            format!(
+                "event: content_block_start\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "thinking", "thinking": "", "signature": ""}
+                })
+            ),
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": "Planning Anthropic decision."}
+                })
+            ),
+            format!(
+                "event: content_block_stop\ndata: {}\n\n",
+                json!({"type": "content_block_stop", "index": 0})
+            ),
+            format!(
+                "event: content_block_start\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_01",
+                        "name": "submit_decision",
+                        "input": {}
+                    }
+                })
+            ),
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {"type": "input_json_delta", "partial_json": r#"{"ok":true,"#}
+                })
+            ),
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {"type": "input_json_delta", "partial_json": r#""provider":"anthropic"}"#}
+                })
+            ),
+            format!(
+                "event: content_block_stop\ndata: {}\n\n",
+                json!({"type": "content_block_stop", "index": 1})
+            ),
+            format!(
+                "event: message_delta\ndata: {}\n\n",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "tool_use"},
+                    "usage": {"output_tokens": 25}
+                })
+            ),
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_owned(),
+        ];
+        let (addr, rx, server) = spawn_sse_server(chunks).await;
+        let mut settings = DirectSettings::anthropic_api_key(
+            "claude-sonnet-4-5",
+            "medium",
+            "TEST_BYOK_WIRE_ANTHROPIC_KEY",
+            &digest(key.as_bytes()),
+        )
+        .unwrap();
+        settings.endpoint_url = Some(format!("http://{addr}"));
+        let provider = settings.connect().unwrap();
+        let intent = provider.intent();
+        let call = provider
+            .prepare(base_request("inv-ant-1", "Return JSON.", json_object_schema()))
+            .unwrap();
+        let audit = call.audit().clone();
+        let output = call
+            .dispatch(Cancellation::default())
+            .await
+            .unwrap()
+            .bound_to(&audit, &intent)
+            .unwrap();
+        server.await.unwrap();
+
+        let captured = rx.await.unwrap();
+        assert_eq!(captured.method, "POST");
+        assert_eq!(captured.target, "/v1/messages");
+        assert_eq!(
+            captured.headers.get("x-api-key").map(String::as_str),
+            Some(key)
+        );
+        assert_eq!(
+            captured.headers.get("anthropic-version").map(String::as_str),
+            Some("2026-10-21")
+        );
+        assert!(!captured.headers.contains_key("authorization"));
+        let req_json: Value = serde_json::from_slice(&captured.body).unwrap();
+        assert_eq!(req_json["max_tokens"], DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS);
+        assert_eq!(req_json["tool_choice"]["name"], "submit_decision");
+        assert_eq!(req_json["output_config"]["effort"], "medium");
+
+        assert_eq!(output.response, decision);
+        assert_eq!(
+            output.reported_model.as_deref(),
+            Some("claude-sonnet-4-5-20250929")
+        );
+        assert_eq!(output.usage.input_tokens, Some(130));
+        assert_eq!(output.usage.cached_input_tokens, Some(20));
+        assert_eq!(output.usage.cache_write_input_tokens, Some(10));
+        assert_eq!(output.usage.output_tokens, Some(25));
+        assert_eq!(output.usage.total_tokens, Some(155));
+        let retained = serde_json::to_value(output.attempt.private_output_items.as_ref().unwrap())
+            .unwrap();
+        assert!(retained_output_metadata(&retained).is_some());
+        assert_eq!(
+            retained_decision_matches(
+                &retained,
+                decision.as_bytes(),
+                AccessMode::AnthropicApiKey.profile(),
+            ),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn wire_loopback_gemini_stream_generate_content_sse() {
+        let key = "AIza-gemini-wire-test-004";
+        let _env = EnvGuard::set("TEST_BYOK_WIRE_GEMINI_KEY", key);
+        let decision = r#"{"version":4,"invocation":"inv-gem-1","reply":"Gemini ok"}"#;
+        let chunks = vec![
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [{"thought": true, "text": "Checking workspace state."}]
+                        }
+                    }],
+                    "modelVersion": "gemini-2.5-flash",
+                    "responseId": "gem_resp_001"
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": r#"{"version":4,"invocation":"inv-gem-1","#}]
+                        }
+                    }],
+                    "modelVersion": "gemini-2.5-flash",
+                    "responseId": "gem_resp_001"
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": r#""reply":"Gemini ok"}"#}]
+                        },
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 80,
+                        "cachedContentTokenCount": 30,
+                        "candidatesTokenCount": 12,
+                        "thoughtsTokenCount": 18,
+                        "totalTokenCount": 110
+                    },
+                    "modelVersion": "gemini-2.5-flash",
+                    "responseId": "gem_resp_001"
+                })
+            ),
+        ];
+        let (addr, rx, server) = spawn_sse_server(chunks).await;
+        let mut settings = DirectSettings::gemini_api_key(
+            "gemini-2.5-flash",
+            "low",
+            "TEST_BYOK_WIRE_GEMINI_KEY",
+            &digest(key.as_bytes()),
+        )
+        .unwrap();
+        settings.endpoint_url = Some(format!("http://{addr}"));
+        let provider = settings.connect().unwrap();
+        let intent = provider.intent();
+
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {
+                "ReplyText": {"type": "string"}
+            },
+            "type": "object",
+            "properties": {
+                "version": {"const": 4},
+                "invocation": {"type": "string"},
+                "reply": {"$ref": "#/$defs/ReplyText"}
+            },
+            "required": ["version", "invocation", "reply"],
+            "additionalProperties": false
+        });
+        let prefix = "REUSABLE_CONTRACT_PREFIX\n";
+        let prompt = format!("{prefix}USER_TURN_BODY");
+        let mut req = base_request("inv-gem-1", &prompt, schema);
+        req.reusable_prefix_bytes = Some(prefix.len());
+        req.images.push(ImageInput {
+            image_url: "data:image/png;base64,iVBORw0KGgo=".to_owned(),
+            detail: ImageDetail::Auto,
+        });
+
+        let call = provider.prepare(req).unwrap();
+        let audit = call.audit().clone();
+        let cancellation = Cancellation::with_public_reply("inv-gem-1");
+        let output = call
+            .dispatch(cancellation.clone())
+            .await
+            .unwrap()
+            .bound_to(&audit, &intent)
+            .unwrap();
+        server.await.unwrap();
+
+        let captured = rx.await.unwrap();
+        assert_eq!(captured.method, "POST");
+        assert_eq!(
+            captured.target,
+            "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+        assert!(!captured.target.contains(key));
+        assert_eq!(
+            captured.headers.get("x-goog-api-key").map(String::as_str),
+            Some(key)
+        );
+        assert!(!captured.headers.contains_key("authorization"));
+
+        let req_json: Value = serde_json::from_slice(&captured.body).unwrap();
+        assert!(req_json.get("model").is_none());
+        assert_eq!(
+            req_json["systemInstruction"]["parts"][1]["text"],
+            prefix
+        );
+        assert_eq!(req_json["contents"][0]["role"], "user");
+        assert_eq!(req_json["contents"][0]["parts"][0]["text"], "USER_TURN_BODY");
+        assert_eq!(
+            req_json["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+            "image/png"
+        );
+        assert_eq!(
+            req_json["contents"][0]["parts"][1]["inlineData"]["data"],
+            "iVBORw0KGgo="
+        );
+        assert_eq!(
+            req_json["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        assert_eq!(
+            req_json["generationConfig"]["responseJsonSchema"]["properties"]["reply"]["type"],
+            "string"
+        );
+        assert_eq!(
+            req_json["generationConfig"]["responseJsonSchema"]["properties"]["version"]["enum"],
+            json!([4])
+        );
+        assert_eq!(
+            req_json["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true
+        );
+        assert_eq!(
+            req_json["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            1024
+        );
+
+        assert_eq!(output.response, decision);
+        assert_eq!(output.reported_model.as_deref(), Some("gemini-2.5-flash"));
+        assert_eq!(
+            output.attempt.response_id_sha256.as_deref(),
+            Some(digest(b"gem_resp_001").as_str())
+        );
+        assert_eq!(output.usage.input_tokens, Some(80));
+        assert_eq!(output.usage.cached_input_tokens, Some(30));
+        assert_eq!(output.usage.output_tokens, Some(30));
+        assert_eq!(output.usage.reasoning_tokens, Some(18));
+        assert_eq!(output.usage.total_tokens, Some(110));
+        let (_, telemetry) = cancellation.live_telemetry_since(0).unwrap();
+        assert_eq!(
+            telemetry.reasoning.as_deref(),
+            Some("Checking workspace state.")
+        );
+
+        let retained = serde_json::to_value(output.attempt.private_output_items.as_ref().unwrap())
+            .unwrap();
+        let meta = retained_output_metadata(&retained).unwrap();
+        assert_eq!(meta["format"], output_items::GEMINI_FORMAT);
+        assert_eq!(meta["terminal_output"]["reasoning_items"], 1);
+        assert_eq!(
+            retained_decision_matches(
+                &retained,
+                decision.as_bytes(),
+                AccessMode::GeminiApiKey.profile(),
+            ),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn wire_loopback_remote_endpoint_authenticated_with_custom_headers() {
+        let key = "sk-remote-wire-test-005";
+        let _env = EnvGuard::set("TEST_BYOK_WIRE_REMOTE_KEY", key);
+        let decision = r#"{"ok":true,"provider":"remote_auth"}"#;
+        let chunks = vec![
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "id": "chatcmpl_rem_1",
+                    "object": "chat.completion.chunk",
+                    "created": 1700000000,
+                    "model": "qwen3-32b-2025-05-01",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": r#"{"ok":true,"#},
+                        "finish_reason": null
+                    }]
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "id": "chatcmpl_rem_1",
+                    "object": "chat.completion.chunk",
+                    "created": 1700000000,
+                    "model": "qwen3-32b-2025-05-01",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": r#""provider":"remote_auth"}"#},
+                        "finish_reason": "stop"
+                    }]
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "id": "chatcmpl_rem_1",
+                    "object": "chat.completion.chunk",
+                    "created": 1700000000,
+                    "model": "qwen3-32b-2025-05-01",
+                    "choices": [],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 15, "total_tokens": 65}
+                })
+            ),
+            "data: [DONE]\n\n".to_owned(),
+        ];
+        let (addr, rx, server) = spawn_sse_server(chunks).await;
+        let mut custom_headers = BTreeMap::new();
+        custom_headers.insert("X-Tenant-Id".to_owned(), "acme-gpu".to_owned());
+        custom_headers.insert("X-Trace-Source".to_owned(), "personas".to_owned());
+        let settings = DirectSettings::remote_endpoint(
+            &format!("http://{addr}"),
+            "qwen3-32b",
+            "default",
+            Some("TEST_BYOK_WIRE_REMOTE_KEY"),
+            Some(&digest(key.as_bytes())),
+            custom_headers,
+        )
+        .unwrap();
+        let provider = settings.connect().unwrap();
+        let intent = provider.intent();
+        let call = provider
+            .prepare(base_request("inv-rem-auth-1", "Return JSON.", json_object_schema()))
+            .unwrap();
+        let audit = call.audit().clone();
+        assert!(audit.presence_penalty.is_none());
+        let output = call
+            .dispatch(Cancellation::default())
+            .await
+            .unwrap()
+            .bound_to(&audit, &intent)
+            .unwrap();
+        server.await.unwrap();
+
+        let captured = rx.await.unwrap();
+        assert_eq!(captured.method, "POST");
+        assert_eq!(captured.target, "/v1/chat/completions");
+        assert_eq!(
+            captured.headers.get("authorization").map(String::as_str),
+            Some("Bearer sk-remote-wire-test-005")
+        );
+        assert_eq!(
+            captured.headers.get("x-tenant-id").map(String::as_str),
+            Some("acme-gpu")
+        );
+        assert_eq!(
+            captured.headers.get("x-trace-source").map(String::as_str),
+            Some("personas")
+        );
+        let req_json: Value = serde_json::from_slice(&captured.body).unwrap();
+        assert_eq!(req_json["model"], "qwen3-32b");
+        assert!(req_json.get("presence_penalty").is_none());
+
+        assert_eq!(output.response, decision);
+        assert_eq!(
+            output.reported_model.as_deref(),
+            Some("qwen3-32b-2025-05-01")
+        );
+        assert_eq!(output.usage.input_tokens, Some(50));
+        assert_eq!(output.usage.output_tokens, Some(15));
+        assert_eq!(output.usage.total_tokens, Some(65));
+        let retained = serde_json::to_value(output.attempt.private_output_items.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(
+            retained_decision_matches(
+                &retained,
+                decision.as_bytes(),
+                AccessMode::RemoteEndpoint.profile(),
+            ),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn wire_loopback_remote_endpoint_keyless() {
+        let decision = r#"{"ok":true,"provider":"remote_keyless"}"#;
+        let chunks = vec![
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "id": "chatcmpl_keyless_1",
+                    "object": "chat.completion.chunk",
+                    "created": 1700000001,
+                    "model": "llama3.3:70b",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": decision},
+                        "finish_reason": "stop"
+                    }]
+                })
+            ),
+            "data: [DONE]\n\n".to_owned(),
+        ];
+        let (addr, rx, server) = spawn_sse_server(chunks).await;
+        let mut custom_headers = BTreeMap::new();
+        custom_headers.insert("X-Cluster".to_owned(), "ssh-tunnel".to_owned());
+        let settings = DirectSettings::remote_endpoint(
+            &format!("http://{addr}"),
+            "llama3.3:70b",
+            "default",
+            None,
+            None,
+            custom_headers,
+        )
+        .unwrap();
+        assert!(settings.is_keyless_remote_endpoint());
+        let provider = settings.connect().unwrap();
+        let intent = provider.intent();
+        let call = provider
+            .prepare(base_request(
+                "inv-rem-keyless-1",
+                "Return JSON.",
+                json_object_schema(),
+            ))
+            .unwrap();
+        let audit = call.audit().clone();
+        let output = call
+            .dispatch(Cancellation::default())
+            .await
+            .unwrap()
+            .bound_to(&audit, &intent)
+            .unwrap();
+        server.await.unwrap();
+
+        let captured = rx.await.unwrap();
+        assert_eq!(captured.method, "POST");
+        assert_eq!(captured.target, "/v1/chat/completions");
+        assert!(!captured.headers.contains_key("authorization"));
+        assert_eq!(
+            captured.headers.get("x-cluster").map(String::as_str),
+            Some("ssh-tunnel")
+        );
+        let req_json: Value = serde_json::from_slice(&captured.body).unwrap();
+        assert!(req_json.get("presence_penalty").is_none());
+
+        assert_eq!(output.response, decision);
+        assert_eq!(output.reported_model.as_deref(), Some("llama3.3:70b"));
+    }
+
+    #[test]
+    fn validation_ssrf_loopback_custom_headers_and_trimming() {
+        let sha = digest(b"sk-test-valid");
+        // RemoteEndpoint must require endpoint_url.
+        let mut remote_missing_url = DirectSettings::remote_endpoint(
+            "https://inference.example.com/v1",
+            "qwen3-32b",
+            "default",
+            None,
+            None,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        remote_missing_url.endpoint_url = None;
+        assert!(matches!(
+            remote_missing_url.validate(),
+            Err(ProviderError::Rejected(Failure::Configuration))
+        ));
+
+        // SSRF protection: non-loopback endpoint_url MUST be rejected on cloud BYOK modes.
+        for mode in [
+            AccessMode::PlatformApiKey,
+            AccessMode::OpenRouterApiKey,
+            AccessMode::AnthropicApiKey,
+            AccessMode::GeminiApiKey,
+        ] {
+            for bad_url in [
+                "https://evil.example.com/v1",
+                "http://169.254.169.254/latest",
+                "http://127.0.0.1.evil.com:8080",
+                "http://127.0.0.1@evil.com:8080",
+                "http://127.0.0.1:8080?key=leak",
+                "https://127.0.0.1:8080",
+            ] {
+                let s = env_api_settings(
+                    mode,
+                    "test-model",
+                    "default",
+                    "TEST_BYOK_DUMMY_ENV",
+                    "sk-test-valid",
+                    Some(bad_url.to_owned()),
+                );
+                assert!(
+                    matches!(
+                        s.validate(),
+                        Err(ProviderError::Rejected(Failure::Configuration))
+                    ),
+                    "expected {mode:?} to reject {bad_url}"
+                );
+            }
+            for good_url in [
+                "http://127.0.0.1:18080",
+                "http://localhost:18080/v1",
+                "http://[::1]:18080",
+            ] {
+                let s = env_api_settings(
+                    mode,
+                    "test-model",
+                    "default",
+                    "TEST_BYOK_DUMMY_ENV",
+                    "sk-test-valid",
+                    Some(good_url.to_owned()),
+                );
+                assert!(
+                    s.validate().is_ok(),
+                    "expected {mode:?} to accept loopback {good_url}"
+                );
+            }
+        }
+
+        // Reserved & invalid custom headers must be rejected.
+        for (bad_k, bad_v) in [
+            ("Host", "evil.example.com"),
+            ("Content-Length", "123"),
+            ("Transfer-Encoding", "chunked"),
+            ("Connection", "keep-alive"),
+            ("", "value"),
+            ("X-Empty", "   "),
+            ("X-Bad Name", "value"),
+            ("X-Inject", "ok\r\nX-Evil: 1"),
+        ] {
+            let mut h = BTreeMap::new();
+            h.insert(bad_k.to_owned(), bad_v.to_owned());
+            assert!(
+                DirectSettings::remote_endpoint(
+                    "https://inference.example.com/v1",
+                    "qwen3-32b",
+                    "default",
+                    None,
+                    None,
+                    h,
+                )
+                .is_err(),
+                "expected custom header ({bad_k:?}, {bad_v:?}) to be rejected"
+            );
+        }
+
+        // Case-insensitive duplicate custom headers must be rejected.
+        let mut dup = BTreeMap::new();
+        dup.insert("X-Tenant".to_owned(), "a".to_owned());
+        dup.insert("x-tenant".to_owned(), "b".to_owned());
+        assert!(DirectSettings::remote_endpoint(
+            "https://inference.example.com/v1",
+            "qwen3-32b",
+            "default",
+            None,
+            None,
+            dup,
+        )
+        .is_err());
+
+        // Serde round-trip omits empty custom_headers and preserves non-empty custom_headers.
+        let gem = DirectSettings::gemini_api_key(
+            "gemini-2.5-flash",
+            "default",
+            "TEST_BYOK_DUMMY_ENV",
+            &sha,
+        )
+        .unwrap();
+        let gem_json = serde_json::to_value(&gem).unwrap();
+        assert!(gem_json.get("custom_headers").is_none());
+        let round_trip: DirectSettings = serde_json::from_value(gem_json).unwrap();
+        assert!(round_trip.custom_headers.is_empty());
+
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("X-Org".to_owned(), "studio".to_owned());
+        let rem = DirectSettings::remote_endpoint(
+            "https://inference.example.com/v1",
+            "qwen3-32b",
+            "default",
+            None,
+            None,
+            hdrs,
+        )
+        .unwrap();
+        let rem_json = serde_json::to_value(&rem).unwrap();
+        assert_eq!(rem_json["custom_headers"]["X-Org"], "studio");
+        let rem_rt: DirectSettings = serde_json::from_value(rem_json).unwrap();
+        assert_eq!(rem_rt.custom_headers.get("X-Org").map(String::as_str), Some("studio"));
+
+        // EnvironmentCredentialSource trims values and rejects whitespace-only values.
+        let _trim_env = EnvGuard::set("TEST_BYOK_TRIM_VAL", "  sk-trimmed-99\r\n");
+        let key_ref = SecretReference {
+            env: "TEST_BYOK_TRIM_VAL".to_owned(),
+        };
+        let bundle = EnvironmentCredentialSource
+            .load(
+                &CredentialReference::ApiKey {
+                    key_env: key_ref.clone(),
+                    account_env: key_ref.clone(),
+                },
+                &key_ref,
+            )
+            .unwrap();
+        assert_eq!(bundle.evidence_account.expose(), "sk-trimmed-99");
+        let _ws_env = EnvGuard::set("TEST_BYOK_WS_ONLY", "  \t\n ");
+        let ws_ref = SecretReference {
+            env: "TEST_BYOK_WS_ONLY".to_owned(),
+        };
+        assert_eq!(
+            EnvironmentCredentialSource
+                .load(
+                    &CredentialReference::ApiKey {
+                        key_env: ws_ref.clone(),
+                        account_env: ws_ref.clone(),
+                    },
+                    &ws_ref,
+                )
+                .unwrap_err(),
+            Failure::CredentialMissing
+        );
+
+        // RemoteEndpoint model_matches_requested accepts date-pinned snapshots and rejects others.
+        assert!(model_matches_requested(
+            AccessMode::RemoteEndpoint,
+            "qwen3-32b",
+            "qwen3-32b-2025-05-01"
+        ));
+        assert!(!model_matches_requested(
+            AccessMode::RemoteEndpoint,
+            "qwen3-32b",
+            "llama-3.1-8b"
+        ));
+    }
+
+    #[test]
+    fn gemini_stream_reply_progress_limits_and_json_object_schema() {
+        // Plain json_object_schema omits responseJsonSchema while keeping responseMimeType.
+        let body = gemini::body(
+            &AccessMode::GeminiApiKey.wire_profile(),
+            "gemini-2.5-flash",
+            "default",
+            "Return JSON",
+            None,
+            &[],
+            None,
+            &json_object_schema(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(body["generationConfig"]["responseMimeType"], "application/json");
+        assert!(body["generationConfig"].get("responseJsonSchema").is_none());
+        assert!(body["generationConfig"].get("thinkingConfig").is_none());
+
+        // Live ReplyProgress updates during GeminiStream::push before drop.
+        let cancel = Cancellation::with_public_reply("inv-live-1");
+        let mut stream = gemini::GeminiStream::new(
+            "gemini-2.5-flash",
+            &cancel,
+            "inv-live-1",
+            "low",
+        );
+        let chunk = format!(
+            "data: {}\n\n",
+            json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"thought": true, "text": "Thinking step."},
+                            {"text": r#"{"version":4,"invocation":"inv-live-1","reply":"Live hello"}"#}
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }],
+                "modelVersion": "gemini-2.5-flash"
+            })
+        );
+        stream.push(chunk.as_bytes()).unwrap();
+        let (_, live_reply) = cancel.public_reply_since(0).unwrap();
+        assert_eq!(live_reply, Some(("Live hello".to_owned(), false)));
+        let finished = stream.finish().unwrap();
+        assert!(finished.contains("Live hello"));
+
+        // Reported model mismatch is rejected immediately.
+        let cancel2 = Cancellation::default();
+        let mut mismatch_stream = gemini::GeminiStream::new(
+            "gemini-2.5-flash",
+            &cancel2,
+            "inv-mm-1",
+            "default",
+        );
+        let bad_model = format!(
+            "data: {}\n\n",
+            json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "{}"}]}}],
+                "modelVersion": "gemini-1.5-pro"
+            })
+        );
+        assert_eq!(
+            mismatch_stream.push(bad_model.as_bytes()),
+            Err(Failure::ReportedModelMismatch)
+        );
+
+        // MAX_CARRIER_TEXT_BYTES is strictly enforced.
+        let cancel3 = Cancellation::default();
+        let mut limit_stream = gemini::GeminiStream::new(
+            "gemini-2.5-flash",
+            &cancel3,
+            "inv-lim-1",
+            "default",
+        );
+        let huge = "a".repeat(sse::MAX_CARRIER_TEXT_BYTES + 1);
+        let huge_chunk = format!(
+            "data: {}\n\n",
+            json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": huge}]}}],
+                "modelVersion": "gemini-2.5-flash"
+            })
+        );
+        assert_eq!(
+            limit_stream.push(huge_chunk.as_bytes()),
+            Err(Failure::Limit)
+        );
+
+        // InputHistory validates Gemini native history format and counts parts accurately.
+        let history: InputHistory = serde_json::from_value(json!({
+            "format": "selected-gemini-input-history-v1",
+            "model": "gemini-2.5-flash",
+            "transport_profile": AccessMode::GeminiApiKey.profile(),
+            "turns": ["inv-prev-1"],
+            "items": [
+                {"role": "user", "parts": [{"text": "Hi"}, {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}]},
+                {"role": "model", "parts": [{"thought": true, "text": "Think"}, {"text": "{\"ok\":true}"}]}
+            ]
+        }))
+        .unwrap();
+        history.validate("gemini-2.5-flash").unwrap();
+        let meta = history.metadata().unwrap();
+        assert_eq!(meta["image_parts"], 1);
+        assert_eq!(meta["reasoning_items"], 1);
+    }
 }

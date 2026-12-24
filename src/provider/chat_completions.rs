@@ -1369,10 +1369,12 @@ pub(super) fn body(
         "stream": true,
         "stream_options": {"include_usage": true},
         "temperature": super::CHAT_COMPLETIONS_TEMPERATURE,
-        "presence_penalty": super::CHAT_COMPLETIONS_PRESENCE_PENALTY,
         "messages": messages,
         "response_format": response_format,
     });
+    if profile.id != AccessMode::RemoteEndpoint.profile() {
+        body["presence_penalty"] = json!(super::CHAT_COMPLETIONS_PRESENCE_PENALTY);
+    }
     if include_llama_cpp_extensions {
         body["cache_prompt"] = json!(true);
         body["reasoning_effort"] = json!(reasoning_effort);

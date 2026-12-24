@@ -46,6 +46,17 @@ impl AuthRoute {
         )?)
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRemoteEndpointConfig {
+    pub endpoint_base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_headers: std::collections::BTreeMap<String, String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -55,6 +66,12 @@ pub struct Config {
     pub platform_key_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openrouter_key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_endpoint: Option<WorkspaceRemoteEndpointConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_llm: Option<crate::local_llm::WorkspaceLocalLlmConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,12 +85,28 @@ impl Config {
         let active_routes = usize::from(self.auth_route.is_some())
             + usize::from(self.platform_key_file.is_some())
             + usize::from(self.openrouter_key_file.is_some())
+            + usize::from(self.anthropic_key_file.is_some())
+            + usize::from(self.gemini_key_file.is_some())
+            + usize::from(self.remote_endpoint.is_some())
             + usize::from(self.local_llm.is_some())
             + usize::from(self.colab_cli.is_some());
         if active_routes > 1 {
             return Err(failure(
                 "Workspace runtime configuration specifies multiple mutually exclusive provider routes",
             ));
+        }
+        if let Some(remote) = &self.remote_endpoint {
+            if remote.key_file.is_some()
+                && remote
+                    .api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                return Err(failure(
+                    "Remote endpoint configuration cannot specify both key_file and api_key_env",
+                ));
+            }
         }
         Ok(())
     }
@@ -995,6 +1028,9 @@ async fn local_llm_needs_start(
     if cfg.auth_route.is_some()
         || cfg.platform_key_file.is_some()
         || cfg.openrouter_key_file.is_some()
+        || cfg.anthropic_key_file.is_some()
+        || cfg.gemini_key_file.is_some()
+        || cfg.remote_endpoint.is_some()
         || cfg.colab_cli.is_some()
     {
         return Err(failure(
@@ -1596,6 +1632,9 @@ async fn ensure_local_llm_ready(
     if cfg.auth_route.is_some()
         || cfg.platform_key_file.is_some()
         || cfg.openrouter_key_file.is_some()
+        || cfg.anthropic_key_file.is_some()
+        || cfg.gemini_key_file.is_some()
+        || cfg.remote_endpoint.is_some()
         || cfg.colab_cli.is_some()
     {
         return Err(failure(
@@ -2058,6 +2097,9 @@ fn resolve_colab_target(
     if cfg.auth_route.is_some()
         || cfg.platform_key_file.is_some()
         || cfg.openrouter_key_file.is_some()
+        || cfg.anthropic_key_file.is_some()
+        || cfg.gemini_key_file.is_some()
+        || cfg.remote_endpoint.is_some()
         || cfg.local_llm.is_some()
     {
         return Err(ColabSetupFailure::plain(
@@ -3364,6 +3406,9 @@ pub fn connect(
         if config.auth_route.is_some()
             || config.platform_key_file.is_some()
             || config.openrouter_key_file.is_some()
+            || config.anthropic_key_file.is_some()
+            || config.gemini_key_file.is_some()
+            || config.remote_endpoint.is_some()
             || config.local_llm.is_some()
             || settings.mode != provider::AccessMode::ColabCli
         {
@@ -3387,6 +3432,9 @@ pub fn connect(
         if config.auth_route.is_some()
             || config.platform_key_file.is_some()
             || config.openrouter_key_file.is_some()
+            || config.anthropic_key_file.is_some()
+            || config.gemini_key_file.is_some()
+            || config.remote_endpoint.is_some()
             || config.colab_cli.is_some()
             || settings.mode != provider::AccessMode::LocalLlm
         {
@@ -3404,9 +3452,116 @@ pub fn connect(
             Arc::new(provider::SystemClock),
         )?);
     }
+    if let Some(remote) = &config.remote_endpoint {
+        if config.auth_route.is_some()
+            || config.platform_key_file.is_some()
+            || config.openrouter_key_file.is_some()
+            || config.anthropic_key_file.is_some()
+            || config.gemini_key_file.is_some()
+            || config.local_llm.is_some()
+            || config.colab_cli.is_some()
+            || settings.mode != provider::AccessMode::RemoteEndpoint
+        {
+            return Err(failure("The saved remote endpoint configuration does not match this provider configuration"));
+        }
+        let api_key_env = remote
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if remote.key_file.is_some() && api_key_env.is_some() {
+            return Err(failure(
+                "The saved remote endpoint configuration cannot specify both key_file and api_key_env",
+            ));
+        }
+        let normalized_base =
+            crate::provider::capability_probe::normalize_remote_endpoint_base(&remote.endpoint_base)
+                .map_err(failure)?;
+        if settings.endpoint_url.as_deref() != Some(normalized_base.as_str()) {
+            return Err(failure(
+                "The saved remote endpoint URL does not match this provider configuration",
+            ));
+        }
+        if let Some(path) = &remote.key_file {
+            return Ok(provider::DirectProvider::new(
+                settings,
+                Arc::new(super::platform_key::FileSource::for_mode(
+                    path.clone(),
+                    provider::AccessMode::RemoteEndpoint,
+                )),
+                provider::ReqwestTransport::shared()?,
+                Arc::new(provider::SystemClock),
+            )?);
+        }
+        if let Some(env_name) = api_key_env {
+            match &settings.credentials {
+                provider::CredentialReference::ApiKey { key_env, .. }
+                    if key_env.env == env_name => {}
+                _ => {
+                    return Err(failure(
+                        "The saved remote endpoint API key environment variable does not match this provider configuration",
+                    ));
+                }
+            }
+            return Ok(provider::DirectProvider::new(
+                settings,
+                Arc::new(provider::EnvironmentCredentialSource),
+                provider::ReqwestTransport::shared()?,
+                Arc::new(provider::SystemClock),
+            )?);
+        }
+        return Ok(settings.connect()?);
+    }
+    if let Some(path) = &config.anthropic_key_file {
+        if config.auth_route.is_some()
+            || config.platform_key_file.is_some()
+            || config.openrouter_key_file.is_some()
+            || config.gemini_key_file.is_some()
+            || config.remote_endpoint.is_some()
+            || config.local_llm.is_some()
+            || config.colab_cli.is_some()
+            || settings.mode != provider::AccessMode::AnthropicApiKey
+        {
+            return Err(failure("The saved Anthropic key file does not match this provider configuration"));
+        }
+        return Ok(provider::DirectProvider::new(
+            settings,
+            Arc::new(super::platform_key::FileSource::for_mode(
+                path.clone(),
+                provider::AccessMode::AnthropicApiKey,
+            )),
+            provider::ReqwestTransport::shared()?,
+            Arc::new(provider::SystemClock),
+        )?);
+    }
+    if let Some(path) = &config.gemini_key_file {
+        if config.auth_route.is_some()
+            || config.platform_key_file.is_some()
+            || config.openrouter_key_file.is_some()
+            || config.anthropic_key_file.is_some()
+            || config.remote_endpoint.is_some()
+            || config.local_llm.is_some()
+            || config.colab_cli.is_some()
+            || settings.mode != provider::AccessMode::GeminiApiKey
+        {
+            return Err(failure("The saved Gemini key file does not match this provider configuration"));
+        }
+        return Ok(provider::DirectProvider::new(
+            settings,
+            Arc::new(super::platform_key::FileSource::for_mode(
+                path.clone(),
+                provider::AccessMode::GeminiApiKey,
+            )),
+            provider::ReqwestTransport::shared()?,
+            Arc::new(provider::SystemClock),
+        )?);
+    }
     if let Some(path) = &config.openrouter_key_file {
         if config.auth_route.is_some()
             || config.platform_key_file.is_some()
+            || config.anthropic_key_file.is_some()
+            || config.gemini_key_file.is_some()
+            || config.remote_endpoint.is_some()
             || config.local_llm.is_some()
             || config.colab_cli.is_some()
             || settings.mode != provider::AccessMode::OpenRouterApiKey
@@ -3426,6 +3581,9 @@ pub fn connect(
     if let Some(path) = &config.platform_key_file {
         if config.auth_route.is_some()
             || config.openrouter_key_file.is_some()
+            || config.anthropic_key_file.is_some()
+            || config.gemini_key_file.is_some()
+            || config.remote_endpoint.is_some()
             || config.local_llm.is_some()
             || config.colab_cli.is_some()
             || settings.mode != provider::AccessMode::PlatformApiKey
@@ -3445,6 +3603,9 @@ pub fn connect(
     if let Some(route) = &config.auth_route {
         if config.platform_key_file.is_some()
             || config.openrouter_key_file.is_some()
+            || config.anthropic_key_file.is_some()
+            || config.gemini_key_file.is_some()
+            || config.remote_endpoint.is_some()
             || config.local_llm.is_some()
             || config.colab_cli.is_some()
             || settings.mode != provider::AccessMode::ChatgptOAuth

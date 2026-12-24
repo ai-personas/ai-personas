@@ -109,6 +109,51 @@ pub(in crate::desktop::neural) struct ColabLaunchNotice {
     pub is_switch: bool,
     pub same_vm_switch: bool,
 }
+pub(in crate::desktop::neural) fn access_mode_route_badge(
+    mode: ai_personas::provider::AccessMode,
+) -> &'static str {
+    use ai_personas::provider::AccessMode;
+    match mode {
+        AccessMode::ChatgptOAuth | AccessMode::SiwcOAuth => "Codex",
+        AccessMode::PlatformApiKey => "OpenAI",
+        AccessMode::OpenRouterApiKey => "OpenRouter",
+        AccessMode::AnthropicApiKey => "Anthropic",
+        AccessMode::OpenCodeApiKey => "OpenCode",
+        AccessMode::LocalLlm => "Local LLM",
+        AccessMode::ColabCli => "Google Colab",
+        AccessMode::GeminiApiKey => "Gemini API",
+        AccessMode::RemoteEndpoint => "Remote",
+    }
+}
+fn format_connection_notice(
+    mode: ai_personas::provider::AccessMode,
+    v: &Value,
+    default_suffix: &str,
+) -> String {
+    let badge = access_mode_route_badge(mode);
+    if let Some(m) = v["models_updated"]["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        let e = v["models_updated"]["effort"].as_str().unwrap_or("");
+        if e.is_empty() {
+            format!("{badge} connected · updated personas to {m}")
+        } else {
+            format!("{badge} connected · updated personas to {m} ({e})")
+        }
+    } else if let Some(m) = v["personas_changed"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|entry| entry["model"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        format!("{badge} connected · updated personas to {m}")
+    } else if let Some(m) = v["model"].as_str().filter(|s| !s.is_empty()) {
+        format!("{badge} connected · updated personas to {m}")
+    } else {
+        format!("{badge} connected · {default_suffix}")
+    }
+}
 pub(in crate::desktop::neural) fn colab_short_model_label(
     model_id: &str,
     hf_file: Option<&str>,
@@ -1602,6 +1647,9 @@ impl App {
             Command::ConnectCodex(_)
                 | Command::ConnectPlatform { .. }
                 | Command::ConnectOpenRouter { .. }
+                | Command::ConnectAnthropic { .. }
+                | Command::ConnectGemini { .. }
+                | Command::ConnectRemote { .. }
         ) {
             self.pending_connection_override.take()
         } else {
@@ -2621,6 +2669,33 @@ impl App {
                     } else {
                         "OpenRouter API key connected · each persona kept its model and reasoning effort".into()
                     }
+                } else if matches!(
+                    v["workspace_connection"].as_str(),
+                    Some("anthropic_key_file" | "anthropic")
+                ) {
+                    format_connection_notice(
+                        ai_personas::provider::AccessMode::AnthropicApiKey,
+                        &v,
+                        "personas configured for Anthropic",
+                    )
+                } else if matches!(
+                    v["workspace_connection"].as_str(),
+                    Some("gemini_key_file" | "gemini")
+                ) {
+                    format_connection_notice(
+                        ai_personas::provider::AccessMode::GeminiApiKey,
+                        &v,
+                        "personas configured for Gemini API",
+                    )
+                } else if matches!(
+                    v["workspace_connection"].as_str(),
+                    Some("remote_endpoint" | "remote")
+                ) {
+                    format_connection_notice(
+                        ai_personas::provider::AccessMode::RemoteEndpoint,
+                        &v,
+                        "personas configured for remote endpoint",
+                    )
                 } else if v["workspace_connection"] == "local_llm" {
                     if v["changed"] == false {
                         "Local LLM settings unchanged".into()

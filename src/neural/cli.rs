@@ -53,67 +53,79 @@ pub enum Command {
         seeds: PathBuf,
         #[arg(long)]
         working_directory: PathBuf,
-        #[arg(long, conflicts_with_all = ["codex_executable","platform_key_file","openrouter_key_file","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
         provider_config: Option<PathBuf>,
         /// Private plain-text OpenAI key file or a saved Studio provider-credentials.json.
-        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","openrouter_key_file","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
         platform_key_file: Option<PathBuf>,
         /// Private plain-text OpenRouter key file or a saved Studio provider-credentials.json.
-        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
         openrouter_key_file: Option<PathBuf>,
+        /// Private plain-text Anthropic key file or a saved Studio provider-credentials.json.
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
+        anthropic_key_file: Option<PathBuf>,
+        /// Private plain-text Google Gemini key file or a saved Studio provider-credentials.json.
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","remote_endpoint","local_llm","colab"])]
+        gemini_key_file: Option<PathBuf>,
+        /// Remote OpenAI-compatible inference endpoint base URL (https:// or loopback ssh -L tunnel).
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","local_llm","colab"])]
+        remote_endpoint: Option<String>,
+        /// Optional private plain-text API key file for `--remote-endpoint`.
+        #[arg(long, requires = "remote_endpoint", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","local_llm","colab"])]
+        remote_key_file: Option<PathBuf>,
         /// Use a local Hugging Face / llama.cpp OpenAI-compatible LLM server on loopback.
-        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab"])]
         local_llm: bool,
         /// Loopback endpoint base URL for Local LLM (defaults to http://127.0.0.1:18080/v1).
-        #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
+        #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab"])]
         local_llm_endpoint: Option<String>,
         /// Hugging Face GGUF repository ID for automatic pull & managed llama-server launch.
-        #[arg(long, requires_all = ["local_llm", "local_llm_hf_file"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
+        #[arg(long, requires_all = ["local_llm", "local_llm_hf_file"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab"])]
         local_llm_hf_repo: Option<String>,
         /// Exact `.gguf` file path inside `--local-llm-hf-repo`.
-        #[arg(long, requires_all = ["local_llm", "local_llm_hf_repo"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
+        #[arg(long, requires_all = ["local_llm", "local_llm_hf_repo"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab"])]
         local_llm_hf_file: Option<String>,
         /// Automatically install llama-server (GPU or CPU), pull the chosen/best HF model, and start it during init.
-        #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
+        #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab"])]
         local_llm_auto_setup: bool,
         /// Use a Google Colab CLI GPU/TPU/CPU LLM server bridged onto loopback.
-        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
         colab: bool,
         /// Loopback endpoint base URL for Google Colab CLI bridge (defaults to http://127.0.0.1:18081/v1).
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
         colab_endpoint: Option<String>,
         /// Target Google Colab GPU accelerator (t4, l4, g4, a100, h100, or cpu).
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm","colab_tpu"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab_tpu"])]
         colab_gpu: Option<String>,
         /// Target Google Colab TPU accelerator (v5e1, v6e1).
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
         colab_tpu: Option<String>,
         /// Request high-memory Google Colab VM variant where supported (cpu, t4, a100).
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
         colab_high_mem: bool,
         /// Remote Google Colab serving engine: auto (default), llama_server, vllm, sglang, vllm_tpu, sglang_jax, or ollama.
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
         colab_engine: Option<String>,
         /// Google Colab CLI authentication mode: oauth2 (default) or adc.
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
         colab_auth: Option<String>,
         /// Named Google Colab CLI session (default: ai-personas).
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
         colab_session: Option<String>,
         /// Optional explicit path to the `colab` CLI binary.
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
         colab_bin: Option<String>,
         /// Optional Hugging Face repository ID (`owner/repo`) for Colab remote launch.
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
         colab_hf_repo: Option<String>,
         /// Optional exact `.gguf` file path inside `--colab-hf-repo`.
-        #[arg(long, requires_all = ["colab", "colab_hf_repo"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, requires_all = ["colab", "colab_hf_repo"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
         colab_hf_file: Option<String>,
         /// Automatically provision the Colab VM, start the remote LLM server, and open the bridge during init.
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
         colab_auto_setup: bool,
         /// Keep the Google Colab VM running when this app exits instead of auto-stopping it.
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
         colab_no_auto_stop: bool,
         /// Disable silent fallback from high-end Colab GPUs/TPUs to T4 or CPU when capacity is unavailable (default: true; pass `--colab-strict-accelerator=false` to allow fallback).
         #[arg(
@@ -124,15 +136,15 @@ pub enum Command {
             default_value_t = true,
             default_missing_value = "true",
             requires = "colab",
-            conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"]
+            conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"]
         )]
         colab_strict_accelerator: bool,
         /// Codex account connection for authentication only.
-        #[arg(long, conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
         codex_executable: Option<PathBuf>,
-        #[arg(long, requires = "codex_executable", conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","local_llm","colab"])]
+        #[arg(long, requires = "codex_executable", conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
         host_home: Option<PathBuf>,
-        #[arg(long, requires = "codex_executable", conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","local_llm","colab"])]
+        #[arg(long, requires = "codex_executable", conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
         codex_home: Option<PathBuf>,
         #[arg(long, conflicts_with = "provider_config")]
         model: Option<String>,
@@ -331,6 +343,45 @@ pub enum Command {
         /// Private text key or Studio provider-credentials.json, outside the shared project.
         #[arg(long)]
         openrouter_key_file: PathBuf,
+    },
+    /// Use a private Anthropic API key file for future calls in this saved workspace.
+    /// Finish the current run first.
+    #[command(name = "connect-anthropic")]
+    ConnectAnthropic {
+        /// Private text key or Studio provider-credentials.json, outside the shared project.
+        #[arg(long)]
+        anthropic_key_file: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+    },
+    /// Use a private Google Gemini API key file for future calls in this saved workspace.
+    /// Finish the current run first.
+    #[command(name = "connect-gemini")]
+    ConnectGemini {
+        /// Private text key or Studio provider-credentials.json, outside the shared project.
+        #[arg(long)]
+        gemini_key_file: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+    },
+    /// Connect this saved workspace to a remote OpenAI-compatible inference endpoint (https:// or loopback ssh -L tunnel).
+    /// Finish the current run first.
+    #[command(name = "connect-remote")]
+    ConnectRemote {
+        /// Remote endpoint base URL (https:// or loopback http:// via ssh -L).
+        #[arg(long)]
+        endpoint: String,
+        /// Optional private API key file outside the shared working directory.
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
     },
     /// Connect this saved workspace to a local Hugging Face / llama.cpp LLM server on loopback.
     ConnectLocalLlm {
@@ -2498,6 +2549,35 @@ pub async fn execute(root: &Path, operator: &str, command: Command) -> Result<Va
     execute_with_request(root, operator, command, None).await
 }
 
+fn merge_connect_overrides(
+    model: Option<String>,
+    effort: Option<String>,
+    overrides: Option<&ConnectionModelOverride>,
+    default_reason: &str,
+) -> Option<ConnectionModelOverride> {
+    let cmd_model = model
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let cmd_effort = effort
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    match overrides {
+        Some(ov) => Some(ConnectionModelOverride {
+            personas: ov.personas.clone(),
+            model: ov.model.clone().or(cmd_model),
+            effort: ov.effort.clone().or(cmd_effort),
+            reason: ov.reason.clone(),
+        }),
+        None if cmd_model.is_some() || cmd_effort.is_some() => Some(ConnectionModelOverride {
+            personas: Vec::new(),
+            model: cmd_model,
+            effort: cmd_effort,
+            reason: default_reason.to_owned(),
+        }),
+        None => None,
+    }
+}
+
 pub async fn execute_connection_with_overrides(
     root: &Path,
     operator: &str,
@@ -2550,6 +2630,77 @@ pub async fn execute_connection_with_overrides(
                 operator,
                 super::connection::Route::OpenRouterKeyFile(openrouter_key_file),
                 overrides,
+            )
+            .await
+        }
+        Command::ConnectAnthropic {
+            anthropic_key_file,
+            model,
+            effort,
+        } => {
+            if request_key.is_some() {
+                return Err(failure(
+                    "--request-id applies to operator actions, workspace init, and portable command runs",
+                ));
+            }
+            let effective = merge_connect_overrides(model, effort, overrides, "connect-anthropic");
+            super::connection::change_with_overrides(
+                root,
+                operator,
+                super::connection::Route::AnthropicKeyFile(anthropic_key_file),
+                effective.as_ref(),
+            )
+            .await
+        }
+        Command::ConnectGemini {
+            gemini_key_file,
+            model,
+            effort,
+        } => {
+            if request_key.is_some() {
+                return Err(failure(
+                    "--request-id applies to operator actions, workspace init, and portable command runs",
+                ));
+            }
+            let effective = merge_connect_overrides(model, effort, overrides, "connect-gemini");
+            super::connection::change_with_overrides(
+                root,
+                operator,
+                super::connection::Route::GeminiKeyFile(gemini_key_file),
+                effective.as_ref(),
+            )
+            .await
+        }
+        Command::ConnectRemote {
+            endpoint,
+            key_file,
+            model,
+            effort,
+        } => {
+            if request_key.is_some() {
+                return Err(failure(
+                    "--request-id applies to operator actions, workspace init, and portable command runs",
+                ));
+            }
+            let route_model = model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let effective = merge_connect_overrides(model, effort, overrides, "connect-remote");
+            super::connection::change_with_overrides(
+                root,
+                operator,
+                super::connection::Route::RemoteEndpoint {
+                    config: runner::WorkspaceRemoteEndpointConfig {
+                        endpoint_base: endpoint,
+                        key_file,
+                        api_key_env: None,
+                        custom_headers: Default::default(),
+                    },
+                    model: route_model,
+                },
+                effective.as_ref(),
             )
             .await
         }
@@ -3480,6 +3631,62 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
             super::connection::change(root, operator, super::connection::Route::PlatformKeyFile(platform_key_file)).await,
         Command::ConnectOpenRouter { openrouter_key_file } =>
             super::connection::change(root, operator, super::connection::Route::OpenRouterKeyFile(openrouter_key_file)).await,
+        Command::ConnectAnthropic {
+            anthropic_key_file,
+            model,
+            effort,
+        } => {
+            let effective = merge_connect_overrides(model, effort, None, "connect-anthropic");
+            super::connection::change_with_overrides(
+                root,
+                operator,
+                super::connection::Route::AnthropicKeyFile(anthropic_key_file),
+                effective.as_ref(),
+            )
+            .await
+        }
+        Command::ConnectGemini {
+            gemini_key_file,
+            model,
+            effort,
+        } => {
+            let effective = merge_connect_overrides(model, effort, None, "connect-gemini");
+            super::connection::change_with_overrides(
+                root,
+                operator,
+                super::connection::Route::GeminiKeyFile(gemini_key_file),
+                effective.as_ref(),
+            )
+            .await
+        }
+        Command::ConnectRemote {
+            endpoint,
+            key_file,
+            model,
+            effort,
+        } => {
+            let route_model = model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let effective = merge_connect_overrides(model, effort, None, "connect-remote");
+            super::connection::change_with_overrides(
+                root,
+                operator,
+                super::connection::Route::RemoteEndpoint {
+                    config: runner::WorkspaceRemoteEndpointConfig {
+                        endpoint_base: endpoint,
+                        key_file,
+                        api_key_env: None,
+                        custom_headers: Default::default(),
+                    },
+                    model: route_model,
+                },
+                effective.as_ref(),
+            )
+            .await
+        }
         Command::ConnectLocalLlm {
             endpoint,
             model,
@@ -3692,6 +3899,10 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
             provider_config,
             platform_key_file,
             openrouter_key_file,
+            anthropic_key_file,
+            gemini_key_file,
+            remote_endpoint,
+            remote_key_file,
             local_llm,
             local_llm_endpoint,
             local_llm_hf_repo,
@@ -3717,15 +3928,31 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
             model,
             effort,
         } => {
+            if remote_endpoint.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                return Err(failure("--remote-endpoint cannot be empty"));
+            }
+            let remote_endpoint_clean = remote_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if remote_key_file.is_some() && remote_endpoint_clean.is_none() {
+                return Err(failure(
+                    "Supply --remote-endpoint together with --remote-key-file",
+                ));
+            }
             let selected_routes = usize::from(local_llm)
                 + usize::from(colab)
                 + usize::from(codex_executable.is_some())
                 + usize::from(openrouter_key_file.is_some())
                 + usize::from(platform_key_file.is_some())
+                + usize::from(anthropic_key_file.is_some())
+                + usize::from(gemini_key_file.is_some())
+                + usize::from(remote_endpoint_clean.is_some())
                 + usize::from(provider_config.is_some());
             if selected_routes > 1 {
                 return Err(failure(
-                    "Select at most one provider route (--provider-config, --platform-key-file, --openrouter-key-file, --local-llm, --colab, or --codex-executable)",
+                    "Select at most one provider route (--provider-config, --platform-key-file, --openrouter-key-file, --anthropic-key-file, --gemini-key-file, --remote-endpoint, --local-llm, --colab, or --codex-executable)",
                 ));
             }
             if root.exists() && !root.is_dir() {
@@ -3808,6 +4035,16 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
             let mut openrouter_key_file = openrouter_key_file
                 .map(|p| super::platform_key::canonical(&p, &working_directory))
                 .transpose()?;
+            let mut anthropic_key_file = anthropic_key_file
+                .map(|p| super::platform_key::canonical(&p, &working_directory))
+                .transpose()?;
+            let mut gemini_key_file = gemini_key_file
+                .map(|p| super::platform_key::canonical(&p, &working_directory))
+                .transpose()?;
+            let remote_key_file = remote_key_file
+                .map(|p| super::platform_key::canonical(&p, &working_directory))
+                .transpose()?;
+            let mut remote_endpoint_cfg: Option<runner::WorkspaceRemoteEndpointConfig> = None;
             let (provider, auth_route, local_llm_cfg, colab_cli_cfg) = if colab {
                 use crate::colab_cli::accelerators::ColabServingEngine;
                 let auto_stop_on_exit = !colab_no_auto_stop;
@@ -4305,6 +4542,92 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                     None,
                     None,
                 )
+            } else if let Some(path) = &anthropic_key_file {
+                let model = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("claude-sonnet-4-5")
+                    .to_owned();
+                let effort = effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_owned();
+                (
+                    super::platform_key::settings_for_mode(
+                        crate::provider::AccessMode::AnthropicApiKey,
+                        path,
+                        &model,
+                        &effort,
+                    )?,
+                    None,
+                    None,
+                    None,
+                )
+            } else if let Some(path) = &gemini_key_file {
+                let model = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("gemini-2.5-flash")
+                    .to_owned();
+                let effort = effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_owned();
+                (
+                    super::platform_key::settings_for_mode(
+                        crate::provider::AccessMode::GeminiApiKey,
+                        path,
+                        &model,
+                        &effort,
+                    )?,
+                    None,
+                    None,
+                    None,
+                )
+            } else if let Some(raw_endpoint) = remote_endpoint_clean {
+                let endpoint_base =
+                    crate::provider::capability_probe::normalize_remote_endpoint_base(
+                        &raw_endpoint,
+                    )
+                    .map_err(failure)?;
+                let model = required(model, "--model")?;
+                let effort = effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_owned();
+                let provider = if let Some(path) = &remote_key_file {
+                    super::platform_key::settings_for_remote_endpoint(
+                        &endpoint_base,
+                        path,
+                        model.trim(),
+                        &effort,
+                        Default::default(),
+                    )?
+                } else {
+                    crate::provider::DirectSettings::remote_endpoint(
+                        &endpoint_base,
+                        model.trim(),
+                        &effort,
+                        None,
+                        None,
+                        Default::default(),
+                    )?
+                };
+                remote_endpoint_cfg = Some(runner::WorkspaceRemoteEndpointConfig {
+                    endpoint_base,
+                    key_file: remote_key_file,
+                    api_key_env: None,
+                    custom_headers: Default::default(),
+                });
+                (provider, None, None, None)
             } else if let Some((bytes, _)) = provider_config_data {
                 let value = crate::files::parse_json_unique(&bytes)
                     .map_err(|e| failure(format!("JSON: {e}")))?;
@@ -4321,7 +4644,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                 let discovered = super::connection::discover_logged_in_subscription()
                     .ok_or_else(|| {
                         failure(
-                            "No logged-in provider subscription or live loopback LLM detected. Pass --provider-config, --platform-key-file, --openrouter-key-file, --local-llm, --colab, or --codex-executable.",
+                            "No logged-in provider subscription or live loopback LLM detected. Pass --provider-config, --platform-key-file, --openrouter-key-file, --anthropic-key-file, --gemini-key-file, --remote-endpoint, --local-llm, --colab, or --codex-executable.",
                         )
                     })?;
                 let chosen_model = model
@@ -4361,6 +4684,92 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                             &chosen_effort,
                         )?;
                         openrouter_key_file = Some(path);
+                        (p, None, None, None)
+                    }
+                    super::connection::Route::AnthropicKeyFile(path) => {
+                        let path = super::platform_key::canonical(&path, &working_directory)?;
+                        let m = chosen_model.as_deref().unwrap_or("claude-sonnet-4-5");
+                        let p = super::platform_key::settings_for_mode(
+                            crate::provider::AccessMode::AnthropicApiKey,
+                            &path,
+                            m,
+                            &chosen_effort,
+                        )?;
+                        anthropic_key_file = Some(path);
+                        (p, None, None, None)
+                    }
+                    super::connection::Route::GeminiKeyFile(path) => {
+                        let path = super::platform_key::canonical(&path, &working_directory)?;
+                        let m = chosen_model.as_deref().unwrap_or("gemini-2.5-flash");
+                        let p = super::platform_key::settings_for_mode(
+                            crate::provider::AccessMode::GeminiApiKey,
+                            &path,
+                            m,
+                            &chosen_effort,
+                        )?;
+                        gemini_key_file = Some(path);
+                        (p, None, None, None)
+                    }
+                    super::connection::Route::RemoteEndpoint { mut config, .. } => {
+                        config.endpoint_base =
+                            crate::provider::capability_probe::normalize_remote_endpoint_base(
+                                &config.endpoint_base,
+                            )
+                            .map_err(failure)?;
+                        config.api_key_env = config
+                            .api_key_env
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty());
+                        if config.key_file.is_some() && config.api_key_env.is_some() {
+                            return Err(failure(
+                                "Remote endpoint configuration cannot specify both key_file and api_key_env",
+                            ));
+                        }
+                        if let Some(path) = config.key_file {
+                            config.key_file =
+                                Some(super::platform_key::canonical(&path, &working_directory)?);
+                        }
+                        let m = chosen_model.ok_or_else(|| {
+                            failure("Remote endpoint returned no model ID; pass --model")
+                        })?;
+                        let p = if let Some(path) = config.key_file.as_deref() {
+                            super::platform_key::settings_for_remote_endpoint(
+                                &config.endpoint_base,
+                                path,
+                                &m,
+                                &chosen_effort,
+                                config.custom_headers.clone(),
+                            )?
+                        } else if let Some(env_name) = config.api_key_env.as_deref() {
+                            let val = std::env::var(env_name)
+                                .ok()
+                                .map(|v| v.trim().to_owned())
+                                .filter(|v| !v.is_empty())
+                                .ok_or_else(|| {
+                                    failure(format!(
+                                        "Environment variable {env_name} is not set"
+                                    ))
+                                })?;
+                            let sha = crate::store::sha256_bytes(val.as_bytes());
+                            crate::provider::DirectSettings::remote_endpoint(
+                                &config.endpoint_base,
+                                &m,
+                                &chosen_effort,
+                                Some(env_name),
+                                Some(&sha),
+                                config.custom_headers.clone(),
+                            )?
+                        } else {
+                            crate::provider::DirectSettings::remote_endpoint(
+                                &config.endpoint_base,
+                                &m,
+                                &chosen_effort,
+                                None,
+                                None,
+                                config.custom_headers.clone(),
+                            )?
+                        };
+                        remote_endpoint_cfg = Some(config);
                         (p, None, None, None)
                     }
                     super::connection::Route::ProviderConfig(settings) => {
@@ -4420,10 +4829,14 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                 auth_route,
                 platform_key_file,
                 openrouter_key_file,
+                anthropic_key_file,
+                gemini_key_file,
+                remote_endpoint: remote_endpoint_cfg,
                 local_llm: local_llm_cfg,
                 colab_cli: colab_cli_cfg,
                 allow_local_proxy_env: false,
             };
+            config.validate_route_exclusivity()?;
             if let Some(sig) = crate::process_control::signal() {
                 return Err(failure(format!(
                     "Cancelled workspace initialization ({sig})."

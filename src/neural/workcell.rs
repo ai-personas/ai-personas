@@ -25,7 +25,7 @@ pub const MCP_CONSULT_POLL_AFTER_MS: u64 = 2500;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkcellDispatchInput {
-    /// Target workcell surface: `antigravity`, `gemini_cli`, `opencode`, `gemini_web_tasks`, `gemini_web_chat`, `gemini_web_notebook`, `gemini_web_agent`, `codex`, `claude`, or `browser_envelope`.
+    /// Target workcell surface: `antigravity`, `gemini_cli`, `opencode`, `gemini_web_tasks`, `gemini_web_chat`, `gemini_web_notebook`, `gemini_web_agent`, `codex`, `claude`, `browser_envelope`, or a configured custom ACP agent id.
     pub surface: String,
     /// Optional short title summarizing the delegated task or plan.
     #[serde(default)]
@@ -1765,8 +1765,37 @@ fn resolve_web_surface(surface_lower: &str) -> Option<crate::neural::web_handoff
     }
 }
 
-fn resolve_acp_surface_id(surface_lower: &str) -> Option<&'static str> {
-    crate::protocol::acp::find_acp_surface(surface_lower).map(|spec| spec.id)
+fn resolve_acp_surface_id_in(
+    surface_lower: &str,
+    descriptors: &[crate::protocol::acp::AcpAgentDescriptor],
+) -> Option<String> {
+    if let Some(spec) = crate::protocol::acp::find_acp_surface(surface_lower) {
+        return Some(spec.id.to_owned());
+    }
+    let needle = surface_lower.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    descriptors
+        .iter()
+        .find(|d| {
+            d.custom
+                && d.transport == crate::protocol::acp::AcpTransport::StdioAcp
+                && d.id.eq_ignore_ascii_case(needle)
+        })
+        .map(|d| d.id.clone())
+}
+
+fn resolve_acp_surface_id(surface_lower: &str) -> Option<String> {
+    if let Some(spec) = crate::protocol::acp::find_acp_surface(surface_lower) {
+        return Some(spec.id.to_owned());
+    }
+    let needle = surface_lower.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let scanned = crate::protocol::acp::scan_installed_acp_agents();
+    resolve_acp_surface_id_in(needle, &scanned)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1847,7 +1876,7 @@ struct StagedWorkcellActuation {
     atomic_prompt: String,
     envelope: crate::protocol::mcp::ApEnvelopeV1,
     web_target: Option<crate::neural::web_handoff::SurfaceTarget>,
-    acp_id: Option<&'static str>,
+    acp_id: Option<String>,
 }
 
 fn staged_actuations() -> &'static std::sync::Mutex<Vec<StagedWorkcellActuation>> {
@@ -2411,6 +2440,7 @@ fn execute_workcell_actuation_with_store(
                 installed: true,
                 resolved_path: Some(std::path::PathBuf::from("python3")),
                 custom: false,
+                env_passthrough: Vec::new(),
             };
             let agent_prompt = acp_bootstrap_prompt.clone().unwrap_or_else(|| {
                 crate::neural::web_handoff::format_browser_acp_bootstrap_prompt(
@@ -2935,10 +2965,14 @@ fn execute_workcell_actuation_with_store(
                 }),
             }
         }
-    } else if let Some(agent_id) = item.acp_id {
+    } else if let Some(agent_id) = item.acp_id.as_deref() {
         let installed_desc = crate::protocol::acp::scan_installed_acp_agents()
             .into_iter()
-            .find(|d| d.id == agent_id && d.installed);
+            .find(|d| {
+                d.id.eq_ignore_ascii_case(agent_id)
+                    && d.installed
+                    && (!d.custom || d.transport == crate::protocol::acp::AcpTransport::StdioAcp)
+            });
         match (installed_desc, item.mcp_url.clone(), mcp_config_path) {
             (Some(desc), Some(url), Some(cfg_path)) => {
                 let workspace_files = std::fs::canonicalize(effective_workdir)
@@ -3561,7 +3595,7 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
     let acp_id = resolve_acp_surface_id(&surface_lower);
     let canonical_surface = web_target
         .map(|t| t.surface_key())
-        .or(acp_id)
+        .or(acp_id.as_deref())
         .unwrap_or(surface_lower.as_str());
     if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
         let disabled = reg.is_surface_explicitly_disabled(canonical_surface)
@@ -4093,4 +4127,48 @@ pub fn list_tasks_and_consultations(db: &Connection, work: Option<&str>) -> Resu
         "tasks": tasks,
         "consultations": consultations,
     }))
+}
+
+#[cfg(test)]
+mod custom_acp_surface_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_builtin_and_custom_stdio_acp_surfaces() {
+        let mut custom_stdio = crate::protocol::acp::AcpAgentDescriptor::custom(
+            "goose_acp",
+            "Goose ACP",
+            "goose",
+            vec!["acp".to_owned()],
+            crate::protocol::acp::AcpTransport::StdioAcp,
+        );
+        custom_stdio.installed = true;
+        let mut custom_non_stdio = crate::protocol::acp::AcpAgentDescriptor::custom(
+            "custom_codex_app",
+            "Custom Codex App",
+            "codex",
+            vec!["app-server".to_owned()],
+            crate::protocol::acp::AcpTransport::CodexAppServer,
+        );
+        custom_non_stdio.installed = true;
+
+        let descriptors = vec![custom_stdio, custom_non_stdio];
+        assert_eq!(
+            resolve_acp_surface_id_in("claude_code", &descriptors).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            resolve_acp_surface_id_in("goose_acp", &descriptors).as_deref(),
+            Some("goose_acp")
+        );
+        assert_eq!(
+            resolve_acp_surface_id_in("GOOSE_ACP", &descriptors).as_deref(),
+            Some("goose_acp")
+        );
+        assert_eq!(
+            resolve_acp_surface_id_in("custom_codex_app", &descriptors),
+            None
+        );
+        assert_eq!(resolve_acp_surface_id_in("unknown_surface", &descriptors), None);
+    }
 }

@@ -240,6 +240,7 @@ pub(super) enum Stream {
     Responses { collector: sse::Collector },
     Messages(Messages),
     ChatCompletions(chat_completions::ChatCompletions),
+    Gemini(gemini::GeminiStream),
 }
 impl Stream {
     pub fn new(
@@ -251,6 +252,14 @@ impl Stream {
     ) -> Self {
         if settings.mode == AccessMode::AnthropicApiKey {
             return Self::Messages(Messages::new(
+                &settings.model,
+                cancellation,
+                invocation,
+                &settings.effort,
+            ));
+        }
+        if settings.mode == AccessMode::GeminiApiKey {
+            return Self::Gemini(gemini::GeminiStream::new(
                 &settings.model,
                 cancellation,
                 invocation,
@@ -277,6 +286,7 @@ impl Stream {
             Self::Responses { collector, .. } => collector.push(bytes),
             Self::Messages(c) => c.push(bytes),
             Self::ChatCompletions(c) => c.push(bytes),
+            Self::Gemini(c) => c.push(bytes),
         }
     }
     pub fn finish(&mut self) -> Result<String, Failure> {
@@ -284,6 +294,7 @@ impl Stream {
             Self::Responses { collector, .. } => collector.finish(),
             Self::Messages(c) => c.finish(),
             Self::ChatCompletions(c) => c.finish(),
+            Self::Gemini(c) => c.finish(),
         }
     }
     pub fn error_event(&self) -> Option<&[u8]> {
@@ -291,6 +302,7 @@ impl Stream {
             Self::Responses { collector, .. } => collector.error_event(),
             Self::Messages(c) => c.remote_error_event.as_deref(),
             Self::ChatCompletions(c) => c.error_event(),
+            Self::Gemini(c) => c.error_event(),
         }
     }
     pub fn substantive_progress(&self) -> u64 {
@@ -298,6 +310,7 @@ impl Stream {
             Self::Responses { collector, .. } => collector.substantive_progress(),
             Self::Messages(c) => c.substantive_events,
             Self::ChatCompletions(c) => c.substantive_progress(),
+            Self::Gemini(c) => c.substantive_progress(),
         }
     }
     pub fn receipt(&self, r: &mut AttemptReceipt, failed: bool) {
@@ -341,6 +354,7 @@ impl Stream {
                 }
             }
             Self::ChatCompletions(c) => c.receipt(r, failed),
+            Self::Gemini(c) => c.receipt(r, failed),
         }
     }
 }

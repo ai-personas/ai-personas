@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 pub(super) const MESSAGES_FORMAT: &str = "retained-messages-output-items-v1";
 pub(super) const CHAT_COMPLETIONS_FORMAT: &str = "retained-chat-completions-output-items-v1";
+pub(super) const GEMINI_FORMAT: &str = "retained-gemini-output-items-v1";
 pub(super) const FORMAT: &str = "retained-responses-output-items-v1";
 
 #[derive(Clone, Serialize)]
@@ -45,6 +46,22 @@ impl RetainedOutputItems {
             decision_input_sha256: Some(digest(raw_decision.as_bytes())),
         }
     }
+    pub(super) fn capture_gemini(raw_decision: &str, reasoning: Option<&str>) -> Self {
+        let mut parts = Vec::new();
+        if let Some(thought) = reasoning.filter(|text| !text.is_empty()) {
+            parts.push(json!({"thought": true, "text": thought}));
+        }
+        parts.push(json!({"text": raw_decision}));
+        Self {
+            format: GEMINI_FORMAT,
+            terminal_reasoning: reasoning
+                .filter(|text| !text.is_empty())
+                .map(|text| json!({"thought": text})),
+            terminal_output: vec![json!({"role": "model", "parts": parts})],
+            completed_item_events: BTreeMap::new(),
+            decision_input_sha256: Some(digest(raw_decision.as_bytes())),
+        }
+    }
     pub(super) fn capture(
         response: &Value,
         output: &[Value],
@@ -70,6 +87,7 @@ pub(crate) fn metadata(value: &Value) -> Option<Value> {
     if value["format"] != FORMAT
         && value["format"] != MESSAGES_FORMAT
         && value["format"] != CHAT_COMPLETIONS_FORMAT
+        && value["format"] != GEMINI_FORMAT
     {
         return None;
     }
@@ -78,7 +96,12 @@ pub(crate) fn metadata(value: &Value) -> Option<Value> {
     let count = |items: Vec<&Value>| {
         json!({
             "items":items.len(),
-            "reasoning_items":items.iter().filter(|item| matches!(item["type"].as_str(), Some("reasoning" | "thinking" | "redacted_thinking"))).count(),
+            "reasoning_items":items.iter().filter(|item| {
+                matches!(item["type"].as_str(), Some("reasoning" | "thinking" | "redacted_thinking"))
+                    || item["parts"].as_array().is_some_and(|parts| {
+                        parts.iter().any(|part| part["thought"].as_bool() == Some(true))
+                    })
+            }).count(),
             "web_search_items":items.iter().filter(|item| item["type"] == "web_search_call").count(),
             "items_with_encrypted_content":items.iter().filter(|item| {
                 (item["type"] == "reasoning"

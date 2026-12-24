@@ -19,7 +19,10 @@ pub(super) enum SettingsTab {
 enum Choice {
     Codex,
     Platform,
+    Anthropic,
+    Gemini,
     OpenRouter,
+    Remote,
     LocalLlm,
     Colab,
 }
@@ -36,17 +39,48 @@ enum WorkspaceRouteKind {
 enum SettingsFilePick {
     OpenRouterKey,
     PlatformKey,
+    AnthropicKey,
+    GeminiKey,
+    RemoteKey,
     BackupArchive,
+}
+
+enum KeySaveTarget {
+    Platform {
+        override_cfg: Option<PendingConnectionOverride>,
+    },
+    OpenRouter {
+        override_cfg: Option<PendingConnectionOverride>,
+    },
+    Anthropic {
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    Gemini {
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    Remote {
+        endpoint: String,
+        model: Option<String>,
+        effort: Option<String>,
+    },
 }
 
 struct RecalledSettings {
     platform_key_file: Option<String>,
     openrouter_key_file: Option<String>,
+    anthropic_key_file: Option<String>,
+    gemini_key_file: Option<String>,
+    remote_cfg: Option<ai_personas::neural::runner::WorkspaceRemoteEndpointConfig>,
     local_cfg: Option<ai_personas::local_llm::WorkspaceLocalLlmConfig>,
     colab_cfg: Option<ai_personas::colab_cli::WorkspaceColabConfig>,
     codex_model_effort: Option<(String, String)>,
     platform_model_effort: Option<(String, String)>,
     openrouter_model_effort: Option<(String, String)>,
+    anthropic_model_effort: Option<(String, String)>,
+    gemini_model_effort: Option<(String, String)>,
+    remote_model_effort: Option<(String, String)>,
 }
 
 pub(super) struct SettingsBodyOutcome {
@@ -417,7 +451,7 @@ fn detect_workspace_route(people: &[Value]) -> WorkspaceRouteKind {
     }
 }
 
-fn default_openrouter_key_path() -> std::path::PathBuf {
+fn default_private_key_path(filename: &str) -> std::path::PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .filter(|p| !p.is_empty())
         .map(std::path::PathBuf::from)
@@ -426,14 +460,29 @@ fn default_openrouter_key_path() -> std::path::PathBuf {
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
                 .join(".local/state")
         })
-        .join("ai-personas/keys/openrouter.key")
+        .join("ai-personas/keys")
+        .join(filename)
 }
 
 fn is_local_model_slug(model: &str) -> bool {
     model.trim().starts_with("hf/")
 }
 
-fn non_cloud_source_label(people: &[Value], include_hf_hint: bool) -> &'static str {
+fn workspace_source_label(people: &[Value], include_hf_hint: bool) -> &'static str {
+    match detect_workspace_route(people) {
+        WorkspaceRouteKind::Uniform(AccessMode::ColabCli) => return "Google Colab",
+        WorkspaceRouteKind::Uniform(AccessMode::LocalLlm) => {
+            return if include_hf_hint {
+                "Local LLM (hf/…)"
+            } else {
+                "Local LLM"
+            };
+        }
+        WorkspaceRouteKind::Uniform(mode) => {
+            return crate::desktop::neural::access_mode_route_badge(mode);
+        }
+        _ => {}
+    }
     let any_colab = people.iter().any(|p| {
         parse_access_mode(&p["body"]["provider"]["mode"]) == Some(AccessMode::ColabCli)
     });
@@ -446,8 +495,9 @@ fn non_cloud_source_label(people: &[Value], include_hf_hint: bool) -> &'static s
     match (any_colab, any_non_colab_local) {
         (true, true) => "Local LLM / Google Colab",
         (true, false) => "Google Colab",
-        _ if include_hf_hint => "Local LLM (hf/…)",
-        _ => "Local LLM",
+        (false, true) if include_hf_hint => "Local LLM (hf/…)",
+        (false, true) => "Local LLM",
+        (false, false) => "another provider",
     }
 }
 
@@ -930,9 +980,30 @@ pub(in crate::desktop::neural) struct Form {
     codex: CodexPaths,
     key_file: String,
     key_file_edited: bool,
+    platform_key_input: String,
     openrouter_key_file: String,
     openrouter_key_file_edited: bool,
     openrouter_key_input: String,
+    anthropic_key_file: String,
+    anthropic_key_file_edited: bool,
+    anthropic_key_input: String,
+    anthropic_model: String,
+    anthropic_effort: String,
+    anthropic_model_edited: bool,
+    gemini_key_file: String,
+    gemini_key_file_edited: bool,
+    gemini_key_input: String,
+    gemini_model: String,
+    gemini_effort: String,
+    gemini_model_edited: bool,
+    remote_endpoint: String,
+    remote_endpoint_edited: bool,
+    remote_key_file: String,
+    remote_key_file_edited: bool,
+    remote_key_input: String,
+    remote_model: String,
+    remote_effort: String,
+    remote_model_edited: bool,
     local_llm: LocalLlmPanel,
     local_llm_active: bool,
     local_llm_edited: bool,
@@ -965,12 +1036,10 @@ pub(in crate::desktop::neural) struct Form {
         std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
     )>,
     picked_backup: Option<std::path::PathBuf>,
-    key_save_rx: Option<
-        std::sync::mpsc::Receiver<(
-            Result<std::path::PathBuf, String>,
-            Option<PendingConnectionOverride>,
-        )>,
-    >,
+    key_save_rx: Option<(
+        &'static str,
+        std::sync::mpsc::Receiver<(Result<std::path::PathBuf, String>, KeySaveTarget)>,
+    )>,
     persona_count_pill: (usize, String),
     edit_persona_id: String,
     edit_model: String,
@@ -1064,8 +1133,19 @@ impl Form {
             && self.key_save_rx.is_none()
             && self.file_picker.is_none()
             && !self.key_file_edited
+            && self.platform_key_input.trim().is_empty()
             && !self.openrouter_key_file_edited
             && self.openrouter_key_input.trim().is_empty()
+            && !self.anthropic_key_file_edited
+            && self.anthropic_key_input.trim().is_empty()
+            && !self.anthropic_model_edited
+            && !self.gemini_key_file_edited
+            && self.gemini_key_input.trim().is_empty()
+            && !self.gemini_model_edited
+            && !self.remote_endpoint_edited
+            && !self.remote_key_file_edited
+            && self.remote_key_input.trim().is_empty()
+            && !self.remote_model_edited
             && !self.local_llm_edited
             && !self.colab_edited
             && !self.switch_fields_edited
@@ -1096,10 +1176,17 @@ impl Form {
         let route_kind = detect_workspace_route(people);
         let local_llm_active = route_kind == WorkspaceRouteKind::Uniform(AccessMode::LocalLlm);
         let colab_active = route_kind == WorkspaceRouteKind::Uniform(AccessMode::ColabCli);
-        let any_local = people.iter().any(|p| {
+        let any_non_openai = people.iter().any(|p| {
             matches!(
                 parse_access_mode(&p["body"]["provider"]["mode"]),
-                Some(AccessMode::LocalLlm | AccessMode::ColabCli)
+                Some(
+                    AccessMode::LocalLlm
+                        | AccessMode::ColabCli
+                        | AccessMode::AnthropicApiKey
+                        | AccessMode::GeminiApiKey
+                        | AccessMode::RemoteEndpoint
+                        | AccessMode::OpenRouterApiKey
+                )
             ) || is_local_model_slug(s(&p["body"]["provider"], "model"))
         });
         let choice = match route_kind {
@@ -1107,19 +1194,53 @@ impl Form {
             WorkspaceRouteKind::Uniform(AccessMode::ColabCli) => Some(Choice::Colab),
             WorkspaceRouteKind::Uniform(AccessMode::OpenRouterApiKey) => Some(Choice::OpenRouter),
             WorkspaceRouteKind::Uniform(AccessMode::PlatformApiKey) => Some(Choice::Platform),
+            WorkspaceRouteKind::Uniform(AccessMode::AnthropicApiKey) => Some(Choice::Anthropic),
+            WorkspaceRouteKind::Uniform(AccessMode::GeminiApiKey) => Some(Choice::Gemini),
+            WorkspaceRouteKind::Uniform(AccessMode::RemoteEndpoint) => Some(Choice::Remote),
             WorkspaceRouteKind::Uniform(AccessMode::ChatgptOAuth | AccessMode::SiwcOAuth) => {
                 Some(Choice::Codex)
             }
-            WorkspaceRouteKind::Uniform(
-                AccessMode::AnthropicApiKey
-                    | AccessMode::OpenCodeApiKey
-                    | AccessMode::GeminiApiKey
-                    | AccessMode::RemoteEndpoint,
-            )
+            WorkspaceRouteKind::Uniform(AccessMode::OpenCodeApiKey)
             | WorkspaceRouteKind::Mixed
             | WorkspaceRouteKind::Unknown
             | WorkspaceRouteKind::Empty => None,
         };
+        let active_provider_model_effort = |target: AccessMode| -> Option<(String, String)> {
+            let first = people
+                .iter()
+                .find(|p| parse_access_mode(&p["body"]["provider"]["mode"]) == Some(target))?;
+            let model = s(&first["body"]["provider"], "model").trim();
+            let effort = s(&first["body"]["provider"], "effort").trim();
+            (!model.is_empty()).then(|| {
+                (
+                    model.to_owned(),
+                    if effort.is_empty() {
+                        "default".to_owned()
+                    } else {
+                        effort.to_owned()
+                    },
+                )
+            })
+        };
+        let (anthropic_model, anthropic_effort) =
+            active_provider_model_effort(AccessMode::AnthropicApiKey)
+                .unwrap_or_else(|| ("claude-sonnet-4-5".into(), "default".into()));
+        let (gemini_model, gemini_effort) = active_provider_model_effort(AccessMode::GeminiApiKey)
+            .unwrap_or_else(|| ("gemini-2.5-flash".into(), "default".into()));
+        let (remote_model, remote_effort) =
+            active_provider_model_effort(AccessMode::RemoteEndpoint)
+                .unwrap_or_else(|| (String::new(), "default".into()));
+        let remote_endpoint = people
+            .iter()
+            .find(|p| {
+                parse_access_mode(&p["body"]["provider"]["mode"])
+                    == Some(AccessMode::RemoteEndpoint)
+            })
+            .and_then(|p| p["body"]["provider"]["endpoint_url"].as_str())
+            .map(str::trim)
+            .filter(|ep| !ep.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_default();
         let codex = helpers::codex(None).unwrap_or_else(|| {
             let home_path = ai_personas::platform::home_dir();
             let home = home_path
@@ -1214,9 +1335,30 @@ impl Form {
             codex,
             key_file: String::new(),
             key_file_edited: false,
+            platform_key_input: String::new(),
             openrouter_key_file: String::new(),
             openrouter_key_file_edited: false,
             openrouter_key_input: String::new(),
+            anthropic_key_file: String::new(),
+            anthropic_key_file_edited: false,
+            anthropic_key_input: String::new(),
+            anthropic_model,
+            anthropic_effort,
+            anthropic_model_edited: false,
+            gemini_key_file: String::new(),
+            gemini_key_file_edited: false,
+            gemini_key_input: String::new(),
+            gemini_model,
+            gemini_effort,
+            gemini_model_edited: false,
+            remote_endpoint,
+            remote_endpoint_edited: false,
+            remote_key_file: String::new(),
+            remote_key_file_edited: false,
+            remote_key_input: String::new(),
+            remote_model,
+            remote_effort,
+            remote_model_edited: false,
             local_llm,
             local_llm_active,
             local_llm_edited: false,
@@ -1235,7 +1377,7 @@ impl Form {
             colab_session_check_started: None,
             draft_scale: app.layout.scale.clamp(theme::MIN_ZOOM, theme::MAX_ZOOM),
             last_applied_scale: app.layout.scale.clamp(theme::MIN_ZOOM, theme::MAX_ZOOM),
-            codex_switch_model: if any_local {
+            codex_switch_model: if any_non_openai {
                 "gpt-5.4".into()
             } else {
                 String::new()
@@ -1303,6 +1445,18 @@ impl Form {
                                 self.key_file = path.display().to_string();
                                 self.key_file_edited = true;
                             }
+                            SettingsFilePick::AnthropicKey => {
+                                self.anthropic_key_file = path.display().to_string();
+                                self.anthropic_key_file_edited = true;
+                            }
+                            SettingsFilePick::GeminiKey => {
+                                self.gemini_key_file = path.display().to_string();
+                                self.gemini_key_file_edited = true;
+                            }
+                            SettingsFilePick::RemoteKey => {
+                                self.remote_key_file = path.display().to_string();
+                                self.remote_key_file_edited = true;
+                            }
                             SettingsFilePick::BackupArchive => {
                                 self.picked_backup = Some(path);
                             }
@@ -1315,19 +1469,64 @@ impl Form {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(rx) = &self.key_save_rx {
+        if let Some((_, rx)) = &self.key_save_rx {
             match rx.try_recv() {
-                Ok((res, next_override)) => {
+                Ok((res, target)) => {
                     self.key_save_rx = None;
                     match res {
-                        Ok(saved) => {
-                            self.openrouter_key_input.clear();
-                            self.openrouter_key_file = saved.display().to_string();
-                            app.pending_connection_override = next_override;
-                            return Some(Command::ConnectOpenRouter {
-                                openrouter_key_file: saved,
-                            });
-                        }
+                        Ok(saved) => match target {
+                            KeySaveTarget::Platform { override_cfg } => {
+                                self.platform_key_input.clear();
+                                self.key_file = saved.display().to_string();
+                                app.pending_connection_override = override_cfg;
+                                return Some(Command::ConnectPlatform {
+                                    platform_key_file: saved,
+                                });
+                            }
+                            KeySaveTarget::OpenRouter { override_cfg } => {
+                                self.openrouter_key_input.clear();
+                                self.openrouter_key_file = saved.display().to_string();
+                                app.pending_connection_override = override_cfg;
+                                return Some(Command::ConnectOpenRouter {
+                                    openrouter_key_file: saved,
+                                });
+                            }
+                            KeySaveTarget::Anthropic { model, effort } => {
+                                self.anthropic_key_input.clear();
+                                self.anthropic_key_file = saved.display().to_string();
+                                app.pending_connection_override = None;
+                                return Some(Command::ConnectAnthropic {
+                                    anthropic_key_file: saved,
+                                    model,
+                                    effort,
+                                });
+                            }
+                            KeySaveTarget::Gemini { model, effort } => {
+                                self.gemini_key_input.clear();
+                                self.gemini_key_file = saved.display().to_string();
+                                app.pending_connection_override = None;
+                                return Some(Command::ConnectGemini {
+                                    gemini_key_file: saved,
+                                    model,
+                                    effort,
+                                });
+                            }
+                            KeySaveTarget::Remote {
+                                endpoint,
+                                model,
+                                effort,
+                            } => {
+                                self.remote_key_input.clear();
+                                self.remote_key_file = saved.display().to_string();
+                                app.pending_connection_override = None;
+                                return Some(Command::ConnectRemote {
+                                    endpoint,
+                                    key_file: Some(saved),
+                                    model,
+                                    effort,
+                                });
+                            }
+                        },
                         Err(err) => {
                             self.local_error = Some(err);
                         }
@@ -1599,9 +1798,39 @@ impl Form {
                         .ok()?;
                     serde_json::from_str::<ai_personas::colab_cli::WorkspaceColabConfig>(&raw).ok()
                 });
+                let remote_cfg = db.as_ref().and_then(|db| {
+                    let raw: String = db
+                        .query_row(
+                            "SELECT json_extract(CAST(o.bytes AS TEXT),'$.remote_endpoint')
+                                FROM heads h JOIN objects o ON o.digest=h.digest
+                                WHERE h.kind='config' AND h.id='runtime'
+                                AND json_type(CAST(o.bytes AS TEXT),'$.remote_endpoint')='object'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .or_else(|_| {
+                            db.query_row(
+                                "SELECT json_extract(CAST(o.bytes AS TEXT),'$.remote_endpoint')
+                                    FROM versions v JOIN objects o ON o.digest=v.digest
+                                    WHERE v.kind='config' AND v.id='runtime'
+                                    AND json_type(CAST(o.bytes AS TEXT),'$.remote_endpoint')='object'
+                                    ORDER BY v.revision DESC LIMIT 1",
+                                [],
+                                |r| r.get(0),
+                            )
+                        })
+                        .ok()?;
+                    serde_json::from_str::<ai_personas::neural::runner::WorkspaceRemoteEndpointConfig>(
+                        &raw,
+                    )
+                    .ok()
+                });
                 let mut codex_model_effort: Option<(String, String)> = None;
                 let mut platform_model_effort: Option<(String, String)> = None;
                 let mut openrouter_model_effort: Option<(String, String)> = None;
+                let mut anthropic_model_effort: Option<(String, String)> = None;
+                let mut gemini_model_effort: Option<(String, String)> = None;
+                let mut remote_model_effort: Option<(String, String)> = None;
                 if let Some(db) = db.as_ref() {
                     if let Ok(mut stmt) = db.prepare(
                         "SELECT json_extract(CAST(o.bytes AS TEXT),'$.provider.mode'),
@@ -1625,9 +1854,10 @@ impl Form {
                                 let Some(mode) = parse_access_mode(&Value::String(mode_str)) else {
                                     continue;
                                 };
-                                if !valid_identifier(&model)
-                                    || is_local_model_slug(&model)
-                                    || !valid_identifier(&effort)
+                                if !valid_identifier(&model) || !valid_identifier(&effort) {
+                                    continue;
+                                }
+                                if mode != AccessMode::RemoteEndpoint && is_local_model_slug(&model)
                                 {
                                     continue;
                                 }
@@ -1647,6 +1877,17 @@ impl Form {
                                     {
                                         openrouter_model_effort = Some((model, effort));
                                     }
+                                    AccessMode::AnthropicApiKey
+                                        if anthropic_model_effort.is_none() =>
+                                    {
+                                        anthropic_model_effort = Some((model, effort));
+                                    }
+                                    AccessMode::GeminiApiKey if gemini_model_effort.is_none() => {
+                                        gemini_model_effort = Some((model, effort));
+                                    }
+                                    AccessMode::RemoteEndpoint if remote_model_effort.is_none() => {
+                                        remote_model_effort = Some((model, effort));
+                                    }
                                     _ => {}
                                 }
                             }
@@ -1656,11 +1897,17 @@ impl Form {
                 let _ = tx.send(RecalledSettings {
                     platform_key_file: query_field("platform_key_file"),
                     openrouter_key_file: query_field("openrouter_key_file"),
+                    anthropic_key_file: query_field("anthropic_key_file"),
+                    gemini_key_file: query_field("gemini_key_file"),
+                    remote_cfg,
                     local_cfg,
                     colab_cfg,
                     codex_model_effort,
                     platform_model_effort,
                     openrouter_model_effort,
+                    anthropic_model_effort,
+                    gemini_model_effort,
+                    remote_model_effort,
                 });
                 ctx.request_repaint();
             });
@@ -1676,6 +1923,26 @@ impl Form {
                 if !self.openrouter_key_file_edited {
                     if let Some(path) = recalled.openrouter_key_file {
                         self.openrouter_key_file = path;
+                    }
+                }
+                if !self.anthropic_key_file_edited {
+                    if let Some(path) = recalled.anthropic_key_file {
+                        self.anthropic_key_file = path;
+                    }
+                }
+                if !self.gemini_key_file_edited {
+                    if let Some(path) = recalled.gemini_key_file {
+                        self.gemini_key_file = path;
+                    }
+                }
+                if let Some(cfg) = recalled.remote_cfg {
+                    if !self.remote_endpoint_edited && !cfg.endpoint_base.trim().is_empty() {
+                        self.remote_endpoint = cfg.endpoint_base;
+                    }
+                    if !self.remote_key_file_edited {
+                        if let Some(kf) = cfg.key_file {
+                            self.remote_key_file = kf.display().to_string();
+                        }
                     }
                 }
                 if self.local_llm_active && !self.local_llm_edited {
@@ -1697,6 +1964,24 @@ impl Form {
                         self.last_colab_auth_mode = self.colab.auth_mode();
                         self.cached_colab_signed_in =
                             has_valid_cached_colab_auth(self.last_colab_auth_mode);
+                    }
+                }
+                if !self.anthropic_model_edited && self.choice != Some(Choice::Anthropic) {
+                    if let Some((m, e)) = recalled.anthropic_model_effort {
+                        self.anthropic_model = m;
+                        self.anthropic_effort = e;
+                    }
+                }
+                if !self.gemini_model_edited && self.choice != Some(Choice::Gemini) {
+                    if let Some((m, e)) = recalled.gemini_model_effort {
+                        self.gemini_model = m;
+                        self.gemini_effort = e;
+                    }
+                }
+                if !self.remote_model_edited && self.remote_model.trim().is_empty() {
+                    if let Some((m, e)) = recalled.remote_model_effort {
+                        self.remote_model = m;
+                        self.remote_effort = e;
                     }
                 }
                 if !self.switch_fields_edited {
@@ -1829,6 +2114,225 @@ impl Form {
             };
             ui.label(
                 RichText::new(msg)
+                    .size(12.0_f32)
+                    .color(palette.ink_on(theme::CORAL, palette.panel)),
+            );
+        }
+        model_ok && effort_ok
+    }
+
+    fn spawn_save_private_key(
+        &mut self,
+        ctx: &egui::Context,
+        app: &App,
+        provider_label: &'static str,
+        target_path: std::path::PathBuf,
+        raw_key: String,
+        target: KeySaveTarget,
+    ) {
+        let working_dir = (!app.snapshot.directory.as_os_str().is_empty()
+            && app.snapshot.directory.exists())
+        .then(|| app.snapshot.directory.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake_ctx = ctx.clone();
+        self.key_save_rx = Some((provider_label, rx));
+        std::thread::spawn(move || {
+            let res = ai_personas::neural::platform_key::save_private_key_outside(
+                &target_path,
+                &raw_key,
+                working_dir.as_deref(),
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send((res, target));
+            wake_ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_key_file_row(
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        palette: theme::Palette,
+        editable: bool,
+        loading_saved: bool,
+        label_text: &str,
+        default_hint: &str,
+        pick_kind: SettingsFilePick,
+        dialog_title: &'static str,
+        allow_clear: bool,
+        path_value: &mut String,
+        edited: &mut bool,
+        file_picker: &mut Option<(
+            SettingsFilePick,
+            std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
+        )>,
+    ) {
+        let label = form_label(ui, label_text);
+        let hint = if loading_saved {
+            "Loading saved key file path…"
+        } else {
+            default_hint
+        };
+        let picking = file_picker.as_ref().is_some_and(|(k, _)| *k == pick_kind);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let pick_label = if picking { "Choosing…" } else { "Choose file…" };
+                if ui
+                    .add_enabled_ui(editable && file_picker.is_none(), |ui| {
+                        theme::ghost_btn(ui, pick_label)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    *file_picker = Some((pick_kind, spawn_file_dialog(ctx, dialog_title, None)));
+                    ui.ctx().request_repaint();
+                }
+                if allow_clear
+                    && !path_value.trim().is_empty()
+                    && ui
+                        .add_enabled_ui(editable, |ui| theme::ghost_btn(ui, "Clear"))
+                        .inner
+                        .on_hover_text("Clear key file path for keyless endpoint")
+                        .clicked()
+                {
+                    path_value.clear();
+                    *edited = true;
+                    ui.ctx().request_repaint();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            editable,
+                            egui::TextEdit::singleline(path_value)
+                                .hint_text(
+                                    RichText::new(hint)
+                                        .color(super::placeholder_color(palette.dark)),
+                                )
+                                .desired_width(ui.available_width().max(80.0_f32)),
+                        )
+                        .labelled_by(label.id)
+                        .changed()
+                    {
+                        *edited = true;
+                    }
+                });
+            });
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_direct_model_fields(
+        ui: &mut Ui,
+        palette: theme::Palette,
+        editable: bool,
+        model_label: &str,
+        model_hint: &str,
+        model_presets: &[&str],
+        disallow_local_slug: bool,
+        model: &mut String,
+        effort: &mut String,
+        effort_choices: &[&str],
+        edited: &mut bool,
+    ) -> bool {
+        let hint_col = super::placeholder_color(palette.dark);
+        if !model_presets.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
+                ui.label(
+                    RichText::new("Models:")
+                        .size(12.0_f32)
+                        .color(palette.muted_subtle()),
+                );
+                for &preset in model_presets {
+                    if ui
+                        .add_enabled(
+                            editable,
+                            egui::Button::selectable(model.trim() == preset, preset),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        *model = preset.to_owned();
+                        *edited = true;
+                        ui.ctx().request_repaint();
+                    }
+                }
+            });
+            ui.add_space(5.0_f32);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            let m_lbl = ui.label(design::semibold(model_label, 12.5_f32).color(palette.text));
+            if ui
+                .add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(model)
+                        .hint_text(RichText::new(model_hint).color(hint_col))
+                        .desired_width(240.0_f32),
+                )
+                .labelled_by(m_lbl.id)
+                .changed()
+            {
+                *edited = true;
+            }
+            let e_lbl = ui.label(design::semibold("Effort", 12.5_f32).color(palette.text));
+            if ui
+                .add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(effort)
+                        .hint_text(RichText::new("default").color(hint_col))
+                        .desired_width(76.0_f32),
+                )
+                .labelled_by(e_lbl.id)
+                .changed()
+            {
+                *edited = true;
+            }
+        });
+        ui.add_space(3.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0_f32;
+            ui.label(
+                RichText::new("Quick effort:")
+                    .size(12.0_f32)
+                    .color(palette.muted_subtle()),
+            );
+            for &level in effort_choices {
+                if ui
+                    .add_enabled(
+                        editable,
+                        egui::Button::selectable(effort.trim() == level, level),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    *effort = level.to_owned();
+                    *edited = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+        let model_ok =
+            valid_identifier(model) && (!disallow_local_slug || !is_local_model_slug(model));
+        let effort_ok = valid_identifier(effort);
+        if !model_ok {
+            ui.add_space(3.0_f32);
+            let msg = if disallow_local_slug {
+                "Enter a valid non-local model ID (not hf/…)."
+            } else {
+                "Enter a valid model ID without spaces."
+            };
+            ui.label(
+                RichText::new(msg)
+                    .size(12.0_f32)
+                    .color(palette.ink_on(theme::CORAL, palette.panel)),
+            );
+        }
+        if !effort_ok {
+            ui.add_space(3.0_f32);
+            ui.label(
+                RichText::new("Enter a valid reasoning effort.")
                     .size(12.0_f32)
                     .color(palette.ink_on(theme::CORAL, palette.panel)),
             );
@@ -2339,6 +2843,9 @@ impl Form {
                 let label = match cmd {
                     Command::ConnectLocalLlm { .. } => "Starting Local LLM…",
                     Command::ConnectColab { .. } => "Connecting Google Colab…",
+                    Command::ConnectAnthropic { .. } => "Connecting Anthropic…",
+                    Command::ConnectGemini { .. } => "Connecting Gemini API…",
+                    Command::ConnectRemote { .. } => "Connecting remote endpoint…",
                     Command::Configure { .. } => "Updating persona model…",
                     _ => "Applying connection…",
                 };
@@ -2569,7 +3076,25 @@ impl Form {
                 Some(AccessMode::LocalLlm | AccessMode::ColabCli)
             ) || is_local_model_slug(s(&p["body"]["provider"], "model"))
         });
-        let current_non_cloud_label = non_cloud_source_label(personas_snapshot, false);
+        let any_non_openai = any_local_llm
+            || personas_snapshot.iter().any(|p| {
+                matches!(
+                    parse_access_mode(&p["body"]["provider"]["mode"]),
+                    Some(
+                        AccessMode::AnthropicApiKey
+                            | AccessMode::GeminiApiKey
+                            | AccessMode::RemoteEndpoint
+                            | AccessMode::OpenRouterApiKey
+                    )
+                )
+            });
+        let any_non_openrouter = any_local_llm
+            || personas_snapshot.iter().any(|p| {
+                parse_access_mode(&p["body"]["provider"]["mode"])
+                    != Some(AccessMode::OpenRouterApiKey)
+                    && !s(&p["body"]["provider"], "model").contains('/')
+            });
+        let current_source_label = workspace_source_label(personas_snapshot, false);
         let any_default_effort = personas_snapshot
             .iter()
             .any(|p| s(&p["body"]["provider"], "effort").trim() == "default");
@@ -2654,54 +3179,221 @@ impl Form {
                 let target_path = if !self.openrouter_key_file.trim().is_empty() {
                     helpers::expand(std::path::Path::new(self.openrouter_key_file.trim()))
                 } else {
-                    default_openrouter_key_path()
+                    default_private_key_path("openrouter.key")
                 };
-                let next_override = any_local_llm.then(|| PendingConnectionOverride {
+                let next_override = any_non_openrouter.then(|| PendingConnectionOverride {
                     personas: persona_ids,
                     model: Some(self.openrouter_switch_model.trim().to_owned()),
                     effort: Some(self.openrouter_switch_effort.trim().to_owned()),
                     reason: format!(
-                        "Operator switched workspace from {current_non_cloud_label} to OpenRouter in Studio settings"
+                        "Operator switched workspace from {current_source_label} to OpenRouter in Studio settings"
                     ),
                 });
                 let raw_key = self.openrouter_key_input.trim().to_owned();
                 if !raw_key.is_empty() {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let wake_ctx = ctx.clone();
-                    self.key_save_rx = Some(rx);
-                    std::thread::spawn(move || {
-                        let res = ai_personas::neural::platform_key::save_private_key(
-                            &target_path,
-                            &raw_key,
-                        )
-                        .map_err(|e| e.to_string());
-                        let _ = tx.send((res, next_override));
-                        wake_ctx.request_repaint_of(egui::ViewportId::ROOT);
-                    });
+                    self.spawn_save_private_key(
+                        ctx,
+                        app,
+                        "OpenRouter",
+                        target_path,
+                        raw_key,
+                        KeySaveTarget::OpenRouter {
+                            override_cfg: next_override,
+                        },
+                    );
                     None
-                } else {
+                } else if !self.openrouter_key_file.trim().is_empty() {
                     app.pending_connection_override = next_override;
                     Some(Command::ConnectOpenRouter {
                         openrouter_key_file: target_path,
                     })
+                } else {
+                    None
                 }
             }
             Some(Choice::Platform) => {
+                if self.key_save_rx.is_some() {
+                    return None;
+                }
                 self.local_error = None;
-                app.pending_connection_override = any_local_llm.then(|| PendingConnectionOverride {
+                let target_path = if !self.key_file.trim().is_empty() {
+                    helpers::expand(std::path::Path::new(self.key_file.trim()))
+                } else {
+                    default_private_key_path("openai.key")
+                };
+                let next_override = any_non_openai.then(|| PendingConnectionOverride {
                     personas: persona_ids,
                     model: Some(self.platform_switch_model.trim().to_owned()),
                     effort: Some(self.platform_switch_effort.trim().to_owned()),
                     reason: format!(
-                        "Operator switched workspace from {current_non_cloud_label} to OpenAI API key in Studio settings"
+                        "Operator switched workspace from {current_source_label} to OpenAI API key in Studio settings"
                     ),
                 });
-                Some(Command::ConnectPlatform {
-                    platform_key_file: helpers::expand(std::path::Path::new(self.key_file.trim())),
-                })
+                let raw_key = self.platform_key_input.trim().to_owned();
+                if !raw_key.is_empty() {
+                    self.spawn_save_private_key(
+                        ctx,
+                        app,
+                        "OpenAI",
+                        target_path,
+                        raw_key,
+                        KeySaveTarget::Platform {
+                            override_cfg: next_override,
+                        },
+                    );
+                    None
+                } else if !self.key_file.trim().is_empty() {
+                    app.pending_connection_override = next_override;
+                    Some(Command::ConnectPlatform {
+                        platform_key_file: target_path,
+                    })
+                } else {
+                    None
+                }
+            }
+            Some(Choice::Anthropic) => {
+                if self.key_save_rx.is_some() {
+                    return None;
+                }
+                let model = self.anthropic_model.trim();
+                let effort = self.anthropic_effort.trim();
+                if !valid_identifier(model)
+                    || is_local_model_slug(model)
+                    || !valid_identifier(effort)
+                {
+                    return None;
+                }
+                self.local_error = None;
+                let target_path = if !self.anthropic_key_file.trim().is_empty() {
+                    helpers::expand(std::path::Path::new(self.anthropic_key_file.trim()))
+                } else {
+                    default_private_key_path("anthropic.key")
+                };
+                let raw_key = self.anthropic_key_input.trim().to_owned();
+                let model_opt = Some(model.to_owned());
+                let effort_opt = Some(effort.to_owned());
+                if !raw_key.is_empty() {
+                    self.spawn_save_private_key(
+                        ctx,
+                        app,
+                        "Anthropic",
+                        target_path,
+                        raw_key,
+                        KeySaveTarget::Anthropic {
+                            model: model_opt,
+                            effort: effort_opt,
+                        },
+                    );
+                    None
+                } else if !self.anthropic_key_file.trim().is_empty() {
+                    app.pending_connection_override = None;
+                    Some(Command::ConnectAnthropic {
+                        anthropic_key_file: target_path,
+                        model: model_opt,
+                        effort: effort_opt,
+                    })
+                } else {
+                    None
+                }
+            }
+            Some(Choice::Gemini) => {
+                if self.key_save_rx.is_some() {
+                    return None;
+                }
+                let model = self.gemini_model.trim();
+                let effort = self.gemini_effort.trim();
+                if !valid_identifier(model)
+                    || is_local_model_slug(model)
+                    || !valid_identifier(effort)
+                {
+                    return None;
+                }
+                self.local_error = None;
+                let target_path = if !self.gemini_key_file.trim().is_empty() {
+                    helpers::expand(std::path::Path::new(self.gemini_key_file.trim()))
+                } else {
+                    default_private_key_path("gemini.key")
+                };
+                let raw_key = self.gemini_key_input.trim().to_owned();
+                let model_opt = Some(model.to_owned());
+                let effort_opt = Some(effort.to_owned());
+                if !raw_key.is_empty() {
+                    self.spawn_save_private_key(
+                        ctx,
+                        app,
+                        "Gemini API",
+                        target_path,
+                        raw_key,
+                        KeySaveTarget::Gemini {
+                            model: model_opt,
+                            effort: effort_opt,
+                        },
+                    );
+                    None
+                } else if !self.gemini_key_file.trim().is_empty() {
+                    app.pending_connection_override = None;
+                    Some(Command::ConnectGemini {
+                        gemini_key_file: target_path,
+                        model: model_opt,
+                        effort: effort_opt,
+                    })
+                } else {
+                    None
+                }
+            }
+            Some(Choice::Remote) => {
+                if self.key_save_rx.is_some() {
+                    return None;
+                }
+                let Ok(endpoint) =
+                    ai_personas::provider::capability_probe::normalize_remote_endpoint_base(
+                        self.remote_endpoint.trim(),
+                    )
+                else {
+                    return None;
+                };
+                let model = self.remote_model.trim();
+                let effort = self.remote_effort.trim();
+                if !valid_identifier(model) || !valid_identifier(effort) {
+                    return None;
+                }
+                self.local_error = None;
+                let model_opt = Some(model.to_owned());
+                let effort_opt = Some(effort.to_owned());
+                let raw_key = self.remote_key_input.trim().to_owned();
+                if !raw_key.is_empty() {
+                    let target_path = if !self.remote_key_file.trim().is_empty() {
+                        helpers::expand(std::path::Path::new(self.remote_key_file.trim()))
+                    } else {
+                        default_private_key_path("remote.key")
+                    };
+                    self.spawn_save_private_key(
+                        ctx,
+                        app,
+                        "Remote endpoint",
+                        target_path,
+                        raw_key,
+                        KeySaveTarget::Remote {
+                            endpoint,
+                            model: model_opt,
+                            effort: effort_opt,
+                        },
+                    );
+                    None
+                } else {
+                    let key_file = (!self.remote_key_file.trim().is_empty())
+                        .then(|| helpers::expand(std::path::Path::new(self.remote_key_file.trim())));
+                    app.pending_connection_override = None;
+                    Some(Command::ConnectRemote {
+                        endpoint,
+                        key_file,
+                        model: model_opt,
+                        effort: effort_opt,
+                    })
+                }
             }
             Some(Choice::Codex) => {
-                let needs_codex_transition = any_local_llm || any_default_effort;
+                let needs_codex_transition = any_non_openai || any_default_effort;
                 self.local_error = None;
                 app.pending_connection_override = needs_codex_transition.then(|| {
                     let model_trimmed = self.codex_switch_model.trim();
@@ -3042,11 +3734,29 @@ impl Form {
                 Some(AccessMode::LocalLlm | AccessMode::ColabCli)
             ) || is_local_model_slug(s(&p["body"]["provider"], "model"))
         });
-        let current_non_cloud_label = non_cloud_source_label(personas_snapshot, true);
+        let any_non_openai = any_local_llm
+            || personas_snapshot.iter().any(|p| {
+                matches!(
+                    parse_access_mode(&p["body"]["provider"]["mode"]),
+                    Some(
+                        AccessMode::AnthropicApiKey
+                            | AccessMode::GeminiApiKey
+                            | AccessMode::RemoteEndpoint
+                            | AccessMode::OpenRouterApiKey
+                    )
+                )
+            });
+        let any_non_openrouter = any_local_llm
+            || personas_snapshot.iter().any(|p| {
+                parse_access_mode(&p["body"]["provider"]["mode"])
+                    != Some(AccessMode::OpenRouterApiKey)
+                    && !s(&p["body"]["provider"], "model").contains('/')
+            });
+        let current_source_label = workspace_source_label(personas_snapshot, true);
         let any_default_effort = personas_snapshot
             .iter()
             .any(|p| s(&p["body"]["provider"], "effort").trim() == "default");
-        if any_local_llm && self.codex_switch_model.trim().is_empty() && !self.switch_fields_edited
+        if any_non_openai && self.codex_switch_model.trim().is_empty() && !self.switch_fields_edited
         {
             self.codex_switch_model = "gpt-5.4".into();
         }
@@ -3062,11 +3772,11 @@ impl Form {
         let mut selection_summary_hover: Option<String> = None;
         let mut colab_action_required: Option<String> = None;
 
-        if self.key_save_rx.is_some() {
+        if let Some((provider_label, _)) = &self.key_save_rx {
             ui.horizontal(|ui| {
                 design::inline_calm_spinner(ui, 13.0_f32, palette.accent);
                 ui.label(
-                    RichText::new("Saving private OpenRouter key…")
+                    RichText::new(format!("Saving private {provider_label} key…"))
                         .size(theme::SMALL_TEXT)
                         .color(palette.muted),
                 );
@@ -3101,7 +3811,10 @@ impl Form {
                     &[
                         (Some(Choice::Codex), "Codex login"),
                         (Some(Choice::Platform), "OpenAI API key"),
+                        (Some(Choice::Anthropic), "Anthropic"),
+                        (Some(Choice::Gemini), "Gemini API"),
                         (Some(Choice::OpenRouter), "OpenRouter"),
+                        (Some(Choice::Remote), "Custom / Remote"),
                         (Some(Choice::LocalLlm), "Local LLM"),
                         (Some(Choice::Colab), "Google Colab"),
                     ],
@@ -3131,16 +3844,16 @@ impl Form {
         match self.choice {
             None => {
                 let summary = match workspace_route {
-                    WorkspaceRouteKind::Uniform(AccessMode::AnthropicApiKey) => {
-                        "This workspace currently uses Anthropic API credentials. Select a provider above if you want to switch the ensemble to another route."
-                    }
-                    WorkspaceRouteKind::Uniform(AccessMode::OpenCodeApiKey) => {
-                        "This workspace currently uses OpenCode API credentials. Select a provider above if you want to switch the ensemble to another route."
-                    }
+                    WorkspaceRouteKind::Uniform(mode) => format!(
+                        "This workspace currently uses {} credentials. Select a provider above if you want to switch the ensemble to another route.",
+                        crate::desktop::neural::access_mode_route_badge(mode)
+                    ),
                     WorkspaceRouteKind::Mixed => {
                         "Personas in this workspace currently use mixed provider routes. Select a provider above to unify future calls on one route."
+                            .to_owned()
                     }
-                    _ => "Select a provider above to configure future calls for this ensemble.",
+                    _ => "Select a provider above to configure future calls for this ensemble."
+                        .to_owned(),
                 };
                 ui.add(
                     egui::Label::new(
@@ -3503,7 +4216,7 @@ impl Form {
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "Paste an OpenRouter API key (saved privately with 0600 permissions) or select a private key file.",
+                            "Paste an OpenRouter API key (saved privately with 0600 permissions outside the workspace) or select a private key file.",
                         )
                         .size(theme::SMALL_TEXT)
                         .color(palette.muted),
@@ -3524,58 +4237,24 @@ impl Form {
                 )
                 .labelled_by(key_lbl.id);
                 ui.add_space(8.0_f32);
-                let label = form_label(ui, "Private key file");
-                let hint = if self.key_file_rx.is_some() {
-                    "Loading saved key file path…"
-                } else {
-                    "~/.local/state/ai-personas/keys/openrouter.key"
-                };
-                let picking = self
-                    .file_picker
-                    .as_ref()
-                    .is_some_and(|(k, _)| *k == SettingsFilePick::OpenRouterKey);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let pick_label = if picking { "Choosing…" } else { "Choose file…" };
-                        if ui
-                            .add_enabled_ui(editable && self.file_picker.is_none(), |ui| {
-                                theme::ghost_btn(ui, pick_label)
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            self.file_picker = Some((
-                                SettingsFilePick::OpenRouterKey,
-                                spawn_file_dialog(ctx, "Choose OpenRouter key file", None),
-                            ));
-                            ui.ctx().request_repaint();
-                        }
-                        ui.with_layout(
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                if ui
-                                    .add_enabled(
-                                        editable,
-                                        egui::TextEdit::singleline(&mut self.openrouter_key_file)
-                                            .hint_text(
-                                                RichText::new(hint)
-                                                    .color(super::placeholder_color(palette.dark)),
-                                            )
-                                            .desired_width(ui.available_width().max(80.0_f32)),
-                                    )
-                                    .labelled_by(label.id)
-                                    .changed()
-                                {
-                                    self.openrouter_key_file_edited = true;
-                                }
-                            },
-                        );
-                    });
-                });
-                let transition_ok = if any_local_llm {
+                Self::show_key_file_row(
+                    ui,
+                    ctx,
+                    palette,
+                    editable,
+                    self.key_file_rx.is_some(),
+                    "Private key file",
+                    "~/.local/state/ai-personas/keys/openrouter.key",
+                    SettingsFilePick::OpenRouterKey,
+                    "Choose OpenRouter key file",
+                    false,
+                    &mut self.openrouter_key_file,
+                    &mut self.openrouter_key_file_edited,
+                    &mut self.file_picker,
+                );
+                let transition_ok = if any_non_openrouter {
                     let banner = format!(
-                        "This workspace currently uses {current_non_cloud_label}. Switching to OpenRouter will update all personas to the OpenRouter model slug and effort below."
+                        "This workspace currently uses {current_source_label}. Switching to OpenRouter will update all personas to the OpenRouter model slug and effort below."
                     );
                     Self::show_cloud_transition_fields(
                         ui,
@@ -3598,7 +4277,7 @@ impl Form {
                 primary_label = Some("Use OpenRouter".to_owned());
                 primary_enabled = ready && has_input && transition_ok;
                 primary_hover = Some(
-                    if any_local_llm {
+                    if any_non_openrouter {
                         "Save this OpenRouter connection and update personas to the selected OpenRouter model and effort."
                     } else {
                         "Save this OpenRouter connection for the ensemble. Each persona keeps its model and effort."
@@ -3610,7 +4289,7 @@ impl Form {
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "Choose a private OpenAI API key file or a saved Studio credential file.",
+                            "Paste an OpenAI API key (saved privately with 0600 permissions outside the workspace) or select a private key file.",
                         )
                         .size(theme::SMALL_TEXT)
                         .color(palette.muted),
@@ -3618,58 +4297,36 @@ impl Form {
                     .wrap(),
                 );
                 ui.add_space(8.0_f32);
-                let label = form_label(ui, "Private key file");
-                let hint = if self.key_file_rx.is_some() {
-                    "Loading saved key file path…"
-                } else {
-                    "Path to key file"
-                };
-                let picking = self
-                    .file_picker
-                    .as_ref()
-                    .is_some_and(|(k, _)| *k == SettingsFilePick::PlatformKey);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let pick_label = if picking { "Choosing…" } else { "Choose file…" };
-                        if ui
-                            .add_enabled_ui(editable && self.file_picker.is_none(), |ui| {
-                                theme::ghost_btn(ui, pick_label)
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            self.file_picker = Some((
-                                SettingsFilePick::PlatformKey,
-                                spawn_file_dialog(ctx, "Choose OpenAI key file", None),
-                            ));
-                            ui.ctx().request_repaint();
-                        }
-                        ui.with_layout(
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                if ui
-                                    .add_enabled(
-                                        editable,
-                                        egui::TextEdit::singleline(&mut self.key_file)
-                                            .hint_text(
-                                                RichText::new(hint)
-                                                    .color(super::placeholder_color(palette.dark)),
-                                            )
-                                            .desired_width(ui.available_width().max(80.0_f32)),
-                                    )
-                                    .labelled_by(label.id)
-                                    .changed()
-                                {
-                                    self.key_file_edited = true;
-                                }
-                            },
-                        );
-                    });
-                });
-                let transition_ok = if any_local_llm {
+                let key_lbl = form_label(ui, "OpenAI API key (optional paste)");
+                ui.add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(&mut self.platform_key_input)
+                        .password(true)
+                        .hint_text(
+                            RichText::new("sk-…").color(super::placeholder_color(palette.dark)),
+                        )
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(key_lbl.id);
+                ui.add_space(8.0_f32);
+                Self::show_key_file_row(
+                    ui,
+                    ctx,
+                    palette,
+                    editable,
+                    self.key_file_rx.is_some(),
+                    "Private key file",
+                    "~/.local/state/ai-personas/keys/openai.key",
+                    SettingsFilePick::PlatformKey,
+                    "Choose OpenAI key file",
+                    false,
+                    &mut self.key_file,
+                    &mut self.key_file_edited,
+                    &mut self.file_picker,
+                );
+                let transition_ok = if any_non_openai {
                     let banner = format!(
-                        "This workspace currently uses {current_non_cloud_label}. Switching to OpenAI API key will update all personas to the OpenAI model and reasoning effort below."
+                        "This workspace currently uses {current_source_label}. Switching to OpenAI API key will update all personas to the OpenAI model and reasoning effort below."
                     );
                     Self::show_cloud_transition_fields(
                         ui,
@@ -3687,16 +4344,307 @@ impl Form {
                 } else {
                     true
                 };
-                primary_label = Some("Use key file".to_owned());
-                primary_enabled = ready && !self.key_file.trim().is_empty() && transition_ok;
+                let has_input = !self.platform_key_input.trim().is_empty()
+                    || !self.key_file.trim().is_empty();
+                primary_label = Some("Use OpenAI API key".to_owned());
+                primary_enabled = ready && has_input && transition_ok;
                 primary_hover = Some(
-                    if any_local_llm {
+                    if any_non_openai {
                         "Save this OpenAI API key connection and update personas to the selected OpenAI model and reasoning effort."
                     } else {
                         "Save this connection for the ensemble. Each persona keeps its model and effort."
                     }
                     .to_owned(),
                 );
+            }
+            Some(Choice::Anthropic) => {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Connect directly to Anthropic's Messages API. Paste an API key (saved privately with 0600 permissions outside the workspace) or select a private key file.",
+                        )
+                        .size(theme::SMALL_TEXT)
+                        .color(palette.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0_f32);
+                let key_lbl = form_label(ui, "Anthropic API key (optional paste)");
+                ui.add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(&mut self.anthropic_key_input)
+                        .password(true)
+                        .hint_text(
+                            RichText::new("sk-ant-…")
+                                .color(super::placeholder_color(palette.dark)),
+                        )
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(key_lbl.id);
+                ui.add_space(8.0_f32);
+                Self::show_key_file_row(
+                    ui,
+                    ctx,
+                    palette,
+                    editable,
+                    self.key_file_rx.is_some(),
+                    "Private key file",
+                    "~/.local/state/ai-personas/keys/anthropic.key",
+                    SettingsFilePick::AnthropicKey,
+                    "Choose Anthropic key file",
+                    false,
+                    &mut self.anthropic_key_file,
+                    &mut self.anthropic_key_file_edited,
+                    &mut self.file_picker,
+                );
+                ui.add_space(8.0_f32);
+                let model_ok = Self::show_direct_model_fields(
+                    ui,
+                    palette,
+                    editable,
+                    "Anthropic model",
+                    "e.g. claude-sonnet-4-5",
+                    &[
+                        "claude-sonnet-4-5",
+                        "claude-opus-4-6",
+                        "claude-sonnet-4-6",
+                        "claude-haiku-4-5",
+                    ],
+                    true,
+                    &mut self.anthropic_model,
+                    &mut self.anthropic_effort,
+                    &["default", "low", "medium", "high"],
+                    &mut self.anthropic_model_edited,
+                );
+                let has_input = !self.anthropic_key_input.trim().is_empty()
+                    || !self.anthropic_key_file.trim().is_empty();
+                primary_label = Some("Use Anthropic".to_owned());
+                primary_enabled = ready && has_input && model_ok;
+                primary_hover = Some(
+                    "Connect this workspace to Anthropic's Messages API with the selected Claude model and reasoning effort."
+                        .to_owned(),
+                );
+                primary_disabled_hover = if !has_input {
+                    Some("Paste an Anthropic API key or choose a private key file above.".to_owned())
+                } else if !model_ok {
+                    Some("Enter a valid Anthropic model ID and reasoning effort above.".to_owned())
+                } else {
+                    None
+                };
+            }
+            Some(Choice::Gemini) => {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Connect directly to Google's Gemini API (AI Studio). Paste an API key (saved privately with 0600 permissions outside the workspace) or select a private key file.",
+                        )
+                        .size(theme::SMALL_TEXT)
+                        .color(palette.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0_f32);
+                let key_lbl = form_label(ui, "Gemini API key (optional paste)");
+                ui.add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(&mut self.gemini_key_input)
+                        .password(true)
+                        .hint_text(
+                            RichText::new("AIza…").color(super::placeholder_color(palette.dark)),
+                        )
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(key_lbl.id);
+                ui.add_space(8.0_f32);
+                Self::show_key_file_row(
+                    ui,
+                    ctx,
+                    palette,
+                    editable,
+                    self.key_file_rx.is_some(),
+                    "Private key file",
+                    "~/.local/state/ai-personas/keys/gemini.key",
+                    SettingsFilePick::GeminiKey,
+                    "Choose Gemini API key file",
+                    false,
+                    &mut self.gemini_key_file,
+                    &mut self.gemini_key_file_edited,
+                    &mut self.file_picker,
+                );
+                ui.add_space(8.0_f32);
+                let model_ok = Self::show_direct_model_fields(
+                    ui,
+                    palette,
+                    editable,
+                    "Gemini model",
+                    "e.g. gemini-2.5-flash",
+                    &[
+                        "gemini-2.5-flash",
+                        "gemini-2.5-pro",
+                        "gemini-2.5-flash-lite",
+                        "gemini-2.0-flash",
+                    ],
+                    true,
+                    &mut self.gemini_model,
+                    &mut self.gemini_effort,
+                    &["default", "low", "medium", "high"],
+                    &mut self.gemini_model_edited,
+                );
+                let has_input = !self.gemini_key_input.trim().is_empty()
+                    || !self.gemini_key_file.trim().is_empty();
+                primary_label = Some("Use Gemini API".to_owned());
+                primary_enabled = ready && has_input && model_ok;
+                primary_hover = Some(
+                    "Connect this workspace to Google's Gemini API with the selected Gemini model and reasoning effort."
+                        .to_owned(),
+                );
+                primary_disabled_hover = if !has_input {
+                    Some("Paste a Gemini API key or choose a private key file above.".to_owned())
+                } else if !model_ok {
+                    Some("Enter a valid Gemini model ID and reasoning effort above.".to_owned())
+                } else {
+                    None
+                };
+            }
+            Some(Choice::Remote) => {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Connect to any OpenAI-compatible remote API or self-hosted server (DeepSeek, Groq, Together, vLLM, SGLang, or SSH loopback tunnel). HTTPS is required for remote hosts; API key is optional.",
+                        )
+                        .size(theme::SMALL_TEXT)
+                        .color(palette.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0_f32);
+                let ep_lbl = form_label(ui, "Endpoint Base URL");
+                if ui
+                    .add_enabled(
+                        editable,
+                        egui::TextEdit::singleline(&mut self.remote_endpoint)
+                            .hint_text(
+                                RichText::new(
+                                    "https://api.deepseek.com/v1  or  http://127.0.0.1:8000/v1",
+                                )
+                                .color(super::placeholder_color(palette.dark)),
+                            )
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(ep_lbl.id)
+                    .changed()
+                {
+                    self.remote_endpoint_edited = true;
+                }
+                ui.add_space(4.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
+                    ui.label(
+                        RichText::new("Presets:")
+                            .size(12.0_f32)
+                            .color(palette.muted_subtle()),
+                    );
+                    for (name, url, default_model) in [
+                        ("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+                        (
+                            "Groq",
+                            "https://api.groq.com/openai/v1",
+                            "llama-3.3-70b-versatile",
+                        ),
+                        ("Together", "https://api.together.xyz/v1", ""),
+                        ("SSH / Loopback", "http://127.0.0.1:8000/v1", ""),
+                    ] {
+                        let active = self.remote_endpoint.trim().trim_end_matches('/') == url;
+                        if ui
+                            .add_enabled(editable, egui::Button::selectable(active, name))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(url)
+                            .clicked()
+                        {
+                            self.remote_endpoint = url.to_owned();
+                            self.remote_endpoint_edited = true;
+                            if self.remote_model.trim().is_empty() && !default_model.is_empty() {
+                                self.remote_model = default_model.to_owned();
+                                self.remote_model_edited = true;
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
+                let endpoint_check =
+                    ai_personas::provider::capability_probe::normalize_remote_endpoint_base(
+                        self.remote_endpoint.trim(),
+                    );
+                if !self.remote_endpoint.trim().is_empty() {
+                    if let Err(ref err) = endpoint_check {
+                        ui.add_space(3.0_f32);
+                        ui.label(
+                            RichText::new(err.as_str())
+                                .size(12.0_f32)
+                                .color(palette.ink_on(theme::CORAL, palette.panel)),
+                        );
+                    }
+                }
+                ui.add_space(8.0_f32);
+                let model_ok = Self::show_direct_model_fields(
+                    ui,
+                    palette,
+                    editable,
+                    "Model ID",
+                    "e.g. deepseek-chat, llama-3.3-70b-versatile, Qwen/Qwen3-32B",
+                    &[],
+                    false,
+                    &mut self.remote_model,
+                    &mut self.remote_effort,
+                    &["default", "low", "medium", "high"],
+                    &mut self.remote_model_edited,
+                );
+                ui.add_space(8.0_f32);
+                let key_lbl = form_label(
+                    ui,
+                    "API key (optional paste — leave blank for keyless / SSH tunnels)",
+                );
+                ui.add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(&mut self.remote_key_input)
+                        .password(true)
+                        .hint_text(
+                            RichText::new("Optional bearer token (saved privately with 0600)")
+                                .color(super::placeholder_color(palette.dark)),
+                        )
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(key_lbl.id);
+                ui.add_space(6.0_f32);
+                Self::show_key_file_row(
+                    ui,
+                    ctx,
+                    palette,
+                    editable,
+                    self.key_file_rx.is_some(),
+                    "Private key file (optional)",
+                    "Leave blank for keyless endpoint",
+                    SettingsFilePick::RemoteKey,
+                    "Choose remote endpoint key file",
+                    true,
+                    &mut self.remote_key_file,
+                    &mut self.remote_key_file_edited,
+                    &mut self.file_picker,
+                );
+                let endpoint_ok = endpoint_check.is_ok();
+                primary_label = Some("Use Custom / Remote".to_owned());
+                primary_enabled = ready && endpoint_ok && model_ok;
+                primary_hover = Some(
+                    "Connect this workspace to the OpenAI-compatible remote endpoint and update personas to the selected model."
+                        .to_owned(),
+                );
+                primary_disabled_hover = if let Err(err) = endpoint_check {
+                    Some(err)
+                } else if !model_ok {
+                    Some("Enter a valid remote model ID and reasoning effort above.".to_owned())
+                } else {
+                    None
+                };
             }
             Some(Choice::Codex) => {
                 ui.add(
@@ -3723,11 +4671,11 @@ impl Form {
                         .labelled_by(lbl.id);
                     }
                 });
-                let needs_codex_transition = any_local_llm || any_default_effort;
+                let needs_codex_transition = any_non_openai || any_default_effort;
                 let transition_ok = if needs_codex_transition {
-                    let banner = if any_local_llm {
+                    let banner = if any_non_openai {
                         format!(
-                            "This workspace currently uses {current_non_cloud_label} (with 'default' effort). Codex login requires a cloud model and explicit reasoning effort (low, medium, high, or xhigh). Switching will update all personas below."
+                            "This workspace currently uses {current_source_label}. Codex login requires an OpenAI cloud model and explicit reasoning effort (low, medium, high, or xhigh). Switching will update all personas below."
                         )
                     } else {
                         "One or more personas currently use 'default' reasoning effort, which Codex login does not accept. Switching will update their reasoning effort (and optional model) below."
@@ -3740,7 +4688,7 @@ impl Form {
                         &banner,
                         &mut self.codex_switch_model,
                         "e.g. gpt-5.4",
-                        any_local_llm,
+                        any_non_openai,
                         &mut self.codex_switch_effort,
                         &["low", "medium", "high", "xhigh"],
                         true,
@@ -4243,10 +5191,16 @@ impl Form {
                         editable,
                         egui::TextEdit::singleline(&mut self.edit_model)
                             .hint_text(
-                                RichText::new(if is_colab_choice {
-                                    "e.g. hf/unsloth/Qwen3.5-9B-GGUF:Q4_K_M"
-                                } else {
-                                    "e.g. gpt-5.4 or anthropic/claude-sonnet-4"
+                                RichText::new(match self.choice {
+                                    Some(Choice::Colab | Choice::LocalLlm) => {
+                                        "e.g. hf/unsloth/Qwen3.5-9B-GGUF:Q4_K_M"
+                                    }
+                                    Some(Choice::Anthropic) => "e.g. claude-sonnet-4-5",
+                                    Some(Choice::Gemini) => "e.g. gemini-2.5-flash",
+                                    Some(Choice::Remote) => {
+                                        "e.g. deepseek-chat or Qwen/Qwen3-32B"
+                                    }
+                                    _ => "e.g. gpt-5.4 or anthropic/claude-sonnet-4",
                                 })
                                 .color(super::placeholder_color(palette.dark)),
                             )
