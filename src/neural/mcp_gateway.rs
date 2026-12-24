@@ -2,12 +2,13 @@
 
 use crate::neural::{store::Store, tunnel_manager, web_handoff, workcell};
 use crate::protocol::mcp::{
-    handle_static_mcp_method, is_jsonrpc_notification, oauth_authorization_server_metadata,
-    oauth_protected_resource_metadata, validate_host_and_origin, MCP_VERSION_2025,
-    MCP_VERSION_2026,
+    handle_static_mcp_method, is_jsonrpc_notification, is_valid_chrome_extension_origin,
+    oauth_authorization_server_metadata, oauth_protected_resource_metadata,
+    validate_host_and_origin, MCP_VERSION_2025, MCP_VERSION_2026,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -23,6 +24,177 @@ const OAUTH_AUTH_CODE_TTL: Duration = Duration::from_secs(300);
 const OAUTH_ACCESS_TOKEN_TTL: Duration = Duration::from_secs(3600);
 const DEFAULT_OAUTH_SCOPE: &str = "workcell:consult workcell:status";
 pub const DEFAULT_EMBEDDED_MCP_PORT: u16 = 18090;
+pub const BROWSER_BRIDGE_HEADER: &str = "x-ai-personas-bridge";
+pub const BROWSER_BRIDGE_HEADER_VALUE: &str = "gemini-acp-v1";
+const BROWSER_BRIDGE_TTL_SECS: i64 = 20;
+const MAX_BROWSER_ACP_EVENTS: usize = 512;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BrowserAcpSessionInfo {
+    pub task_id: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_url: Option<String>,
+    #[serde(default)]
+    pub stream_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BrowserBridgeStatus {
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_version: Option<String>,
+    #[serde(default)]
+    pub active_gemini_tabs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_model: Option<String>,
+    #[serde(default)]
+    pub last_heartbeat_unix: i64,
+    #[serde(default)]
+    pub active_sessions: Vec<BrowserAcpSessionInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AcpBrowserEvent {
+    pub seq: u64,
+    pub ts_ms: i64,
+    pub task_id: String,
+    pub session_update: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+#[derive(Default)]
+struct BrowserBridgeRuntime {
+    status: BrowserBridgeStatus,
+    next_seq: u64,
+    events: VecDeque<AcpBrowserEvent>,
+}
+
+static BROWSER_BRIDGE_STATES: OnceLock<Mutex<BTreeMap<PathBuf, BrowserBridgeRuntime>>> =
+    OnceLock::new();
+
+pub fn browser_bridge_status(workspace_root: &Path) -> BrowserBridgeStatus {
+    let key = canonical_workspace_key(workspace_root);
+    let now_s = crate::neural::now();
+    let Some(map) = BROWSER_BRIDGE_STATES.get() else {
+        return BrowserBridgeStatus::default();
+    };
+    let Ok(guard) = map.lock() else {
+        return BrowserBridgeStatus::default();
+    };
+    let Some(rt) = guard.get(&key) else {
+        return BrowserBridgeStatus::default();
+    };
+    let mut out = rt.status.clone();
+    out.connected =
+        out.last_heartbeat_unix > 0 && now_s.saturating_sub(out.last_heartbeat_unix) <= BROWSER_BRIDGE_TTL_SECS;
+    out
+}
+
+pub fn is_browser_bridge_connected(workspace_root: &Path) -> bool {
+    browser_bridge_status(workspace_root).connected
+}
+
+/// Returns the most recently active Browser-ACP Bridge status across any workspace gateway in this process.
+pub fn any_browser_bridge_status() -> BrowserBridgeStatus {
+    let now_s = crate::neural::now();
+    let Some(map) = BROWSER_BRIDGE_STATES.get() else {
+        return BrowserBridgeStatus::default();
+    };
+    let Ok(guard) = map.lock() else {
+        return BrowserBridgeStatus::default();
+    };
+    guard
+        .values()
+        .max_by_key(|rt| rt.status.last_heartbeat_unix)
+        .map(|rt| {
+            let mut out = rt.status.clone();
+            out.connected = out.last_heartbeat_unix > 0
+                && now_s.saturating_sub(out.last_heartbeat_unix) <= BROWSER_BRIDGE_TTL_SECS;
+            out
+        })
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_browser_acp_event(
+    workspace_root: &Path,
+    task_id: &str,
+    session_update: &str,
+    text: Option<String>,
+    model_id: Option<String>,
+    model_name: Option<String>,
+    tool_name: Option<String>,
+    status: Option<String>,
+    payload: Option<Value>,
+) -> u64 {
+    let key = canonical_workspace_key(workspace_root);
+    let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return 0;
+    };
+    let rt = guard.entry(key).or_default();
+    rt.next_seq = rt.next_seq.saturating_add(1);
+    let seq = rt.next_seq;
+    rt.events.push_back(AcpBrowserEvent {
+        seq,
+        ts_ms: now_epoch_ms(),
+        task_id: task_id.to_owned(),
+        session_update: session_update.to_owned(),
+        text,
+        model_id,
+        model_name,
+        tool_name,
+        status,
+        payload,
+    });
+    while rt.events.len() > MAX_BROWSER_ACP_EVENTS {
+        rt.events.pop_front();
+    }
+    seq
+}
+
+pub fn list_browser_acp_events(
+    workspace_root: &Path,
+    task_id: Option<&str>,
+    after_seq: u64,
+) -> Vec<AcpBrowserEvent> {
+    let key = canonical_workspace_key(workspace_root);
+    let Some(map) = BROWSER_BRIDGE_STATES.get() else {
+        return Vec::new();
+    };
+    let Ok(guard) = map.lock() else {
+        return Vec::new();
+    };
+    let Some(rt) = guard.get(&key) else {
+        return Vec::new();
+    };
+    rt.events
+        .iter()
+        .filter(|e| e.seq > after_seq && task_id.is_none_or(|tid| e.task_id == tid))
+        .cloned()
+        .collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceMcpEndpoint {
@@ -722,23 +894,237 @@ async fn handle_connection(
             format!("http://[::1]:{port}"),
             format!("http://localhost:{port}"),
         ];
-        let non_same_port_origin = headers
-            .get("origin")
-            .map(String::as_str)
-            .is_some_and(|o| !allowed_origins.iter().any(|a| o.eq_ignore_ascii_case(a)));
+        let origin_hdr = headers.get("origin").map(String::as_str);
+        let is_extension_origin =
+            origin_hdr.is_some_and(is_valid_chrome_extension_origin);
+        let has_bridge_hdr = headers
+            .get(BROWSER_BRIDGE_HEADER)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(BROWSER_BRIDGE_HEADER_VALUE));
+        let origin_allowed = match origin_hdr {
+            None => true,
+            Some(o) if allowed_origins.iter().any(|a| o.eq_ignore_ascii_case(a)) => true,
+            Some(_) if is_extension_origin && has_bridge_hdr => true,
+            Some(_) => false,
+        };
         let bad_post_ct = method == "POST"
             && headers.get("content-type").is_some_and(|ct| {
                 !ct.to_ascii_lowercase().starts_with("application/json")
             });
-        if !is_loopback_host || non_same_port_origin || bad_post_ct {
+        if !is_loopback_host || !origin_allowed || bad_post_ct {
             write_http(
                 &mut stream,
                 403,
                 "application/json",
-                r#"{"error":"workcell companion is restricted to same-origin loopback requests"}"#,
+                r#"{"error":"workcell bridge is restricted to same-origin loopback or verified Chrome ACP bridge extension requests"}"#,
                 "",
             )
             .await;
+            return Ok(());
+        }
+        if method == "GET" && path == "/workcell/api/bridge/status" {
+            let status = browser_bridge_status(&cfg.workspace_root);
+            let pending = collect_pending_browser_tasks(&cfg.workspace_root).unwrap_or_default();
+            let resp = json!({
+                "ok": true,
+                "port": port,
+                "mcp_url": format!("http://127.0.0.1:{port}/mcp"),
+                "workspace_root": cfg.workspace_root.display().to_string(),
+                "bridge": status,
+                "active_browser_tasks": pending.len(),
+            });
+            write_http_no_store(
+                &mut stream,
+                200,
+                "application/json",
+                &resp.to_string(),
+                &cors_headers,
+            )
+            .await;
+            return Ok(());
+        }
+        if method == "POST" && path == "/workcell/api/bridge/heartbeat" {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let status = update_browser_bridge_heartbeat(&cfg.workspace_root, &parsed);
+            let pending = collect_pending_browser_tasks(&cfg.workspace_root).unwrap_or_default();
+            let resp = json!({
+                "ok": true,
+                "port": port,
+                "server_time_unix": crate::neural::now(),
+                "bridge": status,
+                "pending_tasks": pending,
+            });
+            write_http_no_store(
+                &mut stream,
+                200,
+                "application/json",
+                &resp.to_string(),
+                &cors_headers,
+            )
+            .await;
+            return Ok(());
+        }
+        if method == "GET" && path == "/workcell/api/bridge/poll" {
+            match collect_pending_browser_tasks(&cfg.workspace_root) {
+                Ok(tasks) => {
+                    let resp = json!({
+                        "ok": true,
+                        "port": port,
+                        "server_time_unix": crate::neural::now(),
+                        "tasks": tasks,
+                    });
+                    write_http_no_store(
+                        &mut stream,
+                        200,
+                        "application/json",
+                        &resp.to_string(),
+                        &cors_headers,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    write_http_no_store(
+                        &mut stream,
+                        500,
+                        "application/json",
+                        &json!({"ok": false, "error": err}).to_string(),
+                        &cors_headers,
+                    )
+                    .await;
+                }
+            }
+            return Ok(());
+        }
+        if method == "GET" && path == "/workcell/api/bridge/events" {
+            let qmap = parse_oauth_params(query);
+            let tid = qmap.get("task_id").map(String::as_str).filter(|s| !s.is_empty());
+            let after_seq = qmap
+                .get("after_seq")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let events = list_browser_acp_events(&cfg.workspace_root, tid, after_seq);
+            let next_seq = events.last().map(|e| e.seq).unwrap_or(after_seq);
+            let resp = json!({
+                "ok": true,
+                "after_seq": after_seq,
+                "next_seq": next_seq,
+                "events": events,
+            });
+            write_http_no_store(
+                &mut stream,
+                200,
+                "application/json",
+                &resp.to_string(),
+                &cors_headers,
+            )
+            .await;
+            return Ok(());
+        }
+        if method == "POST" && path == "/workcell/api/claim" {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            match handle_browser_claim(&cfg.workspace_root, port, &parsed) {
+                Ok(val) => {
+                    write_http_no_store(
+                        &mut stream,
+                        200,
+                        "application/json",
+                        &val.to_string(),
+                        &cors_headers,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    write_http_no_store(
+                        &mut stream,
+                        400,
+                        "application/json",
+                        &json!({"ok": false, "error": err}).to_string(),
+                        &cors_headers,
+                    )
+                    .await;
+                }
+            }
+            return Ok(());
+        }
+        if method == "POST" && path == "/workcell/api/stream" {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            match handle_browser_stream(&cfg.workspace_root, &parsed) {
+                Ok(val) => {
+                    write_http_no_store(
+                        &mut stream,
+                        200,
+                        "application/json",
+                        &val.to_string(),
+                        &cors_headers,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    write_http_no_store(
+                        &mut stream,
+                        400,
+                        "application/json",
+                        &json!({"ok": false, "error": err}).to_string(),
+                        &cors_headers,
+                    )
+                    .await;
+                }
+            }
+            return Ok(());
+        }
+        if method == "POST" && path == "/workcell/api/acp-tool" {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            match handle_browser_acp_tool(&cfg.workspace_root, &parsed, &mut consult_rx).await {
+                Ok(val) => {
+                    write_http_no_store(
+                        &mut stream,
+                        200,
+                        "application/json",
+                        &val.to_string(),
+                        &cors_headers,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    write_http_no_store(
+                        &mut stream,
+                        400,
+                        "application/json",
+                        &json!({"ok": false, "error": err}).to_string(),
+                        &cors_headers,
+                    )
+                    .await;
+                }
+            }
+            return Ok(());
+        }
+        if method == "GET" && path == "/workcell/api/poll" {
+            let qmap = parse_oauth_params(query);
+            let task_id = qmap.get("task_id").map(String::as_str).unwrap_or("");
+            let consultation_id = qmap.get("consultation_id").map(String::as_str).unwrap_or("");
+            let args = json!({ "task_id": task_id, "consultation_id": consultation_id });
+            let lease = resolve_companion_lease_token(&cfg.workspace_root, task_id, &args);
+            match lease.and_then(|tok| handle_poll_tool(&cfg.workspace_root, &tok, false, &args)) {
+                Ok(val) => {
+                    write_http_no_store(
+                        &mut stream,
+                        200,
+                        "application/json",
+                        &val.to_string(),
+                        &cors_headers,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    write_http_no_store(
+                        &mut stream,
+                        400,
+                        "application/json",
+                        &json!({"ok": false, "error": err}).to_string(),
+                        &cors_headers,
+                    )
+                    .await;
+                }
+            }
             return Ok(());
         }
         if method == "GET" && path == "/workcell/api/state" {
@@ -772,10 +1158,10 @@ async fn handle_connection(
             let lease = resolve_companion_lease_token(&cfg.workspace_root, task_id, &parsed);
             match lease {
                 Ok(tok) => match handle_consult_tool(&cfg.workspace_root, &tok, false, &parsed, &mut consult_rx).await {
-                    Ok(val) => write_http_no_store(&mut stream, 200, "application/json", &val.to_string(), "").await,
-                    Err(err) => write_http_no_store(&mut stream, 400, "application/json", &json!({"error": err}).to_string(), "").await,
+                    Ok(val) => write_http_no_store(&mut stream, 200, "application/json", &val.to_string(), &cors_headers).await,
+                    Err(err) => write_http_no_store(&mut stream, 400, "application/json", &json!({"error": err}).to_string(), &cors_headers).await,
                 },
-                Err(err) => write_http_no_store(&mut stream, 400, "application/json", &json!({"error": err}).to_string(), "").await,
+                Err(err) => write_http_no_store(&mut stream, 400, "application/json", &json!({"error": err}).to_string(), &cors_headers).await,
             }
             return Ok(());
         }
@@ -784,8 +1170,8 @@ async fn handle_connection(
             let task_id = parsed.get("task_id").and_then(Value::as_str).unwrap_or("");
             let lease = resolve_companion_lease_token(&cfg.workspace_root, task_id, &parsed);
             match lease.and_then(|tok| handle_report_progress_tool(&cfg.workspace_root, &tok, false, &parsed)) {
-                Ok(val) => write_http_no_store(&mut stream, 200, "application/json", &val.to_string(), "").await,
-                Err(err) => write_http_no_store(&mut stream, 400, "application/json", &json!({"error": err}).to_string(), "").await,
+                Ok(val) => write_http_no_store(&mut stream, 200, "application/json", &val.to_string(), &cors_headers).await,
+                Err(err) => write_http_no_store(&mut stream, 400, "application/json", &json!({"error": err}).to_string(), &cors_headers).await,
             }
             return Ok(());
         }
@@ -794,8 +1180,21 @@ async fn handle_connection(
             let task_id = parsed.get("task_id").and_then(Value::as_str).unwrap_or("");
             let lease = resolve_companion_lease_token(&cfg.workspace_root, task_id, &parsed);
             match lease.and_then(|tok| handle_complete_task_tool(&cfg.workspace_root, &tok, false, &parsed)) {
-                Ok(val) => write_http_no_store(&mut stream, 200, "application/json", &val.to_string(), "").await,
-                Err(err) => write_http_no_store(&mut stream, 400, "application/json", &json!({"error": err}).to_string(), "").await,
+                Ok(val) => {
+                    record_browser_acp_event(
+                        &cfg.workspace_root,
+                        task_id,
+                        "task_completed",
+                        parsed.get("summary").and_then(Value::as_str).map(ToOwned::to_owned),
+                        None,
+                        None,
+                        Some("personas_complete_task".to_owned()),
+                        Some("completed".to_owned()),
+                        Some(val.clone()),
+                    );
+                    write_http_no_store(&mut stream, 200, "application/json", &val.to_string(), &cors_headers).await;
+                }
+                Err(err) => write_http_no_store(&mut stream, 400, "application/json", &json!({"error": err}).to_string(), &cors_headers).await,
             }
             return Ok(());
         }
@@ -807,7 +1206,7 @@ async fn handle_connection(
                         200,
                         "application/json",
                         &val.to_string(),
-                        "",
+                        &cors_headers,
                     )
                     .await;
                 }
@@ -817,7 +1216,7 @@ async fn handle_connection(
                         400,
                         "application/json",
                         &json!({"error": err}).to_string(),
-                        "",
+                        &cors_headers,
                     )
                     .await;
                 }
@@ -1636,7 +2035,7 @@ fn format_cors_headers(origin: Option<&str>, allow_pna: bool, is_preflight: bool
     if is_preflight {
         out.push_str(
             "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
-             Access-Control-Allow-Headers: Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name\r\n\
+             Access-Control-Allow-Headers: Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name, X-AI-Personas-Bridge\r\n\
              Access-Control-Max-Age: 600\r\n",
         );
     }
@@ -1644,6 +2043,527 @@ fn format_cors_headers(origin: Option<&str>, allow_pna: bool, is_preflight: bool
         out.push_str("Access-Control-Allow-Private-Network: true\r\n");
     }
     out
+}
+
+fn mode_for_browser_surface(surface: &str, explicit_mode: Option<&str>) -> String {
+    if let Some(m) = explicit_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_ascii_lowercase();
+    }
+    web_handoff::SurfaceTarget::from_surface_str(surface)
+        .map(|s| s.default_mode().to_owned())
+        .unwrap_or_else(|| "task".to_owned())
+}
+
+fn update_browser_bridge_heartbeat(workspace_root: &Path, payload: &Value) -> BrowserBridgeStatus {
+    let key = canonical_workspace_key(workspace_root);
+    let now_s = crate::neural::now();
+    let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return BrowserBridgeStatus::default();
+    };
+    let rt = guard.entry(key).or_default();
+    rt.status.connected = true;
+    rt.status.last_heartbeat_unix = now_s;
+    if let Some(v) = payload.get("bridge_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        rt.status.bridge_id = Some(v.to_owned());
+    }
+    if let Some(v) = payload.get("browser").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        rt.status.browser = Some(v.to_owned());
+    }
+    if let Some(v) = payload.get("extension_version").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        rt.status.extension_version = Some(v.to_owned());
+    }
+    if let Some(n) = payload.get("active_gemini_tabs").and_then(Value::as_u64) {
+        rt.status.active_gemini_tabs = n as usize;
+    }
+    if let Some(v) = payload.get("detected_model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        rt.status.detected_model = Some(v.to_owned());
+    }
+    if let Some(arr) = payload.get("active_sessions").and_then(Value::as_array) {
+        let sessions: Vec<BrowserAcpSessionInfo> = arr
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect();
+        rt.status.active_sessions = sessions;
+    }
+    rt.status.clone()
+}
+
+fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, String> {
+    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let snapshot =
+        workcell::list_tasks_and_consultations(&store.db, None).map_err(|e| e.to_string())?;
+    let now_s = crate::neural::now();
+    let mut out = Vec::new();
+    let Some(tasks) = snapshot.get("tasks").and_then(Value::as_array) else {
+        return Ok(out);
+    };
+    for task in tasks {
+        let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+        if !matches!(status, "queued" | "running" | "waiting_consultation") {
+            continue;
+        }
+        let lease_exp = task.get("lease_expires_at").and_then(Value::as_i64).unwrap_or(0);
+        if lease_exp > 0 && now_s > lease_exp {
+            continue;
+        }
+        let surface = task.get("surface").and_then(Value::as_str).unwrap_or("");
+        let Some(target) = web_handoff::SurfaceTarget::from_surface_str(surface) else {
+            continue;
+        };
+        let tid = task.get("task_id").and_then(Value::as_str).unwrap_or("");
+        if tid.is_empty() {
+            continue;
+        }
+        let actor = task.get("actor").and_then(Value::as_str).unwrap_or("persona");
+        let mode = mode_for_browser_surface(surface, task.get("mode").and_then(Value::as_str));
+        let model = task
+            .get("effective_model")
+            .or_else(|| task.get("requested_model"))
+            .and_then(Value::as_str);
+        let brief = task.get("brief").and_then(Value::as_str).unwrap_or("");
+        let expected_output = task.get("expected_output").and_then(Value::as_str);
+        let bootstrap = web_handoff::format_browser_acp_bootstrap_prompt(
+            tid,
+            actor,
+            surface,
+            &mode,
+            model,
+            &[],
+            brief,
+            expected_output,
+        );
+        let mut entry = task.clone();
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("mode".to_owned(), Value::String(mode.clone()));
+            obj.insert("target_url".to_owned(), Value::String(target.url().to_owned()));
+            obj.insert(
+                "atomic_prompt".to_owned(),
+                Value::String(web_handoff::format_atomic_prompt_with_mode(tid, &mode, model)),
+            );
+            obj.insert("acp_bootstrap_prompt".to_owned(), Value::String(bootstrap));
+        }
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+fn handle_browser_claim(
+    workspace_root: &PathBuf,
+    port: u16,
+    payload: &Value,
+) -> Result<Value, String> {
+    let task_id = payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing task_id".to_owned())?;
+    let lease = resolve_companion_lease_token(workspace_root, task_id, payload)?;
+    let claimed = handle_claim_tool(workspace_root, &lease, false, &json!({ "task_id": task_id }))?;
+
+    let surface = claimed
+        .get("surface")
+        .and_then(Value::as_str)
+        .unwrap_or("gemini_web_tasks")
+        .to_owned();
+    let actor = claimed
+        .get("actor")
+        .and_then(Value::as_str)
+        .unwrap_or("persona")
+        .to_owned();
+    let brief = claimed
+        .get("brief")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let expected_output = claimed
+        .get("expected_output")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let workspace_files: Vec<String> = claimed
+        .get("workspace_files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let manifest_mode = std::fs::read(
+        workspace_root
+            .join(".agents")
+            .join("workcells")
+            .join(format!("{task_id}.json")),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+    .and_then(|v| v.get("mode").and_then(Value::as_str).map(ToOwned::to_owned));
+
+    let mode = mode_for_browser_surface(
+        &surface,
+        payload
+            .get("mode")
+            .or_else(|| payload.get("surface_mode"))
+            .and_then(Value::as_str)
+            .or(manifest_mode.as_deref()),
+    );
+    let model_id = payload
+        .get("model_id")
+        .or_else(|| payload.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let model_name = payload
+        .get("model_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if let Some(ref m_id) = model_id.as_ref().or(model_name.as_ref()) {
+        if let Ok(st) = Store::open(workspace_root) {
+            workcell::update_task_effective_model(&st.db, task_id, m_id, model_name.as_deref());
+        }
+    }
+
+    let init_preview = format!(
+        "ACP · Gemini Browser ({mode}) claimed · launching session…"
+    );
+    crate::neural::live::write_workcell_progress_with_model(
+        workspace_root,
+        task_id,
+        &surface,
+        init_preview.len() as u64,
+        Some(init_preview.clone()),
+        None,
+        Some(crate::neural::live::LivePreviewKind::Thinking),
+        model_id.clone().or_else(|| model_name.clone()),
+        model_name.clone(),
+    );
+
+    record_browser_acp_event(
+        workspace_root,
+        task_id,
+        "session_claimed",
+        Some(init_preview),
+        model_id.clone(),
+        model_name.clone(),
+        Some("personas_claim_delegated_task".to_owned()),
+        Some("running".to_owned()),
+        None,
+    );
+
+    let bootstrap_prompt = web_handoff::format_browser_acp_bootstrap_prompt(
+        task_id,
+        &actor,
+        &surface,
+        &mode,
+        model_name.as_deref().or(model_id.as_deref()),
+        &workspace_files,
+        &brief,
+        expected_output.as_deref(),
+    );
+
+    Ok(json!({
+        "ok": true,
+        "task_id": task_id,
+        "surface": surface,
+        "mode": mode,
+        "actor": actor,
+        "mcp_url": format!("http://127.0.0.1:{port}/mcp"),
+        "claimed": claimed,
+        "acp_bootstrap_prompt": bootstrap_prompt,
+    }))
+}
+
+fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value, String> {
+    let task_id = payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing task_id".to_owned())?;
+    // Verify the task has a valid local lease manifest before accepting live stream updates.
+    let _lease = resolve_companion_lease_token(workspace_root, task_id, payload)?;
+
+    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let row: Option<(String, String)> = rusqlite::OptionalExtension::optional(store.db.query_row(
+        "SELECT surface, status FROM delegated_tasks WHERE task_id = ?1",
+        rusqlite::params![task_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ))
+    .map_err(|e| e.to_string())?;
+    let Some((surface, status)) = row else {
+        return Err(format!("unknown delegated task '{task_id}'"));
+    };
+    if matches!(status.as_str(), "completed" | "cancelled" | "failed" | "uncertain") {
+        return Ok(json!({ "ok": true, "ignored": true, "status": status }));
+    }
+
+    let model_id = payload
+        .get("model_id")
+        .or_else(|| payload.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let model_name = payload
+        .get("model_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref m_id) = model_id.as_ref().or(model_name.as_ref()) {
+        workcell::update_task_effective_model(&store.db, task_id, m_id, model_name.as_deref());
+    }
+
+    let prev = crate::neural::live::read_workcell(workspace_root, task_id);
+    let prev_bytes = prev.as_ref().map_or(0, |p| p.stream_bytes);
+    let prev_preview = prev.as_ref().and_then(|p| p.live_preview.clone());
+    let prev_reasoning = prev.as_ref().and_then(|p| p.live_reasoning.clone());
+    let prev_model = prev.as_ref().and_then(|p| p.workcell_model.clone());
+    let prev_model_name = prev.as_ref().and_then(|p| p.workcell_model_name.clone());
+
+    let delta = payload
+        .get("delta")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_thought = payload
+        .get("is_thought")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let preview = payload
+        .get("preview")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().rev().take(1800).collect::<String>().chars().rev().collect::<String>())
+        .or_else(|| {
+            if !is_thought && !delta.is_empty() {
+                let mut combined = prev_preview.unwrap_or_default();
+                combined.push_str(delta);
+                let len = combined.chars().count();
+                if len > 1800 {
+                    combined = combined.chars().skip(len - 1800).collect();
+                }
+                Some(combined)
+            } else {
+                prev_preview
+            }
+        });
+    let reasoning = payload
+        .get("reasoning")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().rev().take(1800).collect::<String>().chars().rev().collect::<String>())
+        .or_else(|| {
+            if is_thought && !delta.is_empty() {
+                let mut combined = prev_reasoning.unwrap_or_default();
+                combined.push_str(delta);
+                let len = combined.chars().count();
+                if len > 1800 {
+                    combined = combined.chars().skip(len - 1800).collect();
+                }
+                Some(combined)
+            } else {
+                prev_reasoning
+            }
+        });
+
+    let stream_bytes = payload
+        .get("stream_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| prev_bytes.saturating_add(delta.len() as u64))
+        .max(prev_bytes)
+        .max(1);
+
+    let phase = payload
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let kind = if is_thought || phase.eq_ignore_ascii_case("thinking") {
+        Some(crate::neural::live::LivePreviewKind::Thinking)
+    } else if preview.is_some() {
+        Some(crate::neural::live::LivePreviewKind::Decision)
+    } else {
+        Some(crate::neural::live::LivePreviewKind::Thinking)
+    };
+
+    let eff_model = model_id.clone().or(prev_model);
+    let eff_model_name = model_name.clone().or(prev_model_name);
+
+    crate::neural::live::write_workcell_progress_with_model(
+        workspace_root,
+        task_id,
+        &surface,
+        stream_bytes,
+        preview.clone(),
+        reasoning.clone(),
+        kind,
+        eff_model.clone(),
+        eff_model_name.clone(),
+    );
+
+    let session_update = payload
+        .get("session_update")
+        .and_then(Value::as_str)
+        .unwrap_or(if is_thought {
+            "agent_thought_chunk"
+        } else {
+            "agent_message_chunk"
+        });
+    let event_text = if !delta.is_empty() {
+        Some(delta.to_owned())
+    } else if is_thought {
+        reasoning
+    } else {
+        preview
+    };
+    let seq = record_browser_acp_event(
+        workspace_root,
+        task_id,
+        session_update,
+        event_text,
+        eff_model,
+        eff_model_name,
+        None,
+        Some(if phase.is_empty() { "streaming".to_owned() } else { phase.to_owned() }),
+        None,
+    );
+
+    Ok(json!({
+        "ok": true,
+        "task_id": task_id,
+        "seq": seq,
+        "stream_bytes": stream_bytes,
+    }))
+}
+
+async fn handle_browser_acp_tool(
+    workspace_root: &PathBuf,
+    payload: &Value,
+    consult_rx: &mut watch::Receiver<u64>,
+) -> Result<Value, String> {
+    let task_id = payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing task_id".to_owned())?;
+    let tool = payload
+        .get("tool")
+        .or_else(|| payload.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing tool name".to_owned())?;
+    let mut args = payload
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if let Some(obj) = args.as_object_mut() {
+        obj.entry("task_id".to_owned())
+            .or_insert_with(|| Value::String(task_id.to_owned()));
+    }
+
+    let lease = resolve_companion_lease_token(workspace_root, task_id, payload)?;
+
+    record_browser_acp_event(
+        workspace_root,
+        task_id,
+        "tool_call",
+        Some(format!("ACP tool call: {tool}")),
+        None,
+        None,
+        Some(tool.to_owned()),
+        Some("in_progress".to_owned()),
+        Some(args.clone()),
+    );
+
+    let tool_res = match tool {
+        "personas_claim_delegated_task" => {
+            handle_claim_tool(workspace_root, &lease, false, &args)
+        }
+        "personas_consult_persona" => {
+            handle_consult_tool(workspace_root, &lease, false, &args, consult_rx).await
+        }
+        "personas_poll_consultation" => {
+            handle_poll_tool(workspace_root, &lease, false, &args)
+        }
+        "personas_report_progress" => {
+            handle_report_progress_tool(workspace_root, &lease, false, &args)
+        }
+        "personas_complete_task" => {
+            handle_complete_task_tool(workspace_root, &lease, false, &args)
+        }
+        "personas_workspace_list" => {
+            handle_workspace_list_tool(workspace_root, &lease, false, &args)
+        }
+        "personas_workspace_search" => {
+            handle_workspace_search_tool(workspace_root, &lease, false, &args)
+        }
+        "personas_workspace_read" => {
+            handle_workspace_read_tool(workspace_root, &lease, false, &args)
+        }
+        other => Err(format!(
+            "tool '{other}' is not allowlisted for Browser-ACP execution"
+        )),
+    };
+
+    match tool_res {
+        Ok(result) => {
+            let status_label = if tool == "personas_complete_task" {
+                "completed"
+            } else {
+                "ok"
+            };
+            record_browser_acp_event(
+                workspace_root,
+                task_id,
+                if tool == "personas_complete_task" {
+                    "task_completed"
+                } else {
+                    "tool_call_update"
+                },
+                Some(format!("ACP tool {tool} succeeded")),
+                None,
+                None,
+                Some(tool.to_owned()),
+                Some(status_label.to_owned()),
+                Some(result.clone()),
+            );
+            Ok(json!({
+                "ok": true,
+                "task_id": task_id,
+                "tool": tool,
+                "result": result,
+            }))
+        }
+        Err(err) => {
+            record_browser_acp_event(
+                workspace_root,
+                task_id,
+                "tool_call_update",
+                Some(format!("ACP tool {tool} failed: {err}")),
+                None,
+                None,
+                Some(tool.to_owned()),
+                Some("failed".to_owned()),
+                Some(json!({ "error": err })),
+            );
+            Ok(json!({
+                "ok": false,
+                "task_id": task_id,
+                "tool": tool,
+                "error": err,
+            }))
+        }
+    }
 }
 
 fn handle_workcell_state(workspace_root: &Path) -> Result<Value, String> {
@@ -1661,21 +2581,26 @@ fn handle_workcell_state(workspace_root: &Path) -> Result<Value, String> {
                     .get("surface")
                     .and_then(Value::as_str)
                     .unwrap_or("gemini_web_tasks");
-                let mode = if surface.contains("chat") {
-                    "chat"
-                } else {
-                    "task"
-                };
+                let mode = mode_for_browser_surface(
+                    surface,
+                    task.get("mode").and_then(Value::as_str),
+                );
                 if let Some(obj) = task.as_object_mut() {
                     obj.insert(
                         "atomic_prompt".to_owned(),
                         Value::String(web_handoff::format_atomic_prompt_with_mode(
-                            &tid, mode, None,
+                            &tid, &mode, None,
                         )),
                     );
                 }
             }
         }
+    }
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert(
+            "bridge".to_owned(),
+            serde_json::to_value(browser_bridge_status(workspace_root)).unwrap_or(Value::Null),
+        );
     }
     Ok(snapshot)
 }
@@ -1773,8 +2698,14 @@ fn render_workcell_companion_html(focus_task_id: Option<&str>, port: u16) -> Str
 </style>
 </head>
 <body>
-<h1>AI-Personas &harr; Google Gemini Task/Chat Orchestration Bridge</h1>
-<div class="muted">Loopback Streamable-HTTP MCP: <code id="mcpUrl">http://127.0.0.1:{port}/mcp</code> &middot; Focus Task: <code>{focus_escaped}</code> &middot; <a class="btn" href="https://gemini.google.com/app" target="_blank" rel="noopener">Open Google Gemini</a></div>
+<h1>AI-Personas &harr; Google Gemini Browser ACP Bridge</h1>
+<div class="muted">Loopback Streamable-HTTP MCP: <code id="mcpUrl">http://127.0.0.1:{port}/mcp</code> &middot; Focus Task: <code>{focus_escaped}</code> &middot; Bridge: <span id="bridgeBadge" class="badge">checking...</span></div>
+<div style="margin-top:8px">
+  <a class="btn" href="https://gemini.google.com/app#ap_mode=task&amp;ap_surface=gemini_web_tasks&amp;ap_port={port}" target="_blank" rel="noopener">Launch Gemini Task (ACP)</a>
+  <a class="btn secondary" href="https://gemini.google.com/app#ap_mode=chat&amp;ap_surface=gemini_web_chat&amp;ap_port={port}" target="_blank" rel="noopener">Launch Gemini Chat (ACP)</a>
+  <a class="btn secondary" href="https://gemini.google.com/app#ap_mode=agent&amp;ap_surface=gemini_web_agent&amp;ap_port={port}" target="_blank" rel="noopener">Launch Gemini Agent (ACP)</a>
+  <a class="btn secondary" href="https://gemini.google.com/app#ap_mode=notebook&amp;ap_surface=gemini_web_notebook&amp;ap_port={port}" target="_blank" rel="noopener">Launch Gemini Notebook (ACP)</a>
+</div>
 <div class="grid">
   <div class="card">
     <h2>Persona Needs &amp; Dispatched Gemini Tasks</h2>
@@ -1822,6 +2753,14 @@ async function refresh() {{
   try {{
     const res = await fetch('/workcell/api/state', {{ cache: 'no-store' }});
     const data = await res.json();
+    const br = data.bridge || {{}};
+    const badgeEl = document.getElementById('bridgeBadge');
+    if (badgeEl) {{
+      badgeEl.textContent = br.connected
+        ? `Chrome ACP Connected${{br.detected_model ? ' · ' + br.detected_model : ''}} (${{br.active_gemini_tabs || 0}} tab)`
+        : 'Extension idle — load extensions/gemini-acp-bridge in chrome://extensions';
+      badgeEl.style.background = br.connected ? '#0f766e' : '#334155';
+    }}
     const tasks = (data.tasks || []).filter(t => !FOCUS || t.task_id === FOCUS);
     const cons = (data.consultations || []).filter(c => !FOCUS || c.task_id === FOCUS);
     if (!document.getElementById('cTaskId').value && tasks.length) {{
@@ -2506,5 +3445,143 @@ mod workspace_tools_tests {
             );
             assert!(err.is_err(), "symlink escaping working directory must be denied");
         }
+    }
+
+    #[test]
+    fn chrome_extension_origin_validator_and_browser_acp_bridge_loop_work() {
+        assert!(is_valid_chrome_extension_origin(
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+        ));
+        assert!(!is_valid_chrome_extension_origin("https://evil.example"));
+        assert!(!is_valid_chrome_extension_origin("chrome-extension://short"));
+        assert!(!is_valid_chrome_extension_origin(
+            "chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        ));
+        assert!(!is_valid_chrome_extension_origin(
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/path"
+        ));
+
+        let (_tmp, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+        let manifest_dir = state_dir.join(".agents").join("workcells");
+        std::fs::create_dir_all(&manifest_dir).expect("create manifest dir");
+        std::fs::write(
+            manifest_dir.join(format!("{task_id}.json")),
+            json!({
+                "task_id": task_id,
+                "mode": "notebook",
+                "lease_token": lease_token,
+            })
+            .to_string(),
+        )
+        .expect("write task manifest");
+
+        let hb = update_browser_bridge_heartbeat(
+            &state_dir,
+            &json!({
+                "bridge_id": "test-ext",
+                "browser": "Chrome 159",
+                "extension_version": "0.1.0",
+                "active_gemini_tabs": 2,
+                "detected_model": "Gemini Ultra · 3.1 Pro"
+            }),
+        );
+        assert!(hb.connected);
+        assert!(is_browser_bridge_connected(&state_dir));
+
+        let claim = handle_browser_claim(
+            &state_dir,
+            18090,
+            &json!({
+                "task_id": task_id,
+                "mode": "notebook",
+                "model_id": "gemini-ultra-pro",
+                "model_name": "Gemini Ultra · 3.1 Pro"
+            }),
+        )
+        .expect("browser claim succeeds");
+        assert_eq!(claim["ok"], true);
+        assert_eq!(claim["mode"], "notebook");
+        assert!(claim["acp_bootstrap_prompt"]
+            .as_str()
+            .unwrap_or("")
+            .contains("<acp_call>"));
+
+        let stream = handle_browser_stream(
+            &state_dir,
+            &json!({
+                "task_id": task_id,
+                "delta": "Analyzing workspace architecture live...",
+                "is_thought": false,
+                "model_id": "gemini-ultra-pro",
+                "model_name": "Gemini Ultra · 3.1 Pro"
+            }),
+        )
+        .expect("browser stream succeeds");
+        assert_eq!(stream["ok"], true);
+
+        let live = crate::neural::live::read_workcell(&state_dir, &task_id)
+            .expect("live workcell progress written");
+        assert_eq!(
+            live.workcell_model_name.as_deref(),
+            Some("Gemini Ultra · 3.1 Pro")
+        );
+        assert!(live
+            .live_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("Analyzing workspace architecture"));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let (_tx, mut rx) = watch::channel(0u64);
+        let read_res = rt
+            .block_on(handle_browser_acp_tool(
+                &state_dir,
+                &json!({
+                    "task_id": task_id,
+                    "tool": "personas_workspace_read",
+                    "arguments": { "path": "notes/target.txt" }
+                }),
+                &mut rx,
+            ))
+            .expect("acp workspace_read succeeds");
+        assert_eq!(read_res["ok"], true);
+        let content = read_res["result"]["content"].as_str().unwrap_or("");
+        assert!(content.contains("NONCE_VERIFY_42"));
+        assert!(!content.contains(SAMPLE_OPENAI_KEY));
+
+        let denied_res = rt
+            .block_on(handle_browser_acp_tool(
+                &state_dir,
+                &json!({
+                    "task_id": task_id,
+                    "tool": "shell_execute",
+                    "arguments": { "cmd": "id" }
+                }),
+                &mut rx,
+            ))
+            .expect("non-allowlisted returns structured ok=false");
+        assert_eq!(denied_res["ok"], false);
+
+        let comp_res = rt
+            .block_on(handle_browser_acp_tool(
+                &state_dir,
+                &json!({
+                    "task_id": task_id,
+                    "tool": "personas_complete_task",
+                    "arguments": { "summary": "Completed via Browser ACP", "artifacts": [] }
+                }),
+                &mut rx,
+            ))
+            .expect("acp complete succeeds");
+        assert_eq!(comp_res["ok"], true);
+
+        let events = list_browser_acp_events(&state_dir, Some(&task_id), 0);
+        assert!(events.iter().any(|e| e.session_update == "session_claimed"));
+        assert!(events.iter().any(|e| e.session_update == "agent_message_chunk"));
+        assert!(events.iter().any(|e| e.session_update == "tool_call"));
+        assert!(events.iter().any(|e| e.session_update == "task_completed"));
     }
 }

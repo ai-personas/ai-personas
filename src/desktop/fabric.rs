@@ -13,8 +13,8 @@ use ai_personas::neural::homeostasis::EvolutionProposal;
 use ai_personas::neural::store::Store;
 use ai_personas::neural::tunnel_manager::{detect_tunnel_backends, TunnelAvailability};
 use ai_personas::neural::web_handoff::{
-    format_atomic_prompt_with_mode, warm_or_launch_surface, AtomicTicketSeed, BrowserLaunchOutcome,
-    SurfaceTarget,
+    format_atomic_prompt_with_mode, warm_or_launch_system_browser, AtomicTicketSeed,
+    BrowserLaunchOutcome, SurfaceTarget,
 };
 use ai_personas::neural::workcell::list_tasks_and_consultations;
 use ai_personas::protocol::acp::{
@@ -62,7 +62,10 @@ impl GoogleAiSubLanes {
                 "colab_cu" => lanes.colab_compute_units = true,
                 "gemini_api_credits" => lanes.gemini_api_credits = true,
                 "antigravity" => lanes.antigravity_acp = true,
-                "gemini_web_tasks" | "gemini_web_chat" => lanes.gemini_tasks_connected_app = true,
+                "gemini_web_tasks"
+                | "gemini_web_chat"
+                | "gemini_web_notebook"
+                | "gemini_web_agent" => lanes.gemini_tasks_connected_app = true,
                 _ => {}
             }
         }
@@ -272,12 +275,20 @@ impl StudioFabricState {
 
     pub fn launch_warm_browser_async(&mut self, surface: SurfaceTarget) {
         let tx = self.tx.clone();
-        std::thread::spawn(move || match warm_or_launch_surface(surface) {
-            Ok(outcome) => {
-                let _ = tx.send(FabricProbeEvent::WarmBrowserOutcome(outcome));
-            }
-            Err(err) => {
-                let _ = tx.send(FabricProbeEvent::ProbeError(err));
+        let port = self.mcp_gateway_port;
+        std::thread::spawn(move || {
+            let url = if surface.is_gemini() {
+                surface.build_acp_launch_url(None, Some(surface.default_mode()), Some(port), None)
+            } else {
+                surface.url().to_owned()
+            };
+            match warm_or_launch_system_browser(&url) {
+                Ok(outcome) => {
+                    let _ = tx.send(FabricProbeEvent::WarmBrowserOutcome(outcome));
+                }
+                Err(err) => {
+                    let _ = tx.send(FabricProbeEvent::ProbeError(err));
+                }
             }
         });
     }
@@ -414,10 +425,7 @@ impl StudioFabricState {
 
     fn recompute_google_lanes(&mut self) {
         self.google_lanes = GoogleAiSubLanes::from_pools(&self.pools);
-        let has_gemini_pool = self
-            .pools
-            .iter()
-            .any(|p| matches!(p.surface.as_str(), "gemini_web_tasks" | "gemini_web_chat"));
+        let has_gemini_pool = self.pools.iter().any(|p| is_gemini_web_surface(&p.surface));
         let google_signed_in = self
             .entitlements
             .as_ref()
@@ -896,7 +904,7 @@ fn acp_short_name(agent: &AcpAgentDescriptor) -> String {
 fn is_gemini_web_surface(surface: &str) -> bool {
     matches!(
         surface.trim().to_ascii_lowercase().as_str(),
-        "gemini_web_tasks" | "gemini_web_chat"
+        "gemini_web_tasks" | "gemini_web_chat" | "gemini_web_notebook" | "gemini_web_agent"
     )
 }
 
@@ -1697,7 +1705,7 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
             if ui
                 .checkbox(
                     &mut gemini_on,
-                    RichText::new("Gemini Browser Tasks & Chat (default on)")
+                    RichText::new("Gemini Browser ACP (Task, Chat, Agent, Notebook · default on)")
                         .size(theme::BODY_TEXT)
                         .color(p.text),
                 )
@@ -1711,8 +1719,14 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                 }
                 std::thread::spawn(move || {
                     if let Ok(reg) = FabricRegistry::open_default() {
-                        let _ = reg.set_surface_enabled("gemini_web_tasks", gemini_on);
-                        let _ = reg.set_surface_enabled("gemini_web_chat", gemini_on);
+                        for slug in [
+                            "gemini_web_tasks",
+                            "gemini_web_chat",
+                            "gemini_web_notebook",
+                            "gemini_web_agent",
+                        ] {
+                            let _ = reg.set_surface_enabled(slug, gemini_on);
+                        }
                     }
                 });
             }
@@ -1774,6 +1788,36 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                         ("MCP STARTING", p.amber)
                     };
                     design::pill_tag(ui, badge, tone, true, true);
+                    let bridge_status = state
+                        .workspace_root
+                        .as_deref()
+                        .map(ai_personas::neural::mcp_gateway::browser_bridge_status)
+                        .filter(|s| s.connected)
+                        .unwrap_or_else(ai_personas::neural::mcp_gateway::any_browser_bridge_status);
+                    let (br_badge, br_tone, br_tip) = if bridge_status.connected {
+                        let model_note = bridge_status
+                            .detected_model
+                            .as_deref()
+                            .map(|m| format!(" · {m}"))
+                            .unwrap_or_default();
+                        (
+                            format!("CHROME ACP LIVE{model_note}"),
+                            p.teal,
+                            format!(
+                                "Browser ACP Bridge connected ({} · {} Gemini tabs). Agents inside Gemini Browser stream and call MCP live.",
+                                bridge_status.browser.as_deref().unwrap_or("Chrome"),
+                                bridge_status.active_gemini_tabs
+                            ),
+                        )
+                    } else {
+                        (
+                            "CHROME ACP IDLE".to_owned(),
+                            p.amber,
+                            "Load unpacked extension `extensions/gemini-acp-bridge` in chrome://extensions so Gemini Browser Task/Chat/Agent/Notebook tabs communicate as ACP live.".to_owned(),
+                        )
+                    };
+                    design::pill_tag(ui, &br_badge, br_tone, true, bridge_status.connected)
+                        .on_hover_text(br_tip);
                     ui.label(
                         RichText::new(&mcp_url)
                             .monospace()
@@ -1783,11 +1827,17 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                     if compact_studio_btn(ui, &p, "Copy MCP URL", None).clicked() {
                         ui.ctx().copy_text(mcp_url.clone());
                     }
-                    if compact_studio_btn(ui, &p, "Launch Gemini Task", Some(p.accent)).clicked() {
+                    if compact_studio_btn(ui, &p, "Gemini Task", Some(p.accent)).clicked() {
                         state.launch_warm_browser_async(SurfaceTarget::GeminiTasks);
                     }
-                    if compact_studio_btn(ui, &p, "Launch Gemini Chat", None).clicked() {
+                    if compact_studio_btn(ui, &p, "Gemini Chat", None).clicked() {
                         state.launch_warm_browser_async(SurfaceTarget::GeminiChat);
+                    }
+                    if compact_studio_btn(ui, &p, "Gemini Agent", None).clicked() {
+                        state.launch_warm_browser_async(SurfaceTarget::GeminiAgent);
+                    }
+                    if compact_studio_btn(ui, &p, "Gemini Notebook", None).clicked() {
+                        state.launch_warm_browser_async(SurfaceTarget::GeminiNotebook);
                     }
                 });
             });
@@ -1894,11 +1944,9 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                 let is_gemini_web = is_gemini_web_surface(&task.surface);
                 let is_browser_handoff =
                     is_gemini_web || task.surface.eq_ignore_ascii_case("browser_envelope");
-                let mode = if task.surface.contains("chat") {
-                    "chat"
-                } else {
-                    "task"
-                };
+                let mode = SurfaceTarget::from_surface_str(&task.surface)
+                    .map(|t| t.default_mode())
+                    .unwrap_or("task");
                 let (status_tone, status_dot) = match task.status.as_str() {
                     "running" => (p.teal, true),
                     "queued" | "waiting_consultation" => (p.amber, true),
@@ -1962,11 +2010,8 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                                 && compact_studio_btn(ui, &p, "Open Gemini", Some(p.accent))
                                     .clicked()
                             {
-                                pending_launch = Some(if mode == "chat" {
-                                    SurfaceTarget::GeminiChat
-                                } else {
-                                    SurfaceTarget::GeminiTasks
-                                });
+                                pending_launch = SurfaceTarget::from_surface_str(&task.surface)
+                                    .or(Some(SurfaceTarget::GeminiTasks));
                             }
                         });
                         if let Some(brief) = non_empty_str(task.brief.as_deref()) {

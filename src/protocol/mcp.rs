@@ -10,10 +10,19 @@ pub const MCP_VERSION_2026: &str = "2026-07-28";
 pub const MCP_VERSION_2025: &str = "2025-11-25";
 pub const ALLOWED_WEB_ORIGINS: &[&str] = &[
     "gemini.google.com",
+    "notebooklm.google.com",
     "aistudio.google.com",
     "claude.ai",
     "chatgpt.com",
 ];
+
+/// Strictly validate a Chromium Manifest V3 extension origin (`chrome-extension://<32-a-to-p>`).
+pub fn is_valid_chrome_extension_origin(origin: &str) -> bool {
+    let Some(rest) = origin.trim().strip_prefix("chrome-extension://") else {
+        return false;
+    };
+    rest.len() == 32 && rest.bytes().all(|b| matches!(b, b'a'..=b'p'))
+}
 
 fn parse_host_without_port(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
@@ -96,7 +105,9 @@ pub fn validate_host_and_origin(
             || orig_host_bare == "::1"
             || orig_host_bare.eq_ignore_ascii_case("localhost");
         let scheme = parsed.scheme();
-        let orig_ok = if orig_is_loopback {
+        let orig_ok = if is_loopback && is_valid_chrome_extension_origin(orig) {
+            true
+        } else if orig_is_loopback {
             matches!(scheme, "http" | "https")
         } else {
             scheme == "https"

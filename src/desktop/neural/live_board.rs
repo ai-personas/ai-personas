@@ -955,6 +955,8 @@ fn humanize_acp_surface(surface: &str) -> &str {
         "gemini_cli" => "Gemini CLI",
         "gemini_web_tasks" => "Gemini Tasks",
         "gemini_web_chat" => "Gemini Chat",
+        "gemini_web_notebook" => "Gemini Notebook",
+        "gemini_web_agent" => "Gemini Agent",
         "browser_envelope" => "Browser",
         other => other,
     }

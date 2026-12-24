@@ -1426,6 +1426,8 @@ fn humanize_surface_token(surface: &str) -> Option<&'static str> {
         "gemini_cli" => Some("Gemini CLI"),
         "gemini_web_tasks" => Some("Gemini Tasks"),
         "gemini_web_chat" => Some("Gemini Chat"),
+        "gemini_web_notebook" => Some("Gemini Notebook"),
+        "gemini_web_agent" => Some("Gemini Agent"),
         "browser_envelope" => Some("Browser"),
         _ => None,
     }
@@ -1580,6 +1582,8 @@ fn resolve_delegated_event_meta(model: &StageModel, e: &Entry) -> Option<Delegat
             "gemini_cli",
             "gemini_web_tasks",
             "gemini_web_chat",
+            "gemini_web_notebook",
+            "gemini_web_agent",
         ] {
             if lower_sum.contains(token) || lower_full.contains(token) {
                 surface = humanize_surface_token(token).map(str::to_owned);

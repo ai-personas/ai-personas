@@ -210,7 +210,14 @@ impl PoolSurfaceKind {
             "colab_cu" | "colab" => Some(Self::ColabCu),
             "antigravity" | "agy" => Some(Self::Antigravity),
             "gemini_cli" | "gemini-cli" | "gemini_acp" | "gemini-acp" => Some(Self::GeminiCli),
-            "gemini_web_tasks" | "gemini_tasks" | "gemini_web_chat" | "gemini_chat" => Some(Self::GeminiWebTasks),
+            "gemini_web_tasks"
+            | "gemini_tasks"
+            | "gemini_web_chat"
+            | "gemini_chat"
+            | "gemini_web_notebook"
+            | "gemini_notebook"
+            | "gemini_web_agent"
+            | "gemini_agent" => Some(Self::GeminiWebTasks),
             "chatgpt_codex_responses" | "chatgpt" => Some(Self::ChatgptCodexResponses),
             "codex_acp" | "codex-acp" | "codex" => Some(Self::CodexAcp),
             "anthropic_api_key" | "anthropic" => Some(Self::AnthropicApiKey),
@@ -227,7 +234,15 @@ impl PoolSurfaceKind {
     pub fn canonical_preference_slug(raw: &str) -> String {
         let lower = raw.trim().to_ascii_lowercase();
         match lower.as_str() {
-            "gemini_web_tasks" | "gemini_tasks" | "gemini_web_chat" | "gemini_chat" | "gemini" => {
+            "gemini_web_tasks"
+            | "gemini_tasks"
+            | "gemini_web_chat"
+            | "gemini_chat"
+            | "gemini_web_notebook"
+            | "gemini_notebook"
+            | "gemini_web_agent"
+            | "gemini_agent"
+            | "gemini" => {
                 "gemini_web_tasks".to_owned()
             }
             "antigravity" | "agy" => "antigravity".to_owned(),

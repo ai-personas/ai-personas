@@ -17,18 +17,21 @@ use std::process::{Command, Stdio};
 use url::Url;
 
 pub const GEMINI_TASKS_URL: &str = "https://gemini.google.com/app";
+pub const GEMINI_NOTEBOOKLM_URL: &str = "https://notebooklm.google.com/";
 pub const CLAUDE_WEB_URL: &str = "https://claude.ai/new";
 pub const CHATGPT_WEB_URL: &str = "https://chatgpt.com/";
 
 pub const ENVELOPE_DIRECTION_OUTBOUND: &str = "host_to_workcell";
 pub const ENVELOPE_DIRECTION_INBOUND: &str = "workcell_to_host";
 
-/// Supported authenticated web surfaces for ToS-clean warm-browser handoff.
+/// Supported authenticated web surfaces for ToS-clean warm-browser handoff & Browser-ACP bridge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceTarget {
     GeminiTasks,
     GeminiChat,
+    GeminiNotebook,
+    GeminiAgent,
     ClaudeWeb,
     ChatGptWeb,
 }
@@ -36,7 +39,10 @@ pub enum SurfaceTarget {
 impl SurfaceTarget {
     pub const fn url(self) -> &'static str {
         match self {
-            Self::GeminiTasks | Self::GeminiChat => GEMINI_TASKS_URL,
+            Self::GeminiTasks
+            | Self::GeminiChat
+            | Self::GeminiNotebook
+            | Self::GeminiAgent => GEMINI_TASKS_URL,
             Self::ClaudeWeb => CLAUDE_WEB_URL,
             Self::ChatGptWeb => CHATGPT_WEB_URL,
         }
@@ -46,6 +52,8 @@ impl SurfaceTarget {
         match self {
             Self::GeminiTasks => "gemini_web_tasks",
             Self::GeminiChat => "gemini_web_chat",
+            Self::GeminiNotebook => "gemini_web_notebook",
+            Self::GeminiAgent => "gemini_web_agent",
             Self::ClaudeWeb => "claude_web",
             Self::ChatGptWeb => "chatgpt_web",
         }
@@ -54,17 +62,64 @@ impl SurfaceTarget {
     pub const fn default_mode(self) -> &'static str {
         match self {
             Self::GeminiChat => "chat",
+            Self::GeminiNotebook => "notebook",
+            Self::GeminiAgent => "agent",
             Self::GeminiTasks | Self::ClaudeWeb | Self::ChatGptWeb => "task",
         }
+    }
+
+    pub const fn is_gemini(self) -> bool {
+        matches!(
+            self,
+            Self::GeminiTasks | Self::GeminiChat | Self::GeminiNotebook | Self::GeminiAgent
+        )
     }
 
     pub fn from_surface_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "gemini_web_tasks" | "gemini_tasks" | "gemini" => Some(Self::GeminiTasks),
             "gemini_web_chat" | "gemini_chat" => Some(Self::GeminiChat),
+            "gemini_web_notebook" | "gemini_notebook" | "notebook" | "notebooklm" => {
+                Some(Self::GeminiNotebook)
+            }
+            "gemini_web_agent" | "gemini_agent" => Some(Self::GeminiAgent),
             "claude_web" | "claude" => Some(Self::ClaudeWeb),
             "chatgpt_web" | "chatgpt" => Some(Self::ChatGptWeb),
             _ => None,
+        }
+    }
+
+    /// Build a launch URL with a non-secret `#ap_*` hash bootstrap for the Browser-ACP extension.
+    /// Never embeds lease tokens or secrets in the URL.
+    pub fn build_acp_launch_url(
+        self,
+        task_id: Option<&str>,
+        mode: Option<&str>,
+        gateway_port: Option<u16>,
+        model: Option<&str>,
+    ) -> String {
+        let base = self.url();
+        let eff_mode = mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.default_mode());
+        let mut params = url::form_urlencoded::Serializer::new(String::new());
+        if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params.append_pair("ap_task", tid);
+        }
+        params.append_pair("ap_mode", eff_mode);
+        params.append_pair("ap_surface", self.surface_key());
+        if let Some(port) = gateway_port {
+            params.append_pair("ap_port", &port.to_string());
+        }
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            params.append_pair("ap_model", m);
+        }
+        let frag = params.finish();
+        if frag.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}#{frag}")
         }
     }
 }
@@ -181,10 +236,70 @@ pub fn format_atomic_prompt_with_mode(
         "chat" | "planning" => format!(
             "@AI-Personas Claim delegated task {task_id} in Chat planning mode{model_hint}, outline the plan and trade-offs, consult via personas_consult_persona on open decisions, and submit outputs via personas_complete_task."
         ),
+        "notebook" | "notebooklm" => format!(
+            "@AI-Personas Claim delegated task {task_id} in Notebook synthesis mode{model_hint}, organize grounded sources and structured analysis, consult via personas_consult_persona on open decisions, and submit outputs via personas_complete_task."
+        ),
+        "agent" => format!(
+            "@AI-Personas Claim delegated task {task_id} in Gemini Agent mode{model_hint}, execute multi-step autonomous research and reasoning, consult via personas_consult_persona on open decisions, and submit outputs via personas_complete_task."
+        ),
         _ => format!(
             "@AI-Personas Claim delegated task {task_id}, switch to Task mode{model_hint}, execute all steps, consult via personas_consult_persona on open decisions, and submit outputs via personas_complete_task."
         ),
     }
+}
+
+/// Build the structured ACP-over-Browser prompt injected into Gemini Browser Chat/Task/Notebook/Agent.
+/// Agents inside the browser communicate back with Persona Studio via `<acp_call>...</acp_call>` blocks
+/// executed live over loopback JSON-RPC `/mcp` by the Browser-ACP Bridge (and streamed live to Studio).
+#[allow(clippy::too_many_arguments)]
+pub fn format_browser_acp_bootstrap_prompt(
+    task_id: &str,
+    actor: &str,
+    surface: &str,
+    mode: &str,
+    model: Option<&str>,
+    workspace_files: &[String],
+    brief: &str,
+    expected_output: Option<&str>,
+) -> String {
+    let model_note = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| format!(" · preferred model: `{m}`"))
+        .unwrap_or_default();
+    let files_note = if workspace_files.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nWorkspace files snapshot: {}\n",
+            workspace_files
+                .iter()
+                .take(30)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let expected_note = expected_output
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|e| format!("\nExpected deliverable: {e}\n"))
+        .unwrap_or_default();
+    format!(
+        "[AI-Personas Browser ACP Session]\n\
+         task_id: {task_id} · owner_persona: {actor} · surface: {surface} · mode: {mode}{model_note}\n\
+         You are running inside Google Gemini as an ACP-connected Delegated Workcell for Persona Studio.\n\
+         Your output streams live in real time to Persona Studio. You have live bidirectional ACP/MCP tools bridged locally.\n\
+         To invoke an AI-Personas MCP tool, output an exact single-line XML tag block (and STOP your turn so the ACP bridge executes it and replies with `<acp_result>`):\n\
+         - Report progress: `<acp_call>{{\"tool\":\"personas_report_progress\",\"arguments\":{{\"task_id\":\"{task_id}\",\"milestone\":\"...\"}}}}</acp_call>`\n\
+         - List workspace files: `<acp_call>{{\"tool\":\"personas_workspace_list\",\"arguments\":{{\"task_id\":\"{task_id}\",\"path\":\"\"}}}}</acp_call>`\n\
+         - Search workspace: `<acp_call>{{\"tool\":\"personas_workspace_search\",\"arguments\":{{\"task_id\":\"{task_id}\",\"query\":\"...\"}}}}</acp_call>`\n\
+         - Read a workspace file: `<acp_call>{{\"tool\":\"personas_workspace_read\",\"arguments\":{{\"task_id\":\"{task_id}\",\"path\":\"...\"}}}}</acp_call>`\n\
+         - Consult owning persona live: `<acp_call>{{\"tool\":\"personas_consult_persona\",\"arguments\":{{\"task_id\":\"{task_id}\",\"target_persona\":\"{actor}\",\"question\":\"...\"}}}}</acp_call>`\n\
+         - Complete task when finished: `<acp_call>{{\"tool\":\"personas_complete_task\",\"arguments\":{{\"task_id\":\"{task_id}\",\"summary\":\"<full grounded result>\",\"artifacts\":[]}}}}</acp_call>`\n\
+         {files_note}{expected_note}\n\
+         Task Brief:\n{brief}"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -619,7 +734,12 @@ pub fn warm_or_launch_system_browser_with_companion(
 }
 
 pub fn warm_or_launch_surface(surface: SurfaceTarget) -> Result<BrowserLaunchOutcome, String> {
-    warm_or_launch_system_browser(surface.url())
+    let url = if surface.is_gemini() {
+        surface.build_acp_launch_url(None, Some(surface.default_mode()), None, None)
+    } else {
+        surface.url().to_owned()
+    };
+    warm_or_launch_system_browser(&url)
 }
 
 pub fn warm_or_launch_surface_with_companion(
@@ -627,6 +747,23 @@ pub fn warm_or_launch_surface_with_companion(
     companion_url: Option<&str>,
 ) -> Result<BrowserLaunchOutcome, String> {
     warm_or_launch_system_browser_with_companion(surface.url(), companion_url)
+}
+
+pub fn warm_or_launch_surface_for_task(
+    surface: SurfaceTarget,
+    task_id: &str,
+    mode: &str,
+    gateway_port: Option<u16>,
+    model: Option<&str>,
+    companion_url: Option<&str>,
+) -> Result<BrowserLaunchOutcome, String> {
+    let launch_url = surface.build_acp_launch_url(
+        Some(task_id),
+        Some(mode),
+        gateway_port,
+        model,
+    );
+    warm_or_launch_system_browser_with_companion(&launch_url, companion_url)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

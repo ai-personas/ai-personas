@@ -2490,8 +2490,14 @@ impl App {
                     let _ = ai_personas::fabric::discover_and_enroll_logged_in_subscriptions(
                         &registry,
                     );
-                    let _ = registry.set_surface_enabled("gemini_web_tasks", enable_gemini_workcell);
-                    let _ = registry.set_surface_enabled("gemini_web_chat", enable_gemini_workcell);
+                    for slug in [
+                        "gemini_web_tasks",
+                        "gemini_web_chat",
+                        "gemini_web_notebook",
+                        "gemini_web_agent",
+                    ] {
+                        let _ = registry.set_surface_enabled(slug, enable_gemini_workcell);
+                    }
                 }
                 if root.exists()
                     && std::fs::read_dir(&root)
@@ -4881,15 +4887,24 @@ impl App {
         let gemini = self.enable_gemini_workcell;
         self.fabric.google_lanes.gemini_tasks_connected_app = gemini;
         for pool in &mut self.fabric.pools {
-            if matches!(pool.surface.as_str(), "gemini_web_tasks" | "gemini_web_chat") {
+            if matches!(
+                pool.surface.as_str(),
+                "gemini_web_tasks" | "gemini_web_chat" | "gemini_web_notebook" | "gemini_web_agent"
+            ) {
                 pool.enabled = gemini;
             }
         }
         std::thread::spawn(move || {
             if let Ok(registry) = ai_personas::fabric::FabricRegistry::open_default() {
                 let _ = ai_personas::fabric::discover_and_enroll_logged_in_subscriptions(&registry);
-                let _ = registry.set_surface_enabled("gemini_web_tasks", gemini);
-                let _ = registry.set_surface_enabled("gemini_web_chat", gemini);
+                for slug in [
+                    "gemini_web_tasks",
+                    "gemini_web_chat",
+                    "gemini_web_notebook",
+                    "gemini_web_agent",
+                ] {
+                    let _ = registry.set_surface_enabled(slug, gemini);
+                }
             }
         });
     }

@@ -448,6 +448,8 @@ fn apply_hot_tool_regex_constraints(name: &str, inp: &mut Value) {
                         "enum": [
                             "gemini_web_tasks",
                             "gemini_web_chat",
+                            "gemini_web_notebook",
+                            "gemini_web_agent",
                             "antigravity",
                             "gemini_cli",
                             "codex",
@@ -462,7 +464,7 @@ fn apply_hot_tool_regex_constraints(name: &str, inp: &mut Value) {
                     *p = json!({
                         "anyOf": [
                             {"type": "null"},
-                            {"type": "string", "enum": ["task", "planning", "chat"]}
+                            {"type": "string", "enum": ["task", "planning", "chat", "notebook", "agent"]}
                         ]
                     });
                 }

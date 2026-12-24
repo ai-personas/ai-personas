@@ -449,16 +449,30 @@ pub fn workcell_surface_label(raw: &str, stage_badge: bool) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "gemini_web_tasks" | "gemini_tasks" | "gemini" => {
             if stage_badge {
-                "Gemini Browser Task".to_owned()
+                "ACP · Gemini Browser Task".to_owned()
             } else {
-                "Gemini Web".to_owned()
+                "Gemini Task".to_owned()
             }
         }
         "gemini_web_chat" | "gemini_chat" => {
             if stage_badge {
-                "Gemini Browser Chat".to_owned()
+                "ACP · Gemini Browser Chat".to_owned()
             } else {
                 "Gemini Chat".to_owned()
+            }
+        }
+        "gemini_web_notebook" | "gemini_notebook" | "notebook" | "notebooklm" => {
+            if stage_badge {
+                "ACP · Gemini Notebook".to_owned()
+            } else {
+                "Gemini Notebook".to_owned()
+            }
+        }
+        "gemini_web_agent" | "gemini_agent" => {
+            if stage_badge {
+                "ACP · Gemini Agent".to_owned()
+            } else {
+                "Gemini Agent".to_owned()
             }
         }
         "browser_envelope" => "Browser Handoff".to_owned(),
@@ -2392,6 +2406,11 @@ fn is_acp_retryable_model_or_auth_error(err: &str) -> bool {
         || low.contains("no longer available")
         || low.contains("stalled before first update")
         || low.contains("\"code\":429")
+        || low.contains("\"code\":503")
+        || low.contains("high demand")
+        || low.contains("service unavailable")
+        || low.contains("temporarily unavailable")
+        || low.contains("overloaded")
         || low.contains("quota exceeded")
         || low.contains("exhausted your daily quota")
         || low.contains("rate limit")
@@ -2452,22 +2471,30 @@ fn pick_fallback_models(
             .take(4)
             .collect()
     } else {
+        let has_gemini_3 = available
+            .iter()
+            .any(|m| m.id.to_ascii_lowercase().contains("gemini-3"));
         let mut candidates: Vec<String> = available
             .iter()
             .filter(|m| {
                 !current.is_some_and(|c| c.eq_ignore_ascii_case(&m.id))
                     && !m.id.eq_ignore_ascii_case("auto")
+                    && !(has_gemini_3 && m.id.eq_ignore_ascii_case("gemini-2.5-pro"))
             })
             .map(|m| m.id.clone())
             .collect();
         candidates.sort_by_key(|id| {
             let low = id.to_ascii_lowercase();
-            if low.contains("flash") && !low.contains("lite") {
+            if low.contains("gemini-3") && low.contains("flash") && !low.contains("lite") {
                 0
-            } else if low.contains("flash-lite") {
+            } else if low.contains("flash") && !low.contains("lite") {
                 1
-            } else {
+            } else if low.contains("flash-lite") {
                 2
+            } else if low.contains("gemini-2.5") {
+                4
+            } else {
+                3
             }
         });
         candidates.truncate(4);

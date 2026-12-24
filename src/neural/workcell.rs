@@ -25,7 +25,7 @@ pub const MCP_CONSULT_POLL_AFTER_MS: u64 = 2500;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkcellDispatchInput {
-    /// Target workcell surface: `antigravity`, `gemini_cli`, `opencode`, `gemini_web_tasks`, `gemini_web_chat`, `codex`, `claude`, or `browser_envelope`.
+    /// Target workcell surface: `antigravity`, `gemini_cli`, `opencode`, `gemini_web_tasks`, `gemini_web_chat`, `gemini_web_notebook`, `gemini_web_agent`, `codex`, `claude`, or `browser_envelope`.
     pub surface: String,
     /// Optional short title summarizing the delegated task or plan.
     #[serde(default)]
@@ -1464,6 +1464,10 @@ fn resolve_web_surface(surface_lower: &str) -> Option<crate::neural::web_handoff
     match surface_lower {
         "gemini_web_tasks" | "gemini_tasks" | "gemini" => Some(SurfaceTarget::GeminiTasks),
         "gemini_web_chat" | "gemini_chat" => Some(SurfaceTarget::GeminiChat),
+        "gemini_web_notebook" | "gemini_notebook" | "notebook" | "notebooklm" => {
+            Some(SurfaceTarget::GeminiNotebook)
+        }
+        "gemini_web_agent" | "gemini_agent" => Some(SurfaceTarget::GeminiAgent),
         "claude_web" => Some(SurfaceTarget::ClaudeWeb),
         "chatgpt_web" | "chatgpt" => Some(SurfaceTarget::ChatGptWeb),
         _ => None,
@@ -1701,6 +1705,27 @@ fn execute_workcell_actuation_with_store(
         None
     };
 
+    let workspace_files_for_web = if item.web_target.is_some() {
+        std::fs::canonicalize(effective_workdir)
+            .ok()
+            .map(|canon| list_workspace_files_bounded(&canon, &canon, 3, 30))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let acp_bootstrap_prompt = item.web_target.map(|_| {
+        crate::neural::web_handoff::format_browser_acp_bootstrap_prompt(
+            &item.task_id,
+            &item.actor,
+            &item.surface,
+            &item.effective_mode,
+            item.effective_model.as_deref(),
+            &workspace_files_for_web,
+            &item.brief,
+            item.expected_output.as_deref(),
+        )
+    });
+
     let manifest_payload = json!({
         "task_id": item.task_id,
         "work": item.work,
@@ -1716,6 +1741,7 @@ fn execute_workcell_actuation_with_store(
         "mcp_url": item.mcp_url,
         "companion_url": item.companion_url,
         "atomic_ticket_prompt": item.atomic_prompt,
+        "acp_bootstrap_prompt": acp_bootstrap_prompt,
         "envelope": item.envelope,
     });
     if let Ok(path) = write_private_manifest(root, &item.task_id, &manifest_payload) {
@@ -1723,33 +1749,65 @@ fn execute_workcell_actuation_with_store(
     }
 
     let launch_outcome = if let Some(target) = item.web_target {
-        match crate::neural::web_handoff::warm_or_launch_surface_with_companion(
+        let gateway_port = item
+            .mcp_url
+            .as_deref()
+            .and_then(|u| reqwest::Url::parse(u).ok())
+            .and_then(|u| u.port());
+        let bridge_live = super::mcp_gateway::is_browser_bridge_connected(root);
+        let companion_for_launch = if bridge_live {
+            None
+        } else {
+            item.companion_url.as_deref()
+        };
+        let launch_url = target.build_acp_launch_url(
+            Some(&item.task_id),
+            Some(&item.effective_mode),
+            gateway_port,
+            item.effective_model.as_deref(),
+        );
+        match crate::neural::web_handoff::warm_or_launch_surface_for_task(
             target,
-            item.companion_url.as_deref(),
+            &item.task_id,
+            &item.effective_mode,
+            gateway_port,
+            item.effective_model.as_deref(),
+            companion_for_launch,
         ) {
             Ok(browser) => {
-                let target_hint = item
-                    .companion_url
-                    .as_deref()
-                    .unwrap_or_else(|| target.url());
-                let preview = format!(
-                    "Gemini Browser ({}) opened — awaiting claim/progress via MCP ({})",
-                    item.effective_mode, target_hint
-                );
-                super::live::write_workcell_progress(
+                let preview = if bridge_live {
+                    format!(
+                        "ACP · Gemini Browser ({}) launching in Chrome — awaiting ACP bridge claim…",
+                        item.effective_mode
+                    )
+                } else {
+                    let target_hint = item
+                        .companion_url
+                        .as_deref()
+                        .unwrap_or(launch_url.as_str());
+                    format!(
+                        "Gemini Browser ({}) opened — connect Chrome ACP Extension or use companion ({})",
+                        item.effective_mode, target_hint
+                    )
+                };
+                super::live::write_workcell_progress_with_model(
                     root,
                     &item.task_id,
                     &item.surface,
                     preview.len() as u64,
                     Some(preview),
                     None,
-                    Some(super::live::LivePreviewKind::Decision),
+                    Some(super::live::LivePreviewKind::Thinking),
+                    item.effective_model.clone(),
+                    None,
                 );
                 json!({
-                    "state": "web_surface_launched",
+                    "state": if bridge_live { "browser_acp_launched" } else { "web_surface_launched" },
                     "target": target.surface_key(),
                     "mode": item.effective_mode,
                     "model": item.effective_model,
+                    "launch_url": launch_url,
+                    "bridge_connected": bridge_live,
                     "companion_url": item.companion_url,
                     "browser": browser,
                 })
@@ -2195,39 +2253,53 @@ fn execute_workcell_actuation_with_store(
                                 if !still_open {
                                     break;
                                 }
-                                let primary_text = if !clean_output_buf.trim().is_empty() {
-                                    clean_output_buf.trim().to_owned()
-                                } else if !clean_reasoning_buf.trim().is_empty() {
-                                    clean_reasoning_buf.trim().to_owned()
-                                } else {
-                                    String::new()
-                                };
-                                let tx_res = if primary_text.is_empty() {
-                                    if let Some(ref err) = acp_err {
-                                        let msg = format!("ACP workcell error: {err}");
+                                let clean_out = clean_output_buf.trim();
+                                let clean_reason = clean_reasoning_buf.trim();
+                                let tx_res = if let Some(ref err) = acp_err {
+                                    if clean_out.is_empty() {
+                                        let msg = if clean_reason.is_empty() {
+                                            format!("ACP workcell error: {err}")
+                                        } else {
+                                            format!("ACP workcell error: {err}\n\nPartial reasoning:\n{clean_reason}")
+                                        };
                                         st.transaction(|tx| {
                                             fail_task_internal(tx, &task_id_owned, &msg)
                                         })
                                     } else {
-                                        let msg = "ACP workcell exited without returning output or calling personas_complete_task.";
+                                        let summary_text = format!(
+                                            "{clean_out}\n\n[ACP workcell interrupted with error: {err}]"
+                                        );
                                         st.transaction(|tx| {
-                                            fail_task_internal(tx, &task_id_owned, msg)
+                                            complete_task_internal(
+                                                tx,
+                                                &task_id_owned,
+                                                &summary_text,
+                                                &[],
+                                            )
                                         })
                                     }
-                                } else {
-                                    let summary_text = match acp_err.as_deref() {
-                                        Some(err) => {
-                                            format!("{primary_text}\n\n[ACP workcell interrupted with error: {err}]")
-                                        }
-                                        None => primary_text,
-                                    };
+                                } else if !clean_out.is_empty() {
                                     st.transaction(|tx| {
                                         complete_task_internal(
                                             tx,
                                             &task_id_owned,
-                                            &summary_text,
+                                            clean_out,
                                             &[],
                                         )
+                                    })
+                                } else if !clean_reason.is_empty() {
+                                    st.transaction(|tx| {
+                                        complete_task_internal(
+                                            tx,
+                                            &task_id_owned,
+                                            clean_reason,
+                                            &[],
+                                        )
+                                    })
+                                } else {
+                                    let msg = "ACP workcell exited without returning output or calling personas_complete_task.";
+                                    st.transaction(|tx| {
+                                        fail_task_internal(tx, &task_id_owned, msg)
                                     })
                                 };
                                 if tx_res.is_ok() {
@@ -2347,8 +2419,10 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
         .unwrap_or(surface_lower.as_str());
     if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
         let disabled = reg.is_surface_explicitly_disabled(canonical_surface)
-            || (canonical_surface == "gemini_web_chat"
-                && reg.is_surface_explicitly_disabled("gemini_web_tasks"));
+            || (matches!(
+                canonical_surface,
+                "gemini_web_chat" | "gemini_web_notebook" | "gemini_web_agent"
+            ) && reg.is_surface_explicitly_disabled("gemini_web_tasks"));
         if disabled {
             return Err(failure(format!(
                 "delegated workcell surface '{}' is currently unselected in Studio Connection settings; proceed directly or use an enabled surface",

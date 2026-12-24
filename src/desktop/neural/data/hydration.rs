@@ -50,27 +50,27 @@ fn load_delegated_tasks_db(db: &Connection) -> Vec<DelegatedTaskSummary> {
     let has_model_cols = store::Store::delegated_tasks_has_model_columns(db);
     let active_sql = if has_model_cols {
         "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
-                created, updated, effective_model, effective_model_name
+                lease_expires_at, created, updated, effective_model, effective_model_name
          FROM delegated_tasks
          WHERE status IN ('queued', 'running', 'waiting_consultation')
          ORDER BY updated DESC, task_id ASC"
     } else {
         "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
-                created, updated, NULL, NULL
+                lease_expires_at, created, updated, NULL, NULL
          FROM delegated_tasks
          WHERE status IN ('queued', 'running', 'waiting_consultation')
          ORDER BY updated DESC, task_id ASC"
     };
     let recent_sql = if has_model_cols {
         "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
-                created, updated, effective_model, effective_model_name
+                lease_expires_at, created, updated, effective_model, effective_model_name
          FROM delegated_tasks
          WHERE status NOT IN ('queued', 'running', 'waiting_consultation')
          ORDER BY updated DESC, task_id ASC
          LIMIT ?1"
     } else {
         "SELECT task_id, work, actor, surface, status, brief_digest, result_digest,
-                created, updated, NULL, NULL
+                lease_expires_at, created, updated, NULL, NULL
          FROM delegated_tasks
          WHERE status NOT IN ('queued', 'running', 'waiting_consultation')
          ORDER BY updated DESC, task_id ASC
@@ -85,6 +85,7 @@ fn load_delegated_tasks_db(db: &Connection) -> Vec<DelegatedTaskSummary> {
         String,
         String,
         Option<String>,
+        i64,
         i64,
         i64,
         Option<String>,
@@ -104,6 +105,7 @@ fn load_delegated_tasks_db(db: &Connection) -> Vec<DelegatedTaskSummary> {
             r.get(8)?,
             r.get(9)?,
             r.get(10)?,
+            r.get(11)?,
         ))
     };
 
@@ -128,6 +130,7 @@ fn load_delegated_tasks_db(db: &Connection) -> Vec<DelegatedTaskSummary> {
         status,
         brief_digest,
         result_digest,
+        lease_expires_at,
         created,
         updated,
         col_model,
@@ -178,6 +181,7 @@ fn load_delegated_tasks_db(db: &Connection) -> Vec<DelegatedTaskSummary> {
             effective_model,
             effective_model_name,
             brief_title,
+            lease_expires_at,
             created,
             updated,
         });

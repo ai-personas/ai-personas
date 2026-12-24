@@ -100,16 +100,23 @@ pub struct DelegatedTaskSummary {
     pub effective_model: Option<String>,
     pub effective_model_name: Option<String>,
     pub brief_title: Option<String>,
+    pub lease_expires_at: i64,
     pub created: i64,
     pub updated: i64,
 }
 
 impl DelegatedTaskSummary {
     pub fn is_active(&self) -> bool {
-        matches!(
+        if !matches!(
             self.status.as_str(),
             "queued" | "running" | "waiting_consultation"
-        )
+        ) {
+            return false;
+        }
+        if self.lease_expires_at > 0 && ai_personas::neural::now() > self.lease_expires_at {
+            return false;
+        }
+        true
     }
 
     pub fn display_model(&self) -> Option<&str> {
