@@ -1459,6 +1459,45 @@ fn write_private_manifest(
     Ok(manifest_path)
 }
 
+/// Detect whether a Chrome DevTools Protocol (CDP) debugging endpoint is live locally
+/// (`AI_PERSONAS_CHROME_CDP_URL` or loopback `127.0.0.1:9222`).
+pub fn detect_live_chrome_cdp_url() -> Option<String> {
+    if let Ok(raw) = std::env::var("AI_PERSONAS_CHROME_CDP_URL") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && is_loopback_mcp_url_alive(trimmed) {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let default_cdp = "http://127.0.0.1:9222";
+    if is_loopback_mcp_url_alive(default_cdp) {
+        return Some(default_cdp.to_owned());
+    }
+    None
+}
+
+fn resolve_browser_acp_bridge_script(workspace_root: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Ok(raw) = std::env::var("AI_PERSONAS_BROWSER_ACP_BRIDGE") {
+        let p = std::path::PathBuf::from(raw.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut candidates = vec![workspace_root.join("scripts").join("browser_acp_bridge.py")];
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(5) {
+            candidates.push(anc.join("scripts").join("browser_acp_bridge.py"));
+        }
+    }
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        candidates.push(
+            std::path::PathBuf::from(manifest_dir)
+                .join("scripts")
+                .join("browser_acp_bridge.py"),
+        );
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 fn resolve_web_surface(surface_lower: &str) -> Option<crate::neural::web_handoff::SurfaceTarget> {
     use crate::neural::web_handoff::SurfaceTarget;
     match surface_lower {
@@ -1749,74 +1788,527 @@ fn execute_workcell_actuation_with_store(
     }
 
     let launch_outcome = if let Some(target) = item.web_target {
-        let gateway_port = item
-            .mcp_url
-            .as_deref()
-            .and_then(|u| reqwest::Url::parse(u).ok())
-            .and_then(|u| u.port());
-        let bridge_live = super::mcp_gateway::is_browser_bridge_connected(root);
-        let companion_for_launch = if bridge_live {
-            None
+        let cdp_url_opt = if target.is_gemini() {
+            detect_live_chrome_cdp_url()
         } else {
-            item.companion_url.as_deref()
+            None
         };
-        let launch_url = target.build_acp_launch_url(
-            Some(&item.task_id),
-            Some(&item.effective_mode),
-            gateway_port,
-            item.effective_model.as_deref(),
-        );
-        match crate::neural::web_handoff::warm_or_launch_surface_for_task(
-            target,
-            &item.task_id,
-            &item.effective_mode,
-            gateway_port,
-            item.effective_model.as_deref(),
-            companion_for_launch,
-        ) {
-            Ok(browser) => {
-                let preview = if bridge_live {
-                    format!(
-                        "ACP · Gemini Browser ({}) launching in Chrome — awaiting ACP bridge claim…",
-                        item.effective_mode
-                    )
-                } else {
-                    let target_hint = item
-                        .companion_url
-                        .as_deref()
-                        .unwrap_or(launch_url.as_str());
-                    format!(
-                        "Gemini Browser ({}) opened — connect Chrome ACP Extension or use companion ({})",
-                        item.effective_mode, target_hint
-                    )
-                };
-                super::live::write_workcell_progress_with_model(
-                    root,
+        let bridge_script_opt = cdp_url_opt
+            .as_ref()
+            .and_then(|_| resolve_browser_acp_bridge_script(root));
+        if let (Some(cdp_url), Some(script_path), Some(mcp_url)) =
+            (cdp_url_opt, bridge_script_opt, item.mcp_url.clone())
+        {
+            let desc = crate::protocol::acp::AcpAgentDescriptor {
+                id: "browser_acp".to_owned(),
+                display_name: format!("Gemini Browser ACP ({})", item.effective_mode),
+                bin: "python3".to_owned(),
+                args: vec![
+                    script_path.display().to_string(),
+                    "--cdp-url".to_owned(),
+                    cdp_url.clone(),
+                    "--mode".to_owned(),
+                    item.effective_mode.clone(),
+                ],
+                transport: crate::protocol::acp::AcpTransport::StdioAcp,
+                installed: true,
+                resolved_path: Some(std::path::PathBuf::from("python3")),
+                custom: false,
+            };
+            let agent_prompt = acp_bootstrap_prompt.clone().unwrap_or_else(|| {
+                crate::neural::web_handoff::format_browser_acp_bootstrap_prompt(
                     &item.task_id,
+                    &item.actor,
                     &item.surface,
-                    preview.len() as u64,
-                    Some(preview),
-                    None,
-                    Some(super::live::LivePreviewKind::Thinking),
-                    item.effective_model.clone(),
-                    None,
+                    &item.effective_mode,
+                    item.effective_model.as_deref(),
+                    &workspace_files_for_web,
+                    &item.brief,
+                    item.expected_output.as_deref(),
+                )
+            });
+            let root_owned = root.to_path_buf();
+            let workdir_owned = effective_workdir.to_path_buf();
+            let lease_owned = item.lease_token.clone();
+            let task_id_owned = item.task_id.clone();
+            let surface_owned = item.surface.clone();
+            let mode_owned = item.effective_mode.clone();
+            let cancel_flag = register_workcell_cancel(&item.task_id);
+            let init_msg = format!(
+                "ACP · Gemini Browser ({}) connecting via CDP ({cdp_url})…",
+                item.effective_mode
+            );
+            super::live::write_workcell_progress_with_model(
+                root,
+                &item.task_id,
+                &item.surface,
+                init_msg.len() as u64,
+                Some(init_msg),
+                None,
+                Some(super::live::LivePreviewKind::Thinking),
+                Some(format!("gemini-web-{}", item.effective_mode)),
+                Some(format!("Gemini Ultra · {}", item.effective_mode)),
+            );
+            if let Some(st) = store_opt.as_deref_mut() {
+                let _ = st.transaction(|tx| {
+                    tx.execute(
+                        "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
+                         WHERE task_id=?1 AND status='queued'",
+                        params![item.task_id, now()],
+                    )?;
+                    Ok(())
+                });
+            } else if let Some(db) = db_opt {
+                let _ = db.execute(
+                    "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
+                     WHERE task_id=?1 AND status='queued'",
+                    params![item.task_id, now()],
                 );
-                json!({
-                    "state": if bridge_live { "browser_acp_launched" } else { "web_surface_launched" },
-                    "target": target.surface_key(),
-                    "mode": item.effective_mode,
-                    "model": item.effective_model,
-                    "launch_url": launch_url,
-                    "bridge_connected": bridge_live,
-                    "companion_url": item.companion_url,
-                    "browser": browser,
-                })
             }
-            Err(err) => json!({
-                "state": "web_surface_launch_failed",
-                "target": target.surface_key(),
-                "error": err,
-            }),
+            let thread_name = format!("browser-acp-{}", item.task_id);
+            let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
+                let mut clean_output = String::new();
+                let mut acp_err: Option<String> = None;
+                let total_bytes = std::sync::atomic::AtomicU64::new(0);
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    let mut cfg = crate::protocol::acp::StdioAcpSessionConfig::default();
+                    cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_flag));
+                    let run_res = rt.block_on(
+                        crate::protocol::acp::StdioAcpSession::run_single_turn_with_callbacks(
+                            &desc,
+                            &workdir_owned,
+                            &mcp_url,
+                            Some(&lease_owned),
+                            Some(&format!("gemini-web-{mode_owned}")),
+                            None,
+                            &agent_prompt,
+                            cfg,
+                            |notif| {
+                                if let Some(chunk) =
+                                    crate::protocol::acp::extract_acp_update_chunk(notif)
+                                {
+                                    if !chunk.text.is_empty() {
+                                        let bytes = total_bytes.fetch_add(
+                                            chunk.text.len() as u64,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        ) + chunk.text.len() as u64;
+                                        if !chunk.is_thought && !chunk.is_tool_status && clean_output.len() < 64 * 1024 {
+                                            clean_output.push_str(&chunk.text);
+                                        }
+                                        let preview = (!clean_output.trim().is_empty())
+                                            .then(|| clean_output.chars().rev().take(1800).collect::<String>().chars().rev().collect());
+                                        super::live::write_workcell_progress_with_model(
+                                            &root_owned,
+                                            &task_id_owned,
+                                            &surface_owned,
+                                            bytes.max(1),
+                                            preview,
+                                            chunk.is_thought.then(|| chunk.text.clone()),
+                                            Some(if chunk.is_thought {
+                                                super::live::LivePreviewKind::Thinking
+                                            } else {
+                                                super::live::LivePreviewKind::Decision
+                                            }),
+                                            Some(format!("gemini-web-{mode_owned}")),
+                                            Some(format!("Gemini Ultra · {mode_owned}")),
+                                        );
+                                    }
+                                }
+                            },
+                            |m_id, m_name, _| {
+                                if let Ok(st) = super::store::Store::open(&root_owned) {
+                                    update_task_effective_model(&st.db, &task_id_owned, m_id, m_name);
+                                }
+                            },
+                        ),
+                    );
+                    if let Err(e) = run_res {
+                        acp_err = Some(e);
+                    }
+                }
+                unregister_workcell_cancel(&task_id_owned);
+                if !cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(mut st) = super::store::Store::open(&root_owned) {
+                        let still_open = st
+                            .db
+                            .query_row(
+                                "SELECT status FROM delegated_tasks WHERE task_id=?1",
+                                params![task_id_owned],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok()
+                            .is_some_and(|s| matches!(s.as_str(), "queued" | "running" | "waiting_consultation"));
+                        if still_open {
+                            let res = if !clean_output.trim().is_empty() {
+                                st.transaction(|tx| complete_task_internal(tx, &task_id_owned, clean_output.trim(), &[]))
+                            } else {
+                                let msg = acp_err.unwrap_or_else(|| "Browser ACP bridge exited without output".to_owned());
+                                st.transaction(|tx| fail_task_internal(tx, &task_id_owned, &msg))
+                            };
+                            if res.is_ok() {
+                                super::runner::notify_workspace_wakeup(&root_owned);
+                            }
+                        }
+                    }
+                }
+                super::live::remove_workcell(&root_owned, &task_id_owned);
+            });
+            match spawn_res {
+                Ok(_) => {
+                    status = "running";
+                    json!({
+                        "state": "browser_acp_cdp_spawned",
+                        "target": target.surface_key(),
+                        "mode": item.effective_mode,
+                        "cdp_url": cdp_url,
+                    })
+                }
+                Err(e) => {
+                    unregister_workcell_cancel(&item.task_id);
+                    super::live::remove_workcell(root, &item.task_id);
+                    json!({
+                        "state": "web_surface_launch_failed",
+                        "target": target.surface_key(),
+                        "error": e.to_string(),
+                    })
+                }
+            }
+        } else {
+            let gateway_port = item
+                .mcp_url
+                .as_deref()
+                .and_then(|u| reqwest::Url::parse(u).ok())
+                .and_then(|u| u.port());
+            let bridge_live = super::mcp_gateway::is_browser_bridge_connected(root);
+            let companion_for_launch = if bridge_live {
+                None
+            } else {
+                item.companion_url.as_deref()
+            };
+            let launch_url = target.build_acp_launch_url(
+                Some(&item.task_id),
+                Some(&item.effective_mode),
+                gateway_port,
+                item.effective_model.as_deref(),
+            );
+            match crate::neural::web_handoff::warm_or_launch_surface_for_task(
+                target,
+                &item.task_id,
+                &item.effective_mode,
+                gateway_port,
+                item.effective_model.as_deref(),
+                companion_for_launch,
+            ) {
+                Ok(browser) => {
+                    let preview = if bridge_live {
+                        format!(
+                            "ACP · Gemini Browser ({}) launching in Chrome — awaiting ACP bridge claim…",
+                            item.effective_mode
+                        )
+                    } else {
+                        let target_hint = item
+                            .companion_url
+                            .as_deref()
+                            .unwrap_or(launch_url.as_str());
+                        format!(
+                            "Gemini Browser ({}) opened — connect Chrome ACP Extension or use companion ({})",
+                            item.effective_mode, target_hint
+                        )
+                    };
+                    super::live::write_workcell_progress_with_model(
+                        root,
+                        &item.task_id,
+                        &item.surface,
+                        preview.len() as u64,
+                        Some(preview),
+                        None,
+                        Some(super::live::LivePreviewKind::Thinking),
+                        item.effective_model.clone(),
+                        None,
+                    );
+                    // Self-sufficient Browser-ACP watchdog: if neither Chrome CDP nor the Chrome MV3
+                    // Extension claims the opened browser tab within the grace window, seamlessly fail
+                    // over to the best healthy installed Stdio ACP agent so personas never hang waiting.
+                    let grace_secs: u64 = std::env::var("AI_PERSONAS_BROWSER_CLAIM_GRACE_SECS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(20);
+                    if !bridge_live && grace_secs > 0 {
+                        if let Some(mcp_url_fb) = item.mcp_url.clone() {
+                            let root_fb = root.to_path_buf();
+                            let workdir_fb = effective_workdir.to_path_buf();
+                            let task_id_fb = item.task_id.clone();
+                            let actor_fb = item.actor.clone();
+                            let surface_fb = item.surface.clone();
+                            let mode_fb = item.effective_mode.clone();
+                            let brief_fb = item.brief.clone();
+                            let expected_fb = item.expected_output.clone();
+                            let lease_fb = item.lease_token.clone();
+                            let cancel_fb = register_workcell_cancel(&item.task_id);
+                            let _ = std::thread::Builder::new()
+                                .name(format!("browser-watchdog-{}", item.task_id))
+                                .spawn(move || {
+                                    let deadline = std::time::Instant::now()
+                                        + std::time::Duration::from_secs(grace_secs.clamp(3, 300));
+                                    while std::time::Instant::now() < deadline {
+                                        if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+                                            unregister_workcell_cancel(&task_id_fb);
+                                            return;
+                                        }
+                                        let still_queued = super::store::Store::open(&root_fb)
+                                            .ok()
+                                            .and_then(|st| {
+                                                st.db
+                                                    .query_row(
+                                                        "SELECT status FROM delegated_tasks WHERE task_id=?1",
+                                                        params![task_id_fb],
+                                                        |r| r.get::<_, String>(0),
+                                                    )
+                                                    .ok()
+                                            })
+                                            .is_some_and(|s| s == "queued");
+                                        if !still_queued {
+                                            unregister_workcell_cancel(&task_id_fb);
+                                            return;
+                                        }
+                                        std::thread::sleep(std::time::Duration::from_millis(500));
+                                    }
+                                    if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+                                        unregister_workcell_cancel(&task_id_fb);
+                                        return;
+                                    }
+                                    // Pick best healthy installed StdioAcp fallback harness.
+                                    let reg_opt = crate::fabric::FabricRegistry::open_default().ok();
+                                    let installed = crate::protocol::acp::scan_installed_acp_agents();
+                                    let fallback_desc = ["antigravity", "gemini_cli", "opencode"]
+                                        .into_iter()
+                                        .find_map(|id| {
+                                            let disabled = reg_opt.as_ref().is_some_and(|r| {
+                                                r.is_surface_explicitly_disabled(id)
+                                            });
+                                            if disabled {
+                                                return None;
+                                            }
+                                            installed.iter().find(|d| {
+                                                d.id == id
+                                                    && d.installed
+                                                    && d.transport
+                                                        == crate::protocol::acp::AcpTransport::StdioAcp
+                                            }).cloned()
+                                        });
+                                    let Some(desc) = fallback_desc else {
+                                        unregister_workcell_cancel(&task_id_fb);
+                                        return;
+                                    };
+                                    // Atomically claim the queued row so we never race with Chrome Extension.
+                                    let claimed_by_watchdog = super::store::Store::open(&root_fb)
+                                        .ok()
+                                        .and_then(|mut st| {
+                                            st.transaction(|tx| {
+                                                let changed = tx.execute(
+                                                    "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
+                                                     WHERE task_id=?1 AND status='queued'",
+                                                    params![task_id_fb, now()],
+                                                )?;
+                                                Ok(changed > 0)
+                                            })
+                                            .ok()
+                                        })
+                                        .unwrap_or(false);
+                                    if !claimed_by_watchdog {
+                                        unregister_workcell_cancel(&task_id_fb);
+                                        return;
+                                    }
+                                    let fb_banner = format!(
+                                        "Browser ({mode_fb}) unclaimed after {grace_secs}s — self-sufficient ACP failover via {}…",
+                                        desc.display_name
+                                    );
+                                    super::live::write_workcell_progress_with_model(
+                                        &root_fb,
+                                        &task_id_fb,
+                                        &surface_fb,
+                                        fb_banner.len() as u64,
+                                        Some(fb_banner),
+                                        None,
+                                        Some(super::live::LivePreviewKind::Thinking),
+                                        None,
+                                        None,
+                                    );
+                                    let workspace_files = std::fs::canonicalize(&workdir_fb)
+                                        .ok()
+                                        .map(|canon| list_workspace_files_bounded(&canon, &canon, 3, 40))
+                                        .unwrap_or_default();
+                                    let agent_prompt = format_acp_execution_prompt(
+                                        &task_id_fb,
+                                        &actor_fb,
+                                        &mode_fb,
+                                        None,
+                                        &workdir_fb,
+                                        &workspace_files,
+                                        &brief_fb,
+                                        expected_fb.as_deref(),
+                                    );
+                                    let mut clean_output = String::new();
+                                    let mut acp_err: Option<String> = None;
+                                    let total_bytes = std::sync::atomic::AtomicU64::new(0);
+                                    let active_model = std::sync::Arc::new(std::sync::Mutex::new((
+                                        None::<String>,
+                                        None::<String>,
+                                    )));
+                                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                                        .enable_all()
+                                        .build()
+                                    {
+                                        let mut cfg =
+                                            crate::protocol::acp::StdioAcpSessionConfig::default();
+                                        cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_fb));
+                                        let am_chunk = std::sync::Arc::clone(&active_model);
+                                        let am_cb = std::sync::Arc::clone(&active_model);
+                                        let run_res = rt.block_on(
+                                            crate::protocol::acp::StdioAcpSession::run_single_turn_with_callbacks(
+                                                &desc,
+                                                &workdir_fb,
+                                                &mcp_url_fb,
+                                                Some(&lease_fb),
+                                                None,
+                                                None,
+                                                &agent_prompt,
+                                                cfg,
+                                                |notif| {
+                                                    if let Some(chunk) =
+                                                        crate::protocol::acp::extract_acp_update_chunk(notif)
+                                                    {
+                                                        if !chunk.text.is_empty() {
+                                                            let bytes = total_bytes.fetch_add(
+                                                                chunk.text.len() as u64,
+                                                                std::sync::atomic::Ordering::Relaxed,
+                                                            ) + chunk.text.len() as u64;
+                                                            if !chunk.is_thought
+                                                                && !chunk.is_tool_status
+                                                                && clean_output.len() < 64 * 1024
+                                                            {
+                                                                clean_output.push_str(&chunk.text);
+                                                            }
+                                                            let (m_id, m_name) = am_chunk
+                                                                .lock()
+                                                                .ok()
+                                                                .map(|g| g.clone())
+                                                                .unwrap_or((None, None));
+                                                            let preview = (!clean_output.trim().is_empty()).then(|| {
+                                                                clean_output
+                                                                    .chars()
+                                                                    .rev()
+                                                                    .take(1800)
+                                                                    .collect::<String>()
+                                                                    .chars()
+                                                                    .rev()
+                                                                    .collect()
+                                                            });
+                                                            super::live::write_workcell_progress_with_model(
+                                                                &root_fb,
+                                                                &task_id_fb,
+                                                                &surface_fb,
+                                                                bytes.max(1),
+                                                                preview,
+                                                                chunk.is_thought.then(|| chunk.text.clone()),
+                                                                Some(if chunk.is_thought {
+                                                                    super::live::LivePreviewKind::Thinking
+                                                                } else {
+                                                                    super::live::LivePreviewKind::Decision
+                                                                }),
+                                                                m_id,
+                                                                m_name,
+                                                            );
+                                                        }
+                                                    }
+                                                },
+                                                |m_id, m_name, all_models| {
+                                                    crate::protocol::acp::cache_acp_models(&desc, all_models.clone());
+                                                    if let Ok(mut g) = am_cb.lock() {
+                                                        g.0 = Some(m_id.to_owned());
+                                                        g.1 = m_name.map(ToOwned::to_owned);
+                                                    }
+                                                    if let Ok(st) = super::store::Store::open(&root_fb) {
+                                                        update_task_effective_model(
+                                                            &st.db,
+                                                            &task_id_fb,
+                                                            m_id,
+                                                            m_name,
+                                                        );
+                                                    }
+                                                },
+                                            ),
+                                        );
+                                        if let Err(e) = run_res {
+                                            acp_err = Some(e);
+                                        }
+                                    }
+                                    unregister_workcell_cancel(&task_id_fb);
+                                    if !cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+                                        if let Ok(mut st) = super::store::Store::open(&root_fb) {
+                                            let still_open = st
+                                                .db
+                                                .query_row(
+                                                    "SELECT status FROM delegated_tasks WHERE task_id=?1",
+                                                    params![task_id_fb],
+                                                    |r| r.get::<_, String>(0),
+                                                )
+                                                .ok()
+                                                .is_some_and(|s| {
+                                                    matches!(
+                                                        s.as_str(),
+                                                        "queued" | "running" | "waiting_consultation"
+                                                    )
+                                                });
+                                            if still_open {
+                                                let tx_res = if !clean_output.trim().is_empty() {
+                                                    st.transaction(|tx| {
+                                                        complete_task_internal(
+                                                            tx,
+                                                            &task_id_fb,
+                                                            clean_output.trim(),
+                                                            &[],
+                                                        )
+                                                    })
+                                                } else {
+                                                    let msg = acp_err.unwrap_or_else(|| {
+                                                        "Self-sufficient ACP failover exited without output".to_owned()
+                                                    });
+                                                    st.transaction(|tx| {
+                                                        fail_task_internal(tx, &task_id_fb, &msg)
+                                                    })
+                                                };
+                                                if tx_res.is_ok() {
+                                                    super::runner::notify_workspace_wakeup(&root_fb);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    super::live::remove_workcell(&root_fb, &task_id_fb);
+                                });
+                        }
+                    }
+                    json!({
+                        "state": if bridge_live { "browser_acp_launched" } else { "web_surface_launched" },
+                        "target": target.surface_key(),
+                        "mode": item.effective_mode,
+                        "model": item.effective_model,
+                        "launch_url": launch_url,
+                        "bridge_connected": bridge_live,
+                        "self_sufficient_failover_secs": if bridge_live { 0 } else { grace_secs },
+                        "companion_url": item.companion_url,
+                        "browser": browser,
+                    })
+                }
+                Err(err) => json!({
+                    "state": "web_surface_launch_failed",
+                    "target": target.surface_key(),
+                    "error": err,
+                }),
+            }
         }
     } else if let Some(agent_id) = item.acp_id {
         let installed_desc = crate::protocol::acp::scan_installed_acp_agents()

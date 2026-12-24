@@ -5298,10 +5298,23 @@ pub fn build_persona_fabric_and_workcell_context(
 
     // Build live per-surface occupancy and dynamic delegation_avenues strictly from enabled
     // delegated_workcell pools so peers can fan out across complementary idle surfaces in parallel.
+    // Keep the 4 Gemini Browser ACP modes distinct so 4 Colab personas can run Task, Chat, Agent,
+    // and Notebook simultaneously without false occupancy collisions.
+    let occupancy_surface_key = |raw: &str| -> String {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gemini_web_tasks" | "gemini_tasks" | "gemini" => "gemini_web_tasks".to_owned(),
+            "gemini_web_chat" | "gemini_chat" => "gemini_web_chat".to_owned(),
+            "gemini_web_agent" | "gemini_agent" => "gemini_web_agent".to_owned(),
+            "gemini_web_notebook" | "gemini_notebook" | "notebook" | "notebooklm" => {
+                "gemini_web_notebook".to_owned()
+            }
+            other => crate::fabric::PoolSurfaceKind::canonical_preference_slug(other),
+        }
+    };
     let mut surface_occupancy_map: BTreeMap<String, (usize, Vec<String>, usize)> = BTreeMap::new();
     for t in &active_tasks {
         if let Some(s) = t.get("surface").and_then(Value::as_str) {
-            let canon = crate::fabric::PoolSurfaceKind::canonical_preference_slug(s);
+            let canon = occupancy_surface_key(s);
             let entry = surface_occupancy_map.entry(canon).or_default();
             entry.0 += 1;
             if let Some(owner) = t.get("actor").and_then(Value::as_str) {
@@ -5315,7 +5328,7 @@ pub fn build_persona_fabric_and_workcell_context(
     let mut surface_seen_latest: BTreeSet<String> = BTreeSet::new();
     for t in &recent_completed_tasks {
         if let Some(s) = t.get("surface").and_then(Value::as_str) {
-            let canon = crate::fabric::PoolSurfaceKind::canonical_preference_slug(s);
+            let canon = occupancy_surface_key(s);
             let entry = surface_occupancy_map.entry(canon.clone()).or_default();
             entry.2 += 1;
             if surface_seen_latest.insert(canon.clone()) {
@@ -5338,6 +5351,10 @@ pub fn build_persona_fabric_and_workcell_context(
         }
     }
 
+    let browser_bridge_live =
+        super::mcp_gateway::any_browser_bridge_status().connected
+            || super::workcell::detect_live_chrome_cdp_url().is_some();
+
     let mut delegation_avenues: Vec<Value> = Vec::new();
     let mut seen_avenue_surfaces: BTreeSet<String> = BTreeSet::new();
     let mut idle_dispatch_surfaces: Vec<String> = Vec::new();
@@ -5357,28 +5374,46 @@ pub fn build_persona_fabric_and_workcell_context(
         let default_model = pool.get("default_model").cloned().unwrap_or(Value::Null);
         match canon.as_str() {
             "gemini_web_tasks" => {
-                if seen_avenue_surfaces.insert("gemini_web_tasks".to_owned()) {
-                    delegation_avenues.push(json!({
-                        "tool": "workcell.dispatch",
-                        "surface": "gemini_web_tasks",
-                        "modes": ["task", "planning"],
-                        "default_model": default_model,
-                        "active_tasks": active_count,
-                        "use_for": "Multi-step external research, deep web discovery, and structured Gemini Browser task execution",
-                    }));
-                    if active_count == 0 {
-                        idle_dispatch_surfaces.push("gemini_web_tasks".to_owned());
+                for (surf, modes, use_for) in [
+                    (
+                        "gemini_web_tasks",
+                        json!(["task", "planning"]),
+                        "Google Gemini Browser Task (ACP): multi-step research, deep web discovery, and structured task execution",
+                    ),
+                    (
+                        "gemini_web_chat",
+                        json!(["chat"]),
+                        "Google Gemini Browser Chat (ACP): conversational planning, trade-off analysis, and rapid Q&A",
+                    ),
+                    (
+                        "gemini_web_agent",
+                        json!(["agent"]),
+                        "Google Gemini Browser Agent (ACP): autonomous multi-step Gemini Ultra agent execution with live streaming",
+                    ),
+                    (
+                        "gemini_web_notebook",
+                        json!(["notebook"]),
+                        "Google Gemini Browser Notebook (ACP): grounded source synthesis, multi-document notebooks, and structured summaries",
+                    ),
+                ] {
+                    if seen_avenue_surfaces.insert(surf.to_owned()) {
+                        let surf_active = surface_occupancy_map
+                            .get(surf)
+                            .map(|e| e.0)
+                            .unwrap_or(0);
+                        delegation_avenues.push(json!({
+                            "tool": "workcell.dispatch",
+                            "surface": surf,
+                            "modes": modes,
+                            "default_model": default_model,
+                            "active_tasks": surf_active,
+                            "bridge_connected": browser_bridge_live,
+                            "use_for": use_for,
+                        }));
+                        if surf_active == 0 {
+                            idle_dispatch_surfaces.push(surf.to_owned());
+                        }
                     }
-                }
-                if seen_avenue_surfaces.insert("gemini_web_chat".to_owned()) {
-                    delegation_avenues.push(json!({
-                        "tool": "workcell.dispatch",
-                        "surface": "gemini_web_chat",
-                        "modes": ["chat"],
-                        "default_model": default_model,
-                        "active_tasks": active_count,
-                        "use_for": "Conversational brainstorming, rapid Q&A, and exploratory framing in Gemini",
-                    }));
                 }
             }
             "antigravity" => {
@@ -5488,10 +5523,10 @@ pub fn build_persona_fabric_and_workcell_context(
             )
         })
         .collect();
-    // Prefer healthy autonomous headless ACP surfaces first, then interactive browser surfaces,
-    // and push any surface whose latest completion errored to the back.
+    // Prefer healthy autonomous ACP surfaces (and live Browser-ACP surfaces when Chrome bridge is connected),
+    // pushing any surface whose latest completion errored to the back.
     idle_dispatch_surfaces.sort_by_key(|s| {
-        let canon = crate::fabric::PoolSurfaceKind::canonical_preference_slug(s);
+        let canon = occupancy_surface_key(s);
         let err_penalty = if surface_recent_error.contains(&canon) { 10 } else { 0 };
         let tier = match s.as_str() {
             "antigravity" => 0,
@@ -5499,15 +5534,18 @@ pub fn build_persona_fabric_and_workcell_context(
             "opencode" => 2,
             "claude" => 3,
             "codex" => 4,
-            "gemini_web_tasks" => 5,
-            _ => 6,
+            "gemini_web_tasks" => if browser_bridge_live { 1 } else { 5 },
+            "gemini_web_agent" => if browser_bridge_live { 2 } else { 6 },
+            "gemini_web_notebook" => if browser_bridge_live { 3 } else { 7 },
+            "gemini_web_chat" => if browser_bridge_live { 4 } else { 8 },
+            _ => 9,
         };
         err_penalty + tier
     });
     let recommended_parallel_surface = idle_dispatch_surfaces
         .iter()
         .find(|s| {
-            let canon = crate::fabric::PoolSurfaceKind::canonical_preference_slug(s);
+            let canon = occupancy_surface_key(s);
             !surface_recent_error.contains(&canon)
         })
         .or_else(|| idle_dispatch_surfaces.first())

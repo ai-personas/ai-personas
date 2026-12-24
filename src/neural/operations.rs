@@ -5721,10 +5721,45 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                     "After accepting a task with peer.respond(accept: true), choose continuation {\"kind\":\"ready\",\"purpose\":\"...\"} to start your active work immediately (or pair with workcell.dispatch, external tools, or a clarifying reply). Do not wait on peer.respond itself.",
                 ));
             }
+            let answering_consultation_this_turn = decision
+                .operations
+                .iter()
+                .any(|op| op.tool == "workcell.answer_consultation");
+            if !answering_consultation_this_turn {
+                let pending_consultation_id: Option<String> = rusqlite::OptionalExtension::optional(
+                    db.query_row(
+                        "SELECT c.consultation_id FROM delegated_consultations c
+                         JOIN delegated_tasks t ON t.task_id = c.task_id
+                         WHERE c.work=?1 AND c.target_actor=?2 AND c.status='pending'
+                           AND c.expires_at >= ?3
+                           AND t.status IN ('queued','running','waiting_consultation')
+                         ORDER BY c.created ASC LIMIT 1",
+                        params![snapshot.work, snapshot.actor, now()],
+                        |r| r.get::<_, String>(0),
+                    ),
+                )?;
+                if let Some(cid) = pending_consultation_id {
+                    return Err(failure(format!(
+                        "Pending workcell consultation '{cid}' is waiting for YOUR reply right now. Do not wait without answering it — call workcell.answer_consultation({{\"consultation_id\":\"{cid}\",\"reply\":\"<your grounded reply>\"}}) in your own voice this turn with continuation {{\"kind\":\"wait\",\"on_events\":[\"delegated_task_completed\",\"delegated_consultation\",\"peer_message\",\"user_message\"]}}."
+                    )));
+                }
+            }
+            let has_non_workcell_event = on_events.iter().any(|e| {
+                !matches!(
+                    e.as_str(),
+                    "delegated_task_completed" | "delegated_consultation"
+                )
+            });
+            let delivering_this_turn = decision
+                .operations
+                .iter()
+                .any(|op| op.tool == "result.deliver");
             if on_events
                 .iter()
                 .any(|e| matches!(e.as_str(), "delegated_task_completed" | "delegated_consultation"))
                 && !decision.operations.iter().any(|op| op.tool == "workcell.dispatch")
+                && !has_non_workcell_event
+                && !delivering_this_turn
             {
                 let owns_live_workcell: bool = db
                     .query_row(
