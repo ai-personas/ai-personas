@@ -436,34 +436,62 @@
   // ── Gemini DOM Model Detection ──
 
   const MODEL_EXCLUDE_RE =
-    /(?:upgrade|try |subscribe|sign in|log in|gemini advanced|get pro|get ultra|new chat|settings|help|activity|gem\b|feedback|share|send)/i;
+    /(?:upgrade|try |subscribe|sign in|log in|gemini advanced|get pro|get ultra|new chat|settings|help|activity|gem\b|feedback|share|send|more options|menu|account|notification)/i;
 
   function detectGeminiModel() {
-    const candidates = [
+    const comp = findComposer();
+    const compScope = comp ? getComposerContainer(comp) : null;
+    const modelWordRe =
+      /\b(carbon|neon|helium|hydrogen|gemini|pro|thinking|flash|ultra|3\.1|3\.0|2\.5|fast)\b/i;
+
+    const extractFromRoot = (root, selectors) => {
+      for (const sel of selectors) {
+        const els = deepQuerySelectorAll(sel, root);
+        for (const el of els) {
+          if (!isVisible(el)) continue;
+          if (
+            el.closest &&
+            el.closest("bard-sidenav, side-navigation-content, mat-sidenav, nav, aside, [role='navigation']")
+          ) {
+            continue;
+          }
+          const txt = cleanLabel(el);
+          if (!txt || txt.length > 48) continue;
+          if (MODEL_EXCLUDE_RE.test(txt)) continue;
+          if (modelWordRe.test(txt)) {
+            const clean = txt.replace(/\s+/g, " ").trim();
+            const label = /gemini/i.test(clean) ? clean : `Gemini · ${clean}`;
+            return {
+              modelId: clean.toLowerCase().replace(/[^a-z0-9._-]+/g, "-"),
+              modelName: label,
+            };
+          }
+        }
+      }
+      return null;
+    };
+
+    if (compScope && compScope !== document) {
+      const fromComposer = extractFromRoot(compScope, [
+        'button[aria-label*="model" i]',
+        '[data-test-id*="model-selector"]',
+        '[data-test-id*="bard-mode"]',
+        "bard-mode-switcher button",
+        'button[aria-haspopup="menu"]',
+        'button[aria-haspopup="listbox"]',
+        "button",
+      ]);
+      if (fromComposer) return fromComposer;
+    }
+
+    const fromPage = extractFromRoot(document, [
       'button[aria-label*="model" i]',
       '[data-test-id*="model-selector"]',
       '[data-test-id*="bard-mode"]',
       "bard-mode-switcher button",
-      'button[aria-haspopup="menu"]',
       "header button",
-    ];
-    for (const sel of candidates) {
-      const els = deepQuerySelectorAll(sel);
-      for (const el of els) {
-        if (!isVisible(el)) continue;
-        const txt = cleanLabel(el);
-        if (!txt || txt.length > 64) continue;
-        if (MODEL_EXCLUDE_RE.test(txt)) continue;
-        if (/\b(gemini|pro|thinking|flash|ultra|3\.1|3\.0|2\.5|fast|agent)\b/i.test(txt)) {
-          const clean = txt.replace(/\s+/g, " ").trim();
-          const label = /gemini/i.test(clean) ? clean : `Gemini · ${clean}`;
-          return {
-            modelId: clean.toLowerCase().replace(/[^a-z0-9._-]+/g, "-"),
-            modelName: label,
-          };
-        }
-      }
-    }
+    ]);
+    if (fromPage) return fromPage;
     if (isNotebookHost()) {
       return {
         modelId: "gemini-web-notebook",
@@ -973,7 +1001,7 @@
         if (!isControlActive(agentNav)) {
           agentNav.click();
           hudLog("Clicked sidebar: Agent");
-          await sleep(1200);
+          await sleep(1600);
         } else {
           hudLog("Sidebar Agent mode already active");
         }
@@ -982,6 +1010,20 @@
       }
       await clickOnboardingButtons();
       await waitForComposer(15000);
+      // Let Agent/Daily Brief view finish hydrating existing response nodes BEFORE snapshotting baselineNodes
+      let prevCnt = getResponseNodes().length;
+      let stableFor = 0;
+      const settleDeadline = Date.now() + 3500;
+      while (Date.now() < settleDeadline && stableFor < 1000) {
+        await sleep(250);
+        const curCnt = getResponseNodes().length;
+        if (curCnt !== prevCnt) {
+          prevCnt = curCnt;
+          stableFor = 0;
+        } else {
+          stableFor += 250;
+        }
+      }
       return { handedOff: false };
     }
 
@@ -1243,7 +1285,15 @@
     for (const sel of selectors) {
       const els = deepQuerySelectorAll(sel);
       for (const el of els) {
-        if (isVisible(el)) return el;
+        if (
+          isVisible(el) &&
+          !(
+            el.closest &&
+            el.closest("bard-sidenav, side-navigation-content, mat-sidenav, nav, aside, [role='navigation']")
+          )
+        ) {
+          return el;
+        }
       }
     }
     const stopIcons = deepQuerySelectorAll(
@@ -1293,7 +1343,18 @@
     ];
     for (const sel of spinnerSelectors) {
       const els = deepQuerySelectorAll(sel);
-      if (els.some((el) => isVisible(el))) return true;
+      if (
+        els.some(
+          (el) =>
+            isVisible(el) &&
+            !(
+              el.closest &&
+              el.closest("bard-sidenav, side-navigation-content, mat-sidenav, nav, aside, [role='navigation']")
+            )
+        )
+      ) {
+        return true;
+      }
     }
     return false;
   }
@@ -1467,7 +1528,24 @@
       .replace(/^(?:show|hide)\s+thinking\s*/i, "")
       .trim();
 
-    // Leaf-only response text extraction (excluding model-thoughts completely)
+    // Leaf-only response text extraction (excluding model-thoughts & UI action chrome)
+    const cleanElText = (el) => {
+      try {
+        const clone = el.cloneNode(true);
+        const uiChrome = clone.querySelectorAll(
+          'model-thoughts, [data-test-id*="thought"], mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, .material-symbols-rounded, message-actions, .response-footer, .action-buttons, .feedback-buttons, button[aria-label*="copy" i], button[aria-label*="more" i], button[aria-label*="reply" i], button[aria-label*="thumb" i], button[aria-label*="share" i]'
+        );
+        for (let i = 0; i < uiChrome.length; i++) {
+          if (!uiChrome[i].closest("pre, code")) uiChrome[i].remove();
+        }
+        return (clone.innerText || clone.textContent || "")
+          .replace(/\b(?:replymore_horiz|more_horiz|more_vert|content_copy|thumb_up|thumb_down)\b/g, "")
+          .trim();
+      } catch (_) {
+        return (el.innerText || "").trim();
+      }
+    };
+
     const bodySelectors =
       ".markdown, message-content, .response-content, .to-user-message-card-content, labs-tailwind-doc-viewer";
     const rawBodyMatches = deepQuerySelectorAll(bodySelectors, node).filter(
@@ -1480,19 +1558,11 @@
     let text = "";
     if (leafBodyEls.length > 0) {
       text = leafBodyEls
-        .map((el) => (el.innerText || "").trim())
+        .map((el) => cleanElText(el))
         .filter(Boolean)
         .join("\n\n");
     } else {
-      // Fallback: clone node without model-thoughts
-      try {
-        const clone = node.cloneNode(true);
-        const strip = clone.querySelectorAll('model-thoughts, [data-test-id*="thought"]');
-        for (let i = 0; i < strip.length; i++) strip[i].remove();
-        text = (clone.innerText || clone.textContent || "").trim();
-      } catch (_) {
-        text = (node.innerText || "").trim();
-      }
+      text = cleanElText(node);
     }
 
     if (thought && text.startsWith(thought)) {
@@ -1677,12 +1747,69 @@
     return false;
   }
 
-  async function streamTurnUntilSettled(taskId, baselineNodes) {
+  function getUserQueryNodes() {
+    const sels = [
+      "user-query",
+      ".user-query-container",
+      '[data-test-id*="user-query"]',
+      '[data-message-author-role="user"]',
+      ".query-text",
+    ];
+    for (const sel of sels) {
+      const els = deepQuerySelectorAll(sel).filter((el) =>
+        isVisible(el, { requireInViewport: false })
+      );
+      if (els.length > 0) return els;
+    }
+    return [];
+  }
+
+  function isTransientTaskStatusText(rawText) {
+    const t = String(rawText || "").trim();
+    if (!t) return true;
+    if (parseAcpCalls(t).length > 0) return false;
+    const lines = t
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .filter(
+        (l) =>
+          !/^(?:thinking it through\.{0,3}|putting together your research steps|complete|gemini said|creating .*notebook.*|initializing .*notebook.*|setting up.*notebook.*|connecting to|gemini notebook|gathering .*|structuring .*|aligning .*|extracting .*|answer now)$/i.test(
+            l
+          )
+      );
+    if (lines.length === 0) return true;
+    if (/\bgemini said\s*$/i.test(t) && t.length < 140) return true;
+    if (
+      /putting together your research steps/i.test(t) &&
+      lines.join(" ").length < 180
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function isNodeAfterAnchor(node, anchorEl) {
+    if (!anchorEl || !node || !anchorEl.compareDocumentPosition) return true;
+    try {
+      const pos = anchorEl.compareDocumentPosition(node);
+      return Boolean(pos & Node.DOCUMENT_POSITION_FOLLOWING);
+    } catch (_) {
+      return true;
+    }
+  }
+
+  async function streamTurnUntilSettled(taskId, baselineNodes, promptMarker) {
     const startMs = Date.now();
     let lastText = "";
     let lastThought = "";
     let lastChangedAt = Date.now();
     let sawResponse = false;
+    const isMultiStepMode =
+      runtimeState.mode === "task" ||
+      runtimeState.mode === "agent" ||
+      runtimeState.mode === "notebook";
+    const effectiveSettleMs = isMultiStepMode ? Math.max(TURN_SETTLE_MS, 7000) : TURN_SETTLE_MS;
 
     while (Date.now() - startMs < TURN_TIMEOUT_MS) {
       if (runtimeState.cancelled) {
@@ -1697,8 +1824,24 @@
       }
 
       const generating = isGeminiGenerating();
+      const userNodes = getUserQueryNodes();
+      let promptAnchor = null;
+      if (promptMarker && userNodes.length > 0) {
+        for (let i = userNodes.length - 1; i >= 0; i--) {
+          if ((userNodes[i].innerText || "").includes(promptMarker)) {
+            promptAnchor = userNodes[i];
+            break;
+          }
+        }
+      }
       const currentNodes = getResponseNodes();
-      const newNodes = currentNodes.filter((n) => !baselineNodes.has(n));
+      let newNodes = currentNodes.filter((n) => !baselineNodes.has(n));
+      if (promptAnchor) {
+        newNodes = newNodes.filter((n) => isNodeAfterAnchor(n, promptAnchor));
+      } else if (promptMarker && userNodes.length > 0 && Date.now() - startMs < 15000) {
+        // Wait for our submitted user-query bubble before reading any response node
+        newNodes = [];
+      }
       // NEVER read nodes[baseline - 1] when no new response node has appeared!
       const targetNode = newNodes.length > 0 ? newNodes[newNodes.length - 1] : null;
 
@@ -1776,16 +1919,32 @@
         }
       }
 
-      if (sawResponse && !generating && Date.now() - lastChangedAt >= TURN_SETTLE_MS) {
+      // Settle faster once a complete ACP tool call is emitted
+      const hasAcpCall = lastText.includes("</acp_call>") || parseAcpCalls(lastText).length > 0;
+      if (
+        sawResponse &&
+        hasAcpCall &&
+        ((!generating && Date.now() - lastChangedAt >= 900) ||
+          Date.now() - lastChangedAt >= 3000)
+      ) {
         break;
       }
 
-      // Settle faster once a complete ACP tool call is emitted and generation stops
       if (
         sawResponse &&
         !generating &&
-        Date.now() - lastChangedAt >= 900 &&
-        (lastText.includes("</acp_call>") || parseAcpCalls(lastText).length > 0)
+        !isTransientTaskStatusText(lastText) &&
+        Date.now() - lastChangedAt >= effectiveSettleMs
+      ) {
+        break;
+      }
+
+      // Guard: if stuck on transient status text with no generation for >25s, settle anyway
+      if (
+        sawResponse &&
+        !generating &&
+        isTransientTaskStatusText(lastText) &&
+        Date.now() - lastChangedAt >= 25000
       ) {
         break;
       }
@@ -1960,6 +2119,7 @@
         if (runtimeState.cancelled) break;
 
         const baselineNodes = new Set(getResponseNodes());
+        const promptMarker = turn === 1 ? taskId : "<acp_result";
         runtimeState.phase = `turn ${turn}`;
         hudLog(`Submitting ACP turn ${turn} to Gemini (${runtimeState.mode})…`);
         updateHud();
@@ -1967,7 +2127,7 @@
         await submitPromptToGemini(nextPrompt, baselineNodes);
         if (runtimeState.cancelled) break;
 
-        const turnOut = await streamTurnUntilSettled(taskId, baselineNodes);
+        const turnOut = await streamTurnUntilSettled(taskId, baselineNodes, promptMarker);
         if (runtimeState.cancelled) break;
 
         if (turnOut.text && turnOut.text.trim()) {
@@ -2061,7 +2221,12 @@
     if (!msg || !msg.type) return;
 
     if (msg.type === "AP_CANCEL_TASK") {
-      if (!msg.taskId || msg.taskId === runtimeState.taskId) {
+      const st = String(msg.status || "").toLowerCase();
+      if (
+        (!msg.taskId || msg.taskId === runtimeState.taskId) &&
+        runtimeState.phase !== "completed" &&
+        st !== "completed"
+      ) {
         runtimeState.cancelled = true;
         runtimeState.cancelReason = msg.status || "cancelled";
         clickStopButton();

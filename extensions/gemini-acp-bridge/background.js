@@ -8,7 +8,12 @@ const GATEWAY_PORT_POOL = [
 ];
 const BRIDGE_HEADER_NAME = "X-AI-Personas-Bridge";
 const BRIDGE_HEADER_VALUE = "gemini-acp-v1";
-const EXTENSION_VERSION = "0.2.0";
+const EXTENSION_VERSION =
+  (typeof chrome !== "undefined" &&
+    chrome.runtime &&
+    typeof chrome.runtime.getManifest === "function" &&
+    chrome.runtime.getManifest().version) ||
+  "0.2.1";
 const HEARTBEAT_TIMEOUT_MS = 3000;
 const MCP_TIMEOUT_MS = 30000;
 const QUEUED_TASK_OPEN_DELAY_MS = 3000;
@@ -844,12 +849,12 @@ async function sendHeartbeatInternal(options = {}) {
         primaryResponse = res;
       }
 
-      // Process cancelled_tasks from heartbeat
+      // Process cancelled_tasks from heartbeat (never overwrite already-completed sessions as cancelled)
       const cancelled = (res.data && res.data.cancelled_tasks) || [];
       for (const item of cancelled) {
         const cid = typeof item === "string" ? item : item && (item.task_id || item.taskId);
         const cStatus = typeof item === "object" && item ? item.status || "cancelled" : "cancelled";
-        if (cid) {
+        if (cid && String(cStatus).toLowerCase() !== "completed") {
           await notifyTaskCancelled(cid, cStatus);
         }
       }

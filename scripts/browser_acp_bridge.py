@@ -1695,12 +1695,12 @@ def _detect_model_name(page: Any, mode: str) -> str:
                         const joined = parts.join(' ').replace(/\\s+/g, ' ').trim();
                         return joined || (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
                     };
-                    const sels = ['button[aria-label*="model" i]', '[data-test-id*="model"]', 'bard-mode-switcher button', '.logo-pill-label-container'];
+                    const sels = ['button[aria-label*="model" i]', '[data-test-id*="model"]', 'bard-mode-switcher button', '.logo-pill-label-container', 'input-container button[aria-haspopup="menu"]'];
                     for (const s of sels) {
                         for (const el of document.querySelectorAll(s)) {
-                            if (el.closest('#ap-cdp-acp-hud')) continue;
+                            if (el.closest('#ap-cdp-acp-hud, bard-sidenav, side-navigation-content, mat-sidenav, nav, aside, [role="navigation"]')) continue;
                             const t = clean(el);
-                            if (t && t.length < 48 && /gemini|pro|thinking|flash|ultra|3\\.|2\\.5/i.test(t)) return t;
+                            if (t && t.length < 48 && !/more options/i.test(t) && /carbon|neon|helium|hydrogen|gemini|pro|thinking|flash|ultra|fast|3\\.|2\\.5/i.test(t)) return /gemini/i.test(t) ? t : ('Gemini · ' + t);
                         }
                     }
                     if (isNotebookLm) return 'NotebookLM · Gemini';
