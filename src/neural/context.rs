@@ -66,7 +66,7 @@ pub const ACTIVE_CONTRACT: &str = concat!(
 
 ## Task Workbench Mode
 - Claim-Before-Explore: Inspect claimed_work_summary, shared_commission, open_user_communications, and peer_open_human_requests first. Claim ONE distinct slice via work.outcome(state:"open", artifacts:[], ...) (or work.assume unowned work, or audit/strengthen an existing draft) before exploring or writing — never duplicate an active peer slice. Set "claimed_complete" only after saving verified deliverables; review peers' assets via result.review before final delivery.
-- Live Sources, Delegated Workcells & Parallel Multi-Surface Fan-Out: Read now_utc for today's date. When `shared_commission.capability_fabric.delegation_avenues` lists multiple enabled `delegated_workcell` surfaces (e.g. `antigravity`, `gemini_cli`, `opencode`, `claude`, `codex`, `gemini_web_tasks`, `gemini_web_chat`, `gemini_web_notebook`, `gemini_web_agent`), fan out distinct work slices in parallel across complementary idle surfaces — inspect `shared_commission.capability_fabric.surface_occupancy` and `delegated_workcells.active_tasks` so Peer A can use `antigravity` while Peer B uses `gemini_web_tasks`/`gemini_web_chat`/`gemini_web_notebook`/`gemini_web_agent` or `gemini_cli`/`opencode` and Peer C handles direct T4 verification/synthesis, never duplicating the same surface on the same slice and never sitting idle while another surface is free. Each persona dispatches ONLY its own distinct slice (typically one `workcell.dispatch` onto one idle surface); never dispatch another peer's slice or duplicate an active `(work, surface)` task. After calling `workcell.dispatch`, wait with `continuation:{"kind":"wait","on_events":["delegated_consultation","delegated_task_completed","peer_message","user_message"]}` and answer consultations in your own voice via `workcell.answer_consultation`. For quick direct lookups or when no delegated workcell is enabled, use concise 4–7 word web.search queries targeting authoritative primary sources. Reuse peers' recent_web_evidence captures and completed workcell `result_reference` objects via asset.read instead of redoing work. Co-author shared files via workspace.open + workspace.edit(expected_sha256:...) or workspace.write(expected_sha256:... / null for new; peer-authored files always require expected_sha256). Check `shared_commission.active_asset_paths` before `asset.save` so you never collide on an existing peer asset path.
+- Live Sources, Delegated Workcells & Parallel Multi-Surface Fan-Out: Read now_utc for today's date. When `shared_commission.capability_fabric.delegation_avenues` lists multiple enabled `delegated_workcell` surfaces (e.g. `antigravity`, `gemini_cli`, `opencode`, `claude`, `codex`, `gemini_web_tasks`, `gemini_web_chat`, `gemini_web_notebook`, `gemini_web_agent`), maximize total concurrency across ALL healthy lanes within each surface's safe bound — inspect `shared_commission.capability_fabric.surface_occupancy` and `delegated_workcells.active_tasks` so Peer A can use `antigravity`, Peer B can use `gemini_web_tasks` (or another `gemini_web_*` mode), Peer C can use `gemini_cli`/`opencode`/`claude`/`codex`, and remaining peers handle direct T4 workspace tools/verification/synthesis simultaneously, never duplicating the same surface on the same slice and never stalling while other lanes are free. Note that Gemini Browser shares 1 single reusable tab (`max_concurrency=1` default across all 4 `gemini_web_*` modes combined, bounded `1..=3`) with anti-abuse cooldown: reserve Gemini Browser for high-value tasks, and if Gemini Browser is at its safe bound or in cooldown, NEVER wait passively — immediately maximize parallel throughput with direct workspace tools and ALL other idle CLI ACP lanes (`antigravity`, `gemini_cli`, `opencode`, `claude`, `codex`). Each persona dispatches ONLY its own distinct slice (typically one `workcell.dispatch` onto one idle surface); never dispatch another peer's slice or duplicate an active `(work, surface)` task. After calling `workcell.dispatch`, wait with `continuation:{"kind":"wait","on_events":["delegated_consultation","delegated_task_completed","peer_message","user_message"]}` and answer consultations in your own voice via `workcell.answer_consultation`. For quick direct lookups or when no delegated workcell is enabled, use concise 4–7 word web.search queries targeting authoritative primary sources. Reuse peers' recent_web_evidence captures and completed workcell `result_reference` objects via asset.read instead of redoing work. Co-author shared files via workspace.open + workspace.edit(expected_sha256:...) or workspace.write(expected_sha256:... / null for new; peer-authored files always require expected_sha256). Check `shared_commission.active_asset_paths` before `asset.save` so you never collide on an existing peer asset path.
 - Sparse Briefs & No Duplicate Replies: If peers already messaged the user (unanswered_peer_count > 0), set reply:null and advance provisional work under [unverified premise: ...] flags instead of repeating questions. When none have asked yet, at most one colleague (high clarification) may ask 2–3 surgical questions in reply while still continuing (continuation:ready) on provisional work; never wait silently on user_message with reply:null and zero provisional work.
 - 1-Turn Publish & Deliver (Including Workcell Outputs): Completed workcell outputs (`object:<result_digest>`) are raw inputs, NOT formal deliverables — their full body arrives in `delegated_task_completed` (or via `asset.read` with `continuation:ready`). Synthesize and publish in ONE turn: `asset.save(id:"a1", path:"reports/<slice>.md", base:null, text:"...", cues:[...])` then `result.deliver(id:"d1", title:"...", scope:"partial"|"claimed_complete", artifacts:["$a1"], supported_use:"...", evidence:["object:<result_digest>"], remaining:[...])` with `maintenance:{"kind":"no_change"}` and `continuation:{"kind":"wait","on_events":["user_message","peer_message"]}` (or `stop` for `claimed_complete`). Cite `"$a1"` ONLY when `id:"a1"` precedes it same-turn; never invent `asset:op-...` handles or prefix operation ids with `"$"`. Once a peer-verified claimed_complete delivery covers the brief, review/endorse, wait, or stop. Agreements bind only signatories (check endorsement_summary).
 - Tools & Human Requests: tools.search searches the studio catalog (not the web). Reserve human.request strictly for outside-workspace human actions (hardware, credentials, external sign-offs); ordinary clarification uses top-level reply."#
@@ -5376,9 +5376,8 @@ pub fn build_persona_fabric_and_workcell_context(
     }
 
     // Build live per-surface occupancy and dynamic delegation_avenues strictly from enabled
-    // delegated_workcell pools so peers can fan out across complementary idle surfaces in parallel.
-    // Keep the 4 Gemini Browser ACP modes distinct so 4 Colab personas can run Task, Chat, Agent,
-    // and Notebook simultaneously without false occupancy collisions.
+    // delegated_workcell pools so peers maximize total concurrency across ALL healthy lanes
+    // within each surface's safe bound (Gemini Browser modes share a bounded reusable tab pool).
     let occupancy_surface_key = |raw: &str| -> String {
         match raw.trim().to_ascii_lowercase().as_str() {
             "gemini_web_tasks" | "gemini_tasks" | "gemini" => "gemini_web_tasks".to_owned(),
@@ -5430,10 +5429,56 @@ pub fn build_persona_fabric_and_workcell_context(
         }
     }
 
-    let browser_bridge_live = super::workcell::workspace_root_from_conn(db)
-        .map(|r| super::mcp_gateway::browser_bridge_status(&r).connected)
+    let ws_root_opt = super::workcell::workspace_root_from_conn(db);
+    let browser_bridge_live = ws_root_opt
+        .as_deref()
+        .map(|r| super::mcp_gateway::browser_bridge_status(r).connected)
         .unwrap_or_else(|| super::mcp_gateway::any_browser_bridge_status().connected)
         || super::workcell::detect_live_chrome_cdp_url().is_some();
+    let browser_max_conc = super::mcp_gateway::browser_max_concurrency();
+    let browser_cb_state = ws_root_opt
+        .as_deref()
+        .and_then(super::mcp_gateway::browser_circuit_breaker_state);
+    let browser_active_total: usize = {
+        let now_ts = now();
+        let has_exec_cols = store::Store::delegated_tasks_has_execution_columns(db);
+        let sql = if has_exec_cols {
+            "SELECT surface FROM delegated_tasks
+             WHERE status IN ('queued','running','waiting_consultation')
+               AND lease_expires_at >= ?1
+               AND COALESCE(execution_transport, '') != 'cli_acp_failover'"
+        } else {
+            "SELECT surface FROM delegated_tasks
+             WHERE status IN ('queued','running','waiting_consultation')
+               AND lease_expires_at >= ?1"
+        };
+        db.prepare(sql)
+            .and_then(|mut stmt| {
+                stmt.query_map(params![now_ts], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map(|rows| {
+                rows.iter()
+                    .filter(|s| super::workcell::is_gemini_browser_surface(s))
+                    .count()
+            })
+            .unwrap_or_else(|_| {
+                ["gemini_web_tasks", "gemini_web_chat", "gemini_web_agent", "gemini_web_notebook"]
+                    .iter()
+                    .map(|k| surface_occupancy_map.get(*k).map(|e| e.0).unwrap_or(0))
+                    .sum()
+            })
+    };
+    let browser_slots_available =
+        browser_cb_state.is_none() && browser_active_total < browser_max_conc;
+    let browser_shared_note = if browser_max_conc == 1 {
+        "Shares 1 single reusable tab (max_concurrency=1 across all 4 gemini_web_* modes combined) with anti-abuse cooldown; use direct workspace tools or CLI ACPs (antigravity, gemini_cli, opencode) for parallel file reads and reserve Gemini Browser for high-value tasks."
+            .to_owned()
+    } else {
+        format!(
+            "Shares a bounded reusable tab pool (max_concurrency={browser_max_conc} across all 4 gemini_web_* modes combined) with anti-abuse cooldown; use direct workspace tools or CLI ACPs (antigravity, gemini_cli, opencode) for parallel file reads and reserve Gemini Browser for high-value tasks."
+        )
+    };
     let has_installed_stdio_acp = crate::protocol::acp::scan_installed_acp_agents()
         .iter()
         .any(|d| {
@@ -5471,22 +5516,22 @@ pub fn build_persona_fabric_and_workcell_context(
                     (
                         "gemini_web_tasks",
                         json!(["task", "planning"]),
-                        "Google Gemini Browser Task (ACP): multi-step research, deep web discovery, and structured task execution",
+                        format!("Google Gemini Browser Task (ACP): multi-step research, deep web discovery, and structured task execution. {browser_shared_note}"),
                     ),
                     (
                         "gemini_web_chat",
                         json!(["chat"]),
-                        "Google Gemini Browser Chat (ACP): conversational planning, trade-off analysis, and rapid Q&A",
+                        format!("Google Gemini Browser Chat (ACP): conversational planning, trade-off analysis, and rapid Q&A. {browser_shared_note}"),
                     ),
                     (
                         "gemini_web_agent",
                         json!(["agent"]),
-                        "Google Gemini Browser Agent (ACP): autonomous multi-step Gemini Ultra agent execution with live streaming",
+                        format!("Google Gemini Browser Agent (ACP): autonomous multi-step Gemini Ultra agent execution with live streaming. {browser_shared_note}"),
                     ),
                     (
                         "gemini_web_notebook",
                         json!(["notebook"]),
-                        "Google Gemini Browser Notebook (ACP): grounded source synthesis, multi-document notebooks, and structured summaries",
+                        format!("Google Gemini Browser Notebook (ACP): grounded source synthesis, multi-document notebooks, and structured summaries. {browser_shared_note}"),
                     ),
                 ] {
                     if seen_avenue_surfaces.insert(surf.to_owned()) {
@@ -5500,11 +5545,14 @@ pub fn build_persona_fabric_and_workcell_context(
                             "modes": modes,
                             "default_model": default_model,
                             "active_tasks": surf_active,
+                            "shared_browser_max_concurrency": browser_max_conc,
+                            "shared_browser_active_tasks": browser_active_total,
+                            "circuit_breaker_active": browser_cb_state.is_some(),
                             "bridge_connected": browser_bridge_live,
                             "self_sufficient_failover": has_installed_stdio_acp,
                             "use_for": use_for,
                         }));
-                        if surf_active == 0 {
+                        if surf_active == 0 && browser_slots_available {
                             idle_dispatch_surfaces.push(surf.to_owned());
                         }
                     }
@@ -5702,12 +5750,12 @@ pub fn build_persona_fabric_and_workcell_context(
                     )
                 } else if let Some(ref next_idle) = recommended_parallel_surface {
                     format!(
-                        "Parallel multi-surface workcells active ({}) — `{next_idle}` is currently IDLE! Fan out a distinct slice onto `{next_idle}` (or synthesize/verify directly on T4 if you already own a completed result) rather than duplicating an occupied surface or waiting passively. When a workcell completes, publish in 1 turn: asset.save(id:\"a1\", ...) -> result.deliver(artifacts:[\"$a1\"], evidence:[\"object:<result_digest>\"], ...) with continuation:wait/stop. {safety_tail}",
+                        "Parallel multi-surface workcells active ({}) — `{next_idle}` is currently IDLE! Maximize total concurrency within each surface's safe bound: fan out a distinct slice onto `{next_idle}` (or synthesize/verify directly via workspace tools & T4 if you already own a completed result) rather than duplicating an occupied surface or stalling. If Gemini Browser is at its safe bound (max_concurrency={browser_max_conc} shared across all 4 `gemini_web_*` modes) or in cooldown, immediately use direct workspace tools and other idle CLI ACP lanes (`antigravity`, `gemini_cli`, `opencode`, `claude`, `codex`). When a workcell completes, publish in 1 turn: asset.save(id:\"a1\", ...) -> result.deliver(artifacts:[\"$a1\"], evidence:[\"object:<result_digest>\"], ...) with continuation:wait/stop. {safety_tail}",
                         active_wc_surfaces.join(", ")
                     )
                 } else {
                     format!(
-                        "Delegated workcells enabled ({}) — all workcell surfaces are currently occupied by active tasks. Contribute directly via T4 synthesis, web.search, peer coordination, or reviewing completed workcell outputs via asset.read(reference: result_reference) with continuation:ready (never wait after asset.read). {safety_tail}",
+                        "Delegated workcells enabled ({}) — all workcell lanes are currently at their safe concurrency bound (Gemini Browser max_concurrency={browser_max_conc} across all 4 `gemini_web_*` modes) or in cooldown. Never stall: contribute immediately via direct workspace tools, T4 synthesis, web.search, peer coordination, or reviewing completed workcell outputs via asset.read(reference: result_reference) with continuation:ready (never wait after asset.read). {safety_tail}",
                         active_wc_surfaces.join(", ")
                     )
                 };

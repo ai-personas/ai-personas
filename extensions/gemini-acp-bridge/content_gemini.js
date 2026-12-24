@@ -15,6 +15,40 @@
   const TURN_TIMEOUT_MS = 180000;
   const SEND_POLL_TIMEOUT_MS = 4000;
   const LAUNCH_HASH_MAX_AGE_MS = 5 * 60 * 1000;
+  const UNUSUAL_TRAFFIC_COOLDOWN_SECS = 900;
+  const UNUSUAL_TRAFFIC_HUD_MESSAGE =
+    "PAUSED: Google unusual traffic / verification detected — automated browser dispatch halted";
+  const UNUSUAL_TRAFFIC_URL_RE = /\/sorry\b|recaptcha|challenge\/recaptcha/i;
+  const UNUSUAL_TRAFFIC_TEXT_RE =
+    /our systems have detected unusual traffic|unusual traffic from your computer|verify you(?:'re| are) human|too many requests|you(?:'ve| have) reached your (?:daily |hourly |message )?limit|rate limit exceeded/i;
+  const UNUSUAL_TRAFFIC_EXCLUDED_SELECTOR =
+    "pre, code, user-query, #ap-browser-acp-hud, #ap-gemini-acp-hud, #ap-cdp-acp-hud";
+  const UNUSUAL_TRAFFIC_INTERSTITIAL_SELECTOR = [
+    '[role="alert"]',
+    '[role="alertdialog"]',
+    '[role="dialog"]',
+    '[role="status"]',
+    "mat-dialog-container",
+    "snack-bar-container",
+    ".mat-mdc-snack-bar-container",
+    ".cdk-overlay-pane",
+    "simple-snack-bar",
+    "response-error",
+    "model-response-error",
+    ".error-container",
+    ".error-message",
+    ".rate-limit-banner",
+    '[class*="error" i]',
+    '[class*="toast" i]',
+    '[class*="snackbar" i]',
+    '[class*="banner" i]',
+    '[class*="interstitial" i]',
+    '[class*="captcha" i]',
+    '[data-test-id*="error" i]',
+    '[data-test-id*="toast" i]',
+    '[data-test-id*="banner" i]',
+    '[data-test-id*="limit" i]',
+  ].join(", ");
 
   const ALLOWLISTED_ACP_TOOLS = new Set([
     "personas_claim_delegated_task",
@@ -40,15 +74,26 @@
     modelName: null,
     streamBytes: 0,
     toolCallsCount: 0,
+    mcpCalls: 0,
     runningTask: false,
     cancelled: false,
     cancelReason: null,
+    unusualTrafficTriggered: false,
     hudDeferred: false,
     logs: [],
   };
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function interruptibleSleep(ms) {
+    const deadline = Date.now() + Math.max(0, ms);
+    while (Date.now() < deadline) {
+      if (runtimeState.cancelled) return;
+      const remaining = deadline - Date.now();
+      await sleep(Math.min(200, Math.max(0, remaining)));
+    }
   }
 
   function normalizePort(p) {
@@ -254,7 +299,9 @@
     ensureHud();
     if (!hudTextEl || !hudDotEl) return;
     const phaseColor =
-      runtimeState.phase === "completed"
+      runtimeState.phase === "paused_cooldown"
+        ? "#ef4444"
+        : runtimeState.phase === "completed"
         ? "#4ade80"
         : runtimeState.phase === "error" || runtimeState.phase === "failed"
         ? "#f87171"
@@ -264,16 +311,139 @@
         ? "#2dd4bf"
         : "#fbbf24";
     hudDotEl.style.background = phaseColor;
-    const tid = runtimeState.taskId ? ` · ${runtimeState.taskId}` : "";
-    const mod = runtimeState.modelName ? ` · ${runtimeState.modelName}` : "";
-    const stats =
-      runtimeState.streamBytes > 0
-        ? ` · ${runtimeState.streamBytes}B / ${runtimeState.toolCallsCount} MCP`
-        : "";
-    hudTextEl.textContent = `AI-Personas ACP (${runtimeState.mode})${tid} · ${runtimeState.phase}${mod}${stats}`;
+    if (runtimeState.phase === "paused_cooldown") {
+      hudTextEl.textContent = UNUSUAL_TRAFFIC_HUD_MESSAGE;
+    } else {
+      const tid = runtimeState.taskId ? ` · ${runtimeState.taskId}` : "";
+      const mod = runtimeState.modelName ? ` · ${runtimeState.modelName}` : "";
+      const stats =
+        runtimeState.streamBytes > 0
+          ? ` · ${runtimeState.streamBytes}B / ${runtimeState.toolCallsCount} MCP`
+          : "";
+      hudTextEl.textContent = `AI-Personas ACP (${runtimeState.mode})${tid} · ${runtimeState.phase}${mod}${stats}`;
+    }
     if (hudLogEl) {
       hudLogEl.textContent =
         runtimeState.logs.join("\n") || "Standby — awaiting Persona Studio task.";
+    }
+  }
+
+  // ── Unusual Traffic / Rate-Limit Detector (Never Clicks, Solves, Retries, or Bypasses) ──
+
+  function extractSanitizedAlertText(el) {
+    if (!el || !(el instanceof Element)) return "";
+    try {
+      const clone = el.cloneNode(true);
+      const excluded = clone.querySelectorAll(UNUSUAL_TRAFFIC_EXCLUDED_SELECTOR);
+      for (let i = 0; i < excluded.length; i++) {
+        excluded[i].remove();
+      }
+      return String(clone.textContent || "").replace(/\s+/g, " ").trim();
+    } catch (_) {
+      return String(el.textContent || "").replace(/\s+/g, " ").trim();
+    }
+  }
+
+  function detectUnusualTrafficOrRateLimit(opts = {}) {
+    const href = String(window.location.href || "");
+    if (UNUSUAL_TRAFFIC_URL_RE.test(href)) {
+      return {
+        triggered: true,
+        reason: `Google unusual traffic / verification URL detected (${href})`,
+      };
+    }
+
+    if (opts.urlOnly) return null;
+
+    // Check visible reCAPTCHA challenge iframes
+    try {
+      const iframes = document.querySelectorAll(
+        'iframe[src*="recaptcha" i], iframe[title*="recaptcha" i]'
+      );
+      for (let i = 0; i < iframes.length; i++) {
+        const frame = iframes[i];
+        if (frame.closest(UNUSUAL_TRAFFIC_EXCLUDED_SELECTOR)) continue;
+        if (isVisible(frame, { requireInViewport: false })) {
+          return {
+            triggered: true,
+            reason: "Google reCAPTCHA verification challenge detected",
+          };
+        }
+      }
+    } catch (_) {}
+
+    // Check visible interstitial / dialog / alert / toast / error elements
+    try {
+      const candidates = document.querySelectorAll(UNUSUAL_TRAFFIC_INTERSTITIAL_SELECTOR);
+      for (let i = 0; i < candidates.length; i++) {
+        const el = candidates[i];
+        if (el.matches(UNUSUAL_TRAFFIC_EXCLUDED_SELECTOR)) continue;
+        if (el.closest(UNUSUAL_TRAFFIC_EXCLUDED_SELECTOR)) continue;
+        if (
+          el.closest(".markdown") &&
+          !el.matches(
+            '[role="alert"], [role="alertdialog"], [role="dialog"], mat-dialog-container, snack-bar-container, .mat-mdc-snack-bar-container, response-error, model-response-error'
+          )
+        ) {
+          continue;
+        }
+        if (!isVisible(el, { requireInViewport: false })) continue;
+        const txt = extractSanitizedAlertText(el);
+        if (!txt) continue;
+        const match = txt.match(UNUSUAL_TRAFFIC_TEXT_RE);
+        if (match) {
+          return {
+            triggered: true,
+            reason: `Google unusual traffic / rate limit detected: "${match[0]}"`,
+          };
+        }
+      }
+    } catch (_) {}
+
+    // Full-page interstitial fallback ONLY when neither Gemini composer nor responses are present
+    try {
+      if (document.body && !findComposer() && getResponseNodes().length === 0) {
+        const bodyText = extractSanitizedAlertText(document.body);
+        if (bodyText) {
+          const match = bodyText.match(UNUSUAL_TRAFFIC_TEXT_RE);
+          if (match) {
+            return {
+              triggered: true,
+              reason: `Google unusual traffic / verification interstitial detected: "${match[0]}"`,
+            };
+          }
+        }
+      }
+    } catch (_) {}
+
+    return null;
+  }
+
+  async function handleUnusualTrafficAbort(taskId, detection) {
+    const reason =
+      (detection && detection.reason) ||
+      "Google unusual traffic / verification detected";
+    clickStopButton();
+    const alreadyTriggered = runtimeState.unusualTrafficTriggered;
+    runtimeState.unusualTrafficTriggered = true;
+    runtimeState.cancelled = true;
+    runtimeState.cancelReason = "unusual_traffic";
+    runtimeState.hudDeferred = false;
+    runtimeState.phase = "paused_cooldown";
+    ensureHud();
+    hudLog(UNUSUAL_TRAFFIC_HUD_MESSAGE);
+    hudLog(`Detail: ${reason}`);
+    updateHud();
+    clearSessionBootstrap(taskId || runtimeState.taskId);
+
+    if (!alreadyTriggered) {
+      await sendBg({
+        type: "AP_UNUSUAL_TRAFFIC",
+        taskId: taskId || runtimeState.taskId || null,
+        port: runtimeState.port,
+        cooldownSecs: UNUSUAL_TRAFFIC_COOLDOWN_SECS,
+        reason,
+      });
     }
   }
 
@@ -993,10 +1163,19 @@
     if (m === "agent") {
       const sidebar = await ensureSidebarOpen();
       const navRoot = sidebar || document;
-      const agentNav = findClickableMatching(/^agent$/i, navRoot, {
+      let agentNav = findClickableMatching(/^agent$/i, navRoot, {
         selector: 'button, a, [role="button"], [role="menuitem"], [role="tab"], [role="listitem"]',
         excludeChatHistory: true,
       });
+      if (agentNav && isControlActive(agentNav) && getUserQueryNodes().length > 0) {
+        // Reusing a tab that already completed an Agent task: reset via New chat before re-entering Agent
+        await clickScopedNewChat();
+        const freshSidebar = await ensureSidebarOpen();
+        agentNav = findClickableMatching(/^agent$/i, freshSidebar || document, {
+          selector: 'button, a, [role="button"], [role="menuitem"], [role="tab"], [role="listitem"]',
+          excludeChatHistory: true,
+        });
+      }
       if (agentNav) {
         if (!isControlActive(agentNav)) {
           agentNav.click();
@@ -1804,6 +1983,7 @@
     let lastText = "";
     let lastThought = "";
     let lastChangedAt = Date.now();
+    let lastTrafficDomCheckAt = 0;
     let sawResponse = false;
     const isMultiStepMode =
       runtimeState.mode === "task" ||
@@ -1821,6 +2001,15 @@
       if (runtimeState.cancelled) {
         clickStopButton();
         break;
+      }
+
+      const nowCheck = Date.now();
+      const doFullDomCheck = nowCheck - lastTrafficDomCheckAt >= 1000;
+      if (doFullDomCheck) lastTrafficDomCheckAt = nowCheck;
+      const trafficHit = detectUnusualTrafficOrRateLimit({ urlOnly: !doFullDomCheck });
+      if (trafficHit) {
+        await handleUnusualTrafficAbort(taskId, trafficHit);
+        return { text: lastText, thought: lastThought, unusualTraffic: true };
       }
 
       const generating = isGeminiGenerating();
@@ -1957,6 +2146,7 @@
 
   async function executeAcpCallAndFormat(taskId, call) {
     runtimeState.toolCallsCount += 1;
+    runtimeState.mcpCalls = runtimeState.toolCallsCount;
     runtimeState.phase = `MCP:${call.tool}`;
     hudLog(`ACP → MCP: ${call.tool}`);
     updateHud();
@@ -2034,6 +2224,7 @@
     runtimeState.runningTask = true;
     runtimeState.cancelled = false;
     runtimeState.cancelReason = null;
+    runtimeState.unusualTrafficTriggered = false;
     runtimeState.taskId = taskId;
     runtimeState.mode = (mode || "task").toLowerCase();
     runtimeState.surface = surface || "gemini_web_tasks";
@@ -2041,6 +2232,7 @@
     runtimeState.model = model || runtimeState.model;
     runtimeState.streamBytes = 0;
     runtimeState.toolCallsCount = 0;
+    runtimeState.mcpCalls = 0;
     runtimeState.phase = "claiming";
 
     // Defer HUD injection during Agent mode selection so HUD never interferes
@@ -2048,6 +2240,13 @@
     updateHud();
 
     try {
+      // PRE-FLIGHT GUARD: check unusual traffic / rate limit BEFORE claiming or starting task
+      const preStartTraffic = detectUnusualTrafficOrRateLimit();
+      if (preStartTraffic) {
+        await handleUnusualTrafficAbort(taskId, preStartTraffic);
+        return;
+      }
+
       // STEP 1: CLAIM FIRST before surface selection so watchdog sees claim & Notebook gets brief/title
       const initialModel = detectGeminiModel();
       runtimeState.modelId = initialModel.modelId;
@@ -2100,6 +2299,9 @@
         return;
       }
 
+      if (runtimeState.unusualTrafficTriggered) {
+        return;
+      }
       if (runtimeState.cancelled) {
         runtimeState.phase = "cancelled";
         clearSessionBootstrap(taskId);
@@ -2118,6 +2320,30 @@
       for (let turn = 1; turn <= MAX_ACP_TURNS; turn++) {
         if (runtimeState.cancelled) break;
 
+        // Check for unusual traffic / rate limit BEFORE pacing & submitting each turn
+        const preTurnTraffic = detectUnusualTrafficOrRateLimit();
+        if (preTurnTraffic) {
+          await handleUnusualTrafficAbort(taskId, preTurnTraffic);
+          return;
+        }
+
+        // Gentle human pacing before submission (1.2-2.0s before Turn 1, 2.8-4.5s before Turn >= 2)
+        const paceMs =
+          turn === 1
+            ? 1200 + Math.floor(Math.random() * 800)
+            : 2800 + Math.floor(Math.random() * 1700);
+        runtimeState.phase = `pacing (turn ${turn})`;
+        hudLog(`Pacing ${paceMs}ms before submitting ACP turn ${turn}…`);
+        updateHud();
+        await interruptibleSleep(paceMs);
+        if (runtimeState.cancelled) break;
+
+        const postPaceTraffic = detectUnusualTrafficOrRateLimit();
+        if (postPaceTraffic) {
+          await handleUnusualTrafficAbort(taskId, postPaceTraffic);
+          return;
+        }
+
         const baselineNodes = new Set(getResponseNodes());
         const promptMarker = turn === 1 ? taskId : "<acp_result";
         runtimeState.phase = `turn ${turn}`;
@@ -2128,6 +2354,9 @@
         if (runtimeState.cancelled) break;
 
         const turnOut = await streamTurnUntilSettled(taskId, baselineNodes, promptMarker);
+        if (runtimeState.unusualTrafficTriggered || (turnOut && turnOut.unusualTraffic)) {
+          return;
+        }
         if (runtimeState.cancelled) break;
 
         if (turnOut.text && turnOut.text.trim()) {
@@ -2158,6 +2387,10 @@
           "\n\nContinue executing your delegated task using the ACP tool result above. Emit another `<acp_call>` if needed, or finish by calling `<acp_call>{\"tool\":\"personas_complete_task\",\"arguments\":{\"task_id\":\"" +
           taskId +
           "\",\"summary\":\"<grounded summary>\",\"artifacts\":[]}}</acp_call>`.";
+      }
+
+      if (runtimeState.unusualTrafficTriggered) {
+        return;
       }
 
       if (runtimeState.cancelled) {
@@ -2195,6 +2428,9 @@
       updateHud();
     } catch (err) {
       runtimeState.hudDeferred = false;
+      if (runtimeState.unusualTrafficTriggered) {
+        return;
+      }
       const errMsg = String((err && err.message) || err || "unknown Gemini ACP error");
       runtimeState.phase = "error";
       hudLog(`Error: ${errMsg}`);
@@ -2241,16 +2477,39 @@
 
     if (msg.type === "AP_RUN_TASK") {
       if (msg.taskId && !runtimeState.runningTask) {
+        runtimeState.cancelled = false;
+        runtimeState.cancelReason = null;
+        runtimeState.unusualTrafficTriggered = false;
+        runtimeState.streamBytes = 0;
+        runtimeState.toolCallsCount = 0;
+        runtimeState.mcpCalls = 0;
+        runtimeState.phase = "starting";
+        runtimeState.taskId = msg.taskId;
+        runtimeState.mode = (msg.mode || "task").toLowerCase();
+        runtimeState.surface = msg.surface || "gemini_web_tasks";
+        runtimeState.port = normalizePort(msg.port) || runtimeState.port;
+        runtimeState.model = msg.model || null;
+        runtimeState.hudDeferred = false;
+        updateHud();
+
         runAcpTaskSession(
-          msg.taskId,
-          msg.mode || "task",
-          msg.surface || "gemini_web_tasks",
-          msg.port || runtimeState.port,
-          msg.model || null
+          runtimeState.taskId,
+          runtimeState.mode,
+          runtimeState.surface,
+          runtimeState.port,
+          runtimeState.model
         );
         sendResponse({ ok: true, started: true });
+      } else if (runtimeState.runningTask) {
+        sendResponse({
+          ok: false,
+          busy: true,
+          currentTaskId: runtimeState.taskId,
+          phase: runtimeState.phase,
+          error: "tab busy",
+        });
       } else {
-        sendResponse({ ok: false, error: "tab busy or missing taskId" });
+        sendResponse({ ok: false, error: "missing taskId" });
       }
       return;
     }
@@ -2317,20 +2576,25 @@
         finalIntent.port,
         finalIntent.model
       );
-    } else if (finalIntent.mode) {
-      // Manual surface launch from Studio / popup button (Chat / Task / Agent / Notebook)
-      runtimeState.hudDeferred = finalIntent.mode === "agent";
-      await selectGeminiSurfaceMode(finalIntent.mode, {});
-      runtimeState.hudDeferred = false;
-      ensureHud();
-      runtimeState.phase = "ready";
-      hudLog(`Gemini ${finalIntent.mode} mode ready for ACP`);
-      updateHud();
     } else {
-      runtimeState.hudDeferred = false;
-      ensureHud();
-      runtimeState.phase = reg && reg.gatewayConnected ? "connected" : "standby";
-      updateHud();
+      const initTraffic = detectUnusualTrafficOrRateLimit();
+      if (initTraffic) {
+        await handleUnusualTrafficAbort(null, initTraffic);
+      } else if (finalIntent.mode) {
+        // Manual surface launch from Studio / popup button (Chat / Task / Agent / Notebook)
+        runtimeState.hudDeferred = finalIntent.mode === "agent";
+        await selectGeminiSurfaceMode(finalIntent.mode, {});
+        runtimeState.hudDeferred = false;
+        ensureHud();
+        runtimeState.phase = "ready";
+        hudLog(`Gemini ${finalIntent.mode} mode ready for ACP`);
+        updateHud();
+      } else {
+        runtimeState.hudDeferred = false;
+        ensureHud();
+        runtimeState.phase = reg && reg.gatewayConnected ? "connected" : "standby";
+        updateHud();
+      }
     }
   }
 

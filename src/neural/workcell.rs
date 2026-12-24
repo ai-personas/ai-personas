@@ -1371,6 +1371,13 @@ fn complete_task_inner(
         "work",
         event_seq,
     );
+    if is_gemini_browser_surface(&row.surface)
+        && exec_transport.as_deref() != Some("cli_acp_failover")
+    {
+        if let Some(root) = workspace_root_from_conn(tx) {
+            super::mcp_gateway::record_browser_task_activity(&root);
+        }
+    }
     Ok(TaskCompletionReceipt {
         task_id: row.task_id,
         status: terminal_status.to_owned(),
@@ -1748,6 +1755,30 @@ fn resolve_browser_acp_bridge_script(workspace_root: &std::path::Path) -> Option
         );
     }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+pub fn is_gemini_browser_surface(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "gemini_web_tasks"
+            | "gemini_web_chat"
+            | "gemini_web_notebook"
+            | "gemini_web_agent"
+            | "gemini_tasks"
+            | "gemini_chat"
+            | "gemini_notebook"
+            | "gemini_agent"
+            | "gemini"
+            | "notebook"
+            | "notebooklm"
+    )
+}
+
+fn browser_inter_task_cooldown_secs() -> u64 {
+    std::env::var("AI_PERSONAS_BROWSER_COOLDOWN_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(25)
 }
 
 fn resolve_web_surface(surface_lower: &str) -> Option<crate::neural::web_handoff::SurfaceTarget> {
@@ -2407,6 +2438,9 @@ fn execute_workcell_actuation_with_store(
     }
 
     let launch_outcome = if let Some(target) = item.web_target {
+        if target.is_gemini() {
+            super::mcp_gateway::record_browser_task_activity(root);
+        }
         let cdp_url_opt = if target.is_gemini() {
             detect_live_chrome_cdp_url()
         } else {
@@ -2656,21 +2690,36 @@ fn execute_workcell_actuation_with_store(
                         || low.contains("signin")
                         || low.contains("accounts.google.com")
                 });
+                let cdp_unusual_traffic = acp_err
+                    .as_deref()
+                    .is_some_and(super::mcp_gateway::is_browser_unusual_traffic_error);
+                if cdp_unusual_traffic {
+                    if let Some(ref err) = acp_err {
+                        super::mcp_gateway::trigger_browser_circuit_breaker(&root_owned, 900, err);
+                    }
+                }
                 let allow_cdp_failover = std::env::var("AI_PERSONAS_BROWSER_CLAIM_GRACE_SECS")
                     .ok()
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .unwrap_or(60)
                     > 0;
-                if cdp_needs_signin
+                if (cdp_needs_signin || cdp_unusual_traffic)
                     && allow_cdp_failover
                     && clean_output_buf.trim().is_empty()
                     && !cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
                 {
                     if let Some(desc) = pick_honest_cli_acp_fallback() {
-                        let reason = format!(
-                            "ACP Chrome ({surface_owned}) redirected to Google sign-in — sign in once in the ACP Chrome window or install the extension in your signed-in Chrome; failed over to {} ({})",
-                            desc.display_name, desc.id
-                        );
+                        let reason = if cdp_unusual_traffic {
+                            format!(
+                                "ACP Chrome ({surface_owned}) triggered Google unusual-traffic/rate-limit check (circuit breaker active 900s) — failed over to {} ({})",
+                                desc.display_name, desc.id
+                            )
+                        } else {
+                            format!(
+                                "ACP Chrome ({surface_owned}) redirected to Google sign-in — sign in once in the ACP Chrome window or install the extension in your signed-in Chrome; failed over to {} ({})",
+                                desc.display_name, desc.id
+                            )
+                        };
                         run_honest_cli_acp_failover(
                             &root_owned,
                             &workdir_owned,
@@ -2783,186 +2832,244 @@ fn execute_workcell_actuation_with_store(
                 .as_deref()
                 .and_then(|u| reqwest::Url::parse(u).ok())
                 .and_then(|u| u.port());
-            let bridge_live =
-                super::mcp_gateway::check_browser_bridge_connected(root, item.mcp_url.as_deref());
-            let companion_for_launch = if bridge_live {
-                None
-            } else {
-                item.companion_url.as_deref()
+            let bridge_live = target.is_gemini()
+                && super::mcp_gateway::check_browser_bridge_connected(
+                    root,
+                    item.mcp_url.as_deref(),
+                );
+            let grace_secs: u64 = std::env::var("AI_PERSONAS_BROWSER_CLAIM_GRACE_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(60);
+            let spawn_browser_watchdog = |bridge_started_live: bool| {
+                if grace_secs == 0 {
+                    return;
+                }
+                let Some(mcp_url_fb) = item.mcp_url.clone() else {
+                    return;
+                };
+                let root_fb = root.to_path_buf();
+                let workdir_fb = effective_workdir.to_path_buf();
+                let task_id_fb = item.task_id.clone();
+                let work_fb = item.work.clone();
+                let actor_fb = item.actor.clone();
+                let surface_fb = item.surface.clone();
+                let mode_fb = item.effective_mode.clone();
+                let brief_fb = item.brief.clone();
+                let expected_fb = item.expected_output.clone();
+                let lease_fb = item.lease_token.clone();
+                let cancel_fb = register_workcell_cancel(&item.task_id);
+                let _ = std::thread::Builder::new()
+                    .name(format!("browser-watchdog-{}", item.task_id))
+                    .spawn(move || {
+                        let clamped_grace = grace_secs.clamp(3, 300);
+                        let started = std::time::Instant::now();
+                        let mut deadline =
+                            started + std::time::Duration::from_secs(clamped_grace);
+                        let max_extended_deadline = started
+                            + std::time::Duration::from_secs(
+                                (clamped_grace * 3).max(180).min(600),
+                            );
+                        let mut bridge_seen_live = bridge_started_live;
+                        let mut cb_tripped_reason: Option<String> = None;
+                        while std::time::Instant::now() < deadline {
+                            if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+                                unregister_workcell_cancel(&task_id_fb);
+                                return;
+                            }
+                            let still_queued = super::store::Store::open(&root_fb)
+                                .ok()
+                                .and_then(|st| {
+                                    st.db
+                                        .query_row(
+                                            "SELECT status FROM delegated_tasks WHERE task_id=?1",
+                                            params![task_id_fb],
+                                            |r| r.get::<_, String>(0),
+                                        )
+                                        .ok()
+                                })
+                                .is_some_and(|s| s == "queued");
+                            if !still_queued {
+                                unregister_workcell_cancel(&task_id_fb);
+                                return;
+                            }
+                            if let Some((_, reason)) =
+                                super::mcp_gateway::browser_circuit_breaker_state(&root_fb)
+                            {
+                                cb_tripped_reason = Some(reason);
+                                break;
+                            }
+                            if super::mcp_gateway::check_browser_bridge_connected(
+                                &root_fb,
+                                Some(mcp_url_fb.as_str()),
+                            ) {
+                                if !bridge_seen_live {
+                                    bridge_seen_live = true;
+                                    let live_msg = format!(
+                                        "ACP · Chrome extension connected for {surface_fb} ({mode_fb}) — waiting for browser claim…"
+                                    );
+                                    super::live::write_workcell_progress_with_model(
+                                        &root_fb,
+                                        &task_id_fb,
+                                        &surface_fb,
+                                        live_msg.len() as u64,
+                                        Some(live_msg),
+                                        None,
+                                        Some(super::live::LivePreviewKind::Thinking),
+                                        None,
+                                        None,
+                                    );
+                                }
+                                let extended = (std::time::Instant::now()
+                                    + std::time::Duration::from_secs(30))
+                                .min(max_extended_deadline);
+                                if extended > deadline {
+                                    deadline = extended;
+                                }
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
+                        if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+                            unregister_workcell_cancel(&task_id_fb);
+                            return;
+                        }
+                        let Some(desc) = pick_honest_cli_acp_fallback() else {
+                            if let Some(cb_reason) = cb_tripped_reason {
+                                if let Ok(mut st) = super::store::Store::open(&root_fb) {
+                                    let msg = format!(
+                                        "Gemini Browser ACP paused by circuit breaker before claim: {cb_reason}"
+                                    );
+                                    if st
+                                        .transaction(|tx| {
+                                            fail_task_internal(tx, &task_id_fb, &msg)
+                                        })
+                                        .is_ok()
+                                    {
+                                        super::runner::notify_workspace_wakeup(&root_fb);
+                                    }
+                                }
+                                super::live::remove_workcell(&root_fb, &task_id_fb);
+                            }
+                            unregister_workcell_cancel(&task_id_fb);
+                            return;
+                        };
+                        let reason = if let Some(cb_reason) = cb_tripped_reason {
+                            format!(
+                                "Chrome browser ({surface_fb}) paused by circuit breaker ({cb_reason}) — failed over to {} ({})",
+                                desc.display_name, desc.id
+                            )
+                        } else {
+                            format!(
+                                "Chrome browser ({surface_fb}) unclaimed after {grace_secs}s — failed over to {} ({})",
+                                desc.display_name, desc.id
+                            )
+                        };
+                        run_honest_cli_acp_failover(
+                            &root_fb,
+                            &workdir_fb,
+                            &task_id_fb,
+                            &work_fb,
+                            &actor_fb,
+                            &surface_fb,
+                            &mode_fb,
+                            &brief_fb,
+                            expected_fb.as_deref(),
+                            &lease_fb,
+                            &mcp_url_fb,
+                            &desc,
+                            &reason,
+                            true,
+                            cancel_fb,
+                        );
+                    });
             };
-            let launch_url = target.build_acp_launch_url(
-                Some(&item.task_id),
-                Some(&item.effective_mode),
-                gateway_port,
-                item.effective_model.as_deref(),
-            );
-            match crate::neural::web_handoff::warm_or_launch_surface_for_task(
-                target,
-                &item.task_id,
-                &item.effective_mode,
-                gateway_port,
-                item.effective_model.as_deref(),
-                companion_for_launch,
-            ) {
-                Ok(browser) => {
-                    let preview = if bridge_live {
-                        format!(
-                            "ACP · Gemini Browser ({}) launching in Chrome — awaiting ACP bridge claim…",
-                            item.effective_mode
-                        )
-                    } else {
+
+            if bridge_live {
+                // CRITICAL SINGLE-TAB FIX: The Chrome extension is already connected to the
+                // gateway — skip spawning a new OS browser tab (`xdg-open` / `google-chrome`)
+                // so `background.js` picks up this queued task on its next heartbeat/poll and
+                // reuses its dedicated Gemini ACP tab in-place.
+                let preview = format!(
+                    "ACP · Gemini Browser ({}) queued for connected Chrome extension (reusing tab)…",
+                    item.effective_mode
+                );
+                super::live::write_workcell_progress_with_model(
+                    root,
+                    &item.task_id,
+                    &item.surface,
+                    preview.len() as u64,
+                    Some(preview),
+                    None,
+                    Some(super::live::LivePreviewKind::Thinking),
+                    item.effective_model.clone(),
+                    None,
+                );
+                spawn_browser_watchdog(true);
+                json!({
+                    "state": "browser_acp_queued_for_extension",
+                    "target": target.surface_key(),
+                    "mode": item.effective_mode,
+                    "model": item.effective_model,
+                    "bridge_connected": true,
+                    "reusing_extension_tab": true,
+                    "self_sufficient_failover_secs": grace_secs,
+                    "companion_url": item.companion_url,
+                })
+            } else {
+                let launch_url = target.build_acp_launch_url(
+                    Some(&item.task_id),
+                    Some(&item.effective_mode),
+                    gateway_port,
+                    item.effective_model.as_deref(),
+                );
+                match crate::neural::web_handoff::warm_or_launch_surface_for_task(
+                    target,
+                    &item.task_id,
+                    &item.effective_mode,
+                    gateway_port,
+                    item.effective_model.as_deref(),
+                    item.companion_url.as_deref(),
+                ) {
+                    Ok(browser) => {
                         let target_hint = item
                             .companion_url
                             .as_deref()
                             .unwrap_or(launch_url.as_str());
-                        format!(
+                        let preview = format!(
                             "Gemini Browser ({}) opened — connect Chrome ACP Extension or use companion ({})",
                             item.effective_mode, target_hint
-                        )
-                    };
-                    super::live::write_workcell_progress_with_model(
-                        root,
-                        &item.task_id,
-                        &item.surface,
-                        preview.len() as u64,
-                        Some(preview),
-                        None,
-                        Some(super::live::LivePreviewKind::Thinking),
-                        item.effective_model.clone(),
-                        None,
-                    );
-                    // Self-sufficient Browser-ACP watchdog: if neither Chrome CDP nor the Chrome MV3
-                    // Extension claims the opened browser tab within the grace window, honestly fail
-                    // over to the best healthy installed Stdio ACP agent and record real provenance.
-                    let grace_secs: u64 = std::env::var("AI_PERSONAS_BROWSER_CLAIM_GRACE_SECS")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                        .unwrap_or(60);
-                    if !bridge_live && grace_secs > 0 {
-                        if let Some(mcp_url_fb) = item.mcp_url.clone() {
-                            let root_fb = root.to_path_buf();
-                            let workdir_fb = effective_workdir.to_path_buf();
-                            let task_id_fb = item.task_id.clone();
-                            let work_fb = item.work.clone();
-                            let actor_fb = item.actor.clone();
-                            let surface_fb = item.surface.clone();
-                            let mode_fb = item.effective_mode.clone();
-                            let brief_fb = item.brief.clone();
-                            let expected_fb = item.expected_output.clone();
-                            let lease_fb = item.lease_token.clone();
-                            let cancel_fb = register_workcell_cancel(&item.task_id);
-                            let _ = std::thread::Builder::new()
-                                .name(format!("browser-watchdog-{}", item.task_id))
-                                .spawn(move || {
-                                    let clamped_grace = grace_secs.clamp(3, 300);
-                                    let started = std::time::Instant::now();
-                                    let mut deadline =
-                                        started + std::time::Duration::from_secs(clamped_grace);
-                                    let max_extended_deadline = started
-                                        + std::time::Duration::from_secs(
-                                            (clamped_grace * 3).max(180).min(600),
-                                        );
-                                    let mut bridge_seen_live = false;
-                                    while std::time::Instant::now() < deadline {
-                                        if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
-                                            unregister_workcell_cancel(&task_id_fb);
-                                            return;
-                                        }
-                                        let still_queued = super::store::Store::open(&root_fb)
-                                            .ok()
-                                            .and_then(|st| {
-                                                st.db
-                                                    .query_row(
-                                                        "SELECT status FROM delegated_tasks WHERE task_id=?1",
-                                                        params![task_id_fb],
-                                                        |r| r.get::<_, String>(0),
-                                                    )
-                                                    .ok()
-                                            })
-                                            .is_some_and(|s| s == "queued");
-                                        if !still_queued {
-                                            unregister_workcell_cancel(&task_id_fb);
-                                            return;
-                                        }
-                                        if super::mcp_gateway::check_browser_bridge_connected(
-                                            &root_fb,
-                                            Some(mcp_url_fb.as_str()),
-                                        ) {
-                                            if !bridge_seen_live {
-                                                bridge_seen_live = true;
-                                                let live_msg = format!(
-                                                    "ACP · Chrome extension connected for {surface_fb} ({mode_fb}) — waiting for browser claim…"
-                                                );
-                                                super::live::write_workcell_progress_with_model(
-                                                    &root_fb,
-                                                    &task_id_fb,
-                                                    &surface_fb,
-                                                    live_msg.len() as u64,
-                                                    Some(live_msg),
-                                                    None,
-                                                    Some(super::live::LivePreviewKind::Thinking),
-                                                    None,
-                                                    None,
-                                                );
-                                            }
-                                            let extended = (std::time::Instant::now()
-                                                + std::time::Duration::from_secs(30))
-                                            .min(max_extended_deadline);
-                                            if extended > deadline {
-                                                deadline = extended;
-                                            }
-                                        }
-                                        std::thread::sleep(std::time::Duration::from_millis(500));
-                                    }
-                                    if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
-                                        unregister_workcell_cancel(&task_id_fb);
-                                        return;
-                                    }
-                                    let Some(desc) = pick_honest_cli_acp_fallback() else {
-                                        unregister_workcell_cancel(&task_id_fb);
-                                        return;
-                                    };
-                                    let reason = format!(
-                                        "Chrome browser ({surface_fb}) unclaimed after {grace_secs}s — failed over to {} ({})",
-                                        desc.display_name, desc.id
-                                    );
-                                    run_honest_cli_acp_failover(
-                                        &root_fb,
-                                        &workdir_fb,
-                                        &task_id_fb,
-                                        &work_fb,
-                                        &actor_fb,
-                                        &surface_fb,
-                                        &mode_fb,
-                                        &brief_fb,
-                                        expected_fb.as_deref(),
-                                        &lease_fb,
-                                        &mcp_url_fb,
-                                        &desc,
-                                        &reason,
-                                        true,
-                                        cancel_fb,
-                                    );
-                                });
-                        }
+                        );
+                        super::live::write_workcell_progress_with_model(
+                            root,
+                            &item.task_id,
+                            &item.surface,
+                            preview.len() as u64,
+                            Some(preview),
+                            None,
+                            Some(super::live::LivePreviewKind::Thinking),
+                            item.effective_model.clone(),
+                            None,
+                        );
+                        spawn_browser_watchdog(false);
+                        json!({
+                            "state": "web_surface_launched",
+                            "target": target.surface_key(),
+                            "mode": item.effective_mode,
+                            "model": item.effective_model,
+                            "launch_url": launch_url,
+                            "bridge_connected": false,
+                            "reusing_extension_tab": false,
+                            "self_sufficient_failover_secs": grace_secs,
+                            "companion_url": item.companion_url,
+                            "browser": browser,
+                        })
                     }
-                    json!({
-                        "state": if bridge_live { "browser_acp_launched" } else { "web_surface_launched" },
+                    Err(err) => json!({
+                        "state": "web_surface_launch_failed",
                         "target": target.surface_key(),
-                        "mode": item.effective_mode,
-                        "model": item.effective_model,
-                        "launch_url": launch_url,
-                        "bridge_connected": bridge_live,
-                        "self_sufficient_failover_secs": if bridge_live { 0 } else { grace_secs },
-                        "companion_url": item.companion_url,
-                        "browser": browser,
-                    })
+                        "error": err,
+                    }),
                 }
-                Err(err) => json!({
-                    "state": "web_surface_launch_failed",
-                    "target": target.surface_key(),
-                    "error": err,
-                }),
             }
         }
     } else if let Some(agent_id) = item.acp_id.as_deref() {
@@ -3610,33 +3717,105 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
             )));
         }
     }
-    // Commit-time duplicate/occupancy guard for canonical Gemini browser surfaces so parallel
-    // peers in the same activity never duplicate or collide on the same live browser slice.
-    if matches!(
-        canonical_surface,
-        "gemini_web_tasks" | "gemini_web_chat" | "gemini_web_agent" | "gemini_web_notebook"
-    ) {
-        let mut occ_stmt = db.prepare(
-            "SELECT task_id, actor, surface FROM delegated_tasks
-             WHERE work=?1
-               AND status IN ('queued','running','waiting_consultation')
-               AND lease_expires_at >= ?2
-             ORDER BY created ASC",
-        )?;
-        let active_rows: Vec<(String, String, String)> = occ_stmt
-            .query_map(params![work, ts], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    // Commit-time circuit-breaker, bounded global browser concurrency, and inter-task cooldown
+    // guards for Gemini Browser ACP surfaces so personas maximize parallel throughput across ALL
+    // healthy lanes without tripping Google unusual-traffic / rate-limit gates.
+    if is_gemini_browser_surface(canonical_surface) || is_gemini_browser_surface(&input.surface) {
+        let guard_root = workspace_root
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| workspace_root_from_conn(db));
+
+        // 1. Circuit Breaker Check
+        if let Some(ref root_dir) = guard_root {
+            if let Some((until, reason)) =
+                super::mcp_gateway::browser_circuit_breaker_state(root_dir)
+            {
+                let remaining = until.saturating_sub(ts).max(1);
+                return Err(failure(format!(
+                    "Gemini Browser ACP is paused in cooldown ({remaining}s left) due to: {reason}. Do not retry browser surfaces yet — use direct workspace tools, Local LLM/Colab, or installed CLI ACP (antigravity, gemini_cli, opencode)."
+                )));
+            }
+        }
+
+        // 2. Global Bounded Browser Concurrency (AI_PERSONAS_BROWSER_MAX_CONCURRENCY, default 1, clamped 1..=3)
+        let has_exec_cols = store::Store::delegated_tasks_has_execution_columns(db);
+        let active_sql = if has_exec_cols {
+            "SELECT task_id, work, actor, surface FROM delegated_tasks
+             WHERE status IN ('queued','running','waiting_consultation')
+               AND lease_expires_at >= ?1
+               AND COALESCE(execution_transport, '') != 'cli_acp_failover'
+             ORDER BY created ASC"
+        } else {
+            "SELECT task_id, work, actor, surface FROM delegated_tasks
+             WHERE status IN ('queued','running','waiting_consultation')
+               AND lease_expires_at >= ?1
+             ORDER BY created ASC"
+        };
+        let mut occ_stmt = db.prepare(active_sql)?;
+        let active_rows: Vec<(String, String, String, String)> = occ_stmt
+            .query_map(params![ts], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (active_tid, active_actor, active_raw_surface) in active_rows {
-            let active_canon = resolve_web_surface(&active_raw_surface.trim().to_ascii_lowercase())
-                .map(|t| t.surface_key())
-                .unwrap_or(active_raw_surface.as_str());
-            if active_canon == canonical_surface {
-                return Err(failure(format!(
-                    "browser workcell surface '{}' is already occupied in this activity by active task '{}' (actor: '{}', surface: '{}'); wait for it to finish, check workcell.status, or dispatch a different browser surface or CLI workcell",
-                    canonical_surface, active_tid, active_actor, active_raw_surface
-                )));
+        let active_gemini_rows: Vec<(String, String, String, String)> = active_rows
+            .into_iter()
+            .filter(|(_, _, _, surf)| is_gemini_browser_surface(surf))
+            .collect();
+
+        let max_conc = super::mcp_gateway::browser_max_concurrency();
+        if active_gemini_rows.len() >= max_conc {
+            let holders = active_gemini_rows
+                .iter()
+                .map(|(tid, _, _, surf)| format!("{tid} on {surf}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let slot_label = if max_conc == 1 {
+                "single reusable tab"
+            } else {
+                "bounded reusable tab pool"
+            };
+            return Err(failure(format!(
+                "Gemini Browser ACP runs at most {max_conc} browser session at a time ({slot_label}; currently active: {holders}) to prevent unusual-traffic triggers. Maximize parallel throughput with direct workspace tools or an installed CLI ACP surface (antigravity, gemini_cli, opencode) instead."
+            )));
+        }
+
+        for (active_tid, active_work, active_actor, active_raw_surface) in &active_gemini_rows {
+            if active_work.as_str() == work {
+                let active_canon =
+                    resolve_web_surface(&active_raw_surface.trim().to_ascii_lowercase())
+                        .map(|t| t.surface_key())
+                        .unwrap_or(active_raw_surface.as_str());
+                if active_canon == canonical_surface {
+                    return Err(failure(format!(
+                        "browser workcell surface '{}' is already occupied in this activity by active task '{}' (actor: '{}', surface: '{}'); wait for it to finish, check workcell.status, or maximize parallel throughput with a different browser mode or CLI ACP workcell",
+                        canonical_surface, active_tid, active_actor, active_raw_surface
+                    )));
+                }
+            }
+        }
+
+        // 3. Inter-Task Cooldown & Concurrent Slot Launch Spacing
+        if let Some(ref root_dir) = guard_root {
+            let cooldown_secs = browser_inter_task_cooldown_secs();
+            if active_gemini_rows.is_empty() {
+                let rem =
+                    super::mcp_gateway::browser_cooldown_remaining_secs(root_dir, cooldown_secs);
+                if rem > 0 {
+                    return Err(failure(format!(
+                        "Gemini Browser ACP inter-task cooldown active ({rem}s remaining) to avoid unusual-traffic triggers. Use direct workspace tools or an installed CLI ACP surface (antigravity, gemini_cli, opencode), or retry after cooldown."
+                    )));
+                }
+            } else if max_conc > 1 && cooldown_secs > 0 {
+                let min_launch_spacing_secs = cooldown_secs.min(8);
+                let rem = super::mcp_gateway::browser_cooldown_remaining_secs(
+                    root_dir,
+                    min_launch_spacing_secs,
+                );
+                if rem > 0 {
+                    return Err(failure(format!(
+                        "Gemini Browser ACP launch spacing active ({rem}s remaining between concurrent tabs) to avoid unusual-traffic triggers. Use direct workspace tools or an installed CLI ACP surface, or retry in a few seconds."
+                    )));
+                }
             }
         }
     }
@@ -4170,5 +4349,218 @@ mod custom_acp_surface_tests {
             None
         );
         assert_eq!(resolve_acp_surface_id_in("unknown_surface", &descriptors), None);
+    }
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.prev {
+                std::env::set_var(self.key, p);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_browser_global_single_lane_concurrency_cooldown_and_circuit_breaker() {
+        static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _env_guard = ENV_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _cooldown_zero = ScopedEnvVar::set("AI_PERSONAS_BROWSER_COOLDOWN_SECS", "0");
+
+        assert!(is_gemini_browser_surface("gemini_web_tasks"));
+        assert!(is_gemini_browser_surface("gemini_web_chat"));
+        assert!(is_gemini_browser_surface("gemini_web_notebook"));
+        assert!(is_gemini_browser_surface("gemini_web_agent"));
+        assert!(is_gemini_browser_surface("notebooklm"));
+        assert!(is_gemini_browser_surface("GEMINI"));
+        assert!(!is_gemini_browser_surface("antigravity"));
+        assert!(!is_gemini_browser_surface("gemini_cli"));
+        assert!(!is_gemini_browser_surface("claude_web"));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        let workdir = tmp.path().join("workspace");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        std::fs::create_dir_all(&workdir).expect("workdir");
+
+        let mut store = store::Store::create(&state_dir, |tx| {
+            let workdir_str = workdir.to_string_lossy().into_owned();
+            store::write(
+                tx,
+                "config",
+                "runtime",
+                0,
+                &json!({ "working_directory": workdir_str }),
+                None,
+            )?;
+            let snap_digest = store::put(tx, &json!({ "purpose": "work", "work": "w_conc" }))?;
+            let ts = now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_c1', 'w_conc', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let make_input = |surface: &str, mode: &str| WorkcellDispatchInput {
+            surface: surface.to_owned(),
+            title: Some(format!("Test {surface}")),
+            brief: format!("Run brief on {surface}"),
+            expected_output: None,
+            lease_ttl_secs: Some(600),
+            confidential_workspace: false,
+            mode: Some(mode.to_owned()),
+            model: None,
+            parent_task_id: None,
+        };
+
+        // 1. Dispatch gemini_web_tasks (succeeds and occupies the single reusable Gemini tab)
+        let first = dispatch_task_conn_with_root_and_workdir_deferred(
+            &store.db,
+            "w_conc",
+            "maya",
+            "inv_c1",
+            &make_input("gemini_web_tasks", "task"),
+            Some(&state_dir),
+            Some(&workdir),
+            true,
+        )
+        .expect("first gemini_web_tasks dispatch should succeed");
+        let tid1 = first["task_id"].as_str().expect("tid1").to_owned();
+
+        // 2. Dispatch gemini_web_agent while gemini_web_tasks is active -> blocked by global single-lane guard
+        let blocked = dispatch_task_conn_with_root_and_workdir_deferred(
+            &store.db,
+            "w_conc",
+            "alex",
+            "inv_c1",
+            &make_input("gemini_web_agent", "agent"),
+            Some(&state_dir),
+            Some(&workdir),
+            true,
+        );
+        let err_msg = blocked
+            .expect_err("gemini_web_agent must be blocked while gemini_web_tasks is active")
+            .to_string();
+        assert!(
+            err_msg.contains(&tid1) && err_msg.contains("gemini_web_tasks"),
+            "error should identify holding task & surface, got: {err_msg}"
+        );
+
+        // 3. Complete tid1 -> releases slot and allows gemini_web_agent (with cooldown=0)
+        store
+            .transaction(|tx| complete_task_internal(tx, &tid1, "Finished first browser slice", &[]))
+            .expect("complete tid1");
+
+        // Verify complete_task_inner recorded browser task activity
+        assert!(
+            crate::neural::mcp_gateway::browser_bridge_status(&state_dir).last_browser_task_unix > 0,
+            "completing Gemini browser task must record last_browser_task_unix"
+        );
+
+        let second = dispatch_task_conn_with_root_and_workdir_deferred(
+            &store.db,
+            "w_conc",
+            "alex",
+            "inv_c1",
+            &make_input("gemini_web_agent", "agent"),
+            Some(&state_dir),
+            Some(&workdir),
+            true,
+        )
+        .expect("gemini_web_agent should succeed once gemini_web_tasks completes with cooldown=0");
+        let tid2 = second["task_id"].as_str().expect("tid2").to_owned();
+
+        // 3b. A task running under cli_acp_failover must NOT consume the Gemini browser tab slot
+        update_task_execution_provenance(
+            &store.db,
+            &tid2,
+            Some("gemini_cli"),
+            Some("cli_acp_failover"),
+            Some("browser unclaimed"),
+        );
+        let third = dispatch_task_conn_with_root_and_workdir_deferred(
+            &store.db,
+            "w_conc",
+            "maya",
+            "inv_c1",
+            &make_input("gemini_web_tasks", "task"),
+            Some(&state_dir),
+            Some(&workdir),
+            true,
+        )
+        .expect("cli_acp_failover task must not occupy the Gemini browser slot");
+        let tid3 = third["task_id"].as_str().expect("tid3").to_owned();
+        store
+            .transaction(|tx| complete_task_internal(tx, &tid2, "Finished failover slice", &[]))
+            .expect("complete tid2");
+        store
+            .transaction(|tx| complete_task_internal(tx, &tid3, "Finished third browser slice", &[]))
+            .expect("complete tid3");
+
+        // 4. Verify non-zero cooldown blocks immediate next dispatch
+        {
+            let _cooldown_25 = ScopedEnvVar::set("AI_PERSONAS_BROWSER_COOLDOWN_SECS", "25");
+            let cd_err = dispatch_task_conn_with_root_and_workdir_deferred(
+                &store.db,
+                "w_conc",
+                "maya",
+                "inv_c1",
+                &make_input("gemini_web_chat", "chat"),
+                Some(&state_dir),
+                Some(&workdir),
+                true,
+            )
+            .expect_err("inter-task cooldown should reject immediate re-dispatch")
+            .to_string();
+            assert!(
+                cd_err.contains("inter-task cooldown"),
+                "expected cooldown error, got: {cd_err}"
+            );
+        }
+
+        // 5. Verify circuit breaker rejects dispatch cleanly and clears properly
+        crate::neural::mcp_gateway::trigger_browser_circuit_breaker(
+            &state_dir,
+            600,
+            "Unusual traffic detected",
+        );
+        let cb_err = dispatch_task_conn_with_root_and_workdir_deferred(
+            &store.db,
+            "w_conc",
+            "maya",
+            "inv_c1",
+            &make_input("gemini_web_notebook", "notebook"),
+            Some(&state_dir),
+            Some(&workdir),
+            true,
+        )
+        .expect_err("circuit breaker should block dispatch")
+        .to_string();
+        assert!(
+            cb_err.contains("paused in cooldown") && cb_err.contains("Unusual traffic detected"),
+            "expected circuit breaker error, got: {cb_err}"
+        );
+        crate::neural::mcp_gateway::clear_browser_circuit_breaker(&state_dir);
+
+        discard_staged_workcell_effects("inv_c1");
     }
 }

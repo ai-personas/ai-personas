@@ -22,6 +22,7 @@ import argparse
 import html
 import json
 import os
+import random
 import re
 import signal
 import sys
@@ -41,6 +42,11 @@ TURN_TIMEOUT_SECS = 180.0
 CONSULT_POLL_TIMEOUT_SECS = 180.0
 CONSULT_KEEPALIVE_SECS = 15.0
 CDP_HEARTBEAT_INTERVAL_SECS = 10.0
+UNUSUAL_TRAFFIC_COOLDOWN_SECS = 900
+UNUSUAL_TRAFFIC_URL_RE = re.compile(r"/sorry\b|recaptcha|challenge/recaptcha", re.IGNORECASE)
+UNUSUAL_TRAFFIC_HUD_MESSAGE = (
+    "PAUSED: Google unusual traffic / verification detected — automated browser dispatch halted"
+)
 
 ALLOWLISTED_ACP_TOOLS = frozenset(
     {
@@ -731,6 +737,159 @@ def _check_google_signin_redirect(page: Any) -> None:
         )
 
 
+def _check_unusual_traffic_or_rate_limit(page: Any, *, url_only: bool = False) -> Optional[str]:
+    """Detect Google unusual-traffic, CAPTCHA, or rate-limit walls without ever clicking or bypassing."""
+    if page is None:
+        return None
+    try:
+        if page.is_closed():
+            return None
+        cur_url = page.url or ""
+    except Exception:
+        cur_url = ""
+
+    if cur_url and UNUSUAL_TRAFFIC_URL_RE.search(cur_url):
+        return f"Google unusual traffic / verification URL ({cur_url})"
+
+    if url_only:
+        return None
+
+    try:
+        hit = page.evaluate(
+            """() => {
+                const EXCLUDED = 'pre, code, user-query, #ap-browser-acp-hud, #ap-gemini-acp-hud, #ap-cdp-acp-hud';
+                const TEXT_RE = /our systems have detected unusual traffic|unusual traffic from your computer|verify you(?:'re| are) human|too many requests|you(?:'ve| have) reached your (?:daily |hourly |message )?limit|rate limit exceeded/i;
+                const INTERSTITIAL = [
+                    '[role="alert"]',
+                    '[role="alertdialog"]',
+                    '[role="dialog"]',
+                    '[role="status"]',
+                    'mat-dialog-container',
+                    'snack-bar-container',
+                    '.mat-mdc-snack-bar-container',
+                    '.cdk-overlay-pane',
+                    'simple-snack-bar',
+                    'response-error',
+                    'model-response-error',
+                    '.error-container',
+                    '.error-message',
+                    '.rate-limit-banner',
+                    '[class*="error" i]',
+                    '[class*="toast" i]',
+                    '[class*="snackbar" i]',
+                    '[class*="banner" i]',
+                    '[class*="interstitial" i]',
+                    '[class*="captcha" i]',
+                    '[data-test-id*="error" i]',
+                    '[data-test-id*="toast" i]',
+                    '[data-test-id*="banner" i]',
+                    '[data-test-id*="limit" i]'
+                ].join(', ');
+                const isVis = (el) => {
+                    if (!el || !el.isConnected) return false;
+                    const st = window.getComputedStyle(el);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.05) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 4 && r.height > 4;
+                };
+                const cleanAlertText = (el) => {
+                    try {
+                        const clone = el.cloneNode(true);
+                        clone.querySelectorAll(EXCLUDED).forEach(n => n.remove());
+                        return String(clone.textContent || '').replace(/\\s+/g, ' ').trim();
+                    } catch (_) {
+                        return String(el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    }
+                };
+
+                for (const frame of document.querySelectorAll('iframe[src*="recaptcha" i], iframe[title*="recaptcha" i]')) {
+                    if (frame.closest(EXCLUDED)) continue;
+                    if (isVis(frame)) return 'Google reCAPTCHA verification challenge detected';
+                }
+
+                for (const el of document.querySelectorAll(INTERSTITIAL)) {
+                    if (el.matches(EXCLUDED) || el.closest(EXCLUDED)) continue;
+                    if (
+                        el.closest('.markdown') &&
+                        !el.matches('[role="alert"], [role="alertdialog"], [role="dialog"], mat-dialog-container, snack-bar-container, .mat-mdc-snack-bar-container, response-error, model-response-error')
+                    ) {
+                        continue;
+                    }
+                    if (!isVis(el)) continue;
+                    const txt = cleanAlertText(el);
+                    if (!txt) continue;
+                    const m = txt.match(TEXT_RE);
+                    if (m) return 'Google unusual traffic / rate limit message: "' + m[0] + '"';
+                }
+
+                // Bare interstitial page fallback when Gemini app UI is not present
+                const hasAppUi = Boolean(
+                    document.querySelector('div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], textarea.query-box-input, model-response')
+                );
+                if (!hasAppUi && document.body) {
+                    const bodyTxt = cleanAlertText(document.body);
+                    const m = bodyTxt.match(TEXT_RE);
+                    if (m) return 'Google unusual traffic / verification page: "' + m[0] + '"';
+                }
+                return null;
+            }"""
+        )
+        return str(hit) if hit else None
+    except Exception:
+        return None
+
+
+def _click_stop_button_cdp(page: Any) -> None:
+    """Click Gemini's Stop button if visible (never interacts with dialogs/CAPTCHAs)."""
+    if page is None:
+        return
+    try:
+        if page.is_closed():
+            return
+        page.evaluate(
+            """() => {
+                const sels = ['button[aria-label*="Stop" i]', 'button[data-test-id*="stop" i]'];
+                for (const s of sels) {
+                    for (const btn of document.querySelectorAll(s)) {
+                        if (btn.closest('#ap-cdp-acp-hud, [role="dialog"], mat-dialog-container, bard-sidenav, mat-sidenav, nav')) continue;
+                        const st = window.getComputedStyle(btn);
+                        const r = btn.getBoundingClientRect();
+                        if (st && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 4 && r.height > 4) {
+                            btn.click();
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }"""
+        )
+    except Exception:
+        pass
+
+
+def _post_bridge_cooldown(
+    gateway_base: Optional[str],
+    task_id: Optional[str],
+    reason: str,
+    cooldown_secs: int = UNUSUAL_TRAFFIC_COOLDOWN_SECS,
+) -> None:
+    if not gateway_base:
+        return
+    try:
+        http_json(
+            f"{gateway_base}/workcell/api/bridge/cooldown",
+            method="POST",
+            payload={
+                "cooldown_secs": cooldown_secs,
+                "reason": reason,
+                "task_id": task_id,
+            },
+            timeout=5.0,
+        )
+    except Exception:
+        pass
+
+
 def _wait_for_hydration(
     page: Any,
     cancel_event: threading.Event,
@@ -741,6 +900,8 @@ def _wait_for_hydration(
         if cancel_event.is_set():
             return
         _check_google_signin_redirect(page)
+        if _check_unusual_traffic_or_rate_limit(page, url_only=True):
+            return
         try:
             ready = page.evaluate(
                 """() => {
@@ -2122,29 +2283,100 @@ def _scrape_turn_snapshot(page: Any, baseline: int) -> Dict[str, Any]:
     )
 
 
+def _start_fresh_chat_in_tab(page: Any, cancel_event: threading.Event) -> None:
+    """Reset a reused Gemini tab in-place via 'New chat' (fallback to /app navigation only if needed)."""
+    try:
+        cur_url = page.url or ""
+        parsed = urllib.parse.urlparse(cur_url)
+        is_gemini_host = parsed.hostname is not None and parsed.hostname.lower() == "gemini.google.com"
+        off_landing = not bool(re.match(r"^/(?:u/\d+/)?app/?$", parsed.path or "", re.IGNORECASE))
+    except Exception:
+        is_gemini_host = False
+        off_landing = True
+
+    if not is_gemini_host:
+        page.goto("https://gemini.google.com/app", wait_until="domcontentloaded", timeout=30000)
+        _wait_for_hydration(page, cancel_event, timeout_secs=12.0)
+        return
+
+    if not off_landing and _count_response_nodes(page) == 0:
+        return
+
+    _ensure_sidebar_open(page, cancel_event=cancel_event)
+    found, clicked = _click_surface_control(
+        page,
+        ["New chat"],
+        exact_first=True,
+        scope_selectors=["bard-sidenav", "mat-sidenav", "side-navigation", "nav", "aside", "header"],
+        timeout_ms=2500,
+        cancel_event=cancel_event,
+    )
+    if found and clicked:
+        cancel_event.wait(1.0)
+        return
+
+    if off_landing:
+        page.goto("https://gemini.google.com/app", wait_until="domcontentloaded", timeout=30000)
+        _wait_for_hydration(page, cancel_event, timeout_secs=12.0)
+
+
 def _select_or_open_page(context: Any, mode: str, tab_policy: str) -> Tuple[Any, bool]:
-    """Return `(page, created_new)` honoring `tab_policy` (`keep`, `close`, `reuse`)."""
-    if tab_policy == "reuse":
-        target_hosts = ("notebooklm.google.com", "gemini.google.com") if mode == "notebook" else ("gemini.google.com",)
+    """Reuse an existing idle `gemini.google.com` tab in the CDP context; only call `new_page()` when none exists."""
+    preferred_hosts = ("gemini.google.com",)
+    fallback_hosts = ("notebooklm.google.com", "notebook.google.com") if mode == "notebook" else ()
+
+    def _find_idle_for_hosts(hosts: Tuple[str, ...]) -> Optional[Any]:
+        if not hosts:
+            return None
+        candidates: List[Tuple[int, Any]] = []
         for existing in reversed(list(context.pages)):
             try:
                 if existing.is_closed():
                     continue
-                url_low = (existing.url or "").lower()
-                if not any(h in url_low for h in target_hosts):
+                url_raw = existing.url or ""
+                url_low = url_raw.lower()
+                if "accounts.google.com" in url_low or UNUSUAL_TRAFFIC_URL_RE.search(url_raw):
+                    continue
+                if not any(h in url_low for h in hosts):
                     continue
                 is_busy = bool(
                     existing.evaluate(
                         """() => {
-                            const hud = document.getElementById('ap-cdp-acp-hud');
-                            return Boolean(hud && hud.dataset && hud.dataset.apActive === 'true');
+                            const cdpHud = document.getElementById('ap-cdp-acp-hud');
+                            if (cdpHud && cdpHud.dataset && cdpHud.dataset.apActive === 'true') return true;
+                            const extHud = document.getElementById('ap-gemini-acp-hud');
+                            if (extHud) {
+                                const txt = (extHud.innerText || '').toLowerCase();
+                                if (txt && !/(standby|ready|connected|completed|cancelled|failed|error|paused)/.test(txt)) {
+                                    return true;
+                                }
+                            }
+                            const stopBtn = document.querySelector('button[aria-label*="Stop" i], button[data-test-id*="stop" i]');
+                            if (stopBtn) {
+                                const st = window.getComputedStyle(stopBtn);
+                                const r = stopBtn.getBoundingClientRect();
+                                if (st && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 4 && r.height > 4) {
+                                    return true;
+                                }
+                            }
+                            return false;
                         }"""
                     )
                 )
                 if not is_busy:
-                    return existing, False
+                    # Prefer clean /app tabs over deep conversation or notebook tabs
+                    priority = 1 if "/app" in url_low else 0
+                    candidates.append((priority, existing))
             except Exception:
                 continue
+        if not candidates:
+            return None
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        return candidates[0][1]
+
+    reused = _find_idle_for_hosts(preferred_hosts) or _find_idle_for_hosts(fallback_hosts)
+    if reused is not None:
+        return reused, False
     return context.new_page(), True
 
 
@@ -2159,7 +2391,7 @@ def run_via_cdp(
     *,
     relay_url: Optional[str] = None,
     cwd: Optional[str] = None,
-    tab_policy: str = "keep",
+    tab_policy: str = "reuse",
     model_id: Optional[str] = None,
 ) -> Tuple[str, str]:
     """Drive a live Gemini / NotebookLM tab over Chrome DevTools Protocol (Playwright) with real-time ACP streaming."""
@@ -2248,17 +2480,45 @@ def run_via_cdp(
             active=active,
         )
 
+    def abort_if_unusual_traffic(*, url_only: bool = False) -> None:
+        nonlocal hud_state
+        hit = _check_unusual_traffic_or_rate_limit(page, url_only=url_only)
+        if not hit:
+            return
+        _click_stop_button_cdp(page)
+        hud_state = UNUSUAL_TRAFFIC_HUD_MESSAGE
+        _upsert_hud(page, task_id, eff_mode, UNUSUAL_TRAFFIC_HUD_MESSAGE, active=False)
+        reason = f"Google unusual traffic detected — automated browser dispatch halted ({hit})"
+        emit_text_chunk(session_id, f"{UNUSUAL_TRAFFIC_HUD_MESSAGE}\nDetail: {hit}\n", is_thought=True)
+        _post_bridge_cooldown(gateway_base, task_id, reason, UNUSUAL_TRAFFIC_COOLDOWN_SECS)
+        raise RuntimeError(reason)
+
     def run_single_turn(turn_num: int, turn_prompt: str, total_turns_label: str) -> Tuple[Optional[str], str]:
         """Submit `turn_prompt` and stream until settled. Returns `(stop_reason_if_cancelled, last_text)`."""
         nonlocal prompt_sent, final_text
         if cancel_event.is_set():
             return "cancelled", ""
 
+        abort_if_unusual_traffic()
+
+        # Gentle human pacing before submission (1.2-2.0s Turn 1; 2.8-4.2s Turn >= 2 <acp_result>)
+        pace_secs = random.uniform(1.2, 2.0) if turn_num == 1 else random.uniform(2.8, 4.2)
+        emit_text_chunk(
+            session_id,
+            f"Pacing {pace_secs:.2f}s before submitting turn {turn_num}/{total_turns_label}…\n",
+            is_thought=True,
+        )
+        if cancel_event.wait(pace_secs):
+            return "cancelled", ""
+
+        abort_if_unusual_traffic()
+
         baseline = _count_response_nodes(page)
         composer_tok = _find_visible_composer(page, cancel_event, timeout_secs=12.0)
         if not composer_tok:
             if cancel_event.is_set():
                 return "cancelled", ""
+            abort_if_unusual_traffic()
             _check_google_signin_redirect(page)
             raise RuntimeError("Gemini composer input not visible or enabled (verify signed-in Gemini tab)")
 
@@ -2278,6 +2538,7 @@ def run_via_cdp(
         last_text = ""
         last_thought = ""
         last_change = time.monotonic()
+        last_traffic_dom_check = 0.0
         saw_output = False
         while time.monotonic() - t0 < TURN_TIMEOUT_SECS:
             if cancel_event.is_set():
@@ -2285,6 +2546,11 @@ def run_via_cdp(
             cancel_event.wait(0.25)
             if cancel_event.is_set():
                 return "cancelled", last_text
+            now_mono = time.monotonic()
+            do_dom_check = (now_mono - last_traffic_dom_check) >= 1.0
+            if do_dom_check:
+                last_traffic_dom_check = now_mono
+            abort_if_unusual_traffic(url_only=not do_dom_check)
             maybe_heartbeat("streaming")
             try:
                 snap = _scrape_turn_snapshot(page, baseline)
@@ -2460,11 +2726,16 @@ def run_via_cdp(
                 page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
 
             _wait_for_hydration(page, cancel_event, timeout_secs=12.0)
+            abort_if_unusual_traffic()
             _check_google_signin_redirect(page)
+
+            if not created_new and eff_mode in ("task", "chat", "agent"):
+                _start_fresh_chat_in_tab(page, cancel_event)
+                abort_if_unusual_traffic()
 
             emit_text_chunk(
                 session_id,
-                f"Opened Gemini tab ({page.url}); selecting {eff_mode} surface…\n",
+                f"{'Opened' if created_new else 'Reusing'} Gemini tab ({page.url}); selecting {eff_mode} surface…\n",
                 is_thought=True,
             )
             maybe_heartbeat("connecting", force=True)
@@ -2486,6 +2757,7 @@ def run_via_cdp(
             if cancel_event.is_set():
                 hud_state = "Cancelled"
                 return "cancelled", final_text
+            abort_if_unusual_traffic()
 
             detected_model = _detect_model_name(page, eff_mode)
             _upsert_hud(page, task_id, eff_mode, "Connected", active=True)
@@ -2587,7 +2859,9 @@ def run_via_cdp(
             maybe_heartbeat(hud_state.lower(), force=True, active=False)
 
             should_close_created = tab_policy == "close" or (
-                not prompt_sent and hud_state != "Completed"
+                not prompt_sent
+                and hud_state != "Completed"
+                and not hud_state.startswith("PAUSED:")
             )
             if should_close_created and context is not None:
                 for p in reversed(created_pages):
@@ -2737,12 +3011,12 @@ class BrowserAcpServer:
         cdp_url: Optional[str],
         relay_url: Optional[str],
         default_mode: str,
-        tab_policy: str = "keep",
+        tab_policy: str = "reuse",
     ):
         self.cdp_url = cdp_url
         self.relay_url = relay_url
         self.default_mode = normalize_mode(default_mode)
-        self.tab_policy = tab_policy if tab_policy in ("keep", "close", "reuse") else "keep"
+        self.tab_policy = tab_policy if tab_policy in ("keep", "close", "reuse") else "reuse"
         self.sessions: Dict[str, Dict[str, Any]] = {}
         self._lock = threading.Lock()
         self._workers: List[threading.Thread] = []
@@ -2961,9 +3235,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--tab-policy",
-        default=os.environ.get("AI_PERSONAS_BROWSER_TAB_POLICY", "keep"),
+        default=os.environ.get("AI_PERSONAS_BROWSER_TAB_POLICY", "reuse"),
         choices=["keep", "close", "reuse"],
-        help="CDP browser tab lifecycle policy: keep (default), close, or reuse",
+        help="CDP browser tab lifecycle policy: reuse (default), keep, or close",
     )
     args = parser.parse_args()
 

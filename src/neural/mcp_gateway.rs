@@ -64,6 +64,12 @@ pub struct BrowserBridgeStatus {
     pub last_heartbeat_unix: i64,
     #[serde(default)]
     pub active_sessions: Vec<BrowserAcpSessionInfo>,
+    #[serde(default)]
+    pub circuit_breaker_until_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker_reason: Option<String>,
+    #[serde(default)]
+    pub last_browser_task_unix: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,6 +95,7 @@ pub struct AcpBrowserEvent {
 #[derive(Default)]
 struct BrowserBridgeRuntime {
     status: BrowserBridgeStatus,
+    hydrated: bool,
     next_seq: u64,
     events: VecDeque<AcpBrowserEvent>,
 }
@@ -97,6 +104,38 @@ static BROWSER_BRIDGE_STATES: OnceLock<Mutex<BTreeMap<PathBuf, BrowserBridgeRunt
     OnceLock::new();
 static BROWSER_BRIDGE_GEN: AtomicU64 = AtomicU64::new(0);
 static BROWSER_STREAM_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+const DEFAULT_BROWSER_CIRCUIT_BREAKER_SECS: u64 = 900;
+const DEFAULT_BROWSER_CIRCUIT_BREAKER_REASON: &str =
+    "Google unusual traffic or rate-limit check detected";
+
+fn parse_browser_max_concurrency(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 3)
+}
+
+pub fn browser_max_concurrency() -> usize {
+    let raw = std::env::var("AI_PERSONAS_BROWSER_MAX_CONCURRENCY").ok();
+    parse_browser_max_concurrency(raw.as_deref())
+}
+
+fn default_browser_circuit_breaker_secs() -> u64 {
+    std::env::var("AI_PERSONAS_BROWSER_CIRCUIT_BREAKER_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_BROWSER_CIRCUIT_BREAKER_SECS)
+        .clamp(60, 7200)
+}
+
+pub fn is_browser_unusual_traffic_error(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("unusual traffic")
+        || low.contains("verify you")
+        || low.contains("/sorry")
+        || low.contains("recaptcha")
+        || low.contains("too many requests")
+}
 
 pub fn browser_bridge_generation() -> u64 {
     BROWSER_BRIDGE_GEN.load(Ordering::Acquire)
@@ -151,6 +190,126 @@ fn persist_browser_bridge_status(canonical_root: &Path, status: &BrowserBridgeSt
     }
 }
 
+fn hydrate_browser_bridge_runtime(rt: &mut BrowserBridgeRuntime, key: &Path) {
+    if let Some(disk) = read_persisted_browser_bridge_status(key) {
+        if !rt.hydrated {
+            rt.status = disk;
+        } else {
+            if disk.last_heartbeat_unix > rt.status.last_heartbeat_unix {
+                rt.status.bridge_id = disk.bridge_id;
+                rt.status.browser = disk.browser;
+                rt.status.extension_version = disk.extension_version;
+                rt.status.active_gemini_tabs = disk.active_gemini_tabs;
+                rt.status.detected_model = disk.detected_model;
+                rt.status.last_heartbeat_unix = disk.last_heartbeat_unix;
+                rt.status.active_sessions = disk.active_sessions;
+            }
+            if disk.circuit_breaker_until_unix > rt.status.circuit_breaker_until_unix {
+                rt.status.circuit_breaker_until_unix = disk.circuit_breaker_until_unix;
+                rt.status.circuit_breaker_reason = disk.circuit_breaker_reason;
+            }
+            rt.status.last_browser_task_unix =
+                rt.status.last_browser_task_unix.max(disk.last_browser_task_unix);
+        }
+    }
+    rt.hydrated = true;
+}
+
+pub fn trigger_browser_circuit_breaker(
+    workspace_root: &Path,
+    cooldown_secs: u64,
+    reason: &str,
+) -> i64 {
+    let key = canonical_workspace_key(workspace_root);
+    let clamped_secs = cooldown_secs.clamp(60, 7200) as i64;
+    let until_unix = crate::neural::now().saturating_add(clamped_secs);
+    let clean_reason = reason.trim();
+    let reason_owned = if clean_reason.is_empty() {
+        DEFAULT_BROWSER_CIRCUIT_BREAKER_REASON.to_owned()
+    } else {
+        clean_reason.to_owned()
+    };
+    let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let snapshot = {
+        let Ok(mut guard) = map.lock() else {
+            return until_unix;
+        };
+        let rt = guard.entry(key.clone()).or_default();
+        hydrate_browser_bridge_runtime(rt, &key);
+        rt.status.circuit_breaker_until_unix = until_unix;
+        rt.status.circuit_breaker_reason = Some(reason_owned);
+        rt.status.clone()
+    };
+    persist_browser_bridge_status(&key, &snapshot);
+    bump_browser_bridge_generation();
+    crate::neural::live::notify_studio_wakeup(workspace_root);
+    until_unix
+}
+
+pub fn clear_browser_circuit_breaker(workspace_root: &Path) {
+    let key = canonical_workspace_key(workspace_root);
+    let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let snapshot = {
+        let Ok(mut guard) = map.lock() else {
+            return;
+        };
+        let rt = guard.entry(key.clone()).or_default();
+        hydrate_browser_bridge_runtime(rt, &key);
+        rt.status.circuit_breaker_until_unix = 0;
+        rt.status.circuit_breaker_reason = None;
+        rt.status.clone()
+    };
+    persist_browser_bridge_status(&key, &snapshot);
+    bump_browser_bridge_generation();
+    crate::neural::live::notify_studio_wakeup(workspace_root);
+}
+
+pub fn browser_circuit_breaker_state(workspace_root: &Path) -> Option<(i64, String)> {
+    let st = browser_bridge_status(workspace_root);
+    if st.circuit_breaker_until_unix > crate::neural::now() {
+        let reason = st
+            .circuit_breaker_reason
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BROWSER_CIRCUIT_BREAKER_REASON.to_owned());
+        Some((st.circuit_breaker_until_unix, reason))
+    } else {
+        None
+    }
+}
+
+pub fn record_browser_task_activity(workspace_root: &Path) {
+    let key = canonical_workspace_key(workspace_root);
+    let now_s = crate::neural::now();
+    let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let snapshot = {
+        let Ok(mut guard) = map.lock() else {
+            return;
+        };
+        let rt = guard.entry(key.clone()).or_default();
+        hydrate_browser_bridge_runtime(rt, &key);
+        rt.status.last_browser_task_unix = now_s;
+        rt.status.clone()
+    };
+    persist_browser_bridge_status(&key, &snapshot);
+}
+
+pub fn browser_cooldown_remaining_secs(workspace_root: &Path, cooldown_secs: u64) -> u64 {
+    if cooldown_secs == 0 {
+        return 0;
+    }
+    let last = browser_bridge_status(workspace_root).last_browser_task_unix;
+    if last <= 0 {
+        return 0;
+    }
+    let now_s = crate::neural::now();
+    let until = last.saturating_add(cooldown_secs.min(i64::MAX as u64) as i64);
+    if now_s < until {
+        (until - now_s) as u64
+    } else {
+        0
+    }
+}
+
 fn touch_browser_bridge_activity(workspace_root: &Path, detected_model: Option<&str>) {
     let key = canonical_workspace_key(workspace_root);
     let now_s = crate::neural::now();
@@ -164,11 +323,7 @@ fn touch_browser_bridge_activity(workspace_root: &Path, detected_model: Option<&
             return;
         };
         let rt = guard.entry(key.clone()).or_default();
-        if rt.status.last_heartbeat_unix == 0 {
-            if let Some(disk) = read_persisted_browser_bridge_status(&key) {
-                rt.status = disk;
-            }
-        }
+        hydrate_browser_bridge_runtime(rt, &key);
         let prev_hb = rt.status.last_heartbeat_unix;
         let model_changed = clean_model
             .as_ref()
@@ -202,11 +357,22 @@ pub fn browser_bridge_status(workspace_root: &Path) -> BrowserBridgeStatus {
 
     let mut out = match (in_mem, on_disk) {
         (Some(mem), Some(disk)) => {
-            if disk.last_heartbeat_unix > mem.last_heartbeat_unix {
-                disk
+            let mut merged = if disk.last_heartbeat_unix > mem.last_heartbeat_unix {
+                disk.clone()
             } else {
-                mem
+                mem.clone()
+            };
+            if disk.circuit_breaker_until_unix > merged.circuit_breaker_until_unix {
+                merged.circuit_breaker_until_unix = disk.circuit_breaker_until_unix;
+                merged.circuit_breaker_reason = disk.circuit_breaker_reason.clone();
             }
+            if mem.circuit_breaker_until_unix > merged.circuit_breaker_until_unix {
+                merged.circuit_breaker_until_unix = mem.circuit_breaker_until_unix;
+                merged.circuit_breaker_reason = mem.circuit_breaker_reason.clone();
+            }
+            merged.last_browser_task_unix =
+                mem.last_browser_task_unix.max(disk.last_browser_task_unix);
+            merged
         }
         (Some(mem), None) => mem,
         (None, Some(disk)) => disk,
@@ -214,6 +380,10 @@ pub fn browser_bridge_status(workspace_root: &Path) -> BrowserBridgeStatus {
     };
     out.connected = out.last_heartbeat_unix > 0
         && now_s.saturating_sub(out.last_heartbeat_unix) <= BROWSER_BRIDGE_TTL_SECS;
+    if out.circuit_breaker_until_unix <= now_s {
+        out.circuit_breaker_until_unix = 0;
+        out.circuit_breaker_reason = None;
+    }
     out
 }
 
@@ -280,6 +450,10 @@ pub fn any_browser_bridge_status() -> BrowserBridgeStatus {
             let mut out = rt.status.clone();
             out.connected = out.last_heartbeat_unix > 0
                 && now_s.saturating_sub(out.last_heartbeat_unix) <= BROWSER_BRIDGE_TTL_SECS;
+            if out.circuit_breaker_until_unix <= now_s {
+                out.circuit_breaker_until_unix = 0;
+                out.circuit_breaker_reason = None;
+            }
             out
         })
         .unwrap_or_default()
@@ -1494,6 +1668,10 @@ async fn handle_connection(
             let status = browser_bridge_status(&cfg.workspace_root);
             let pending = collect_pending_browser_tasks(&cfg.workspace_root).unwrap_or_default();
             let canon_root = canonical_workspace_key(&cfg.workspace_root);
+            let (cb_until, cb_reason) = match browser_circuit_breaker_state(&cfg.workspace_root) {
+                Some((until, reason)) => (until, Some(reason)),
+                None => (0, None),
+            };
             let resp = json!({
                 "ok": true,
                 "port": port,
@@ -1502,6 +1680,9 @@ async fn handle_connection(
                 "workspace_root": canon_root.to_string_lossy(),
                 "bridge": status,
                 "active_browser_tasks": pending.len(),
+                "circuit_breaker_until_unix": cb_until,
+                "circuit_breaker_reason": cb_reason,
+                "max_browser_concurrency": browser_max_concurrency(),
             });
             write_http_no_store(
                 &mut stream,
@@ -1520,6 +1701,10 @@ async fn handle_connection(
             let cancelled_tasks =
                 collect_terminal_session_tasks(&cfg.workspace_root, &status.active_sessions);
             let canon_root = canonical_workspace_key(&cfg.workspace_root);
+            let (cb_until, cb_reason) = match browser_circuit_breaker_state(&cfg.workspace_root) {
+                Some((until, reason)) => (until, Some(reason)),
+                None => (0, None),
+            };
             let resp = json!({
                 "ok": true,
                 "port": port,
@@ -1527,9 +1712,78 @@ async fn handle_connection(
                 "workspace_root": canon_root.to_string_lossy(),
                 "server_time_unix": crate::neural::now(),
                 "bridge": status,
+                "circuit_breaker_until_unix": cb_until,
+                "circuit_breaker_reason": cb_reason,
+                "max_browser_concurrency": browser_max_concurrency(),
                 "pending_tasks": pending,
                 "cancelled_tasks": cancelled_tasks,
             });
+            write_http_no_store(
+                &mut stream,
+                200,
+                "application/json",
+                &resp.to_string(),
+                &cors_headers,
+            )
+            .await;
+            return Ok(());
+        }
+        if method == "POST" && path == "/workcell/api/bridge/cooldown" {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let clear = parsed
+                .get("clear")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let resp = if clear {
+                clear_browser_circuit_breaker(&cfg.workspace_root);
+                json!({
+                    "ok": true,
+                    "circuit_breaker_until_unix": 0,
+                })
+            } else {
+                let cooldown_secs = parsed
+                    .get("cooldown_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(default_browser_circuit_breaker_secs)
+                    .clamp(60, 7200);
+                let reason = parsed
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_BROWSER_CIRCUIT_BREAKER_REASON)
+                    .to_owned();
+                let task_id = parsed
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let until = trigger_browser_circuit_breaker(
+                    &cfg.workspace_root,
+                    cooldown_secs,
+                    &reason,
+                );
+                record_browser_acp_event(
+                    &cfg.workspace_root,
+                    task_id,
+                    "circuit_breaker_triggered",
+                    Some(reason.clone()),
+                    None,
+                    None,
+                    None,
+                    Some("cooldown".to_owned()),
+                    Some(json!({
+                        "circuit_breaker_until_unix": until,
+                        "cooldown_secs": cooldown_secs,
+                        "reason": reason,
+                    })),
+                );
+                json!({
+                    "ok": true,
+                    "circuit_breaker_until_unix": until,
+                    "reason": reason,
+                })
+            };
             write_http_no_store(
                 &mut stream,
                 200,
@@ -1831,6 +2085,7 @@ async fn handle_connection(
                 path,
                 "/workcell/api/bridge/status"
                     | "/workcell/api/bridge/heartbeat"
+                    | "/workcell/api/bridge/cooldown"
                     | "/workcell/api/bridge/poll"
                     | "/workcell/api/bridge/events"
                     | "/workcell/api/claim"
@@ -3023,11 +3278,7 @@ fn update_browser_bridge_heartbeat(workspace_root: &Path, payload: &Value) -> Br
             return BrowserBridgeStatus::default();
         };
         let rt = guard.entry(key.clone()).or_default();
-        if rt.status.last_heartbeat_unix == 0 {
-            if let Some(disk) = read_persisted_browser_bridge_status(&key) {
-                rt.status = disk;
-            }
-        }
+        hydrate_browser_bridge_runtime(rt, &key);
         rt.status.connected = true;
         rt.status.last_heartbeat_unix = now_s;
         if let Some(v) = payload.get("bridge_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -3097,14 +3348,21 @@ fn collect_terminal_session_tasks(
 }
 
 fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, String> {
+    if browser_circuit_breaker_state(workspace_root).is_some() {
+        return Ok(Vec::new());
+    }
     let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
     let snapshot =
         workcell::list_tasks_and_consultations(&store.db, None).map_err(|e| e.to_string())?;
     let now_s = crate::neural::now();
-    let mut out = Vec::new();
     let Some(tasks) = snapshot.get("tasks").and_then(Value::as_array) else {
-        return Ok(out);
+        return Ok(Vec::new());
     };
+
+    let max_conc = browser_max_concurrency();
+    let mut running_ext_count: usize = 0;
+    let mut queued_candidates: Vec<(i64, String, &Value, web_handoff::SurfaceTarget)> = Vec::new();
+
     for task in tasks {
         let status = task.get("status").and_then(Value::as_str).unwrap_or("");
         if !matches!(status, "queued" | "running" | "waiting_consultation") {
@@ -3116,9 +3374,6 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
             .map(str::trim)
             .unwrap_or("");
         if matches!(exec_transport, "chrome_cdp" | "cli_acp_failover") {
-            continue;
-        }
-        if status != "queued" && exec_transport != "chrome_extension" {
             continue;
         }
         let lease_exp = task.get("lease_expires_at").and_then(Value::as_i64).unwrap_or(0);
@@ -3133,6 +3388,27 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
         if tid.is_empty() {
             continue;
         }
+        if matches!(status, "running" | "waiting_consultation") {
+            if exec_transport == "chrome_extension" {
+                running_ext_count = running_ext_count.saturating_add(1);
+            }
+            continue;
+        }
+        let created = task.get("created").and_then(Value::as_i64).unwrap_or(0);
+        queued_candidates.push((created, tid.to_owned(), task, target));
+    }
+
+    let slots_free = max_conc.saturating_sub(running_ext_count);
+    if slots_free == 0 || queued_candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Oldest queued tasks first so dispatch order is FIFO within the safe concurrency bound.
+    queued_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut out = Vec::with_capacity(slots_free.min(queued_candidates.len()));
+    for (_, tid, task, target) in queued_candidates.into_iter().take(slots_free) {
+        let surface = task.get("surface").and_then(Value::as_str).unwrap_or("");
         let actor = task.get("actor").and_then(Value::as_str).unwrap_or("persona");
         let mode = mode_for_browser_surface(surface, task.get("mode").and_then(Value::as_str));
         let model = task
@@ -3142,7 +3418,7 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
         let brief = task.get("brief").and_then(Value::as_str).unwrap_or("");
         let expected_output = task.get("expected_output").and_then(Value::as_str);
         let bootstrap = web_handoff::format_browser_acp_bootstrap_prompt(
-            tid,
+            &tid,
             actor,
             surface,
             &mode,
@@ -3154,10 +3430,15 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
         let mut entry = task.clone();
         if let Some(obj) = entry.as_object_mut() {
             obj.insert("mode".to_owned(), Value::String(mode.clone()));
-            obj.insert("target_url".to_owned(), Value::String(target.url().to_owned()));
+            obj.insert(
+                "target_url".to_owned(),
+                Value::String(target.url().to_owned()),
+            );
             obj.insert(
                 "atomic_prompt".to_owned(),
-                Value::String(web_handoff::format_atomic_prompt_with_mode(tid, &mode, model)),
+                Value::String(web_handoff::format_atomic_prompt_with_mode(
+                    &tid, &mode, model,
+                )),
             );
             obj.insert("acp_bootstrap_prompt".to_owned(), Value::String(bootstrap));
         }
@@ -3577,16 +3858,52 @@ fn handle_browser_fail(workspace_root: &Path, payload: &Value) -> Result<Value, 
         Some("failed".to_owned()),
         Some(receipt_val.clone()),
     );
+    let trigger_cb = payload
+        .get("unusual_traffic")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || is_browser_unusual_traffic_error(error_summary);
+    let cb_until = if trigger_cb {
+        let cb_secs = payload
+            .get("cooldown_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(default_browser_circuit_breaker_secs);
+        let until = trigger_browser_circuit_breaker(workspace_root, cb_secs, error_summary);
+        record_browser_acp_event(
+            workspace_root,
+            &receipt.task_id,
+            "circuit_breaker_triggered",
+            Some(error_summary.to_owned()),
+            None,
+            None,
+            None,
+            Some("cooldown".to_owned()),
+            Some(json!({
+                "circuit_breaker_until_unix": until,
+                "reason": error_summary,
+            })),
+        );
+        Some(until)
+    } else {
+        None
+    };
+
     touch_browser_bridge_activity(workspace_root, None);
     crate::neural::runner::notify_workspace_wakeup(workspace_root);
     crate::neural::live::notify_studio_wakeup(workspace_root);
 
-    Ok(json!({
+    let mut resp = json!({
         "ok": true,
         "task_id": receipt.task_id,
         "status": receipt.status,
         "receipt": receipt_val,
-    }))
+    });
+    if let Some(until) = cb_until {
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert("circuit_breaker_until_unix".to_owned(), json!(until));
+        }
+    }
+    Ok(resp)
 }
 
 async fn handle_browser_acp_tool(
@@ -4919,6 +5236,7 @@ mod workspace_tools_tests {
             detected_model: Some("Gemini Ultra · Thinking".to_owned()),
             last_heartbeat_unix: now_s - 35,
             active_sessions: Vec::new(),
+            ..BrowserBridgeStatus::default()
         };
         persist_browser_bridge_status(&canonical_workspace_key(&ws_disk), &disk_only);
         let merged = browser_bridge_status(&ws_disk);
@@ -5270,5 +5588,292 @@ mod workspace_tools_tests {
         assert_eq!(st, 200);
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn circuit_breaker_persists_across_disk_reload_heartbeats_and_http_cooldown_route() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws = tmp.path().join("ws_cb");
+        std::fs::create_dir_all(&ws).expect("ws_cb");
+
+        assert!(browser_circuit_breaker_state(&ws).is_none());
+        assert_eq!(browser_cooldown_remaining_secs(&ws, 25), 0);
+
+        // Record task activity and verify inter-task cooldown calculation
+        record_browser_task_activity(&ws);
+        let rem = browser_cooldown_remaining_secs(&ws, 25);
+        assert!(
+            (20..=25).contains(&rem),
+            "expected ~25s cooldown, got {rem}"
+        );
+        assert_eq!(browser_cooldown_remaining_secs(&ws, 0), 0);
+
+        // Trigger circuit breaker (clamped 60..=7200) and verify heartbeat preserves both breaker and last_browser_task_unix
+        let gen_before = browser_bridge_generation();
+        let until = trigger_browser_circuit_breaker(&ws, 15, "Google unusual traffic detected");
+        assert!(until >= crate::neural::now() + 55);
+        assert!(browser_bridge_generation() > gen_before);
+
+        let hb = update_browser_bridge_heartbeat(
+            &ws,
+            &json!({
+                "bridge_id": "ext-cb-1",
+                "browser": "Chrome 160",
+                "extension_version": "0.3.0",
+                "active_gemini_tabs": 1
+            }),
+        );
+        assert!(hb.connected);
+        assert_eq!(hb.circuit_breaker_until_unix, until);
+        assert_eq!(
+            hb.circuit_breaker_reason.as_deref(),
+            Some("Google unusual traffic detected")
+        );
+        assert!(hb.last_browser_task_unix > 0);
+
+        // Drop in-memory entry to simulate cold restart / disk reload
+        let key = canonical_workspace_key(&ws);
+        if let Some(map) = BROWSER_BRIDGE_STATES.get() {
+            if let Ok(mut guard) = map.lock() {
+                guard.remove(&key);
+            }
+        }
+        let reloaded = browser_circuit_breaker_state(&ws)
+            .expect("circuit breaker must reload from browser_bridge_status.json");
+        assert_eq!(reloaded.0, until);
+        assert_eq!(reloaded.1, "Google unusual traffic detected");
+        assert!(browser_bridge_status(&ws).last_browser_task_unix > 0);
+
+        // Heartbeat after cold reload must still preserve circuit breaker & last_browser_task_unix
+        let hb2 = update_browser_bridge_heartbeat(
+            &ws,
+            &json!({
+                "bridge_id": "ext-cb-1",
+                "active_gemini_tabs": 1
+            }),
+        );
+        assert_eq!(hb2.circuit_breaker_until_unix, until);
+        assert!(hb2.last_browser_task_unix > 0);
+
+        // Clear circuit breaker preserves heartbeat and last_browser_task_unix while resetting breaker
+        clear_browser_circuit_breaker(&ws);
+        assert!(browser_circuit_breaker_state(&ws).is_none());
+        let after_clear = browser_bridge_status(&ws);
+        assert_eq!(after_clear.circuit_breaker_until_unix, 0);
+        assert!(after_clear.circuit_breaker_reason.is_none());
+        assert!(after_clear.connected);
+        assert!(after_clear.last_browser_task_unix > 0);
+
+        // Test HTTP POST /workcell/api/bridge/cooldown, GET /status, POST /heartbeat, and /fail auto-trigger
+        let (_tmp2, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt
+            .block_on(spawn_mcp_gateway(
+                0,
+                McpGatewayConfig {
+                    workspace_root: state_dir.clone(),
+                    public_base_url: None,
+                    allowed_public_hosts: Vec::new(),
+                    bootstrap_bearer_token: Some("ap_boot_cb_test".to_owned()),
+                },
+            ))
+            .expect("spawn gateway");
+        let port = handle.port();
+
+        let cd_body = json!({
+            "cooldown_secs": 300,
+            "reason": "reCAPTCHA gate triggered"
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/cooldown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cd_body}",
+                cd_body.len()
+            ),
+        );
+        assert_eq!(st, 200, "cooldown body: {body}");
+        let cd_val: Value = serde_json::from_str(&body).expect("cooldown json");
+        assert_eq!(cd_val["ok"], true);
+        let cd_until = cd_val["circuit_breaker_until_unix"].as_i64().unwrap_or(0);
+        assert!(cd_until > crate::neural::now());
+        assert_eq!(cd_val["reason"], "reCAPTCHA gate triggered");
+
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("GET /workcell/api/bridge/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 200);
+        let st_val: Value = serde_json::from_str(&body).expect("status json");
+        assert_eq!(st_val["circuit_breaker_until_unix"], cd_until);
+        assert_eq!(st_val["circuit_breaker_reason"], "reCAPTCHA gate triggered");
+        assert!(st_val["max_browser_concurrency"].as_u64().unwrap_or(0) >= 1);
+
+        let hb_req = json!({ "bridge_id": "ext-http-cb", "active_gemini_tabs": 1 }).to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{hb_req}",
+                hb_req.len()
+            ),
+        );
+        assert_eq!(st, 200);
+        let hb_val: Value = serde_json::from_str(&body).expect("hb json");
+        assert_eq!(hb_val["circuit_breaker_until_unix"], cd_until);
+        assert_eq!(hb_val["circuit_breaker_reason"], "reCAPTCHA gate triggered");
+        assert!(hb_val["max_browser_concurrency"].as_u64().unwrap_or(0) >= 1);
+
+        let clr_body = json!({ "clear": true }).to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/cooldown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{clr_body}",
+                clr_body.len()
+            ),
+        );
+        assert_eq!(st, 200);
+        let clr_val: Value = serde_json::from_str(&body).expect("clear json");
+        assert_eq!(clr_val["ok"], true);
+        assert_eq!(clr_val["circuit_breaker_until_unix"], 0);
+        assert!(browser_circuit_breaker_state(&state_dir).is_none());
+
+        // POST /workcell/api/fail with unusual traffic reason automatically triggers circuit breaker
+        let fail_body = json!({
+            "task_id": task_id,
+            "lease_token": lease_token,
+            "error": "Our systems have detected unusual traffic from your computer network (/sorry)"
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/fail HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{fail_body}",
+                fail_body.len()
+            ),
+        );
+        assert_eq!(st, 200, "fail body: {body}");
+        assert!(
+            browser_circuit_breaker_state(&state_dir).is_some(),
+            "POST /workcell/api/fail with unusual traffic must trigger circuit breaker"
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn collect_pending_browser_tasks_enforces_circuit_breaker_and_bounded_slots() {
+        assert_eq!(parse_browser_max_concurrency(None), 1);
+        assert_eq!(parse_browser_max_concurrency(Some("0")), 1);
+        assert_eq!(parse_browser_max_concurrency(Some("2")), 2);
+        assert_eq!(parse_browser_max_concurrency(Some("9")), 3);
+        assert_eq!(parse_browser_max_concurrency(Some("bad")), 1);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+
+        let mut tid1 = String::new();
+        let mut tid2 = String::new();
+        let _store = Store::create(&state_dir, |tx| {
+            let snap_digest = crate::neural::store::put(
+                tx,
+                &json!({ "purpose": "work", "work": "w_poll" }),
+            )?;
+            let ts = crate::neural::now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_p1', 'w_poll', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                rusqlite::params![snap_digest, ts],
+            )?;
+            let r1 = workcell::dispatch_task(
+                tx,
+                "w_poll",
+                "maya",
+                "inv_p1",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_tasks".to_owned(),
+                    title: Some("First browser task".to_owned()),
+                    brief: "Oldest queued task".to_owned(),
+                    expected_output: None,
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            let r2 = workcell::dispatch_task(
+                tx,
+                "w_poll",
+                "alex",
+                "inv_p1",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_agent".to_owned(),
+                    title: Some("Second browser task".to_owned()),
+                    brief: "Newer queued task".to_owned(),
+                    expected_output: None,
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("agent".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            // Mark both queued with deterministic created timestamps (tid1 older than tid2)
+            tx.execute(
+                "UPDATE delegated_tasks SET status='queued', created=?2, updated=?2 WHERE task_id=?1",
+                rusqlite::params![r1.task_id, ts - 10],
+            )?;
+            tx.execute(
+                "UPDATE delegated_tasks SET status='queued', created=?2, updated=?2 WHERE task_id=?1",
+                rusqlite::params![r2.task_id, ts - 5],
+            )?;
+            tid1 = r1.task_id;
+            tid2 = r2.task_id;
+            Ok(())
+        })
+        .expect("create store");
+
+        // Under default max_concurrency=1, returns at most 1 queued task (oldest first)
+        let pending = collect_pending_browser_tasks(&state_dir).expect("collect pending");
+        assert_eq!(pending.len(), 1, "expected 1 oldest queued task, got {pending:?}");
+        assert_eq!(pending[0]["task_id"], tid1);
+
+        // While circuit breaker is active, returns empty immediately
+        trigger_browser_circuit_breaker(&state_dir, 600, "Too many requests");
+        let during_cb = collect_pending_browser_tasks(&state_dir).expect("collect during cb");
+        assert!(during_cb.is_empty(), "must return empty during circuit breaker");
+        clear_browser_circuit_breaker(&state_dir);
+
+        // Once tid1 is running under chrome_extension, returns empty while 1 extension task is active
+        let st = Store::open(&state_dir).expect("open store");
+        st.db
+            .execute(
+                "UPDATE delegated_tasks SET status='running', execution_transport='chrome_extension' WHERE task_id=?1",
+                rusqlite::params![&tid1],
+            )
+            .expect("mark tid1 running");
+        let while_running = collect_pending_browser_tasks(&state_dir).expect("collect while running");
+        assert!(
+            while_running.is_empty(),
+            "must return empty while chrome_extension task occupies the single slot: {while_running:?}"
+        );
+
+        // Completing tid1 frees the slot for tid2
+        st.db
+            .execute(
+                "UPDATE delegated_tasks SET status='completed' WHERE task_id=?1",
+                rusqlite::params![&tid1],
+            )
+            .expect("complete tid1");
+        let next_pending = collect_pending_browser_tasks(&state_dir).expect("collect next");
+        assert_eq!(next_pending.len(), 1);
+        assert_eq!(next_pending[0]["task_id"], tid2);
     }
 }

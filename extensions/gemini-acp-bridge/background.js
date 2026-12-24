@@ -13,12 +13,19 @@ const EXTENSION_VERSION =
     chrome.runtime &&
     typeof chrome.runtime.getManifest === "function" &&
     chrome.runtime.getManifest().version) ||
-  "0.2.1";
+  "0.2.2";
 const HEARTBEAT_TIMEOUT_MS = 3000;
 const MCP_TIMEOUT_MS = 30000;
 const QUEUED_TASK_OPEN_DELAY_MS = 3000;
 const TAB_INTENT_STORAGE_KEY = "ap_tab_intents_v1";
+const DEDICATED_ACP_TABS_STORAGE_KEY = "ap_dedicated_acp_tab_ids_v1";
+const CIRCUIT_BREAKER_STORAGE_KEY = "ap_circuit_breaker_v1";
 const TAB_INTENT_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours
+const DEFAULT_MAX_BROWSER_CONCURRENCY = 1;
+const MIN_BROWSER_CONCURRENCY = 1;
+const MAX_BROWSER_CONCURRENCY = 3;
+const DEFAULT_COOLDOWN_SECS = 900;
+const UNUSUAL_TRAFFIC_URL_RE = /\/sorry\b|recaptcha|challenge\/recaptcha/i;
 
 const GEMINI_TAB_PATTERNS = [
   "https://gemini.google.com/*",
@@ -35,6 +42,8 @@ const TERMINAL_PHASES = new Set([
   "standby",
   "ready",
   "connected",
+  "idle",
+  "paused_cooldown",
 ]);
 
 const state = {
@@ -44,6 +53,17 @@ const state = {
   lastHeartbeatAt: 0,
   heartbeatCount: 0,
   detectedModel: null,
+  // Bounded pool of reusable dedicated Gemini ACP tab IDs (persisted in chrome.storage.session)
+  dedicatedAcpTabIds: [],
+  // Max concurrent browser tasks synced from gateway heartbeat (default 1, clamped 1..=3)
+  maxConcurrentBrowserTasks: DEFAULT_MAX_BROWSER_CONCURRENCY,
+  // Circuit breaker cooldown state (unusual traffic / rate limit)
+  circuitBreakerUntilMs: 0,
+  circuitBreakerReason: null,
+  // Number of dispatches currently in flight (awaiting sendMessage / tabs.update / tabs.create)
+  dispatchingCount: 0,
+  // Tab IDs currently reserved by an in-flight dispatch
+  reservedTabIds: new Set(),
   // tabId -> { taskId, mode, phase, modelName, url, streamBytes, port }
   sessionsByTab: new Map(),
   // taskId -> tabId (prevents opening duplicate tabs for the same task)
@@ -103,14 +123,92 @@ async function savePort(port) {
   return p;
 }
 
-// ── Session Storage Persistence for Per-Tab Launch Intents ──
+// ── Session Storage Persistence for Per-Tab Launch Intents, Pool & Circuit Breaker ──
+
+function clampBrowserConcurrency(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_MAX_BROWSER_CONCURRENCY;
+  return Math.max(
+    MIN_BROWSER_CONCURRENCY,
+    Math.min(MAX_BROWSER_CONCURRENCY, Math.floor(n))
+  );
+}
+
+function isCircuitBreakerActive() {
+  if (!state.circuitBreakerUntilMs) return false;
+  if (Date.now() < state.circuitBreakerUntilMs) return true;
+  state.circuitBreakerUntilMs = 0;
+  state.circuitBreakerReason = null;
+  persistCircuitBreaker().catch(() => {});
+  return false;
+}
+
+async function persistDedicatedAcpTabIds() {
+  try {
+    if (!chrome.storage || !chrome.storage.session) return;
+    await chrome.storage.session.set({
+      [DEDICATED_ACP_TABS_STORAGE_KEY]: state.dedicatedAcpTabIds.slice(),
+    });
+  } catch (_) {}
+}
+
+async function registerDedicatedAcpTabId(tabId) {
+  const id = Number(tabId);
+  if (!Number.isInteger(id) || id <= 0) return;
+  await ensureSessionLoaded();
+  const next = state.dedicatedAcpTabIds.filter((existing) => existing !== id);
+  next.push(id);
+  state.dedicatedAcpTabIds = next;
+  await persistDedicatedAcpTabIds();
+}
+
+async function removeDedicatedAcpTabId(tabId) {
+  const id = Number(tabId);
+  if (!Number.isInteger(id)) return;
+  await ensureSessionLoaded();
+  const prevLen = state.dedicatedAcpTabIds.length;
+  state.dedicatedAcpTabIds = state.dedicatedAcpTabIds.filter((existing) => existing !== id);
+  if (state.dedicatedAcpTabIds.length !== prevLen) {
+    await persistDedicatedAcpTabIds();
+  }
+}
+
+async function persistCircuitBreaker() {
+  try {
+    if (!chrome.storage || !chrome.storage.session) return;
+    await chrome.storage.session.set({
+      [CIRCUIT_BREAKER_STORAGE_KEY]: {
+        untilMs: state.circuitBreakerUntilMs || 0,
+        reason: state.circuitBreakerReason || null,
+      },
+    });
+  } catch (_) {}
+}
+
+async function setCircuitBreaker(untilMs, reason) {
+  await ensureSessionLoaded();
+  const numericUntil = Number(untilMs) || 0;
+  if (numericUntil > Date.now()) {
+    state.circuitBreakerUntilMs = numericUntil;
+    state.circuitBreakerReason =
+      reason || state.circuitBreakerReason || "Google unusual traffic cooldown active";
+  } else {
+    state.circuitBreakerUntilMs = 0;
+    state.circuitBreakerReason = null;
+  }
+  await persistCircuitBreaker();
+}
 
 async function ensureSessionLoaded() {
   if (!sessionHydrationPromise) {
     sessionHydrationPromise = (async () => {
       try {
         if (!chrome.storage || !chrome.storage.session) return;
-        const stored = await chrome.storage.session.get([TAB_INTENT_STORAGE_KEY]);
+        const stored = await chrome.storage.session.get([
+          TAB_INTENT_STORAGE_KEY,
+          DEDICATED_ACP_TABS_STORAGE_KEY,
+          CIRCUIT_BREAKER_STORAGE_KEY,
+        ]);
         const rawMap = stored && stored[TAB_INTENT_STORAGE_KEY];
         if (rawMap && typeof rawMap === "object") {
           const now = Date.now();
@@ -125,6 +223,27 @@ async function ensureSessionLoaded() {
             if (intent.taskId && !intent.completed && !state.claimedTaskTabs.has(intent.taskId)) {
               state.claimedTaskTabs.set(intent.taskId, tabId);
             }
+          }
+        }
+        const rawPool = stored && stored[DEDICATED_ACP_TABS_STORAGE_KEY];
+        if (Array.isArray(rawPool)) {
+          const seen = new Set();
+          const hydrated = [];
+          for (const item of rawPool) {
+            const id = Number(item);
+            if (Number.isInteger(id) && id > 0 && !seen.has(id)) {
+              seen.add(id);
+              hydrated.push(id);
+            }
+          }
+          state.dedicatedAcpTabIds = hydrated;
+        }
+        const rawCb = stored && stored[CIRCUIT_BREAKER_STORAGE_KEY];
+        if (rawCb && typeof rawCb === "object") {
+          const untilMs = Number(rawCb.untilMs) || 0;
+          if (untilMs > Date.now()) {
+            state.circuitBreakerUntilMs = untilMs;
+            state.circuitBreakerReason = rawCb.reason || null;
           }
         }
       } catch (_) {}
@@ -401,6 +520,17 @@ async function probeGatewayPort(port) {
     port
   );
   if (res.ok && res.data && res.data.ok) {
+    const rawMaxConc =
+      res.data.max_browser_concurrency !== undefined
+        ? res.data.max_browser_concurrency
+        : res.data.max_concurrent_browser_tasks !== undefined
+        ? res.data.max_concurrent_browser_tasks
+        : res.data.bridge && res.data.bridge.max_browser_concurrency !== undefined
+        ? res.data.bridge.max_browser_concurrency
+        : undefined;
+    if (rawMaxConc !== undefined && rawMaxConc !== null) {
+      state.maxConcurrentBrowserTasks = clampBrowserConcurrency(rawMaxConc);
+    }
     return {
       port,
       host: res.host || "127.0.0.1",
@@ -648,6 +778,238 @@ function isAbortResponse(data) {
   return false;
 }
 
+function isSessionActive(sess) {
+  if (!sess || typeof sess !== "object") return false;
+  const phase = String(sess.phase || "idle").trim().toLowerCase();
+  if (!phase || TERMINAL_PHASES.has(phase)) return false;
+  return true;
+}
+
+function activeRunningSessionCount() {
+  let count = 0;
+  for (const sess of state.sessionsByTab.values()) {
+    if (isSessionActive(sess)) count += 1;
+  }
+  return count;
+}
+
+function hasActiveRunningSession() {
+  return activeRunningSessionCount() > 0;
+}
+
+function isTabActivelyRunning(tabId) {
+  if (tabId == null) return false;
+  return isSessionActive(state.sessionsByTab.get(Number(tabId)));
+}
+
+function isUrlBlockedForReuse(rawUrl) {
+  const u = String(rawUrl || "").trim();
+  if (!u) return true;
+  if (UNUSUAL_TRAFFIC_URL_RE.test(u)) return true;
+  try {
+    const parsed = new URL(u);
+    if (parsed.hostname.toLowerCase() === "accounts.google.com") return true;
+  } catch (_) {
+    return true;
+  }
+  return false;
+}
+
+function isReusableGeminiUrl(rawUrl) {
+  if (!rawUrl || isUrlBlockedForReuse(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return isGeminiDomainHost(parsed.hostname);
+  } catch (_) {
+    return false;
+  }
+}
+
+function isGeminiAppHostUrl(rawUrl) {
+  if (!rawUrl || isUrlBlockedForReuse(rawUrl)) return false;
+  try {
+    return new URL(rawUrl).hostname.toLowerCase() === "gemini.google.com";
+  } catch (_) {
+    return false;
+  }
+}
+
+async function getLiveDedicatedPoolTabs() {
+  await ensureSessionLoaded();
+  const liveTabs = [];
+  const nextIds = [];
+  let changed = false;
+
+  for (const id of state.dedicatedAcpTabIds) {
+    try {
+      const tab = await chrome.tabs.get(id);
+      const rawUrl = (tab && (tab.pendingUrl || tab.url)) || "";
+      if (tab && tab.id != null && (isReusableGeminiUrl(rawUrl) || isTabActivelyRunning(tab.id))) {
+        nextIds.push(tab.id);
+        liveTabs.push(tab);
+      } else {
+        changed = true;
+      }
+    } catch (_) {
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    state.dedicatedAcpTabIds = nextIds;
+    await persistDedicatedAcpTabIds();
+  }
+  return liveTabs;
+}
+
+async function findReusableGeminiTab() {
+  await ensureSessionLoaded();
+
+  // 1. Check bounded dedicated reusable tab pool first
+  const poolTabs = await getLiveDedicatedPoolTabs();
+  const idlePoolTabs = poolTabs.filter((tab) => {
+    const rawUrl = (tab && (tab.pendingUrl || tab.url)) || "";
+    return (
+      tab &&
+      tab.id != null &&
+      isReusableGeminiUrl(rawUrl) &&
+      !isTabActivelyRunning(tab.id) &&
+      !state.reservedTabIds.has(tab.id)
+    );
+  });
+
+  if (idlePoolTabs.length > 0) {
+    // Prefer an idle pool tab already on gemini.google.com (enables zero-reload AP_RUN_TASK), then most recently active
+    idlePoolTabs.sort((a, b) => {
+      const aGemini = isGeminiAppHostUrl(a.pendingUrl || a.url || "") ? 1 : 0;
+      const bGemini = isGeminiAppHostUrl(b.pendingUrl || b.url || "") ? 1 : 0;
+      if (bGemini !== aGemini) return bGemini - aGemini;
+      const la = Number(b.lastAccessed || 0) - Number(a.lastAccessed || 0);
+      if (la !== 0) return la;
+      const act = (b.active ? 1 : 0) - (a.active ? 1 : 0);
+      if (act !== 0) return act;
+      return (b.id || 0) - (a.id || 0);
+    });
+    return idlePoolTabs[0];
+  }
+
+  // 2. Otherwise inspect open https://gemini.google.com/* tabs and adopt the most recently active idle tab into the pool
+  let geminiTabs = [];
+  try {
+    geminiTabs = await chrome.tabs.query({ url: ["https://gemini.google.com/*"] });
+  } catch (_) {
+    geminiTabs = [];
+  }
+
+  const idleGeminiTabs = geminiTabs.filter((tab) => {
+    const rawUrl = (tab && (tab.pendingUrl || tab.url)) || "";
+    return (
+      tab &&
+      tab.id != null &&
+      !isUrlBlockedForReuse(rawUrl) &&
+      !isTabActivelyRunning(tab.id) &&
+      !state.reservedTabIds.has(tab.id)
+    );
+  });
+
+  if (idleGeminiTabs.length > 0) {
+    idleGeminiTabs.sort((a, b) => {
+      const la = Number(b.lastAccessed || 0) - Number(a.lastAccessed || 0);
+      if (la !== 0) return la;
+      const act = (b.active ? 1 : 0) - (a.active ? 1 : 0);
+      if (act !== 0) return act;
+      return (b.id || 0) - (a.id || 0);
+    });
+    const chosen = idleGeminiTabs[0];
+    await registerDedicatedAcpTabId(chosen.id);
+    return chosen;
+  }
+
+  // 3. Zero reusable Gemini tabs exist
+  return null;
+}
+
+async function triggerUnusualTrafficCircuitBreaker({
+  tabId = null,
+  taskId = null,
+  port = null,
+  cooldownSecs = DEFAULT_COOLDOWN_SECS,
+  reason = "Google unusual traffic or verification detected",
+} = {}) {
+  await ensureSessionLoaded();
+  const effectiveCooldownSecs =
+    Number(cooldownSecs) > 0 ? Math.floor(Number(cooldownSecs)) : DEFAULT_COOLDOWN_SECS;
+  const cleanReason = String(
+    reason || "Google unusual traffic or verification detected"
+  );
+  const untilMs = Date.now() + effectiveCooldownSecs * 1000;
+  await setCircuitBreaker(untilMs, cleanReason);
+
+  const effectivePort = resolvePortForRequest({ port, taskId, tabId });
+
+  if (tabId != null) {
+    const cur = state.sessionsByTab.get(Number(tabId)) || {};
+    state.sessionsByTab.set(Number(tabId), {
+      ...cur,
+      taskId: taskId || cur.taskId || null,
+      phase: "paused_cooldown",
+      port: effectivePort,
+    });
+    await markTabIntentFinished(tabId, taskId || cur.taskId || null);
+  }
+
+  const cooldownBody = JSON.stringify({
+    cooldown_secs: effectiveCooldownSecs,
+    reason: cleanReason,
+    task_id: taskId || null,
+  });
+
+  const notifyPorts = new Set([effectivePort, ...getConnectedGatewayPorts()]);
+  let primaryCooldownRes = null;
+  for (const gp of notifyPorts) {
+    const res = await gatewayFetch(
+      "/workcell/api/bridge/cooldown",
+      {
+        method: "POST",
+        body: cooldownBody,
+        timeoutMs: HEARTBEAT_TIMEOUT_MS,
+      },
+      gp
+    );
+    if (gp === effectivePort) {
+      primaryCooldownRes = res;
+    }
+  }
+
+  let failRes = null;
+  if (taskId) {
+    state.claimedTaskTabs.delete(taskId);
+    failRes = await gatewayFetch(
+      "/workcell/api/fail",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          task_id: taskId,
+          error: cleanReason,
+          reason: cleanReason,
+          unusual_traffic: true,
+        }),
+        timeoutMs: MCP_TIMEOUT_MS,
+      },
+      effectivePort
+    );
+  }
+
+  return {
+    ok: true,
+    circuitBreakerUntilMs: untilMs,
+    cooldownSecs: effectiveCooldownSecs,
+    reason: cleanReason,
+    cooldownOk: Boolean(primaryCooldownRes && primaryCooldownRes.ok),
+    failOk: Boolean(failRes && failRes.ok),
+  };
+}
+
 async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
   const taskId = task && task.task_id;
   if (!taskId) return;
@@ -655,12 +1017,23 @@ async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
   if (state.cancelledTasks.has(taskId)) return;
   if (state.openingTasks.has(taskId)) return;
 
+  await ensureSessionLoaded();
+
+  // Circuit breaker guard: never dispatch or open tabs during cooldown
+  if (isCircuitBreakerActive()) {
+    return;
+  }
+
   // Wait until task.created is >= 3s old so we don't race workcell.rs's browser launch
   if (taskAgeMs(task, serverTimeUnix) < QUEUED_TASK_OPEN_DELAY_MS) {
     return;
   }
 
-  await ensureSessionLoaded();
+  // Bounded concurrency guard (default 1, clamped 1..=3 per gateway max_browser_concurrency)
+  if (activeRunningSessionCount() + state.dispatchingCount >= state.maxConcurrentBrowserTasks) {
+    return;
+  }
+
   const targetPort = normalizePort(port) || getPrimaryGatewayPort();
   state.taskPorts.set(taskId, targetPort);
 
@@ -682,6 +1055,7 @@ async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
     if (tabUrlMatchesTask(t, taskId)) {
       state.claimedTaskTabs.set(taskId, t.id);
       state.tabPorts.set(t.id, targetPort);
+      await registerDedicatedAcpTabId(t.id);
       await setTabIntent(t.id, {
         taskId,
         mode: modeForSurface(task.surface, task.mode),
@@ -708,9 +1082,133 @@ async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
   const url = buildGeminiLaunchUrl(taskId, mode, surface, targetPort, model);
 
   state.openingTasks.add(taskId);
+  state.dispatchingCount += 1;
+  let reservedTabId = null;
   try {
+    // Re-check circuit breaker and concurrency bound after async lookups
+    if (isCircuitBreakerActive()) {
+      return;
+    }
+    if (
+      activeRunningSessionCount() + Math.max(0, state.dispatchingCount - 1) >=
+      state.maxConcurrentBrowserTasks
+    ) {
+      return;
+    }
+
+    const reusableTab = await findReusableGeminiTab();
+    if (reusableTab && reusableTab.id != null) {
+      const tabId = reusableTab.id;
+      reservedTabId = tabId;
+      state.reservedTabIds.add(tabId);
+
+      const currentUrl = reusableTab.pendingUrl || reusableTab.url || "";
+      const onGeminiHost = isGeminiAppHostUrl(currentUrl);
+
+      if (onGeminiHost) {
+        let startedInPlace = false;
+        let tabReportedBusy = false;
+        try {
+          const resp = await chrome.tabs.sendMessage(tabId, {
+            type: "AP_RUN_TASK",
+            taskId,
+            mode,
+            surface,
+            port: targetPort,
+            model,
+          });
+          if (resp && resp.busy) {
+            tabReportedBusy = true;
+            const prevSess = state.sessionsByTab.get(tabId) || {};
+            state.sessionsByTab.set(tabId, {
+              ...prevSess,
+              taskId: resp.currentTaskId || prevSess.taskId || null,
+              phase: resp.phase || "running",
+              url: currentUrl || prevSess.url || null,
+              port: prevSess.port || targetPort,
+            });
+          } else if (resp && resp.started) {
+            startedInPlace = true;
+          }
+        } catch (_) {
+          startedInPlace = false;
+        }
+
+        if (tabReportedBusy) {
+          return;
+        }
+
+        if (startedInPlace) {
+          await registerDedicatedAcpTabId(tabId);
+          state.claimedTaskTabs.set(taskId, tabId);
+          state.tabPorts.set(tabId, targetPort);
+          state.taskPorts.set(taskId, targetPort);
+          await setTabIntent(tabId, {
+            taskId,
+            mode,
+            surface,
+            port: targetPort,
+            model,
+            completed: false,
+            ts: Date.now(),
+          });
+          const prevSess = state.sessionsByTab.get(tabId) || {};
+          state.sessionsByTab.set(tabId, {
+            ...prevSess,
+            taskId,
+            mode,
+            phase: "starting",
+            modelName: prevSess.modelName || state.detectedModel || null,
+            url: currentUrl || prevSess.url || null,
+            port: targetPort,
+            streamBytes: 0,
+          });
+          // Gently activate without reloading or creating a tab
+          try {
+            await chrome.tabs.update(tabId, { active: true });
+          } catch (_) {}
+          return;
+        }
+      }
+
+      // Fallback: content script not ready or tab on notebook.google.com / notebooklm.google.com — reuse SAME tab via tabs.update
+      await registerDedicatedAcpTabId(tabId);
+      state.claimedTaskTabs.set(taskId, tabId);
+      state.tabPorts.set(tabId, targetPort);
+      state.taskPorts.set(taskId, targetPort);
+      await setTabIntent(tabId, {
+        taskId,
+        mode,
+        surface,
+        port: targetPort,
+        model,
+        completed: false,
+        ts: Date.now(),
+      });
+      await chrome.tabs.update(tabId, { url, active: true });
+      const prevSess = state.sessionsByTab.get(tabId) || {};
+      state.sessionsByTab.set(tabId, {
+        ...prevSess,
+        taskId,
+        mode,
+        phase: "starting",
+        modelName: prevSess.modelName || state.detectedModel || null,
+        url,
+        port: targetPort,
+        streamBytes: 0,
+      });
+      return;
+    }
+
+    // ONLY create a new tab when zero idle Gemini tabs exist AND pool size < maxConcurrentBrowserTasks
+    const livePool = await getLiveDedicatedPoolTabs();
+    if (livePool.length >= state.maxConcurrentBrowserTasks) {
+      return;
+    }
+
     const created = await chrome.tabs.create({ url, active: true });
     if (created && created.id != null) {
+      await registerDedicatedAcpTabId(created.id);
       state.claimedTaskTabs.set(taskId, created.id);
       state.tabPorts.set(created.id, targetPort);
       state.taskPorts.set(taskId, targetPort);
@@ -723,9 +1221,22 @@ async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
         completed: false,
         ts: Date.now(),
       });
+      state.sessionsByTab.set(created.id, {
+        taskId,
+        mode,
+        phase: "starting",
+        modelName: state.detectedModel || null,
+        url,
+        port: targetPort,
+        streamBytes: 0,
+      });
     }
   } catch (_) {
   } finally {
+    if (reservedTabId != null) {
+      state.reservedTabIds.delete(reservedTabId);
+    }
+    state.dispatchingCount = Math.max(0, state.dispatchingCount - 1);
     state.openingTasks.delete(taskId);
   }
 }
@@ -784,6 +1295,8 @@ async function sendHeartbeatInternal(options = {}) {
   const aggregatedPending = [];
   let anyConnected = false;
   let primaryResponse = null;
+  let sawGatewayCircuitBreaker = false;
+  let maxGatewayCbUntilMs = 0;
 
   for (const port of targetPorts) {
     const activeSessions = [];
@@ -849,6 +1362,54 @@ async function sendHeartbeatInternal(options = {}) {
         primaryResponse = res;
       }
 
+      // Sync max_browser_concurrency / max_concurrent_browser_tasks (clamped 1..=3)
+      const rawMaxConc =
+        res.data && res.data.max_browser_concurrency !== undefined
+          ? res.data.max_browser_concurrency
+          : res.data && res.data.max_concurrent_browser_tasks !== undefined
+          ? res.data.max_concurrent_browser_tasks
+          : res.data && res.data.maxConcurrentBrowserTasks !== undefined
+          ? res.data.maxConcurrentBrowserTasks
+          : res.data && res.data.bridge && res.data.bridge.max_browser_concurrency !== undefined
+          ? res.data.bridge.max_browser_concurrency
+          : res.data && res.data.bridge && res.data.bridge.max_concurrent_browser_tasks !== undefined
+          ? res.data.bridge.max_concurrent_browser_tasks
+          : undefined;
+      if (rawMaxConc !== undefined && rawMaxConc !== null) {
+        state.maxConcurrentBrowserTasks = clampBrowserConcurrency(rawMaxConc);
+      }
+
+      // Sync gateway circuit_breaker_until_unix cooldown state
+      const rawCbUnix =
+        res.data && res.data.circuit_breaker_until_unix !== undefined
+          ? res.data.circuit_breaker_until_unix
+          : res.data &&
+            res.data.bridge &&
+            res.data.bridge.circuit_breaker_until_unix !== undefined
+          ? res.data.bridge.circuit_breaker_until_unix
+          : undefined;
+      if (typeof rawCbUnix === "number" && Number.isFinite(rawCbUnix)) {
+        sawGatewayCircuitBreaker = true;
+        if (rawCbUnix > 0) {
+          const cbUntilMs = rawCbUnix > 1e12 ? rawCbUnix : rawCbUnix * 1000;
+          if (cbUntilMs > maxGatewayCbUntilMs) {
+            maxGatewayCbUntilMs = cbUntilMs;
+          }
+          if (cbUntilMs > Date.now()) {
+            const cbReason =
+              (res.data && res.data.circuit_breaker_reason) ||
+              (res.data && res.data.bridge && res.data.bridge.circuit_breaker_reason) ||
+              state.circuitBreakerReason ||
+              "Gateway unusual-traffic cooldown active";
+            await setCircuitBreaker(Math.max(state.circuitBreakerUntilMs || 0, cbUntilMs), cbReason);
+          }
+        } else if (rawCbUnix === 0 && targetPorts.size === 1 && maxGatewayCbUntilMs <= Date.now()) {
+          if (state.circuitBreakerUntilMs) {
+            await setCircuitBreaker(0, null);
+          }
+        }
+      }
+
       // Process cancelled_tasks from heartbeat (never overwrite already-completed sessions as cancelled)
       const cancelled = (res.data && res.data.cancelled_tasks) || [];
       for (const item of cancelled) {
@@ -872,6 +1433,12 @@ async function sendHeartbeatInternal(options = {}) {
     } else if (state.knownGateways.has(port)) {
       state.knownGateways.delete(port);
     }
+  }
+
+  if (sawGatewayCircuitBreaker && maxGatewayCbUntilMs === 0 && state.circuitBreakerUntilMs) {
+    await setCircuitBreaker(0, null);
+  } else if (state.circuitBreakerUntilMs && Date.now() >= state.circuitBreakerUntilMs) {
+    await setCircuitBreaker(0, null);
   }
 
   state.gatewayConnected = anyConnected;
@@ -970,6 +1537,36 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       "";
     if (!rawUrl) return;
 
+    // Detect Google unusual-traffic / sorry / recaptcha redirect on any tracked ACP tab
+    if (
+      UNUSUAL_TRAFFIC_URL_RE.test(rawUrl) &&
+      (state.dedicatedAcpTabIds.includes(tabId) ||
+        state.sessionsByTab.has(tabId) ||
+        state.tabIntents.has(tabId))
+    ) {
+      const prevSess = state.sessionsByTab.get(tabId);
+      const prevIntent = state.tabIntents.get(tabId);
+      const activeTaskId =
+        (prevSess && !TERMINAL_PHASES.has(String(prevSess.phase || "").toLowerCase()) && prevSess.taskId) ||
+        (prevIntent && !prevIntent.completed && prevIntent.taskId) ||
+        null;
+      const activePort =
+        (prevSess && normalizePort(prevSess.port)) ||
+        (prevIntent && normalizePort(prevIntent.port)) ||
+        state.tabPorts.get(tabId) ||
+        getPrimaryGatewayPort();
+      if (!isCircuitBreakerActive() || activeTaskId) {
+        await triggerUnusualTrafficCircuitBreaker({
+          tabId,
+          taskId: activeTaskId,
+          port: activePort,
+          cooldownSecs: DEFAULT_COOLDOWN_SECS,
+          reason: `Google unusual traffic / verification redirect detected (${rawUrl})`,
+        });
+      }
+      return;
+    }
+
     const parsed = parseLaunchUrl(rawUrl);
     if (parsed) {
       await setTabIntent(tabId, { ...parsed, completed: false });
@@ -1007,6 +1604,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
     state.sessionsByTab.delete(tabId);
     state.tabPorts.delete(tabId);
+    state.reservedTabIds.delete(tabId);
+    await removeDedicatedAcpTabId(tabId);
     await deleteTabIntent(tabId);
 
     const stillOwnedElsewhere =
@@ -1125,7 +1724,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         // Build assignedIntent from chrome.storage.session OR matched unclaimed queued pendingTasks
         let assignedIntent = null;
-        if (storedIntent && !storedIntent.completed) {
+        if (!isCircuitBreakerActive() && storedIntent && !storedIntent.completed) {
           const isStale = storedIntent.ts && Date.now() - storedIntent.ts > 300000 && !storedIntent.taskId;
           const isCancelled = storedIntent.taskId && state.cancelledTasks.has(storedIntent.taskId);
           if (!isStale && !isCancelled && (storedIntent.taskId || storedIntent.mode)) {
@@ -1133,7 +1732,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        if (!assignedIntent && tabId != null && pendingTasks.length > 0) {
+        if (
+          !isCircuitBreakerActive() &&
+          !assignedIntent &&
+          tabId != null &&
+          pendingTasks.length > 0 &&
+          activeRunningSessionCount() + state.dispatchingCount < state.maxConcurrentBrowserTasks
+        ) {
           const tabs = await listGeminiTabs();
           const liveTabIds = new Set(tabs.map((t) => t.id));
           const isNotebookHost =
@@ -1156,6 +1761,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
             if (matchesTab) {
               const tPort = normalizePort(task._gateway_port) || effectivePort;
+              await registerDedicatedAcpTabId(tabId);
               assignedIntent = await setTabIntent(tabId, {
                 taskId: task.task_id,
                 mode: tMode,
@@ -1244,6 +1850,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           tabId,
         });
         if (tabId != null && msg.taskId) {
+          await registerDedicatedAcpTabId(tabId);
           state.claimedTaskTabs.set(msg.taskId, tabId);
           state.tabPorts.set(tabId, port);
           state.taskPorts.set(msg.taskId, port);
@@ -1398,6 +2005,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           });
         }
         await markTabIntentFinished(tabId, msg.taskId);
+        if (msg.taskId) {
+          state.claimedTaskTabs.delete(msg.taskId);
+        }
         const res = await gatewayFetch(
           "/workcell/api/complete",
           {
@@ -1430,21 +2040,40 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           });
         }
         await markTabIntentFinished(tabId, msg.taskId);
+        if (msg.taskId) {
+          state.claimedTaskTabs.delete(msg.taskId);
+        }
         const reason = String(msg.error || msg.reason || "Gemini browser ACP task failed");
+        const failBody = {
+          task_id: msg.taskId,
+          error: reason,
+          reason,
+        };
+        if (msg.unusualTraffic) {
+          failBody.unusual_traffic = true;
+        }
         const res = await gatewayFetch(
           "/workcell/api/fail",
           {
             method: "POST",
-            body: JSON.stringify({
-              task_id: msg.taskId,
-              error: reason,
-              reason,
-            }),
+            body: JSON.stringify(failBody),
             timeoutMs: MCP_TIMEOUT_MS,
           },
           port
         );
         sendResponse(res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error });
+        return;
+      }
+
+      case "AP_UNUSUAL_TRAFFIC": {
+        const result = await triggerUnusualTrafficCircuitBreaker({
+          tabId,
+          taskId: msg.taskId || null,
+          port: msgPort,
+          cooldownSecs: msg.cooldownSecs || DEFAULT_COOLDOWN_SECS,
+          reason: msg.reason || "Google unusual traffic or rate limit detected",
+        });
+        sendResponse(result);
         return;
       }
 
@@ -1465,6 +2094,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           connectedGateways: gateways,
           detectedModel: state.detectedModel,
           activeGeminiTabs: tabs.length,
+          dedicatedAcpTabIds: state.dedicatedAcpTabIds.slice(),
+          maxConcurrentBrowserTasks: state.maxConcurrentBrowserTasks,
+          activeRunningSessions: activeRunningSessionCount(),
+          circuitBreakerUntilMs: isCircuitBreakerActive() ? state.circuitBreakerUntilMs : 0,
+          circuitBreakerReason: isCircuitBreakerActive() ? state.circuitBreakerReason : null,
           sessions: Array.from(state.sessionsByTab.values()),
         });
         return;

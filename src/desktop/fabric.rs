@@ -12,7 +12,8 @@ use ai_personas::local_llm::runtime::load_live_server_state;
 use ai_personas::neural::homeostasis::EvolutionProposal;
 use ai_personas::neural::mcp_gateway::{
     any_browser_bridge_status, browser_bridge_generation, browser_bridge_status,
-    ensure_workspace_mcp_gateway, probe_chrome_cdp_version, BrowserBridgeStatus,
+    clear_browser_circuit_breaker, ensure_workspace_mcp_gateway, probe_chrome_cdp_version,
+    BrowserBridgeStatus,
 };
 use ai_personas::neural::store::Store;
 use ai_personas::neural::tunnel_manager::{detect_tunnel_backends, TunnelAvailability};
@@ -378,6 +379,16 @@ impl StudioFabricState {
                 let _ = tx.send(FabricProbeEvent::ProbeError(err));
             }
         });
+    }
+
+    pub fn clear_browser_circuit_breaker_and_refresh(&mut self) {
+        if let Some(ws_root) = self.workspace_root.as_deref() {
+            clear_browser_circuit_breaker(ws_root);
+        }
+        self.bridge.extension.circuit_breaker_until_unix = 0;
+        self.bridge.extension.circuit_breaker_reason = None;
+        self.bridge_last_polled = None;
+        self.refresh_workcell_async();
     }
 
     pub fn poll_bridge_reactive(&mut self, ctx: &egui::Context) {
@@ -903,10 +914,23 @@ fn resolve_task_execution_from_sqlite(
 }
 
 fn probe_browser_bridge_sync(workspace_root: Option<&Path>) -> BrowserBridgeSnapshot {
-    let extension = workspace_root
-        .map(browser_bridge_status)
-        .filter(|s| s.connected)
-        .unwrap_or_else(any_browser_bridge_status);
+    let now_unix = ai_personas::neural::now();
+    let extension = match workspace_root.map(browser_bridge_status) {
+        Some(ws_status)
+            if ws_status.connected || ws_status.circuit_breaker_until_unix > now_unix =>
+        {
+            ws_status
+        }
+        Some(ws_status) => {
+            let any_status = any_browser_bridge_status();
+            if any_status.connected || any_status.circuit_breaker_until_unix > now_unix {
+                any_status
+            } else {
+                ws_status
+            }
+        }
+        None => any_browser_bridge_status(),
+    };
     let cdp_url = detect_live_chrome_cdp_url();
     let cdp_browser = cdp_url.as_deref().and_then(probe_chrome_cdp_version);
     let script_root = workspace_root
@@ -1885,6 +1909,18 @@ fn clip_inline_url(url: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
+const CHROME_ACP_SAFEGUARD_TIP: &str =
+    "Single reusable tab · max 1 concurrent Gemini Browser session · inter-task cooldown active";
+
+fn format_cooldown_remaining(remaining_secs: i64) -> String {
+    let secs = remaining_secs.max(0);
+    if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 /// Reusable Chrome ACP Bridge telemetry & 1-click launch strip shared by the Fabric panel,
 /// workspace onboarding card, and Settings -> Connection dialog.
 pub fn render_chrome_acp_bridge_strip(
@@ -1893,6 +1929,12 @@ pub fn render_chrome_acp_bridge_strip(
     state: &mut StudioFabricState,
 ) {
     state.poll_bridge_reactive(ui.ctx());
+
+    let now_unix = ai_personas::neural::now();
+    let in_cooldown = state.bridge.extension.circuit_breaker_until_unix > now_unix;
+    if in_cooldown {
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
 
     let ext_live = state.bridge.extension.connected;
     let cdp_live = state.bridge.cdp_url.is_some();
@@ -1933,81 +1975,112 @@ pub fn render_chrome_acp_bridge_strip(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let cooldown_reason = state
+        .bridge
+        .extension
+        .circuit_breaker_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let (br_badge, br_tone, br_dot, br_tip) = match (ext_live, cdp_ready) {
-        (true, true) => {
-            let mut details = vec![format!("{ext_browser} · {ext_tabs} Gemini tabs")];
-            if let Some(m) = ext_model {
-                details.push(format!("model {m}"));
-            }
-            if let Some(v) = ext_ver {
-                details.push(format!("ext v{v}"));
-            }
-            if let Some(cv) = cdp_ver {
-                details.push(format!("CDP {cv}"));
-            } else if let Some(cu) = cdp_url {
-                details.push(format!("CDP {cu}"));
-            }
-            (
-                "CHROME ACP · EXT + CDP LIVE",
-                p.teal,
-                true,
-                format!(
-                    "Chrome MV3 Extension and CDP bridge are both live ({}). Gemini Browser tasks stream and call MCP live.",
-                    details.join(" · ")
-                ),
-            )
-        }
-        (true, false) => {
-            let mut details = vec![format!("{ext_browser} · {ext_tabs} Gemini tabs")];
-            if let Some(m) = ext_model {
-                details.push(format!("model {m}"));
-            }
-            if let Some(v) = ext_ver {
-                details.push(format!("ext v{v}"));
-            }
-            (
-                "CHROME ACP · EXT LIVE",
-                p.teal,
-                true,
-                format!(
-                    "Chrome MV3 Extension bridge connected ({}). Agents inside Gemini Browser stream and call MCP live.",
-                    details.join(" · ")
-                ),
-            )
-        }
-        (false, true) => {
-            let cdp_desc = match (cdp_ver, cdp_url) {
-                (Some(v), Some(u)) => format!("{v} at {u}"),
-                (Some(v), None) => v.to_owned(),
-                (None, Some(u)) => u.to_owned(),
-                (None, None) => "127.0.0.1:9222".to_owned(),
-            };
-            (
-                "CHROME ACP · CDP READY",
-                p.teal,
-                true,
-                format!(
-                    "Chrome DevTools Protocol bridge ready ({cdp_desc}). Gemini Browser tasks can drive Chrome directly over CDP."
-                ),
-            )
-        }
-        (false, false) => {
-            let extra = if let Some(cu) = cdp_url {
-                format!(
-                    " Chrome CDP detected at {cu}, but scripts/browser_acp_bridge.py was not found."
+    let (br_badge, br_tone, br_dot, br_tip): (String, Color32, bool, String) = if in_cooldown {
+        let remaining = format_cooldown_remaining(
+            state
+                .bridge
+                .extension
+                .circuit_breaker_until_unix
+                .saturating_sub(now_unix),
+        );
+        let tip = match cooldown_reason {
+            Some(reason) => format!(
+                "{reason}\nAutomated browser dispatch paused ({remaining} remaining). Resolve manually in Chrome, then click Reset Cooldown."
+            ),
+            None => format!(
+                "Google unusual traffic or rate-limit check detected — automated browser dispatch halted ({remaining} remaining). Resolve manually in Chrome, then click Reset Cooldown."
+            ),
+        };
+        (
+            format!("CHROME ACP PAUSED · COOLDOWN ({remaining})"),
+            p.coral,
+            true,
+            tip,
+        )
+    } else {
+        match (ext_live, cdp_ready) {
+            (true, true) => {
+                let mut details = vec![format!("{ext_browser} · {ext_tabs} Gemini tabs")];
+                if let Some(m) = ext_model {
+                    details.push(format!("model {m}"));
+                }
+                if let Some(v) = ext_ver {
+                    details.push(format!("ext v{v}"));
+                }
+                if let Some(cv) = cdp_ver {
+                    details.push(format!("CDP {cv}"));
+                } else if let Some(cu) = cdp_url {
+                    details.push(format!("CDP {cu}"));
+                }
+                (
+                    "CHROME ACP · EXT + CDP LIVE".to_owned(),
+                    p.teal,
+                    true,
+                    format!(
+                        "Chrome MV3 Extension and CDP bridge are both live ({}). Gemini Browser tasks stream and call MCP live.\n{CHROME_ACP_SAFEGUARD_TIP}",
+                        details.join(" · ")
+                    ),
                 )
-            } else {
-                String::new()
-            };
-            (
-                "CHROME ACP IDLE",
-                p.amber,
-                false,
-                format!(
-                    "No live Chrome ACP Extension or CDP bridge detected.{extra} Click \"Launch ACP Chrome\" or load unpacked `extensions/gemini-acp-bridge` in chrome://extensions. If no browser bridge answers within 60s, Gemini Browser tasks automatically fail over to an installed local ACP CLI."
-                ),
-            )
+            }
+            (true, false) => {
+                let mut details = vec![format!("{ext_browser} · {ext_tabs} Gemini tabs")];
+                if let Some(m) = ext_model {
+                    details.push(format!("model {m}"));
+                }
+                if let Some(v) = ext_ver {
+                    details.push(format!("ext v{v}"));
+                }
+                (
+                    "CHROME ACP · EXT LIVE".to_owned(),
+                    p.teal,
+                    true,
+                    format!(
+                        "Chrome MV3 Extension bridge connected ({}). Agents inside Gemini Browser stream and call MCP live.\n{CHROME_ACP_SAFEGUARD_TIP}",
+                        details.join(" · ")
+                    ),
+                )
+            }
+            (false, true) => {
+                let cdp_desc = match (cdp_ver, cdp_url) {
+                    (Some(v), Some(u)) => format!("{v} at {u}"),
+                    (Some(v), None) => v.to_owned(),
+                    (None, Some(u)) => u.to_owned(),
+                    (None, None) => "127.0.0.1:9222".to_owned(),
+                };
+                (
+                    "CHROME ACP · CDP READY".to_owned(),
+                    p.teal,
+                    true,
+                    format!(
+                        "Chrome DevTools Protocol bridge ready ({cdp_desc}). Gemini Browser tasks can drive Chrome directly over CDP.\n{CHROME_ACP_SAFEGUARD_TIP}"
+                    ),
+                )
+            }
+            (false, false) => {
+                let extra = if let Some(cu) = cdp_url {
+                    format!(
+                        " Chrome CDP detected at {cu}, but scripts/browser_acp_bridge.py was not found."
+                    )
+                } else {
+                    String::new()
+                };
+                (
+                    "CHROME ACP IDLE".to_owned(),
+                    p.amber,
+                    false,
+                    format!(
+                        "No live Chrome ACP Extension or CDP bridge detected.{extra} Click \"Launch ACP Chrome\" or load unpacked `extensions/gemini-acp-bridge` in chrome://extensions. If no browser bridge answers within 60s, Gemini Browser tasks automatically fail over to an installed local ACP CLI."
+                    ),
+                )
+            }
         }
     };
 
@@ -2038,7 +2111,9 @@ pub fn render_chrome_acp_bridge_strip(
         .map(|d| d.display().to_string())
         .unwrap_or_else(|| "extensions/gemini-acp-bridge".to_owned());
 
-    let frame_stroke = if ext_live || cdp_ready {
+    let frame_stroke = if in_cooldown {
+        egui::Stroke::new(0.85_f32, p.border_for(p.coral))
+    } else if ext_live || cdp_ready {
         egui::Stroke::new(0.85_f32, p.border_for(p.teal))
     } else {
         egui::Stroke::new(0.85_f32, p.hairline)
@@ -2055,7 +2130,7 @@ pub fn render_chrome_acp_bridge_strip(
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                 ui.spacing_mut().item_spacing.y = 4.0_f32;
 
-                design::pill_tag(ui, br_badge, br_tone, true, br_dot).on_hover_text(&br_tip);
+                design::pill_tag(ui, &br_badge, br_tone, true, br_dot).on_hover_text(&br_tip);
 
                 if !telemetry_summary.is_empty() {
                     ui.label(
@@ -2067,7 +2142,7 @@ pub fn render_chrome_acp_bridge_strip(
                     .on_hover_text(&br_tip);
                 }
 
-                let launch_tone = if ext_live || cdp_ready {
+                let launch_tone = if in_cooldown || ext_live || cdp_ready {
                     None
                 } else {
                     Some(p.accent)
@@ -2080,6 +2155,25 @@ pub fn render_chrome_acp_bridge_strip(
                 {
                     state.launch_acp_chrome_async();
                     ui.ctx().request_repaint();
+                }
+
+                if in_cooldown {
+                    let has_ws = state.workspace_root.is_some();
+                    let reset_resp = ui
+                        .add_enabled_ui(has_ws, |ui| {
+                            compact_studio_btn(ui, p, "Reset Cooldown", Some(p.amber))
+                        })
+                        .inner
+                        .on_hover_text(
+                            "Clear the Chrome ACP circuit-breaker cooldown after resolving any check manually in Chrome, and immediately refresh workcell state.",
+                        )
+                        .on_disabled_hover_text(
+                            "Open a workspace to reset its Chrome ACP circuit-breaker cooldown.",
+                        );
+                    if reset_resp.clicked() {
+                        state.clear_browser_circuit_breaker_and_refresh();
+                        ui.ctx().request_repaint();
+                    }
                 }
 
                 if compact_studio_btn(ui, p, "chrome://extensions", None)

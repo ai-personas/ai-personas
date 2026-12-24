@@ -290,6 +290,7 @@ pub fn format_browser_acp_bootstrap_prompt(
          task_id: {task_id} · owner_persona: {actor} · surface: {surface} · mode: {mode}{model_note}\n\
          You are running inside Google Gemini as an ACP-connected Delegated Workcell for Persona Studio.\n\
          Your output streams live in real time to Persona Studio. You have live bidirectional ACP/MCP tools bridged locally.\n\
+         Efficiency rule: minimize round-trips — prefer `personas_workspace_list` at most once (skip it if the snapshot below is already sufficient), read only the essential files, and finalize promptly via `personas_complete_task` within 2–4 turns.\n\
          To invoke an AI-Personas MCP tool, wrap the JSON call inside a fenced `acp_call` code block (PREFERRED — never stripped by Angular HTML sanitization) OR an `<acp_call>{{...}}</acp_call>` tag, and STOP your turn so the ACP bridge executes it and replies with `<acp_result>`:\n\
          ```acp_call\n\
          {{\"tool\":\"<tool_name>\",\"arguments\":{{...}}}}\n\
